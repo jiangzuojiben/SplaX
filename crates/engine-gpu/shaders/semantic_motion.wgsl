@@ -12,7 +12,7 @@ struct SplatGpu {
 };
 
 struct SemanticMotionUniform {
-    // x = bound_splat_count, y = entity_count, z = active (1=deform, 0=restore), w = pad
+    // x = bound_splat_count, y = entity_count, z = active (1=deform, 0=restore), w = use_prev_live (1=read prev pos from live_splats)
     counts: vec4<u32>,
     // xyz = wind_origin_min, w = voxel_size
     wind_origin_voxel: vec4<f32>,
@@ -48,7 +48,7 @@ struct SemanticRuleGpu {
 @group(0) @binding(1) var<storage, read> rest_splats: array<SplatGpu>;
 @group(0) @binding(2) var<storage, read_write> live_splats: array<SplatGpu>;
 @group(0) @binding(3) var<storage, read_write> splat_motion_delta: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> bound_splats: array<vec2<u32>>; // x = splat_idx, y = entity_slot
+@group(0) @binding(4) var<storage, read> bound_splats: array<vec4<u32>>; // x = splat_idx, y = entity_slot, z = direct rule_idx (or 0xFFFFFFFF), w = pad
 @group(0) @binding(5) var<storage, read> entities: array<SemanticEntityGpu>;
 @group(0) @binding(6) var<storage, read> rules: array<SemanticRuleGpu>;
 @group(0) @binding(7) var wind_vel_tex: texture_3d<f32>;
@@ -56,6 +56,7 @@ struct SemanticRuleGpu {
 
 const TAU: f32 = 6.28318530718;
 const SEMANTIC_SLOT_BASE: u32 = 64u;
+const RULE_IDX_LOOKUP_BY_SLOT: u32 = 0xFFFFFFFFu;
 
 const KIND_STATIC: u32 = 0u;
 const KIND_CURL_CANOPY: u32 = 1u;
@@ -77,21 +78,29 @@ fn pack_snorm8(v: f32) -> u32 {
 }
 
 fn sample_wind_world(wpos: vec3<f32>, t: f32) -> vec4<f32> {
+    let ext = u.wind_dims_dt.xyz * max(u.wind_origin_voxel.w, 0.1);
+    let uvw = (wpos - u.wind_origin_voxel.xyz) / max(ext, vec3<f32>(0.5));
+    let in_bounds = uvw.x >= 0.0 && uvw.x <= 1.0 && uvw.y >= 0.0 && uvw.y <= 1.0 && uvw.z >= 0.0 && uvw.z <= 1.0;
+    if (in_bounds) {
+        let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
+        let blend = smoothstep(0.0, 0.15, edge);
+        let grid_v = textureSampleLevel(wind_vel_tex, wind_sampler, uvw, 0.0);
+        if (blend >= 0.999) {
+            return grid_v;
+        }
+        let dir = normalize(u.global_dir_speed.xyz + vec3<f32>(1e-5, 0.0, 0.0));
+        let k = TAU / max(u.time_gust.w, 1.0);
+        let g_wave = 0.5 + 0.5 * sin(dot(wpos, dir) * k - t * u.time_gust.z * TAU);
+        let global_v = dir * (u.global_dir_speed.w + u.time_gust.y * g_wave);
+        let fallback = vec4<f32>(global_v, 0.35 + 0.45 * g_wave);
+        return mix(fallback, grid_v, blend);
+    }
+
     let dir = normalize(u.global_dir_speed.xyz + vec3<f32>(1e-5, 0.0, 0.0));
     let k = TAU / max(u.time_gust.w, 1.0);
     let g_wave = 0.5 + 0.5 * sin(dot(wpos, dir) * k - t * u.time_gust.z * TAU);
     let global_v = dir * (u.global_dir_speed.w + u.time_gust.y * g_wave);
-    let fallback = vec4<f32>(global_v, 0.35 + 0.45 * g_wave);
-
-    let ext = u.wind_dims_dt.xyz * max(u.wind_origin_voxel.w, 0.1);
-    let uvw = (wpos - u.wind_origin_voxel.xyz) / max(ext, vec3<f32>(0.5));
-    if (uvw.x < 0.0 || uvw.x > 1.0 || uvw.y < 0.0 || uvw.y > 1.0 || uvw.z < 0.0 || uvw.z > 1.0) {
-        return fallback;
-    }
-    let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
-    let blend = smoothstep(0.0, 0.15, edge);
-    let grid_v = textureSampleLevel(wind_vel_tex, wind_sampler, uvw, 0.0);
-    return mix(fallback, grid_v, blend);
+    return vec4<f32>(global_v, 0.35 + 0.45 * g_wave);
 }
 
 // Fast divergence-free analytical 3D pseudo-curl swirl (smooth spatial coherence for canopy leaves)
@@ -245,32 +254,33 @@ fn cs_semantic_motion(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let old_bits = bitcast<u32>(rest_sp.anim_extra.w);
-    let anim_byte = (old_bits >> 24u) & 0xFFu;
-    var sem_slot: u32 = 0u;
-    if (anim_byte == 0u) {
-        // Untyped splats on an entity with SemanticMotionComp bind to whole-entity slot 0.
-        sem_slot = 0u;
-    } else if (anim_byte >= SEMANTIC_SLOT_BASE && anim_byte < SEMANTIC_SLOT_BASE + 16u) {
-        sem_slot = anim_byte - SEMANTIC_SLOT_BASE;
-    } else {
+    let ent = entities[eslot];
+    let rules_len = arrayLength(&rules);
+
+    // O(1) direct rule lookup: uses packed `b.z` when pre-resolved on CPU, or direct 16-slot table `rule_offset + sem_slot`!
+    var ri = b.z;
+    if (ri == RULE_IDX_LOOKUP_BY_SLOT) {
+        let anim_byte = (old_bits >> 24u) & 0xFFu;
+        var sem_slot: u32 = 0u;
+        if (anim_byte == 0u) {
+            sem_slot = 0u;
+        } else if (anim_byte >= SEMANTIC_SLOT_BASE && anim_byte < SEMANTIC_SLOT_BASE + 16u) {
+            sem_slot = anim_byte - SEMANTIC_SLOT_BASE;
+        } else {
+            return;
+        }
+        ri = ent.rule_meta.x + sem_slot;
+    }
+    if (ri >= rules_len) {
+        live_splats[splat_idx] = rest_sp;
+        if (has_delta_buf) {
+            splat_motion_delta[splat_idx] = vec4<f32>(0.0);
+        }
         return;
     }
-
-    let ent = entities[eslot];
-    let r_off = ent.rule_meta.x;
-    let r_cnt = ent.rule_meta.y;
-    var found = false;
-    var rule: SemanticRuleGpu;
-    let rules_len = arrayLength(&rules);
-    for (var i = 0u; i < r_cnt; i = i + 1u) {
-        let ri = r_off + i;
-        if (ri < rules_len && rules[ri].header.y == sem_slot) {
-            rule = rules[ri];
-            found = true;
-            break;
-        }
-    }
-    if (!found || rule.header.x == KIND_STATIC) {
+    let rule = rules[ri];
+    let kind = rule.header.x;
+    if (kind == KIND_STATIC) {
         live_splats[splat_idx] = rest_sp;
         if (has_delta_buf) {
             splat_motion_delta[splat_idx] = vec4<f32>(0.0);
@@ -289,18 +299,35 @@ fn cs_semantic_motion(@builtin(global_invocation_id) gid: vec3<u32>) {
     let raw_weight = rest_sp.anim_extra.z;
     let weight = select(raw_weight, 1.0, raw_weight <= 1e-4);
 
-    let wpos = (ent.model * vec4<f32>(local_p, 1.0)).xyz;
     let t_cur = u.time_gust.x;
     let dt = clamp(u.wind_dims_dt.w, 1e-4, 0.1);
     let t_prev = max(t_cur - dt, 0.0);
 
-    let wind_cur = sample_wind_world(wpos, t_cur);
-    let wind_prev = sample_wind_world(wpos, t_prev);
-    let wind_local_cur = (ent.inv_model * vec4<f32>(wind_cur.xyz, 0.0)).xyz;
-    let wind_local_prev = (ent.inv_model * vec4<f32>(wind_prev.xyz, 0.0)).xyz;
+    // Skip 3D wind texture lookup & inv_model multiply completely when wind_coupling == 0 or kind is wind-independent!
+    var wind_local_cur = vec3<f32>(0.0);
+    var wind_turb_cur = 0.0;
+    let uses_wind = rule.motion_a.z > 1e-4
+        && (kind == KIND_CURL_CANOPY || kind == KIND_GUST_WAVE || kind == KIND_PENDULUM || kind == KIND_CLOTH_FLUTTER);
+    if (uses_wind) {
+        let wpos = (ent.model * vec4<f32>(local_p, 1.0)).xyz;
+        let wind_cur = sample_wind_world(wpos, t_cur);
+        wind_local_cur = (ent.inv_model * vec4<f32>(wind_cur.xyz, 0.0)).xyz;
+        wind_turb_cur = wind_cur.w;
+    }
 
-    let pose_cur = eval_semantic_pose(local_p, base_n, phase, weight, rule, wind_local_cur, wind_cur.w, t_cur);
-    let pose_prev = eval_semantic_pose(local_p, base_n, phase, weight, rule, wind_local_prev, wind_prev.w, t_prev);
+    // Read previous live local position BEFORE overwriting when contiguous frames allow reusing it (skips 2nd pose eval!)
+    var prev_local_pos = local_p;
+    let use_prev_live = u.counts.w != 0u;
+    if (has_delta_buf) {
+        if (use_prev_live) {
+            prev_local_pos = live_splats[splat_idx].pos_density.xyz;
+        } else {
+            let pose_prev = eval_semantic_pose(local_p, base_n, phase, weight, rule, wind_local_cur, wind_turb_cur, t_prev);
+            prev_local_pos = pose_prev.pos;
+        }
+    }
+
+    let pose_cur = eval_semantic_pose(local_p, base_n, phase, weight, rule, wind_local_cur, wind_turb_cur, t_cur);
 
     var sp = rest_sp;
     sp.pos_density = vec4<f32>(pose_cur.pos, rest_sp.pos_density.w);
@@ -329,7 +356,7 @@ fn cs_semantic_motion(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (has_delta_buf) {
         let cur_wp = (ent.model * vec4<f32>(pose_cur.pos, 1.0)).xyz;
-        let prev_wp = (ent.model * vec4<f32>(pose_prev.pos, 1.0)).xyz;
+        let prev_wp = (ent.model * vec4<f32>(prev_local_pos, 1.0)).xyz;
         let world_delta = prev_wp - cur_wp;
         splat_motion_delta[splat_idx] = vec4<f32>(world_delta, bitcast<f32>(rule.header.z));
     }

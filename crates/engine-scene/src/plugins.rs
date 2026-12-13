@@ -7,7 +7,7 @@ use engine_ecs::components::{
 };
 use engine_ecs::plugin::{EnginePlugin, PluginRegistry};
 use engine_ecs::registry::{
-    ComponentRegistry, TypedComponent, global_component_registry, register_global_component,
+    ComponentRegistry, TypedComponent, global_component_registry, register_global_component_arc,
 };
 use engine_gameplay::{CharacterControllerComp, NavAgentComp, NavGridComp, TriggerVolumeComp};
 use engine_gas::AbilitySystemComp;
@@ -38,7 +38,8 @@ impl EnginePlugin for SplatPlugin {
         );
         reg.register(
             TypedComponent::<PixelMaterialComp>::new("material", "PixelMaterial", "Rendering", "🎨")
-                .with_spatial_visual(true),
+                .with_spatial_visual(true)
+                .with_outline_group_id(|m| m.outline_group_id),
         );
         reg.register(
             TypedComponent::<MaterialPaletteComp>::new(
@@ -542,61 +543,10 @@ pub fn ensure_builtin_components_registered() {
         let mut hooks = engine_ecs::plugin::EngineHookRegistry::new();
         plugins.apply_all(&mut local, &mut res, &mut hooks);
         for comp in local.iter() {
-            // Re-register each plugin component into global registry
-            register_global_arc(Arc::clone(comp));
+            // Re-register each plugin component into global registry without manual wrapper delegation
+            register_global_component_arc(Arc::clone(comp));
         }
     });
-}
-
-fn register_global_arc(comp: Arc<dyn engine_ecs::registry::ReflectComponent>) {
-    use engine_ecs::hecs;
-    // Wrap Arc in a thin delegate so `register_global_component` accepts Arc<dyn ReflectComponent>
-    struct ArcComp(Arc<dyn engine_ecs::registry::ReflectComponent>);
-    impl engine_ecs::registry::ReflectComponent for ArcComp {
-        fn meta(&self) -> &engine_ecs::registry::ComponentMeta {
-            self.0.meta()
-        }
-        fn has(&self, ecs: &hecs::World, e: hecs::Entity) -> bool {
-            self.0.has(ecs, e)
-        }
-        fn serialize_value(&self, ecs: &hecs::World, e: hecs::Entity) -> Option<serde_json::Value> {
-            self.0.serialize_value(ecs, e)
-        }
-        fn insert_from_value(
-            &self,
-            ecs: &mut hecs::World,
-            e: hecs::Entity,
-            value: serde_json::Value,
-        ) -> Result<(), String> {
-            self.0.insert_from_value(ecs, e, value)
-        }
-        fn insert_default(&self, ecs: &mut hecs::World, e: hecs::Entity) {
-            self.0.insert_default(ecs, e)
-        }
-        fn remove(&self, ecs: &mut hecs::World, e: hecs::Entity) {
-            self.0.remove(ecs, e)
-        }
-        fn clone_component_into(
-            &self,
-            src: &hecs::World,
-            se: hecs::Entity,
-            dst: &mut hecs::World,
-            de: hecs::Entity,
-            reset_runtime: bool,
-        ) {
-            self.0.clone_component_into(src, se, dst, de, reset_runtime)
-        }
-        fn default_value(&self) -> serde_json::Value {
-            self.0.default_value()
-        }
-        fn json_schema(&self) -> schemars::schema::RootSchema {
-            self.0.json_schema()
-        }
-        fn summary_label(&self, ecs: &hecs::World, e: hecs::Entity) -> Option<String> {
-            self.0.summary_label(ecs, e)
-        }
-    }
-    register_global_component(ArcComp(comp));
 }
 
 pub fn standard_component_registry() -> Arc<ComponentRegistry> {

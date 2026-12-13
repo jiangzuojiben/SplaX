@@ -196,11 +196,12 @@ fn parse_ui_node_from_lua(lua: &Lua, spec: &Table) -> LuaResult<UiNode> {
     Ok(node)
 }
 
-/// Attach all Phase 2 SDK APIs and Godot-style state tables onto `ctx`.
+/// Attach all Phase 2 SDK APIs and Godot-style state tables onto `ctx` (or shared `ctx` prototype).
+/// All closures are stateless and read dynamic invocation context (`current_owner`, etc.) from `FrameBridge`.
 pub(crate) fn attach_sdk_apis(
     lua: &Lua,
     ctx: &Table,
-    owner: EntityId,
+    _owner: EntityId,
     self_state: Option<Table>,
     game_state: Option<Table>,
 ) -> LuaResult<()> {
@@ -1456,12 +1457,13 @@ pub(crate) fn attach_sdk_apis(
     let timer_api = lua.create_table()?;
     timer_api.set(
         "after",
-        lua.create_function(move |lua, (delay, func): (f32, Function)| -> LuaResult<u64> {
+        lua.create_function(|lua, (delay, func): (f32, Function)| -> LuaResult<u64> {
             let key = lua.create_registry_value(func)?;
             let d = finite_f32(delay, 0.0).max(0.0);
             let id = if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                 let mut br = b.borrow_mut();
                 let tid = br.next_timer_id;
+                let owner = br.current_owner;
                 br.next_timer_id = br.next_timer_id.saturating_add(1);
                 br.new_timers.push((tid, owner, d, None, key));
                 tid
@@ -1473,12 +1475,13 @@ pub(crate) fn attach_sdk_apis(
     )?;
     timer_api.set(
         "every",
-        lua.create_function(move |lua, (interval, func): (f32, Function)| -> LuaResult<u64> {
+        lua.create_function(|lua, (interval, func): (f32, Function)| -> LuaResult<u64> {
             let key = lua.create_registry_value(func)?;
             let iv = finite_f32(interval, 0.1).max(0.016);
             let id = if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                 let mut br = b.borrow_mut();
                 let tid = br.next_timer_id;
+                let owner = br.current_owner;
                 br.next_timer_id = br.next_timer_id.saturating_add(1);
                 br.new_timers.push((tid, owner, iv, Some(iv), key));
                 tid
@@ -1876,9 +1879,9 @@ pub(crate) fn attach_sdk_apis(
         )?;
     }
 
-    attach_debug_sdk(lua, ctx, owner, "Luau")?;
+    attach_debug_sdk(lua, ctx, "Luau")?;
     attach_spline_and_curve_sdk(lua, ctx)?;
-    attach_vfx_and_contact_sdk(lua, ctx, owner)?;
+    attach_vfx_and_contact_sdk(lua, ctx)?;
     attach_wind_sdk(lua, ctx)?;
     attach_render_ext_sdk(lua, ctx)?;
 
@@ -1999,7 +2002,7 @@ fn attach_wind_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
     Ok(())
 }
 
-fn attach_vfx_and_contact_sdk(lua: &Lua, ctx: &Table, owner: EntityId) -> LuaResult<()> {
+fn attach_vfx_and_contact_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
     use crate::commands::ScriptVfxAction;
 
     let vfx_api = lua.create_table()?;
@@ -2065,7 +2068,7 @@ fn attach_vfx_and_contact_sdk(lua: &Lua, ctx: &Table, owner: EntityId) -> LuaRes
     let contact_api = lua.create_table()?;
     contact_api.set(
         "emit",
-        lua.create_function(move |lua, opts: Table| -> LuaResult<()> {
+        lua.create_function(|lua, opts: Table| -> LuaResult<()> {
             let pos = opts
                 .get::<Value>("pos")
                 .ok()
@@ -2084,11 +2087,13 @@ fn attach_vfx_and_contact_sdk(lua: &Lua, ctx: &Table, owner: EntityId) -> LuaRes
                 .and_then(|s| engine_vfx::ContactKind::parse(&s))
                 .unwrap_or(engine_vfx::ContactKind::Impact);
             let impulse = opts.get::<f32>("impulse").unwrap_or(5.0);
-            let entity_a = opts.get::<u64>("entity_a").ok().or(Some(owner.0));
+            let explicit_entity_a = opts.get::<u64>("entity_a").ok();
             let entity_b = opts.get::<u64>("entity_b").ok();
             let player_index = opts.get::<u8>("player_index").ok();
             if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                b.borrow_mut().commands.push(ScriptCommand::VfxAction(
+                let mut br = b.borrow_mut();
+                let entity_a = explicit_entity_a.or(Some(br.current_owner.0));
+                br.commands.push(ScriptCommand::VfxAction(
                     ScriptVfxAction::EmitContact(engine_vfx::ContactEvent {
                         pos,
                         normal,
@@ -2394,14 +2399,18 @@ fn parse_debug_rgba(val: Option<Value>, fallback: [u8; 4]) -> [u8; 4] {
     [r, g, b, a]
 }
 
-fn attach_debug_sdk(lua: &Lua, ctx: &Table, owner: EntityId, source: &str) -> LuaResult<()> {
+fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
     use crate::commands::ScriptDebugAction;
     use engine_debug::{DebugDrawCategory, DebugPrimitive, LogCategory, LogLevel};
 
     let src_dbg = source.to_string();
     ctx.set(
         "log_debug",
-        lua.create_function(move |_, msg: String| -> LuaResult<()> {
+        lua.create_function(move |lua, msg: String| -> LuaResult<()> {
+            let owner_id = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| b.borrow().current_owner.0)
+                .unwrap_or(0);
             engine_debug::global_log_hub().push_structured(
                 LogLevel::Debug,
                 LogCategory::Script,
@@ -2409,7 +2418,7 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, owner: EntityId, source: &str) -> Lu
                 src_dbg.clone(),
                 msg,
                 None,
-                Some(owner.0),
+                Some(owner_id),
                 None,
             );
             Ok(())
@@ -2419,7 +2428,11 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, owner: EntityId, source: &str) -> Lu
     let src_trc = source.to_string();
     ctx.set(
         "log_trace",
-        lua.create_function(move |_, msg: String| -> LuaResult<()> {
+        lua.create_function(move |lua, msg: String| -> LuaResult<()> {
+            let owner_id = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| b.borrow().current_owner.0)
+                .unwrap_or(0);
             engine_debug::global_log_hub().push_structured(
                 LogLevel::Trace,
                 LogCategory::Script,
@@ -2427,7 +2440,7 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, owner: EntityId, source: &str) -> Lu
                 src_trc.clone(),
                 msg,
                 None,
-                Some(owner.0),
+                Some(owner_id),
                 None,
             );
             Ok(())
@@ -2752,6 +2765,10 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, owner: EntityId, source: &str) -> Lu
                 let fields = fields_v
                     .and_then(|v| lua.from_value::<serde_json::Value>(v).ok())
                     .filter(|v| !v.is_null());
+                let owner_id = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| b.borrow().current_owner.0)
+                    .unwrap_or(0);
                 engine_debug::global_log_hub().push_structured(
                     level,
                     LogCategory::Game,
@@ -2759,7 +2776,7 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, owner: EntityId, source: &str) -> Lu
                     src_log.clone(),
                     msg,
                     None,
-                    Some(owner.0),
+                    Some(owner_id),
                     fields,
                 );
                 Ok(())
@@ -2770,8 +2787,12 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, owner: EntityId, source: &str) -> Lu
     let src_assert = source.to_string();
     debug_api.set(
         "assert",
-        lua.create_function(move |_, (cond, msg): (bool, Option<String>)| -> LuaResult<bool> {
+        lua.create_function(move |lua, (cond, msg): (bool, Option<String>)| -> LuaResult<bool> {
             if !cond {
+                let owner_id = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| b.borrow().current_owner.0)
+                    .unwrap_or(0);
                 engine_debug::global_log_hub().push_structured(
                     LogLevel::Error,
                     LogCategory::Script,
@@ -2779,7 +2800,7 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, owner: EntityId, source: &str) -> Lu
                     src_assert.clone(),
                     msg.unwrap_or_else(|| "Luau ctx.debug.assert failed".into()),
                     None,
-                    Some(owner.0),
+                    Some(owner_id),
                     None,
                 );
             }

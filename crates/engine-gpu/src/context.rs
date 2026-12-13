@@ -62,11 +62,15 @@ impl GpuContext {
             required_limits.max_storage_buffer_binding_size / (1024 * 1024),
             required_limits.max_buffer_size / (1024 * 1024),
         );
+        let mut required_features = wgpu::Features::empty();
+        if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("splax_headless_device"),
-                    required_features: wgpu::Features::empty(),
+                    required_features,
                     required_limits,
                     memory_hints: Default::default(),
                 },

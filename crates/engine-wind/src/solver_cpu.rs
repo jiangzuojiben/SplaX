@@ -157,6 +157,32 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+#[inline]
+fn eval_global_gust(cfg: &WindFieldComp, world_pos: Vec3, sim_time: f32) -> f32 {
+    let mut dir = Vec3::from(cfg.global_direction).normalize_or_zero();
+    if dir.length_squared() < 1e-6 {
+        dir = Vec3::X;
+    }
+    if let Some(target) = cfg.guiding_target {
+        if cfg.guiding_weight > 1e-4 {
+            let to_target = Vec3::from(target) - world_pos;
+            let flat = Vec3::new(to_target.x, to_target.y * 0.25, to_target.z);
+            if flat.length_squared() > 0.04 {
+                dir = dir
+                    .lerp(flat.normalize(), cfg.guiding_weight.clamp(0.0, 1.0))
+                    .normalize_or_zero();
+            }
+        }
+    }
+    let k = std::f32::consts::TAU / cfg.gust_wavelength.max(1.0);
+    let proj = world_pos.dot(dir);
+    let cross_proj = world_pos.x * -dir.z + world_pos.z * dir.x;
+    let wave1 = (proj * k - sim_time * cfg.gust_frequency * std::f32::consts::TAU).sin();
+    let wave2 =
+        (proj * k * 0.47 + cross_proj * k * 0.31 - sim_time * cfg.gust_frequency * 3.7).cos();
+    (0.5 + 0.35 * wave1 + 0.15 * wave2).clamp(0.0, 1.5)
+}
+
 /// Evaluate global ambient wind + traveling macro gust waves + Ghost-of-Tsushima guiding wind + curl turbulence.
 /// Matches the WGSL formula in `wind_sim.wgsl` so GPU and CPU consumers stay tightly aligned.
 pub fn eval_global_wind(cfg: &WindFieldComp, world_pos: Vec3, sim_time: f32) -> WindSample {
@@ -566,6 +592,8 @@ impl WindFieldState {
         let relax = (dt * 2.4).clamp(0.02, 0.45);
         let dissip = self.config.dissipation.powf((dt * 60.0).clamp(0.1, 4.0));
         let adv_scale = dt * self.config.advection_rate;
+        let motor_dt = (dt * 3.2).clamp(0.05, 0.85);
+        let inv_ext = Vec3::new(1.0 / ext.x, 1.0 / ext.y, 1.0 / ext.z);
 
         let mut max_spd = 0.0f32;
         let mut sum_spd = 0.0f32;
@@ -586,7 +614,7 @@ impl WindFieldState {
                     let cur = self.grid[prev_idx];
                     let prev_v = Vec3::new(cur[0], cur[1], cur[2]);
                     let back_world = wp + shift_world - prev_v * adv_scale;
-                    let back_uvw = (back_world - origin) / ext;
+                    let back_uvw = (back_world - origin) * inv_ext;
                     let mut v = if back_uvw.x >= 0.0
                         && back_uvw.x <= 1.0
                         && back_uvw.y >= 0.0
@@ -607,16 +635,18 @@ impl WindFieldState {
                     // Inject all active motors with Renard coverage attenuation
                     for m in &self.active_motors {
                         let (mv, mt) = eval_motor_at(m, wp, cell_sz.x, self.sim_time);
-                        v += mv * (dt * 3.2).clamp(0.05, 0.85);
+                        v += mv * motor_dt;
                         turb += mt;
                     }
 
                     // Safety clamp
                     let spd = v.length();
-                    if spd > 45.0 {
+                    let final_spd = if spd > 45.0 {
                         v *= 45.0 / spd;
-                    }
-                    let final_spd = v.length();
+                        45.0
+                    } else {
+                        spd
+                    };
                     max_spd = max_spd.max(final_spd);
                     sum_spd += final_spd;
 
@@ -691,16 +721,15 @@ impl WindFieldState {
         if !self.config.enabled || !world_pos.is_finite() {
             return WindSample::default();
         }
-        let analytical = self.sample_analytical(world_pos);
         if self.config.solver_mode == WindSolverMode::AnalyticalFast || !self.initialized {
-            return analytical;
+            return self.sample_analytical(world_pos);
         }
 
         let origin = self.origin_min();
         let ext = self.volume_extents();
         let uvw = (world_pos - origin) / ext;
         if uvw.x < 0.0 || uvw.x > 1.0 || uvw.y < 0.0 || uvw.y > 1.0 || uvw.z < 0.0 || uvw.z > 1.0 {
-            return analytical;
+            return self.sample_analytical(world_pos);
         }
 
         let edge = uvw
@@ -711,6 +740,15 @@ impl WindFieldState {
         let blend = smoothstep(0.0, 0.15, edge);
 
         let g = self.sample_grid_trilinear(uvw);
+        if blend >= 0.999 {
+            return WindSample {
+                velocity: [g[0], g[1], g[2]],
+                turbulence: g[3].max(0.0),
+                gust: eval_global_gust(&self.config, world_pos, self.sim_time),
+            };
+        }
+
+        let analytical = self.sample_analytical(world_pos);
         let gv = Vec3::new(g[0], g[1], g[2]);
         let av = analytical.vel_vec3();
         let vel = av.lerp(gv, blend);

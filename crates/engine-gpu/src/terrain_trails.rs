@@ -83,6 +83,8 @@ impl TrailTerrainTransformGpu {
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 struct TrailPassUniform {
     counts: [u32; 4],
+    /// `[min_x, min_z, max_x, max_z]` world XZ AABB union of current + previous frame's active contacts.
+    active_aabb_xz: [f32; 4],
     terrains: [TrailTerrainTransformGpu; MAX_GPU_TRAIL_TERRAINS],
 }
 
@@ -105,6 +107,9 @@ pub struct GpuTerrainTrails {
     contacts_cpu: Vec<TrailContactGpu>,
     contacts_dirty: bool,
     had_active_contacts_last_dispatch: bool,
+    prev_active_aabb_xz: [f32; 4],
+    has_prev_aabb: bool,
+    force_full_restore_aabb: bool,
     dispatch_count: u64,
 }
 
@@ -195,6 +200,9 @@ impl GpuTerrainTrails {
             contacts_cpu: Vec::new(),
             contacts_dirty: false,
             had_active_contacts_last_dispatch: false,
+            prev_active_aabb_xz: [-1e9, -1e9, 1e9, 1e9],
+            has_prev_aabb: false,
+            force_full_restore_aabb: false,
             dispatch_count: 0,
         }
     }
@@ -214,6 +222,8 @@ impl GpuTerrainTrails {
         self.contacts_cpu.clear();
         self.contacts_dirty = false;
         self.had_active_contacts_last_dispatch = false;
+        self.has_prev_aabb = false;
+        self.force_full_restore_aabb = false;
         self.bg = None;
     }
 
@@ -271,6 +281,8 @@ impl GpuTerrainTrails {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         self.bg = None;
+        self.has_prev_aabb = false;
+        self.force_full_restore_aabb = false;
         self.contacts_dirty = true;
     }
 
@@ -292,6 +304,7 @@ impl GpuTerrainTrails {
                 if self.terrains[i].model != m_arr {
                     self.terrains[i].model = m_arr;
                     self.terrains[i].inv_model = inv_arr;
+                    self.force_full_restore_aabb = true;
                     self.contacts_dirty = true;
                 }
             }
@@ -380,8 +393,66 @@ impl GpuTerrainTrails {
         if nc > 0 {
             queue.write_buffer(&self.contacts_buf, 0, bytemuck::cast_slice(&self.contacts_cpu[..nc]));
         }
+
+        // Compute tight world XZ AABB across all active contacts (unioned with previous dispatch's AABB
+        // so faded/moved trails restore cleanly to rest_splats while untouched splats reject in 1 branch!).
+        let max_ripple_speed = self.terrains[..(self.terrain_count as usize).min(MAX_GPU_TRAIL_TERRAINS)]
+            .iter()
+            .map(|t| t.params[0].max(0.1))
+            .fold(0.1f32, f32::max);
+        let mut cur_min_x = f32::INFINITY;
+        let mut cur_min_z = f32::INFINITY;
+        let mut cur_max_x = f32::NEG_INFINITY;
+        let mut cur_max_z = f32::NEG_INFINITY;
+        let mut has_cur_aabb = false;
+        for c in &self.contacts_cpu[..nc] {
+            let cx = c.pos_rad_str[0];
+            let cz = c.pos_rad_str[1];
+            let rad = c.pos_rad_str[2].max(0.05);
+            let strength = c.pos_rad_str[3].max(0.0);
+            let age = c.age_dur_chan[0].max(0.0);
+            let dur = c.age_dur_chan[1].max(0.05);
+            if !cx.is_finite() || !cz.is_finite() || age >= dur || strength <= 1e-4 {
+                continue;
+            }
+            let chan = (c.age_dur_chan[2] + 0.5) as u32;
+            let r_bound = match chan {
+                0 => rad,
+                1 => rad * 1.25,
+                2 => {
+                    let ring_r = rad * 0.35 + age * max_ripple_speed;
+                    let band_w = (rad * 0.42).max(0.14);
+                    ring_r + band_w * 2.5
+                }
+                _ => rad * 1.25,
+            } + 0.05;
+            cur_min_x = cur_min_x.min(cx - r_bound);
+            cur_min_z = cur_min_z.min(cz - r_bound);
+            cur_max_x = cur_max_x.max(cx + r_bound);
+            cur_max_z = cur_max_z.max(cz + r_bound);
+            has_cur_aabb = true;
+        }
+
+        let active_aabb_xz = if self.force_full_restore_aabb {
+            [-1e9, -1e9, 1e9, 1e9]
+        } else if has_cur_aabb && self.has_prev_aabb {
+            [
+                cur_min_x.min(self.prev_active_aabb_xz[0]),
+                cur_min_z.min(self.prev_active_aabb_xz[1]),
+                cur_max_x.max(self.prev_active_aabb_xz[2]),
+                cur_max_z.max(self.prev_active_aabb_xz[3]),
+            ]
+        } else if has_cur_aabb {
+            [cur_min_x, cur_min_z, cur_max_x, cur_max_z]
+        } else if self.has_prev_aabb {
+            self.prev_active_aabb_xz
+        } else {
+            [-1e9, -1e9, 1e9, 1e9]
+        };
+
         let u = TrailPassUniform {
             counts: [self.total_trail_splats, nc as u32, self.terrain_count, 0],
+            active_aabb_xz,
             terrains: self.terrains,
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
@@ -399,6 +470,13 @@ impl GpuTerrainTrails {
 
         self.contacts_dirty = false;
         self.had_active_contacts_last_dispatch = nc > 0;
+        self.force_full_restore_aabb = false;
+        if has_cur_aabb {
+            self.prev_active_aabb_xz = [cur_min_x, cur_min_z, cur_max_x, cur_max_z];
+            self.has_prev_aabb = true;
+        } else {
+            self.has_prev_aabb = false;
+        }
         self.dispatch_count = self.dispatch_count.saturating_add(1);
         true
     }

@@ -15,6 +15,7 @@ use engine_splat::sdf::{
 };
 use engine_terrain::{HeightfieldGrid, TerrainComp};
 use glam::{Mat4, Vec3};
+use std::sync::Arc;
 
 pub const MAX_SURFACES_PER_XZ: usize = 4;
 
@@ -95,17 +96,17 @@ pub struct TerrainCollider {
     pub global: Mat4,
     pub inv_global: Mat4,
     pub is_tilted: bool,
-    pub grid: HeightfieldGrid,
+    pub grid: Arc<HeightfieldGrid>,
     pub world_aabb_min: Vec3,
     pub world_aabb_max: Vec3,
 }
 
 impl TerrainCollider {
-    pub fn from_comp(entity_id: u64, global: Mat4, terrain: &TerrainComp) -> Option<Self> {
+    /// Construct a `TerrainCollider` sharing an existing `Arc<HeightfieldGrid>` (zero deep cloning).
+    pub fn from_arc(entity_id: u64, global: Mat4, grid: Arc<HeightfieldGrid>) -> Option<Self> {
         if !global.is_finite() || global.determinant().abs() <= 1e-8 {
             return None;
         }
-        let grid = terrain.grid_cow().into_owned();
         let inv_global = global.inverse();
         let is_tilted = global.y_axis.x.abs() > 1e-4 || global.y_axis.z.abs() > 1e-4;
         let ox = grid.origin_x();
@@ -155,6 +156,14 @@ impl TerrainCollider {
             world_aabb_min: wmin,
             world_aabb_max: wmax,
         })
+    }
+
+    pub fn from_comp(entity_id: u64, global: Mat4, terrain: &TerrainComp) -> Option<Self> {
+        if !global.is_finite() || global.determinant().abs() <= 1e-8 {
+            return None;
+        }
+        let grid = Arc::new(terrain.grid_cow().into_owned());
+        Self::from_arc(entity_id, global, grid)
     }
 
     /// Fast zero-allocation world height & normal sample at `(wx, wz)`.
@@ -380,6 +389,21 @@ impl SdfGroupCollider {
     pub fn eval_normal(&self, p: Vec3) -> Vec3 {
         self.eval_world_distance_and_normal(p).1
     }
+
+    #[inline]
+    pub fn aabb_intersects_sphere(&self, p: Vec3, radius: f32) -> bool {
+        p.x >= self.world_aabb_min.x - radius
+            && p.x <= self.world_aabb_max.x + radius
+            && p.y >= self.world_aabb_min.y - radius
+            && p.y <= self.world_aabb_max.y + radius
+            && p.z >= self.world_aabb_min.z - radius
+            && p.z <= self.world_aabb_max.z + radius
+    }
+
+    #[inline]
+    pub fn has_modifiers(&self) -> bool {
+        self.nodes.iter().any(|n| !n.modifiers.is_empty())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -387,13 +411,14 @@ pub struct VoxelCollider {
     pub entity_id: u64,
     pub global: Mat4,
     pub inv_global: Mat4,
-    pub volume: VoxelVolume,
+    pub volume: Arc<VoxelVolume>,
     pub world_aabb_min: Vec3,
     pub world_aabb_max: Vec3,
 }
 
 impl VoxelCollider {
-    pub fn new(entity_id: u64, global: Mat4, volume: VoxelVolume) -> Option<Self> {
+    /// Construct a `VoxelCollider` sharing an existing `Arc<VoxelVolume>` (zero deep cloning).
+    pub fn from_arc(entity_id: u64, global: Mat4, volume: Arc<VoxelVolume>) -> Option<Self> {
         if !global.is_finite() || global.determinant().abs() <= 1e-8 {
             return None;
         }
@@ -428,6 +453,20 @@ impl VoxelCollider {
             world_aabb_min: wmin,
             world_aabb_max: wmax,
         })
+    }
+
+    pub fn new(entity_id: u64, global: Mat4, volume: VoxelVolume) -> Option<Self> {
+        Self::from_arc(entity_id, global, Arc::new(volume))
+    }
+
+    #[inline]
+    pub fn aabb_intersects_sphere(&self, p: Vec3, radius: f32) -> bool {
+        p.x >= self.world_aabb_min.x - radius
+            && p.x <= self.world_aabb_max.x + radius
+            && p.y >= self.world_aabb_min.y - radius
+            && p.y <= self.world_aabb_max.y + radius
+            && p.z >= self.world_aabb_min.z - radius
+            && p.z <= self.world_aabb_max.z + radius
     }
 }
 
@@ -555,7 +594,16 @@ impl GameplayCollisionWorld {
             if !aabb_overlaps(cap_min, cap_max, grp.world_aabb_min, grp.world_aabb_max) {
                 continue;
             }
+            let has_mods = grp.has_modifiers();
+            let raw_reject = if has_mods { r * 10.0 } else { r };
             for &sp in &spine_pts {
+                if !grp.aabb_intersects_sphere(sp, r) {
+                    continue;
+                }
+                let d_raw = grp.eval_distance_raw(sp);
+                if !d_raw.is_finite() || d_raw >= raw_reject {
+                    continue;
+                }
                 let (d_euclid, n) = grp.eval_world_distance_and_normal(sp);
                 if d_euclid.is_finite() && d_euclid < r {
                     let depth = r - d_euclid;
@@ -650,9 +698,17 @@ impl GameplayCollisionWorld {
             if !aabb_overlaps(probe_min, probe_max, grp.world_aabb_min, grp.world_aabb_max) {
                 continue;
             }
+            let has_mods = grp.has_modifiers();
             for (ox, oz) in sdf_offsets {
                 let px = foot_pos.x + ox;
                 let pz = foot_pos.z + oz;
+                if px < grp.world_aabb_min.x - 0.05
+                    || px > grp.world_aabb_max.x + 0.05
+                    || pz < grp.world_aabb_min.z - 0.05
+                    || pz > grp.world_aabb_max.z + 0.05
+                {
+                    continue;
+                }
                 // Hemisphere rise at radial offset `(ox, oz)` relative to capsule bottom
                 let lift = r - (r * r - ox * ox - oz * oz).max(0.0).sqrt();
                 let start_y = y_hi + lift;
@@ -660,7 +716,11 @@ impl GameplayCollisionWorld {
                 let mut hit_y: Option<f32> = None;
                 for iter in 0..24 {
                     let p = Vec3::new(px, y, pz);
-                    let (d, _n) = grp.eval_world_distance_and_normal(p);
+                    let d = if has_mods {
+                        grp.eval_world_distance_and_normal(p).0
+                    } else {
+                        grp.eval_distance_raw(p)
+                    };
                     if !d.is_finite() {
                         break;
                     }
@@ -710,11 +770,20 @@ impl GameplayCollisionWorld {
                 (0.0, -r * 0.55),
             ];
             for (ox, oz) in offsets {
+                let px = foot_pos.x + ox;
+                let pz = foot_pos.z + oz;
+                if px < vc.world_aabb_min.x - 0.05
+                    || px > vc.world_aabb_max.x + 0.05
+                    || pz < vc.world_aabb_min.z - 0.05
+                    || pz > vc.world_aabb_max.z + 0.05
+                {
+                    continue;
+                }
                 let lift = r - (r * r - ox * ox - oz * oz).max(0.0).sqrt();
                 if let Some((vy, vn)) = probe_voxel_ray_top(
                     vc,
-                    foot_pos.x + ox,
-                    foot_pos.z + oz,
+                    px,
+                    pz,
                     y_lo + lift,
                     y_hi + lift,
                 ) {

@@ -1,6 +1,6 @@
 use crate::palette::EMPTY_MATERIAL_ID;
 use crate::voxel::{
-    BRICK_SIZE, BrickCoord, DestructibleVoxelComp, NEIGHBORS_6, VoxelVolume,
+    BRICK_SIZE, BrickCoord, BrickNeighborhood, DestructibleVoxelComp, VoxelVolume,
 };
 use engine_core::render_settings::AnimMode;
 use engine_splat::types::{SplatGpu, covariance_from_basis, tangent_basis};
@@ -55,6 +55,13 @@ pub fn bake_voxel_brick_splats(
     let y1 = (y0 + BRICK_SIZE).min(vol.dims[1]);
     let z1 = (z0 + BRICK_SIZE).min(vol.dims[2]);
 
+    // 7-brick neighbor pointer cache: early-out immediately on empty bricks and eliminate all
+    // per-voxel BTreeMap lookups inside the 8x8x8 loop!
+    let nbh = BrickNeighborhood::fetch(vol, brick.bx, brick.by, brick.bz);
+    let Some(center) = nbh.center else {
+        return Vec::new();
+    };
+
     let r_tan = (vol.voxel_size * 0.62 * scale).max(0.008);
     let r_norm = (vol.voxel_size * 0.48 * scale).max(0.006);
 
@@ -64,23 +71,100 @@ pub fn bake_voxel_brick_splats(
     let mut slot_defs: [Option<crate::palette::VoxelMaterialDef>; 256] =
         std::array::from_fn(|_| None);
 
-    for z in z0..z1 {
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let id = vol.get_id(x, y, z);
+    let lx_n = (x1 - x0) as usize;
+    let ly_n = (y1 - y0) as usize;
+    let lz_n = (z1 - z0) as usize;
+    let has_neg_x = x0 > 0;
+    let has_pos_x = x1 < vol.dims[0];
+    let has_neg_y = y0 > 0;
+    let has_pos_y = y1 < vol.dims[1];
+    let has_neg_z = z0 > 0;
+    let has_pos_z = z1 < vol.dims[2];
+
+    for lz in 0..lz_n {
+        let z = z0 + lz as u32;
+        let z_base = lz << 6;
+        for ly in 0..ly_n {
+            let y = y0 + ly as u32;
+            let yz_base = z_base + (ly << 3);
+            for lx in 0..lx_n {
+                let li = yz_base + lx;
+                let id = center.data[li];
                 if id == EMPTY_MATERIAL_ID {
                     continue;
                 }
+                let x = x0 + lx as u32;
 
-                // 6-neighbor surface culling & averaged outward face normal.
+                // 6-neighbor surface culling & averaged outward face normal using 7-brick O(1) cache.
                 let mut normal_sum = Vec3::ZERO;
                 let mut exposed_faces = 0u32;
-                for [dx, dy, dz] in NEIGHBORS_6 {
-                    if !vol.is_solid_i32(x as i32 + dx, y as i32 + dy, z as i32 + dz) {
-                        normal_sum += Vec3::new(dx as f32, dy as f32, dz as f32);
-                        exposed_faces += 1;
-                    }
+
+                let solid_nx = if lx > 0 {
+                    center.data[li - 1] != EMPTY_MATERIAL_ID
+                } else {
+                    has_neg_x && BrickNeighborhood::is_solid_in(nbh.neg_x, 7, ly, lz)
+                };
+                if !solid_nx {
+                    normal_sum.x -= 1.0;
+                    exposed_faces += 1;
                 }
+
+                let solid_px = if lx + 1 < lx_n {
+                    center.data[li + 1] != EMPTY_MATERIAL_ID
+                } else if lx == 7 && has_pos_x {
+                    BrickNeighborhood::is_solid_in(nbh.pos_x, 0, ly, lz)
+                } else {
+                    false
+                };
+                if !solid_px {
+                    normal_sum.x += 1.0;
+                    exposed_faces += 1;
+                }
+
+                let solid_ny = if ly > 0 {
+                    center.data[li - 8] != EMPTY_MATERIAL_ID
+                } else {
+                    has_neg_y && BrickNeighborhood::is_solid_in(nbh.neg_y, lx, 7, lz)
+                };
+                if !solid_ny {
+                    normal_sum.y -= 1.0;
+                    exposed_faces += 1;
+                }
+
+                let solid_py = if ly + 1 < ly_n {
+                    center.data[li + 8] != EMPTY_MATERIAL_ID
+                } else if ly == 7 && has_pos_y {
+                    BrickNeighborhood::is_solid_in(nbh.pos_y, lx, 0, lz)
+                } else {
+                    false
+                };
+                if !solid_py {
+                    normal_sum.y += 1.0;
+                    exposed_faces += 1;
+                }
+
+                let solid_nz = if lz > 0 {
+                    center.data[li - 64] != EMPTY_MATERIAL_ID
+                } else {
+                    has_neg_z && BrickNeighborhood::is_solid_in(nbh.neg_z, lx, ly, 7)
+                };
+                if !solid_nz {
+                    normal_sum.z -= 1.0;
+                    exposed_faces += 1;
+                }
+
+                let solid_pz = if lz + 1 < lz_n {
+                    center.data[li + 64] != EMPTY_MATERIAL_ID
+                } else if lz == 7 && has_pos_z {
+                    BrickNeighborhood::is_solid_in(nbh.pos_z, lx, ly, 0)
+                } else {
+                    false
+                };
+                if !solid_pz {
+                    normal_sum.z += 1.0;
+                    exposed_faces += 1;
+                }
+
                 if exposed_faces == 0 {
                     continue;
                 }
@@ -93,7 +177,7 @@ pub fn bake_voxel_brick_splats(
 
                 let def = slot_defs[id as usize]
                     .get_or_insert_with(|| vol.palette.resolve(id));
-                let base_color = if vol.is_exposed_damage(x, y, z) {
+                let base_color = if center.is_damaged(li) {
                     def.inner_color
                 } else {
                     def.color

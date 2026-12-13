@@ -33,6 +33,9 @@ pub struct StepChemistryOutput {
     pub active_charge_cells: u32,
     pub max_temp_c: f32,
     pub total_updraft: f32,
+    /// True if any cell state changed during this step (allows callers to skip idle GPU uploads).
+    #[serde(default)]
+    pub changed: bool,
 }
 
 /// Advance the persistent 8-channel environment field by `dt` seconds using fixed-substep
@@ -56,7 +59,7 @@ pub fn step_environment_field(grid: &mut EnvironmentFieldGrid, dt: f32) -> StepC
     }
 
     if !dt.is_finite() || dt <= 0.0 {
-        return finalize_and_summarize(grid, Vec::new());
+        return finalize_and_summarize(grid, Vec::new(), false);
     }
 
     let clamped_dt = dt.min(MAX_STEP_DT);
@@ -64,41 +67,48 @@ pub fn step_environment_field(grid: &mut EnvironmentFieldGrid, dt: f32) -> StepC
     let substeps = ((clamped_dt / max_sub).ceil() as u32).clamp(1, MAX_SUBSTEPS);
     let h = clamped_dt / (substeps as f32);
 
-    let mut prev_cells = vec![ChemCell::default(); expected_len];
-    let mut next_cells = vec![ChemCell::default(); expected_len];
-    let mut charge_a = vec![0.0f32; expected_len];
-    let mut charge_b = vec![0.0f32; expected_len];
+    // Reuse persistent scratch buffers owned by `EnvironmentFieldGrid` (zero allocations per tick!).
+    let mut scratch = std::mem::take(&mut grid.scratch);
+    if scratch.prev_cells.len() != expected_len {
+        scratch.prev_cells.resize(expected_len, ChemCell::default());
+    }
+    if scratch.next_cells.len() != expected_len {
+        scratch.next_cells.resize(expected_len, ChemCell::default());
+    }
     let mut raw_events: Vec<ChemistryEvent> = Vec::new();
+    let mut any_changed = false;
 
     for _ in 0..substeps {
-        step_substep(
+        let sub_changed = step_substep(
             grid,
             h,
-            &mut prev_cells,
-            &mut next_cells,
-            &mut charge_a,
-            &mut charge_b,
+            &mut scratch.prev_cells,
+            &mut scratch.next_cells,
+            &mut scratch.charge_a,
+            &mut scratch.charge_b,
             &mut raw_events,
         );
+        any_changed |= sub_changed;
     }
 
+    grid.scratch = scratch;
     grid.sim_time = sanitize_f32(grid.sim_time + clamped_dt, 0.0);
     grid.step_count = grid.step_count.saturating_add(1);
 
     let min_sep = (grid.config.cell_size * 2.5).max(0.5);
     let events = deduplicate_events(raw_events, min_sep, MAX_EVENTS_PER_STEP);
-    finalize_and_summarize(grid, events)
+    finalize_and_summarize(grid, events, any_changed)
 }
 
 fn step_substep(
     grid: &mut EnvironmentFieldGrid,
     h: f32,
     prev_cells: &mut [ChemCell],
-    next_cells: &mut [ChemCell],
-    charge_a: &mut [f32],
-    charge_b: &mut [f32],
+    next_cells: &mut Vec<ChemCell>,
+    charge_a: &mut Vec<f32>,
+    charge_b: &mut Vec<f32>,
     raw_events: &mut Vec<ChemistryEvent>,
-) {
+) -> bool {
     let cfg = grid.config.clone();
     let gx = cfg.grid_x as i32;
     let gz = cfg.grid_z as i32;
@@ -113,6 +123,9 @@ fn step_substep(
     }
 
     let wind_damp = (-1.8 * h).exp();
+    let mut any_active_charge = false;
+    let mut any_propagatable_charge = false;
+    let mut any_changed = false;
 
     // ── Pass 1: Heat Diffusion, Wind-Advected Fire, Combustion, Water/Steam, Frost/Melt, Ecology ──
     for iz in 0..gz {
@@ -433,89 +446,129 @@ fn step_substep(
                 sanitize_f32(lw[1] * wind_damp, 0.0),
             ];
 
-            next_cells[i] = c.sanitized();
+            let clean = c.sanitized();
+            if clean.charge > 0.0 {
+                any_active_charge = true;
+                if clean.charge > 0.12 {
+                    any_propagatable_charge = true;
+                }
+            }
+            if !any_changed && clean != p {
+                any_changed = true;
+            }
+            next_cells[i] = clean;
         }
     }
 
     // ── Pass 2: Electricity Conduction Multi-Wave across Wet / Conductive Bridges ──
-    for (dst, c) in charge_a.iter_mut().zip(next_cells.iter()) {
-        *dst = c.charge;
-    }
+    // Skip completely when zero cells carry electrical charge!
+    if any_active_charge {
+        let charge_decay = (-cfg.charge_decay_rate * h).exp();
+        if any_propagatable_charge {
+            let expected_len = next_cells.len();
+            if charge_a.len() != expected_len {
+                charge_a.resize(expected_len, 0.0);
+            }
+            if charge_b.len() != expected_len {
+                charge_b.resize(expected_len, 0.0);
+            }
+            for (dst, c) in charge_a.iter_mut().zip(next_cells.iter()) {
+                *dst = c.charge;
+            }
 
-    for _ in 0..CHARGE_WAVE_ITERS {
-        charge_b.copy_from_slice(charge_a);
-        for iz in 0..gz {
-            for ix in 0..gx {
-                let i = (iz as usize) * gxu + (ix as usize);
-                let is_metal = grid.conductive_mask[i] != 0;
-                let is_wet = next_cells[i].moisture >= cfg.charge_conductivity_threshold;
-                // Dry non-conductive cells act strictly as electrical insulators!
-                if !is_metal && !is_wet {
-                    continue;
+            for _ in 0..CHARGE_WAVE_ITERS {
+                charge_b.copy_from_slice(charge_a);
+                for iz in 0..gz {
+                    for ix in 0..gx {
+                        let i = (iz as usize) * gxu + (ix as usize);
+                        let is_metal = grid.conductive_mask[i] != 0;
+                        let is_wet = next_cells[i].moisture >= cfg.charge_conductivity_threshold;
+                        // Dry non-conductive cells act strictly as electrical insulators!
+                        if !is_metal && !is_wet {
+                            continue;
+                        }
+
+                        let mut max_in = charge_a[i];
+                        for &(dx, dz, inv_dist) in &NEIGHBORS_8 {
+                            let nx = ix + dx;
+                            let nz = iz + dz;
+                            if nx < 0 || nx >= gx || nz < 0 || nz >= gz {
+                                continue;
+                            }
+                            let ni = (nz as usize) * gxu + (nx as usize);
+                            let nb_charge = charge_a[ni];
+                            if nb_charge <= 0.12 {
+                                continue;
+                            }
+                            let base_atten = if is_metal {
+                                0.94
+                            } else {
+                                (0.84 + 0.10 * next_cells[i].moisture).min(0.94)
+                            };
+                            let atten = if inv_dist < 0.9 {
+                                base_atten * 0.95
+                            } else {
+                                base_atten
+                            };
+                            let incoming = nb_charge * atten;
+                            if incoming > max_in {
+                                max_in = incoming;
+                            }
+                        }
+
+                        if max_in > charge_b[i] {
+                            let was_low = charge_b[i] < 0.15;
+                            charge_b[i] = max_in.min(1.0);
+                            if was_low && charge_b[i] >= 0.15 {
+                                let pos_xz = [ox + (ix as f32) * cs, oz + (iz as f32) * cs];
+                                raw_events.push(ChemistryEvent::new(
+                                    ChemistryEventKind::ElectricArc,
+                                    pos_xz,
+                                    cs * 1.5,
+                                    charge_b[i],
+                                ));
+                            }
+                        }
+                    }
                 }
+                std::mem::swap(charge_a, charge_b);
+            }
 
-                let mut max_in = charge_a[i];
-                for &(dx, dz, inv_dist) in &NEIGHBORS_8 {
-                    let nx = ix + dx;
-                    let nz = iz + dz;
-                    if nx < 0 || nx >= gx || nz < 0 || nz >= gz {
-                        continue;
-                    }
-                    let ni = (nz as usize) * gxu + (nx as usize);
-                    let nb_charge = charge_a[ni];
-                    if nb_charge <= 0.12 {
-                        continue;
-                    }
-                    let base_atten = if is_metal {
-                        0.94
-                    } else {
-                        (0.84 + 0.10 * next_cells[i].moisture).min(0.94)
-                    };
-                    let atten = if inv_dist < 0.9 {
-                        base_atten * 0.95
-                    } else {
-                        base_atten
-                    };
-                    let incoming = nb_charge * atten;
-                    if incoming > max_in {
-                        max_in = incoming;
-                    }
+            // Apply clean charge decay and optional ohmic spark on dry oiled metal
+            for (i, c) in next_cells.iter_mut().enumerate() {
+                let mut ch = sanitize_f32(charge_a[i], 0.0).clamp(0.0, 1.0);
+                if ch > 0.35 && c.oil > 0.25 && c.moisture < 0.30 {
+                    c.temperature = (c.temperature + 120.0 * ch * h).min(MAX_TEMP_C);
                 }
-
-                if max_in > charge_b[i] {
-                    let was_low = charge_b[i] < 0.15;
-                    charge_b[i] = max_in.min(1.0);
-                    if was_low && charge_b[i] >= 0.15 {
-                        let pos_xz = [ox + (ix as f32) * cs, oz + (iz as f32) * cs];
-                        raw_events.push(ChemistryEvent::new(
-                            ChemistryEventKind::ElectricArc,
-                            pos_xz,
-                            cs * 1.5,
-                            charge_b[i],
-                        ));
+                ch *= charge_decay;
+                if ch < 0.005 {
+                    ch = 0.0;
+                }
+                if ch != c.charge {
+                    any_changed = true;
+                }
+                c.charge = ch;
+                *c = c.sanitized();
+            }
+        } else {
+            // Sub-threshold charge (<= 0.12) cannot propagate across neighbors: decay directly in-place.
+            for c in next_cells.iter_mut() {
+                if c.charge > 0.0 {
+                    let mut ch = c.charge * charge_decay;
+                    if ch < 0.005 {
+                        ch = 0.0;
                     }
+                    if ch != c.charge {
+                        any_changed = true;
+                    }
+                    c.charge = ch;
                 }
             }
         }
-        charge_a.copy_from_slice(charge_b);
     }
 
-    // Apply clean charge decay and optional ohmic spark on dry oiled metal
-    let charge_decay = (-cfg.charge_decay_rate * h).exp();
-    for (i, c) in next_cells.iter_mut().enumerate() {
-        let mut ch = sanitize_f32(charge_a[i], 0.0).clamp(0.0, 1.0);
-        if ch > 0.35 && c.oil > 0.25 && c.moisture < 0.30 {
-            c.temperature = (c.temperature + 120.0 * ch * h).min(MAX_TEMP_C);
-        }
-        ch *= charge_decay;
-        if ch < 0.005 {
-            ch = 0.0;
-        }
-        c.charge = ch;
-        *c = c.sanitized();
-    }
-
-    grid.cells.copy_from_slice(next_cells);
+    std::mem::swap(&mut grid.cells, next_cells);
+    any_changed
 }
 
 /// Deterministically keep at most `max_events` highest-intensity spatially separated events.
@@ -563,6 +616,7 @@ fn deduplicate_events(
 fn finalize_and_summarize(
     grid: &mut EnvironmentFieldGrid,
     events: Vec<ChemistryEvent>,
+    changed: bool,
 ) -> StepChemistryOutput {
     let mut active_burn_cells = 0u32;
     let mut active_frost_cells = 0u32;
@@ -600,5 +654,6 @@ fn finalize_and_summarize(
         active_charge_cells,
         max_temp_c,
         total_updraft: sanitize_f32(total_updraft, 0.0),
+        changed,
     }
 }

@@ -291,14 +291,22 @@ impl SkeletonRig {
     }
 
     pub fn rest_poses(&self) -> Vec<BonePose> {
-        self.bones.iter().map(BoneDef::rest_pose).collect()
+        let mut out = Vec::with_capacity(self.bones.len());
+        self.rest_poses_into(&mut out);
+        out
     }
 
-    /// Compute cycle-safe topological traversal order so every parent evaluates strictly before its children.
-    pub fn topological_order(&self) -> Vec<usize> {
+    pub fn rest_poses_into(&self, out: &mut Vec<BonePose>) {
+        out.clear();
+        out.extend(self.bones.iter().map(BoneDef::rest_pose));
+    }
+
+    /// Compute cycle-safe topological traversal order into a reusable `order` buffer
+    /// so every parent evaluates strictly before its children.
+    pub fn topological_order_into(&self, order: &mut Vec<usize>) {
         let n = self.bones.len();
-        let mut visited = vec![0u8; n]; // 0 = unvisited, 1 = visiting (cycle guard), 2 = done
-        let mut order = Vec::with_capacity(n);
+        order.clear();
+        order.reserve(n);
 
         fn visit(
             idx: usize,
@@ -319,11 +327,27 @@ impl SkeletonRig {
             order.push(idx);
         }
 
-        for i in 0..n {
-            if visited[i] == 0 {
-                visit(i, &self.bones, &mut visited, &mut order);
+        if n <= 128 {
+            let mut visited = [0u8; 128];
+            for i in 0..n {
+                if visited[i] == 0 {
+                    visit(i, &self.bones, &mut visited[..n], order);
+                }
+            }
+        } else {
+            let mut visited = vec![0u8; n];
+            for i in 0..n {
+                if visited[i] == 0 {
+                    visit(i, &self.bones, &mut visited, order);
+                }
             }
         }
+    }
+
+    /// Compute cycle-safe topological traversal order so every parent evaluates strictly before its children.
+    pub fn topological_order(&self) -> Vec<usize> {
+        let mut order = Vec::with_capacity(self.bones.len());
+        self.topological_order_into(&mut order);
         order
     }
 
@@ -344,12 +368,20 @@ impl SkeletonRig {
         (model, inv)
     }
 
-    /// Forward kinematics in skeleton-local space (`model_bones[i] = model_bones[parent] * local_poses[i]`).
-    pub fn compute_model_matrices(&self, local_poses: &[BonePose]) -> Vec<Mat4> {
+    /// Forward kinematics in skeleton-local space using a precomputed `order`, writing into a reusable `out` buffer.
+    pub fn compute_model_matrices_with_order_into(
+        &self,
+        local_poses: &[BonePose],
+        order: &[usize],
+        out: &mut Vec<Mat4>,
+    ) {
         let n = self.bones.len();
-        let mut model = vec![Mat4::IDENTITY; n];
-        let order = self.topological_order();
-        for idx in order {
+        out.clear();
+        out.resize(n, Mat4::IDENTITY);
+        for &idx in order {
+            if idx >= n {
+                continue;
+            }
             let local = local_poses
                 .get(idx)
                 .copied()
@@ -358,16 +390,55 @@ impl SkeletonRig {
             let parent_m = self.bones[idx]
                 .parent
                 .filter(|&p| p < n && p != idx)
-                .map(|p| model[p])
+                .map(|p| out[p])
                 .unwrap_or(Mat4::IDENTITY);
             let combined = parent_m * local;
-            model[idx] = if combined.is_finite() {
+            out[idx] = if combined.is_finite() {
                 combined
             } else {
                 Mat4::IDENTITY
             };
         }
+    }
+
+    /// Forward kinematics in skeleton-local space writing into a reusable `out` buffer.
+    pub fn compute_model_matrices_into(&self, local_poses: &[BonePose], out: &mut Vec<Mat4>) {
+        let mut order = Vec::with_capacity(self.bones.len());
+        self.topological_order_into(&mut order);
+        self.compute_model_matrices_with_order_into(local_poses, &order, out);
+    }
+
+    /// Forward kinematics in skeleton-local space (`model_bones[i] = model_bones[parent] * local_poses[i]`).
+    pub fn compute_model_matrices(&self, local_poses: &[BonePose]) -> Vec<Mat4> {
+        let mut model = Vec::with_capacity(self.bones.len());
+        self.compute_model_matrices_into(local_poses, &mut model);
         model
+    }
+
+    /// Compute world-space bone matrices and GPU skinning palette into reusable caller-owned buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_world_and_skin_matrices_with_order_into(
+        &self,
+        local_poses: &[BonePose],
+        inv_bind: &[Mat4],
+        root_world: Mat4,
+        order: &[usize],
+        model_scratch: &mut Vec<Mat4>,
+        world_out: &mut Vec<Mat4>,
+        skin_out: &mut Vec<Mat4>,
+    ) {
+        self.compute_model_matrices_with_order_into(local_poses, order, model_scratch);
+        world_out.clear();
+        world_out.reserve(model_scratch.len());
+        skin_out.clear();
+        skin_out.reserve(model_scratch.len());
+        for (i, &m) in model_scratch.iter().enumerate() {
+            let wm = root_world * m;
+            world_out.push(if wm.is_finite() { wm } else { root_world });
+            let ib = inv_bind.get(i).copied().unwrap_or(Mat4::IDENTITY);
+            let sm = m * ib;
+            skin_out.push(if sm.is_finite() { sm } else { Mat4::IDENTITY });
+        }
     }
 
     /// Compute world-space bone matrices (`root_world * model[i]`) and GPU skinning palette
@@ -378,23 +449,20 @@ impl SkeletonRig {
         inv_bind: &[Mat4],
         root_world: Mat4,
     ) -> (Vec<Mat4>, Vec<Mat4>) {
-        let model = self.compute_model_matrices(local_poses);
-        let world = model
-            .iter()
-            .map(|m| {
-                let wm = root_world * *m;
-                if wm.is_finite() { wm } else { root_world }
-            })
-            .collect();
-        let skin = model
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let ib = inv_bind.get(i).copied().unwrap_or(Mat4::IDENTITY);
-                let sm = *m * ib;
-                if sm.is_finite() { sm } else { Mat4::IDENTITY }
-            })
-            .collect();
+        let mut model_scratch = Vec::with_capacity(self.bones.len());
+        let mut world = Vec::with_capacity(self.bones.len());
+        let mut skin = Vec::with_capacity(self.bones.len());
+        let mut order = Vec::with_capacity(self.bones.len());
+        self.topological_order_into(&mut order);
+        self.compute_world_and_skin_matrices_with_order_into(
+            local_poses,
+            inv_bind,
+            root_world,
+            &order,
+            &mut model_scratch,
+            &mut world,
+            &mut skin,
+        );
         (world, skin)
     }
 
@@ -527,6 +595,14 @@ pub struct SkeletonComp {
     #[serde(skip)]
     #[schemars(skip)]
     pub runtime_initialized: bool,
+    #[serde(skip)]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub cached_topo_order: Vec<usize>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub model_scratch: Vec<Mat4>,
 }
 
 fn default_true() -> bool {
@@ -548,6 +624,8 @@ impl Default for SkeletonComp {
             inv_bind_poses: Vec::new(),
             spring_states: Vec::new(),
             runtime_initialized: false,
+            cached_topo_order: Vec::new(),
+            model_scratch: Vec::new(),
         }
     }
 }
@@ -561,10 +639,12 @@ impl SkeletonComp {
             && self.world_bones.len() == n
             && self.skin_matrices.len() == n
             && self.spring_states.len() == n
+            && self.cached_topo_order.len() == n
         {
             return;
         }
-        self.local_poses = self.rig.rest_poses();
+        self.rig.topological_order_into(&mut self.cached_topo_order);
+        self.rig.rest_poses_into(&mut self.local_poses);
         let inv_bind = if self.authored_inv_bind_poses.len() == n {
             self.authored_inv_bind_poses
                 .iter()
@@ -577,11 +657,15 @@ impl SkeletonComp {
             self.rig.compute_bind_and_inverse_bind().1
         };
         self.inv_bind_poses = inv_bind;
-        let (world, skin) =
-            self.rig
-                .compute_world_and_skin_matrices(&self.local_poses, &self.inv_bind_poses, root_world);
-        self.world_bones = world;
-        self.skin_matrices = skin;
+        self.rig.compute_world_and_skin_matrices_with_order_into(
+            &self.local_poses,
+            &self.inv_bind_poses,
+            root_world,
+            &self.cached_topo_order,
+            &mut self.model_scratch,
+            &mut self.world_bones,
+            &mut self.skin_matrices,
+        );
         self.spring_states = vec![SpringBoneRuntime::default(); n];
         self.runtime_initialized = true;
     }
@@ -589,23 +673,30 @@ impl SkeletonComp {
     /// Recompute `world_bones` and `skin_matrices` from current `local_poses` for an updated `root_world`.
     pub fn refresh_world_bones(&mut self, root_world: Mat4) {
         self.ensure_runtime_init(root_world);
-        let (world, skin) =
-            self.rig
-                .compute_world_and_skin_matrices(&self.local_poses, &self.inv_bind_poses, root_world);
-        self.world_bones = world;
-        self.skin_matrices = skin;
+        self.rig.compute_world_and_skin_matrices_with_order_into(
+            &self.local_poses,
+            &self.inv_bind_poses,
+            root_world,
+            &self.cached_topo_order,
+            &mut self.model_scratch,
+            &mut self.world_bones,
+            &mut self.skin_matrices,
+        );
     }
 
     /// Recompute `world_bones` and `skin_matrices` strictly from bind/rest pose for `root_world` (Edit mode).
     pub fn refresh_rest_world_bones(&mut self, root_world: Mat4) {
         self.ensure_runtime_init(root_world);
-        let rest = self.rig.rest_poses();
-        let (world, skin) =
-            self.rig
-                .compute_world_and_skin_matrices(&rest, &self.inv_bind_poses, root_world);
-        self.local_poses = rest;
-        self.world_bones = world;
-        self.skin_matrices = skin;
+        self.rig.rest_poses_into(&mut self.local_poses);
+        self.rig.compute_world_and_skin_matrices_with_order_into(
+            &self.local_poses,
+            &self.inv_bind_poses,
+            root_world,
+            &self.cached_topo_order,
+            &mut self.model_scratch,
+            &mut self.world_bones,
+            &mut self.skin_matrices,
+        );
     }
 
     pub fn reset_runtime(&mut self) {
@@ -614,6 +705,8 @@ impl SkeletonComp {
         self.skin_matrices.clear();
         self.inv_bind_poses.clear();
         self.spring_states.clear();
+        self.cached_topo_order.clear();
+        self.model_scratch.clear();
         self.runtime_initialized = false;
     }
 }

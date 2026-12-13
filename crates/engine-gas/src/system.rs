@@ -85,6 +85,12 @@ pub struct AbilitySystemComp {
     #[serde(skip)]
     #[schemars(skip)]
     runtime_initialized: bool,
+    #[serde(skip)]
+    #[schemars(skip)]
+    tags_dirty: bool,
+    #[serde(skip)]
+    #[schemars(skip)]
+    cached_active_tags: Vec<String>,
 }
 
 impl AbilitySystemComp {
@@ -119,16 +125,49 @@ impl AbilitySystemComp {
             self.next_handle = 1;
         }
         self.runtime_initialized = true;
+        self.tags_dirty = false;
+        self.sync_cached_active_tags();
     }
 
     /// Wipe all transient Play-mode runtime state and restore current attributes to base values.
     pub fn reset_runtime(&mut self) {
         self.tags.clear();
+        self.cached_active_tags.clear();
         self.active_effects.clear();
         self.active_abilities.clear();
         self.attributes.sync_current_to_base();
         self.next_handle = 1;
         self.runtime_initialized = false;
+        self.tags_dirty = false;
+    }
+
+    /// Mark tags/modifiers dirty so the next `tick()` forces an inhibition + attribute recompute.
+    pub fn mark_dirty(&mut self) {
+        self.tags_dirty = true;
+    }
+
+    /// Zero-allocation iteration over all currently active gameplay tag names.
+    pub fn for_each_active_tag(&self, mut f: impl FnMut(&str)) {
+        if self.runtime_initialized {
+            for tag in &self.cached_active_tags {
+                f(tag.as_str());
+            }
+        } else {
+            for tag in &self.initial_tags {
+                if !tag.is_empty() {
+                    f(tag.as_str());
+                }
+            }
+        }
+    }
+
+    fn sync_cached_active_tags(&mut self) {
+        self.cached_active_tags.clear();
+        for (name, count) in self.tags.all_active_tags() {
+            if count > 0 {
+                self.cached_active_tags.push(name);
+            }
+        }
     }
 
     pub fn grant_ability(&mut self, def: AbilityDef) {
@@ -153,12 +192,14 @@ impl AbilitySystemComp {
     pub fn add_loose_tag(&mut self, tag: &GameplayTag) {
         self.ensure_runtime_init();
         self.tags.add_loose_tag(tag);
+        self.tags_dirty = true;
         self.refresh_inhibited_and_attributes();
     }
 
     pub fn remove_loose_tag(&mut self, tag: &GameplayTag) {
         self.ensure_runtime_init();
         self.tags.remove_loose_tag(tag);
+        self.tags_dirty = true;
         self.refresh_inhibited_and_attributes();
     }
 
@@ -236,6 +277,7 @@ impl AbilitySystemComp {
                 for (m, &mag) in def.modifiers.iter().zip(resolved.iter()) {
                     self.attributes.apply_instant_modifier(&m.attribute, m.op, mag);
                 }
+                self.tags_dirty = true;
                 self.refresh_inhibited_and_attributes();
                 for cue_tag in &def.gameplay_cues {
                     cues.push(GameplayCueEvent {
@@ -304,6 +346,7 @@ impl AbilitySystemComp {
                             payload: serde_json::json!({ "effect_id": def.id, "stacks": stacks }),
                         });
                     }
+                    self.tags_dirty = true;
                     self.refresh_inhibited_and_attributes();
                     return EffectApplyResult {
                         applied: true,
@@ -361,6 +404,7 @@ impl AbilitySystemComp {
                     inhibited,
                 });
 
+                self.tags_dirty = true;
                 self.refresh_inhibited_and_attributes();
 
                 EffectApplyResult {
@@ -384,6 +428,7 @@ impl AbilitySystemComp {
         };
         let ae = self.active_effects.remove(idx);
         let cues = self.cleanup_removed_effect(&ae, target_entity);
+        self.tags_dirty = true;
         self.refresh_inhibited_and_attributes();
         cues
     }
@@ -393,8 +438,12 @@ impl AbilitySystemComp {
         tags: &[GameplayTag],
         target_entity: u64,
     ) -> Vec<GameplayCueEvent> {
+        let prev_len = self.active_effects.len();
         let cues = self.remove_effects_with_tags_inner(tags, target_entity);
-        self.refresh_inhibited_and_attributes();
+        if self.active_effects.len() != prev_len || self.tags_dirty {
+            self.tags_dirty = true;
+            self.refresh_inhibited_and_attributes();
+        }
         cues
     }
 
@@ -608,6 +657,7 @@ impl AbilitySystemComp {
             target_entity,
             elapsed: 0.0,
         });
+        self.tags_dirty = true;
         self.refresh_inhibited_and_attributes();
         Ok((handle, cancelled))
     }
@@ -666,6 +716,7 @@ impl AbilitySystemComp {
             .position(|a| a.handle == handle)?;
         let inst = self.active_abilities.remove(idx);
         self.tags.remove_ability_tags(&inst.owned_tags);
+        self.tags_dirty = true;
         self.refresh_inhibited_and_attributes();
         Some(inst)
     }
@@ -737,6 +788,13 @@ impl AbilitySystemComp {
             ab.elapsed += dt;
         }
 
+        if self.active_effects.is_empty() {
+            if self.tags_dirty {
+                self.refresh_inhibited_and_attributes();
+            }
+            return Vec::new();
+        }
+
         let mut cues = Vec::new();
         let mut expired_indices = Vec::new();
         let mut periodic_execs: Vec<(Vec<(String, ModifierOp, f32)>, Vec<GameplayTag>, u64, String)> =
@@ -798,6 +856,9 @@ impl AbilitySystemComp {
             }
         }
 
+        let had_periodic = !periodic_execs.is_empty();
+        let had_expired = !expired_indices.is_empty();
+
         for (mods, cue_tags, source_entity, effect_id) in periodic_execs {
             let primary_mag = mods.first().map(|x| x.2).unwrap_or(0.0);
             for (attr, op, mag) in mods {
@@ -822,7 +883,9 @@ impl AbilitySystemComp {
             cues.extend(self.cleanup_removed_effect(&ae, owner_entity));
         }
 
-        self.refresh_inhibited_and_attributes();
+        if had_periodic || had_expired || self.tags_dirty {
+            self.refresh_inhibited_and_attributes();
+        }
         cues
     }
 
@@ -855,6 +918,8 @@ impl AbilitySystemComp {
             }
         }
         self.recalculate_attributes();
+        self.sync_cached_active_tags();
+        self.tags_dirty = false;
     }
 
     fn recalculate_attributes(&mut self) {

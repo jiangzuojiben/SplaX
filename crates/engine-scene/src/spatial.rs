@@ -1,21 +1,25 @@
 use crate::scene_doc::{collect_world_solids, resolve_entity_local_asset};
 use engine_assets::asset_server::AssetServer;
 use engine_destruct::DestructibleVoxelComp;
-use engine_ecs::components::{EntityId, GlobalTransform, Name, SplatAssetRefComp};
+use engine_ecs::components::{
+    EffectiveActive, EntityId, GlobalTransform, Name, SplatAssetRefComp,
+};
 use engine_ecs::world::GameWorld;
 use engine_splat::sdf::{
-    CsgOp, eval_shape_with_modifiers, smooth_intersect, smooth_min, smooth_sub, world_to_local,
+    CsgOp, bounds_with_modifiers, eval_shape_with_modifiers, smooth_intersect, smooth_min,
+    smooth_sub, world_to_local,
 };
 use engine_splat::proc_generators::{
     ArchBuildComp, CableAndClothComp, GeoFormComp, VegetationComp,
 };
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_splat::types::{WorldBuffer, unpack_kind_footprint, unpack_normal_anim};
-use engine_terrain::TerrainComp;
-use glam::{Mat4, Vec3};
+use engine_terrain::{HeightfieldGrid, TerrainComp};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SdfEvalResult {
@@ -129,7 +133,17 @@ pub fn eval_world_sdf(world: &GameWorld, pos: Vec3) -> SdfEvalResult {
             nearest_entity_name: None,
         };
     }
-    let solids = collect_world_solids(world);
+    let solids = if world
+        .ecs
+        .query::<&engine_splat::ProceduralSdfComp>()
+        .iter()
+        .next()
+        .is_some()
+    {
+        collect_world_solids(world)
+    } else {
+        Vec::new()
+    };
     let mut best_dist = 1.0e6f32;
     let mut best_normal = Vec3::Y;
     let mut best_id: Option<EntityId> = None;
@@ -145,22 +159,16 @@ pub fn eval_world_sdf(world: &GameWorld, pos: Vec3) -> SdfEvalResult {
         }
     }
 
-    // Evaluate active TerrainComp entities
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        let Ok(tc) = world.ecs.get::<&TerrainComp>(e) else {
-            continue;
-        };
-        let global = world
-            .ecs
-            .get::<&GlobalTransform>(e)
-            .map(|g| g.0)
-            .unwrap_or(Mat4::IDENTITY);
+    // Evaluate active TerrainComp entities via sparse hecs archetype query (sorted by EntityId)
+    let mut terrain_q = world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &TerrainComp, Option<&Name>)>();
+    let mut terrains: Vec<(EntityId, Mat4, &TerrainComp, Option<&Name>)> = terrain_q
+        .iter()
+        .filter_map(|(_, (&id, &eff, &gt, tc, nm))| eff.0.then_some((id, gt.0, tc, nm)))
+        .collect();
+    terrains.sort_unstable_by_key(|(id, _, _, _)| id.0);
+    for (id, global, tc, nm) in terrains {
         let sample = tc.sample_world(global, pos.x, pos.z);
         let n = Vec3::from(sample.normal);
         let horiz = (pos.x - sample.pos[0]).hypot(pos.z - sample.pos[2]);
@@ -174,11 +182,8 @@ pub fn eval_world_sdf(world: &GameWorld, pos: Vec3) -> SdfEvalResult {
             best_dist = signed_d;
             best_normal = n;
             best_id = Some(id);
-            best_name = world
-                .ecs
-                .get::<&Name>(e)
-                .ok()
-                .map(|nm| nm.0.clone())
+            best_name = nm
+                .map(|n| n.0.clone())
                 .or_else(|| Some(format!("Terrain_{}", id.0)));
         }
     }
@@ -192,16 +197,509 @@ pub fn eval_world_sdf(world: &GameWorld, pos: Vec3) -> SdfEvalResult {
     }
 }
 
-/// Per-frame cached world SDF solids so SpringArm / multiple probes avoid redundant `collect_world_solids`.
+#[inline]
+fn aabb_distance_sq(p: Vec3, bmin: Vec3, bmax: Vec3) -> f32 {
+    let clamped = p.clamp(bmin, bmax);
+    p.distance_squared(clamped)
+}
+
+/// Precomputed per-solid acceleration data (world AABB + inverse transform) stored alongside `WorldSpatialCache::solids`.
+#[derive(Copy, Clone, Debug)]
+pub struct CachedSolidSpatial {
+    pub aabb_min: Vec3,
+    pub aabb_max: Vec3,
+    pub pos: Vec3,
+    pub inv_quat: Quat,
+    pub inv_scale: Vec3,
+    pub min_scale: f32,
+    /// `max_scale / min_scale`: bounds worst-case world-to-SDF distance shrinkage under non-uniform scale.
+    pub scale_ratio: f32,
+    pub smooth_k: f32,
+}
+
+impl CachedSolidSpatial {
+    fn from_node(node: &engine_splat::scene_script::SolidNode) -> Self {
+        let pos = Vec3::from(node.pos);
+        let rx = if node.rot_deg[0].is_finite() {
+            node.rot_deg[0].to_radians()
+        } else {
+            0.0
+        };
+        let ry = if node.rot_deg[1].is_finite() {
+            node.rot_deg[1].to_radians()
+        } else {
+            0.0
+        };
+        let rz = if node.rot_deg[2].is_finite() {
+            node.rot_deg[2].to_radians()
+        } else {
+            0.0
+        };
+        let q = Quat::from_euler(EulerRot::YXZ, ry, rx, rz);
+        let inv_quat = q.inverse();
+        let s = Vec3::from(node.scale).max(Vec3::splat(1e-4));
+        let min_scale = s.x.min(s.y.min(s.z));
+        let max_scale = s.x.max(s.y.max(s.z));
+        let inv_scale = Vec3::ONE / s;
+        let scale_ratio = (max_scale / min_scale).max(1.0);
+        let smooth_k = match node.op {
+            CsgOp::SmoothUnion { k }
+            | CsgOp::SmoothSubtract { k }
+            | CsgOp::SmoothIntersect { k } => {
+                if k.is_finite() {
+                    k.clamp(0.0, 4.0)
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+
+        let ext =
+            bounds_with_modifiers(&node.shape, &node.modifiers).max(node.shape.local_half_extents());
+        let rot_mat = Mat3::from_quat(q);
+        let he = ext * s;
+        let world_he = Vec3::new(
+            rot_mat.x_axis.x.abs() * he.x
+                + rot_mat.y_axis.x.abs() * he.y
+                + rot_mat.z_axis.x.abs() * he.z,
+            rot_mat.x_axis.y.abs() * he.x
+                + rot_mat.y_axis.y.abs() * he.y
+                + rot_mat.z_axis.y.abs() * he.z,
+            rot_mat.x_axis.z.abs() * he.x
+                + rot_mat.y_axis.z.abs() * he.y
+                + rot_mat.z_axis.z.abs() * he.z,
+        ) + Vec3::splat(0.05);
+        let (aabb_min, aabb_max) = if pos.is_finite() && world_he.is_finite() {
+            (pos - world_he, pos + world_he)
+        } else {
+            (Vec3::splat(-1.0e6), Vec3::splat(1.0e6))
+        };
+
+        Self {
+            aabb_min,
+            aabb_max,
+            pos,
+            inv_quat,
+            inv_scale,
+            min_scale,
+            scale_ratio,
+            smooth_k,
+        }
+    }
+
+    #[inline]
+    fn eval_node(&self, node: &engine_splat::scene_script::SolidNode, p: Vec3) -> f32 {
+        let local = (self.inv_quat * (p - self.pos)) * self.inv_scale;
+        eval_shape_with_modifiers(&node.shape, &node.modifiers, local) * self.min_scale
+    }
+}
+
+/// Pre-materialized active terrain entry cached inside `WorldSpatialCache` for zero-alloc per-particle probes.
+#[derive(Clone, Debug)]
+pub struct CachedTerrainSpatial {
+    pub entity_id: EntityId,
+    pub global: Mat4,
+    pub inv_global: Mat4,
+    pub inv_transpose: Mat4,
+    pub is_tilted: bool,
+    pub aabb_min: Vec3,
+    pub aabb_max: Vec3,
+    pub grid: Arc<HeightfieldGrid>,
+}
+
+impl CachedTerrainSpatial {
+    fn from_comp(entity_id: EntityId, global: Mat4, tc: &TerrainComp) -> Self {
+        let (m, inv) = if global.is_finite() && global.determinant().abs() > 1e-8 {
+            (global, global.inverse())
+        } else {
+            (Mat4::IDENTITY, Mat4::IDENTITY)
+        };
+        let inv_transpose = inv.transpose();
+        let is_tilted = m.y_axis.x.abs() > 1e-4 || m.y_axis.z.abs() > 1e-4;
+        let grid = Arc::new(tc.grid_cow().into_owned());
+
+        let ox = grid.origin_x();
+        let oz = grid.origin_z();
+        let sx = grid.world_size_x();
+        let sz = grid.world_size_z();
+        let mut hmin = f32::INFINITY;
+        let mut hmax = f32::NEG_INFINITY;
+        for &h in &grid.heights {
+            if h.is_finite() {
+                hmin = hmin.min(h);
+                hmax = hmax.max(h);
+            }
+        }
+        if !hmin.is_finite() || !hmax.is_finite() {
+            hmin = -1.0;
+            hmax = 1.0;
+        }
+        let corners = [
+            Vec3::new(ox, hmin, oz),
+            Vec3::new(ox + sx, hmin, oz),
+            Vec3::new(ox, hmin, oz + sz),
+            Vec3::new(ox + sx, hmin, oz + sz),
+            Vec3::new(ox, hmax, oz),
+            Vec3::new(ox + sx, hmax, oz),
+            Vec3::new(ox, hmax, oz + sz),
+            Vec3::new(ox + sx, hmax, oz + sz),
+        ];
+        let mut wmin = Vec3::splat(f32::INFINITY);
+        let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+        for c in corners {
+            let wp = m.transform_point3(c);
+            if wp.is_finite() {
+                wmin = wmin.min(wp);
+                wmax = wmax.max(wp);
+            }
+        }
+        if !wmin.is_finite() || !wmax.is_finite() {
+            wmin = Vec3::splat(-1.0e6);
+            wmax = Vec3::splat(1.0e6);
+        }
+
+        Self {
+            entity_id,
+            global: m,
+            inv_global: inv,
+            inv_transpose,
+            is_tilted,
+            aabb_min: wmin,
+            aabb_max: wmax,
+            grid,
+        }
+    }
+
+    /// Zero-allocation signed distance & outward normal to this finite terrain heightfield.
+    #[inline]
+    fn sample_signed_distance_and_normal(&self, pos: Vec3, max_dist: f32) -> Option<(f32, Vec3)> {
+        if pos.x < self.aabb_min.x - max_dist
+            || pos.x > self.aabb_max.x + max_dist
+            || pos.z < self.aabb_min.z - max_dist
+            || pos.z > self.aabb_max.z + max_dist
+            || pos.y > self.aabb_max.y + max_dist * 4.0
+        {
+            return None;
+        }
+
+        let (wp, wn) = if self.is_tilted {
+            if let Some(hit) = TerrainComp::raycast_with_grid(
+                &self.grid,
+                self.global,
+                Vec3::new(pos.x, self.aabb_max.y + 4.0, pos.z),
+                Vec3::NEG_Y,
+                (self.aabb_max.y - self.aabb_min.y).abs() + 10.0,
+            ) {
+                (Vec3::from(hit.position), Vec3::from(hit.normal))
+            } else {
+                let loc = self.inv_global.transform_point3(Vec3::new(pos.x, 0.0, pos.z));
+                let cx = loc
+                    .x
+                    .clamp(self.grid.origin_x(), self.grid.origin_x() + self.grid.world_size_x());
+                let cz = loc
+                    .z
+                    .clamp(self.grid.origin_z(), self.grid.origin_z() + self.grid.world_size_z());
+                let h = self.grid.sample_height(cx, cz);
+                let ln = self.grid.sample_normal(cx, cz);
+                let p = self.global.transform_point3(Vec3::new(cx, h, cz));
+                let wn0 = self.inv_transpose.transform_vector3(ln).normalize_or_zero();
+                let n = if wn0.is_finite() && wn0.length_squared() > 0.25 {
+                    wn0
+                } else {
+                    Vec3::Y
+                };
+                (p, n)
+            }
+        } else {
+            let loc = self.inv_global.transform_point3(Vec3::new(pos.x, 0.0, pos.z));
+            let ox = self.grid.origin_x();
+            let oz = self.grid.origin_z();
+            let cx = loc.x.clamp(ox, ox + self.grid.world_size_x());
+            let cz = loc.z.clamp(oz, oz + self.grid.world_size_z());
+            let h = self.grid.sample_height(cx, cz);
+            let ln = self.grid.sample_normal(cx, cz);
+            let p = self.global.transform_point3(Vec3::new(cx, h, cz));
+            let wn0 = self.inv_transpose.transform_vector3(ln).normalize_or_zero();
+            let n = if wn0.is_finite() && wn0.length_squared() > 0.25 {
+                wn0
+            } else {
+                Vec3::Y
+            };
+            (p, n)
+        };
+
+        let horiz = (pos.x - wp.x).hypot(pos.z - wp.z);
+        let signed_d = if horiz > 1e-4 {
+            horiz.hypot((pos.y - wp.y).max(0.0))
+        } else {
+            (pos.y - wp.y) * wn.y.max(0.25)
+        };
+        Some((signed_d, wn))
+    }
+}
+
+/// Per-frame cached world SDF solids & terrains so VFX particle collision & SpringArm probes
+/// avoid redundant ECS traversal, `collect_world_solids`, terrain grid lookups, and per-probe allocations.
 pub struct WorldSpatialCache {
     pub solids: Vec<(EntityId, String, engine_splat::scene_script::SolidNode)>,
+    pub solid_spatial: Vec<CachedSolidSpatial>,
+    pub has_non_union_csg: bool,
+    pub solids_union_aabb_min: Vec3,
+    pub solids_union_aabb_max: Vec3,
+    pub solids_max_scale_ratio: f32,
+    pub terrains: Vec<CachedTerrainSpatial>,
 }
 
 impl WorldSpatialCache {
     pub fn build(world: &GameWorld) -> Self {
-        Self {
-            solids: collect_world_solids(world),
+        let has_any_sdf = world
+            .ecs
+            .query::<&engine_splat::ProceduralSdfComp>()
+            .iter()
+            .next()
+            .is_some();
+        let solids = if has_any_sdf {
+            collect_world_solids(world)
+        } else {
+            Vec::new()
+        };
+
+        let mut solid_spatial = Vec::with_capacity(solids.len());
+        let mut has_non_union_csg = false;
+        let mut umin = Vec3::splat(f32::INFINITY);
+        let mut umax = Vec3::splat(f32::NEG_INFINITY);
+        let mut max_ratio = 1.0f32;
+        for (i, (_, _, node)) in solids.iter().enumerate() {
+            if i > 0
+                && matches!(
+                    node.op,
+                    CsgOp::Subtract
+                        | CsgOp::Intersect
+                        | CsgOp::SmoothSubtract { .. }
+                        | CsgOp::SmoothIntersect { .. }
+                )
+            {
+                has_non_union_csg = true;
+            }
+            let cs = CachedSolidSpatial::from_node(node);
+            if i == 0
+                || !matches!(
+                    node.op,
+                    CsgOp::Subtract | CsgOp::SmoothSubtract { .. }
+                )
+            {
+                let pad = Vec3::splat(cs.smooth_k);
+                umin = umin.min(cs.aabb_min - pad);
+                umax = umax.max(cs.aabb_max + pad);
+                max_ratio = max_ratio.max(cs.scale_ratio);
+            }
+            solid_spatial.push(cs);
         }
+
+        let mut terrains: Vec<CachedTerrainSpatial> = world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &TerrainComp)>()
+            .iter()
+            .filter_map(|(_, (&id, &eff, &gt, tc))| {
+                eff.0.then(|| CachedTerrainSpatial::from_comp(id, gt.0, tc))
+            })
+            .collect();
+        terrains.sort_unstable_by_key(|t| t.entity_id.0);
+
+        Self {
+            solids,
+            solid_spatial,
+            has_non_union_csg,
+            solids_union_aabb_min: umin,
+            solids_union_aabb_max: umax,
+            solids_max_scale_ratio: max_ratio,
+            terrains,
+        }
+    }
+
+    #[inline]
+    fn eval_solids_fast(&self, p: Vec3, cull_limit: f32) -> f32 {
+        if self.solids.is_empty() {
+            return f32::INFINITY;
+        }
+        if !self.has_non_union_csg {
+            let mut dist = f32::INFINITY;
+            for ((_, _, node), cs) in self.solids.iter().zip(self.solid_spatial.iter()) {
+                let effective_limit = dist.min(cull_limit) + cs.smooth_k;
+                if effective_limit.is_finite() {
+                    let world_margin = effective_limit.max(0.0) * cs.scale_ratio;
+                    if aabb_distance_sq(p, cs.aabb_min, cs.aabb_max) > world_margin * world_margin {
+                        continue;
+                    }
+                }
+                let d = cs.eval_node(node, p);
+                if !dist.is_finite() {
+                    dist = d;
+                } else {
+                    match node.op {
+                        CsgOp::SmoothUnion { k } => {
+                            let (sd, _) = smooth_min(dist, d, k);
+                            dist = sd;
+                        }
+                        _ => {
+                            if d < dist {
+                                dist = d;
+                            }
+                        }
+                    }
+                }
+            }
+            return dist;
+        }
+
+        // Non-union CSG present: union AABB early-out, then exact precomputed-transform CSG evaluation
+        if cull_limit.is_finite() && self.solids_union_aabb_min.is_finite() {
+            let margin = cull_limit.max(0.0) * self.solids_max_scale_ratio;
+            if aabb_distance_sq(p, self.solids_union_aabb_min, self.solids_union_aabb_max)
+                > margin * margin
+            {
+                return f32::INFINITY;
+            }
+        }
+
+        let mut dist = f32::INFINITY;
+        for (i, ((_, _, node), cs)) in self.solids.iter().zip(self.solid_spatial.iter()).enumerate()
+        {
+            let d = cs.eval_node(node, p);
+            if i == 0 {
+                dist = d;
+                continue;
+            }
+            match node.op {
+                CsgOp::Union => {
+                    if d < dist {
+                        dist = d;
+                    }
+                }
+                CsgOp::Subtract => {
+                    let neg = -d;
+                    if neg > dist {
+                        dist = neg;
+                    }
+                }
+                CsgOp::Intersect => {
+                    if d > dist {
+                        dist = d;
+                    }
+                }
+                CsgOp::SmoothUnion { k } => {
+                    let (sd, _) = smooth_min(dist, d, k);
+                    dist = sd;
+                }
+                CsgOp::SmoothSubtract { k } => {
+                    dist = smooth_sub(dist, d, k);
+                }
+                CsgOp::SmoothIntersect { k } => {
+                    let (sd, _) = smooth_intersect(dist, d, k);
+                    dist = sd;
+                }
+            }
+        }
+        dist
+    }
+
+    #[inline]
+    fn estimate_solid_normal_fast(&self, pos: Vec3, max_dist: f32) -> Vec3 {
+        let eps = 1e-3;
+        let limit = max_dist + 4.0 * eps;
+        let nx =
+            self.eval_solids_fast(pos + Vec3::X * eps, limit) - self.eval_solids_fast(pos - Vec3::X * eps, limit);
+        let ny =
+            self.eval_solids_fast(pos + Vec3::Y * eps, limit) - self.eval_solids_fast(pos - Vec3::Y * eps, limit);
+        let nz =
+            self.eval_solids_fast(pos + Vec3::Z * eps, limit) - self.eval_solids_fast(pos - Vec3::Z * eps, limit);
+        let n = Vec3::new(nx, ny, nz).normalize_or_zero();
+        if n.is_finite() && n.length_squared() > 1e-4 {
+            n
+        } else {
+            Vec3::Y
+        }
+    }
+
+    /// Zero-allocation SDF + Terrain proximity probe returning `Some((signed_distance, outward_normal))`
+    /// only when the closest surface lies within `max_dist`.
+    /// AABB-culls solids and terrains, and defers finite-difference normal estimation until `best_dist < max_dist`.
+    pub fn probe_sdf_and_normal(&self, pos: Vec3, max_dist: f32) -> Option<(f32, Vec3)> {
+        if !pos.is_finite() || !max_dist.is_finite() || max_dist <= 0.0 {
+            return None;
+        }
+        if self.solids.is_empty() && self.terrains.is_empty() {
+            return None;
+        }
+
+        let mut best_dist = f32::INFINITY;
+        let mut has_hit = false;
+        let mut terrain_normal: Option<Vec3> = None;
+
+        if !self.solids.is_empty() {
+            let sd = self.eval_solids_fast(pos, max_dist);
+            if sd < max_dist {
+                best_dist = sd;
+                has_hit = true;
+            }
+        }
+
+        for t in &self.terrains {
+            let Some((signed_d, wn)) = t.sample_signed_distance_and_normal(pos, max_dist) else {
+                continue;
+            };
+            if signed_d < max_dist && (!has_hit || signed_d.abs() < best_dist.abs()) {
+                best_dist = signed_d;
+                has_hit = true;
+                terrain_normal = Some(wn);
+            }
+        }
+
+        if !has_hit || best_dist >= max_dist {
+            return None;
+        }
+
+        let n = match terrain_normal {
+            Some(tn) => {
+                let norm = tn.normalize_or_zero();
+                if norm.is_finite() && norm.length_squared() > 1e-5 {
+                    norm
+                } else {
+                    Vec3::Y
+                }
+            }
+            None => self.estimate_solid_normal_fast(pos, max_dist),
+        };
+        Some((best_dist, n))
+    }
+
+    /// Analytic raycast against all cached active `TerrainComp` heightfields (zero ECS traversal).
+    pub fn raycast_terrains(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<f32> {
+        if self.terrains.is_empty()
+            || !origin.is_finite()
+            || !dir.is_finite()
+            || !max_dist.is_finite()
+            || max_dist <= 0.0
+        {
+            return None;
+        }
+        let dir = dir.normalize_or_zero();
+        if dir.length_squared() < 0.5 {
+            return None;
+        }
+        let mut best: Option<f32> = None;
+        let mut limit = max_dist;
+        for t in &self.terrains {
+            if ray_aabb_hit(origin, dir, t.aabb_min, t.aabb_max, limit).is_none() {
+                continue;
+            }
+            if let Some(hit) = TerrainComp::raycast_with_grid(&t.grid, t.global, origin, dir, limit) {
+                limit = hit.distance;
+                best = Some(hit.distance);
+            }
+        }
+        best
     }
 
     /// Sphere-trace / swept-radius raycast against cached SDF solids (zero per-ray ECS traversal).
@@ -234,15 +732,20 @@ impl WorldSpatialCache {
             }
             let p = origin + dir * t;
             let mut best_d = f32::INFINITY;
-            for (eid, _, node) in &self.solids {
+            for ((eid, _, node), cs) in self.solids.iter().zip(self.solid_spatial.iter()) {
                 if ignore_entity == Some(*eid) {
                     continue;
                 }
                 if matches!(node.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. }) {
                     continue;
                 }
-                let (local, min_s) = world_to_local(p, Vec3::from(node.pos), node.rot_deg, node.scale);
-                let d = eval_shape_with_modifiers(&node.shape, &node.modifiers, local) * min_s;
+                if best_d.is_finite() {
+                    let world_margin = best_d.max(0.0) * cs.scale_ratio;
+                    if aabb_distance_sq(p, cs.aabb_min, cs.aabb_max) > world_margin * world_margin {
+                        continue;
+                    }
+                }
+                let d = cs.eval_node(node, p);
                 best_d = best_d.min(d);
             }
             if !best_d.is_finite() {
@@ -290,7 +793,17 @@ pub fn raycast_world_sdf(
     let mut best_hit: Option<RaycastHit> = None;
 
     // 1. Sphere-trace SDF solids
-    let solids = collect_world_solids(world);
+    let solids = if world
+        .ecs
+        .query::<&engine_splat::ProceduralSdfComp>()
+        .iter()
+        .next()
+        .is_some()
+    {
+        collect_world_solids(world)
+    } else {
+        Vec::new()
+    };
     if !solids.is_empty() {
         let mut t = 0.0f32;
         for _ in 0..192 {
@@ -320,21 +833,15 @@ pub fn raycast_world_sdf(
 
     // 2. Analytic raycast against active TerrainComp entities (keeping closest hit!)
     let mut limit = best_hit.as_ref().map(|h| h.distance).unwrap_or(max_dist);
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        let Ok(tc) = world.ecs.get::<&TerrainComp>(e) else {
-            continue;
-        };
-        let global = world
-            .ecs
-            .get::<&GlobalTransform>(e)
-            .map(|g| g.0)
-            .unwrap_or(Mat4::IDENTITY);
+    let mut terrain_q = world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &TerrainComp, Option<&Name>)>();
+    let mut terrains: Vec<(EntityId, Mat4, &TerrainComp, Option<&Name>)> = terrain_q
+        .iter()
+        .filter_map(|(_, (&id, &eff, &gt, tc, nm))| eff.0.then_some((id, gt.0, tc, nm)))
+        .collect();
+    terrains.sort_unstable_by_key(|(id, _, _, _)| id.0);
+    for (id, global, tc, nm) in terrains {
         if let Some(thit) = tc.raycast_world(global, origin, dir, limit) {
             let is_closer = best_hit
                 .as_ref()
@@ -342,11 +849,8 @@ pub fn raycast_world_sdf(
                 .unwrap_or(true);
             if is_closer {
                 limit = thit.distance;
-                let name = world
-                    .ecs
-                    .get::<&Name>(e)
-                    .ok()
-                    .map(|nm| nm.0.clone())
+                let name = nm
+                    .map(|n| n.0.clone())
                     .or_else(|| Some(format!("Terrain_{}", id.0)));
                 best_hit = Some(RaycastHit {
                     hit: true,
@@ -361,21 +865,19 @@ pub fn raycast_world_sdf(
     }
 
     // 3. Exact 3D DDA raycast against active DestructibleVoxelComp entities
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        let Ok(dv) = world.ecs.get::<&DestructibleVoxelComp>(e) else {
-            continue;
-        };
-        let global = world
-            .ecs
-            .get::<&GlobalTransform>(e)
-            .map(|g| g.0)
-            .unwrap_or(Mat4::IDENTITY);
+    let mut voxel_q = world.ecs.query::<(
+        &EntityId,
+        &EffectiveActive,
+        &GlobalTransform,
+        &DestructibleVoxelComp,
+        Option<&Name>,
+    )>();
+    let mut voxels: Vec<(EntityId, Mat4, &DestructibleVoxelComp, Option<&Name>)> = voxel_q
+        .iter()
+        .filter_map(|(_, (&id, &eff, &gt, dv, nm))| eff.0.then_some((id, gt.0, dv, nm)))
+        .collect();
+    voxels.sort_unstable_by_key(|(id, _, _, _)| id.0);
+    for (id, global, dv, nm) in voxels {
         if !global.is_finite() || global.determinant().abs() <= 1e-8 {
             continue;
         }
@@ -402,11 +904,8 @@ pub fn raycast_world_sdf(
                     Vec3::Y
                 };
                 limit = dist;
-                let name = world
-                    .ecs
-                    .get::<&Name>(e)
-                    .ok()
-                    .map(|nm| nm.0.clone())
+                let name = nm
+                    .map(|n| n.0.clone())
                     .or_else(|| Some(format!("Voxel_{}", id.0)));
                 best_hit = Some(RaycastHit {
                     hit: true,

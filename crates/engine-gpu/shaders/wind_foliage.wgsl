@@ -67,22 +67,31 @@ fn pack_snorm8(v: f32) -> u32 {
 }
 
 fn sample_wind_world(wpos: vec3<f32>) -> vec4<f32> {
-    // Fallback global analytical wind + macro gust wave
+    let ext = u.wind_dims_dt.xyz * max(u.wind_origin_voxel.w, 0.1);
+    let uvw = (wpos - u.wind_origin_voxel.xyz) / max(ext, vec3<f32>(0.5));
+    let in_bounds = uvw.x >= 0.0 && uvw.x <= 1.0 && uvw.y >= 0.0 && uvw.y <= 1.0 && uvw.z >= 0.0 && uvw.z <= 1.0;
+    if (in_bounds) {
+        let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
+        let blend = smoothstep(0.0, 0.15, edge);
+        let grid_v = textureSampleLevel(wind_vel_tex, wind_sampler, uvw, 0.0);
+        if (blend >= 0.999) {
+            return grid_v;
+        }
+        // Fallback global analytical wind + macro gust wave (only needed in outer 15% blend shell)
+        let dir = normalize(u.global_dir_speed.xyz + vec3<f32>(1e-5, 0.0, 0.0));
+        let k = TAU / max(u.time_gust.w, 1.0);
+        let g_wave = 0.5 + 0.5 * sin(dot(wpos, dir) * k - u.time_gust.x * u.time_gust.z * TAU);
+        let global_v = dir * (u.global_dir_speed.w + u.time_gust.y * g_wave);
+        let fallback = vec4<f32>(global_v, 0.35 + 0.45 * g_wave);
+        return mix(fallback, grid_v, blend);
+    }
+
+    // Outside 3D volume: pure global analytical wind + macro gust wave
     let dir = normalize(u.global_dir_speed.xyz + vec3<f32>(1e-5, 0.0, 0.0));
     let k = TAU / max(u.time_gust.w, 1.0);
     let g_wave = 0.5 + 0.5 * sin(dot(wpos, dir) * k - u.time_gust.x * u.time_gust.z * TAU);
     let global_v = dir * (u.global_dir_speed.w + u.time_gust.y * g_wave);
-    let fallback = vec4<f32>(global_v, 0.35 + 0.45 * g_wave);
-
-    let ext = u.wind_dims_dt.xyz * max(u.wind_origin_voxel.w, 0.1);
-    let uvw = (wpos - u.wind_origin_voxel.xyz) / max(ext, vec3<f32>(0.5));
-    if (uvw.x < 0.0 || uvw.x > 1.0 || uvw.y < 0.0 || uvw.y > 1.0 || uvw.z < 0.0 || uvw.z > 1.0) {
-        return fallback;
-    }
-    let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
-    let blend = smoothstep(0.0, 0.15, edge);
-    let grid_v = textureSampleLevel(wind_vel_tex, wind_sampler, uvw, 0.0);
-    return mix(fallback, grid_v, blend);
+    return vec4<f32>(global_v, 0.35 + 0.45 * g_wave);
 }
 
 // Pass 1: Update per-entity God-of-War Spring-Damper sway ODE
@@ -163,7 +172,6 @@ fn cs_wind_foliage_deform(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let ent = entities[eslot];
-    let st = sway_states[eslot];
     let pivot_y = ent.spring_params.x;
     let height = max(ent.spring_params.y, 0.15);
     let flutter = ent.bend_params.y;
@@ -177,13 +185,21 @@ fn cs_wind_foliage_deform(@builtin(global_invocation_id) gid: vec3<u32>) {
     let flex = pow(h_norm, height_exp);
 
     if (flex <= 1e-4) {
-        sp.pos_density = rest_sp.pos_density;
-        // Clear legacy sine AnimMode while WindFoliage owns sway so it never double-animates
+        // Clear legacy sine AnimMode while WindFoliage owns sway; skip redundant write if already rest/cleared.
         let old_bits = bitcast<u32>(rest_sp.anim_extra.w);
-        sp.anim_extra = vec4<f32>(rest_sp.anim_extra.xyz, bitcast<f32>(old_bits & 0x00FFFFFFu));
-        live_splats[splat_idx] = sp;
+        let cleared_bits = old_bits & 0x00FFFFFFu;
+        if (any(sp.pos_density != rest_sp.pos_density)
+            || any(sp.anim_extra.xyz != rest_sp.anim_extra.xyz)
+            || bitcast<u32>(sp.anim_extra.w) != cleared_bits)
+        {
+            sp.pos_density = rest_sp.pos_density;
+            sp.anim_extra = vec4<f32>(rest_sp.anim_extra.xyz, bitcast<f32>(cleared_bits));
+            live_splats[splat_idx] = sp;
+        }
         return;
     }
+
+    let st = sway_states[eslot];
 
     // Macro spring-damper lean + high-frequency leaf flutter driven by 3D turbulence channel
     let sway = st.sway_pos_turb.xyz;

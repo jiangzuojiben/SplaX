@@ -335,6 +335,50 @@ impl SparseVoxelBrick {
     }
 }
 
+/// 7-brick neighborhood cache (`center` + 6 cardinal neighbor brick pointers) so hot loops
+/// over an `8×8×8` brick replace thousands of `BTreeMap` lookups with O(1) slice indexing.
+pub(crate) struct BrickNeighborhood<'a> {
+    pub center: Option<&'a SparseVoxelBrick>,
+    pub neg_x: Option<&'a SparseVoxelBrick>,
+    pub pos_x: Option<&'a SparseVoxelBrick>,
+    pub neg_y: Option<&'a SparseVoxelBrick>,
+    pub pos_y: Option<&'a SparseVoxelBrick>,
+    pub neg_z: Option<&'a SparseVoxelBrick>,
+    pub pos_z: Option<&'a SparseVoxelBrick>,
+}
+
+impl<'a> BrickNeighborhood<'a> {
+    #[inline]
+    pub fn fetch(vol: &'a VoxelVolume, bx: u32, by: u32, bz: u32) -> Self {
+        let get_brick = |x: u32, y: u32, z: u32| -> Option<&'a SparseVoxelBrick> {
+            if x > u8::MAX as u32 || y > u8::MAX as u32 || z > u8::MAX as u32 {
+                return None;
+            }
+            vol.bricks
+                .get(&(x as u8, y as u8, z as u8))
+                .filter(|b| b.solid_count > 0 && b.data.len() >= SparseVoxelBrick::LEN)
+        };
+        let bc = vol.brick_counts();
+        Self {
+            center: get_brick(bx, by, bz),
+            neg_x: if bx > 0 { get_brick(bx - 1, by, bz) } else { None },
+            pos_x: if bx + 1 < bc[0] { get_brick(bx + 1, by, bz) } else { None },
+            neg_y: if by > 0 { get_brick(bx, by - 1, bz) } else { None },
+            pos_y: if by + 1 < bc[1] { get_brick(bx, by + 1, bz) } else { None },
+            neg_z: if bz > 0 { get_brick(bx, by, bz - 1) } else { None },
+            pos_z: if bz + 1 < bc[2] { get_brick(bx, by, bz + 1) } else { None },
+        }
+    }
+
+    #[inline]
+    pub fn is_solid_in(brick: Option<&SparseVoxelBrick>, lx: usize, ly: usize, lz: usize) -> bool {
+        match brick {
+            Some(b) => b.data[lx + (ly << 3) + (lz << 6)] != EMPTY_MATERIAL_ID,
+            None => false,
+        }
+    }
+}
+
 /// 3D destructible voxel grid (`up to 128³`) backed by sparse `8³` bricks (`zero memory for empty regions`),
 /// with origin centered in XZ, bottom resting at local `y = 0.0`, and an optional 255-slot `VoxelPalette`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1011,29 +1055,41 @@ impl VoxelVolume {
             return h;
         }
 
-        let x0 = (b.bx * BRICK_SIZE) as i32;
-        let y0 = (b.by * BRICK_SIZE) as i32;
-        let z0 = (b.bz * BRICK_SIZE) as i32;
-        let x1 = ((b.bx + 1) * BRICK_SIZE).min(self.dims[0]) as i32;
-        let y1 = ((b.by + 1) * BRICK_SIZE).min(self.dims[1]) as i32;
-        let z1 = ((b.bz + 1) * BRICK_SIZE).min(self.dims[2]) as i32;
+        let x0 = b.bx * BRICK_SIZE;
+        let y0 = b.by * BRICK_SIZE;
+        let z0 = b.bz * BRICK_SIZE;
+        let x1 = ((b.bx + 1) * BRICK_SIZE).min(self.dims[0]);
+        let y1 = ((b.by + 1) * BRICK_SIZE).min(self.dims[1]);
+        let z1 = ((b.bz + 1) * BRICK_SIZE).min(self.dims[2]);
+        let lx_n = (x1 - x0) as usize;
+        let ly_n = (y1 - y0) as usize;
+        let lz_n = (z1 - z0) as usize;
+
+        // 7-brick pointer cache replaces 1,400+ BTreeMap lookups with O(1) slice indexing.
+        let nbh = BrickNeighborhood::fetch(self, b.bx, b.by, b.bz);
 
         // 1. Interior brick voxels (8-bit slot ID + exposed damage mask), tracking used palette slots.
         let mut used_slots = [false; 256];
-        for z in z0..z1 {
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let id = self.get_id(x as u32, y as u32, z as u32);
-                    if id != EMPTY_MATERIAL_ID {
-                        used_slots[id as usize] = true;
+        if let Some(center) = nbh.center {
+            for lz in 0..lz_n {
+                let z_base = lz << 6;
+                for ly in 0..ly_n {
+                    let yz_base = z_base + (ly << 3);
+                    for lx in 0..lx_n {
+                        let li = yz_base + lx;
+                        let id = center.data[li];
+                        if id != EMPTY_MATERIAL_ID {
+                            used_slots[id as usize] = true;
+                        }
+                        let dmg = u64::from(center.is_damaged(li));
+                        mix_u64(&mut h, ((id as u64) << 1) | dmg);
                     }
-                    let dmg = if self.is_exposed_damage(x as u32, y as u32, z as u32) {
-                        1u64
-                    } else {
-                        0u64
-                    };
-                    mix_u64(&mut h, ((id as u64) << 1) | dmg);
                 }
+            }
+        } else {
+            let empty_cells = lx_n * ly_n * lz_n;
+            for _ in 0..empty_cells {
+                mix_u64(&mut h, 0);
             }
         }
 
@@ -1046,22 +1102,34 @@ impl VoxelVolume {
         }
 
         // 2. 6-face 1-voxel neighbor halo (solid occupancy affects 6-neighbor culling & normals).
-        for z in z0..z1 {
-            for y in y0..y1 {
-                mix_u64(&mut h, self.is_solid_i32(x0 - 1, y, z) as u64);
-                mix_u64(&mut h, self.is_solid_i32(x1, y, z) as u64);
+        let has_neg_x = x0 > 0;
+        let has_pos_x = x1 < self.dims[0];
+        for lz in 0..lz_n {
+            for ly in 0..ly_n {
+                let s_neg = has_neg_x && BrickNeighborhood::is_solid_in(nbh.neg_x, 7, ly, lz);
+                let s_pos = has_pos_x && BrickNeighborhood::is_solid_in(nbh.pos_x, 0, ly, lz);
+                mix_u64(&mut h, s_neg as u64);
+                mix_u64(&mut h, s_pos as u64);
             }
         }
-        for z in z0..z1 {
-            for x in x0..x1 {
-                mix_u64(&mut h, self.is_solid_i32(x, y0 - 1, z) as u64);
-                mix_u64(&mut h, self.is_solid_i32(x, y1, z) as u64);
+        let has_neg_y = y0 > 0;
+        let has_pos_y = y1 < self.dims[1];
+        for lz in 0..lz_n {
+            for lx in 0..lx_n {
+                let s_neg = has_neg_y && BrickNeighborhood::is_solid_in(nbh.neg_y, lx, 7, lz);
+                let s_pos = has_pos_y && BrickNeighborhood::is_solid_in(nbh.pos_y, lx, 0, lz);
+                mix_u64(&mut h, s_neg as u64);
+                mix_u64(&mut h, s_pos as u64);
             }
         }
-        for y in y0..y1 {
-            for x in x0..x1 {
-                mix_u64(&mut h, self.is_solid_i32(x, y, z0 - 1) as u64);
-                mix_u64(&mut h, self.is_solid_i32(x, y, z1) as u64);
+        let has_neg_z = z0 > 0;
+        let has_pos_z = z1 < self.dims[2];
+        for ly in 0..ly_n {
+            for lx in 0..lx_n {
+                let s_neg = has_neg_z && BrickNeighborhood::is_solid_in(nbh.neg_z, lx, ly, 7);
+                let s_pos = has_pos_z && BrickNeighborhood::is_solid_in(nbh.pos_z, lx, ly, 0);
+                mix_u64(&mut h, s_neg as u64);
+                mix_u64(&mut h, s_pos as u64);
             }
         }
 

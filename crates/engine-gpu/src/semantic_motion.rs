@@ -107,6 +107,8 @@ pub struct GpuSemanticMotion {
     entity_count: u32,
     active: bool,
     needs_restore: bool,
+    has_prev_live: bool,
+    last_sim_time: f32,
     dispatch_count: u64,
 }
 
@@ -190,7 +192,7 @@ impl GpuSemanticMotion {
         });
         let bound_splats_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("semantic_motion_bound_splats"),
-            contents: bytemuck::bytes_of(&[0u32; 2]),
+            contents: bytemuck::bytes_of(&[0u32; 4]),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let entities_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -227,6 +229,8 @@ impl GpuSemanticMotion {
             entity_count: 0,
             active: false,
             needs_restore: false,
+            has_prev_live: false,
+            last_sim_time: 0.0,
             dispatch_count: 0,
         }
     }
@@ -256,6 +260,7 @@ impl GpuSemanticMotion {
             self.needs_restore = true;
         }
         self.active = false;
+        self.has_prev_live = false;
     }
 
     pub fn clear(&mut self) {
@@ -263,16 +268,49 @@ impl GpuSemanticMotion {
         self.entity_count = 0;
         self.active = false;
         self.needs_restore = false;
+        self.has_prev_live = false;
+    }
+
+    /// Force analytical previous-frame velocity delta on the next dispatch (e.g. after an external
+    /// `pool.copy_rest_to_live` overwrite on an unchanged pool generation).
+    pub fn invalidate_prev_live(&mut self) {
+        self.has_prev_live = false;
     }
 
     pub fn set_bindings(&mut self, device: &wgpu::Device, bindings: &[SemanticMotionEntityBinding]) {
+        self.set_bindings_inner(device, bindings, None);
+    }
+
+    /// Optimized binding upload that reads `rest_splats` once on CPU to pack direct `rule_idx` into
+    /// `bound_splats.z` AND filter out static/unmatched splats so rigid splats consume zero GPU threads.
+    pub fn set_bindings_with_splats(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: &[SemanticMotionEntityBinding],
+        rest_splats: &[engine_splat::types::SplatGpu],
+    ) {
+        self.set_bindings_inner(device, bindings, Some(rest_splats));
+    }
+
+    fn set_bindings_inner(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: &[SemanticMotionEntityBinding],
+        rest_splats: Option<&[engine_splat::types::SplatGpu]>,
+    ) {
+        const RULE_IDX_LOOKUP_BY_SLOT: u32 = u32::MAX;
+        const SEMANTIC_SLOT_BASE: u32 = 64;
+
         if bindings.is_empty() {
             self.clear();
             return;
         }
-        let mut bound_pairs: Vec<[u32; 2]> = Vec::new();
+        let total_cap: usize = bindings.iter().map(|b| b.splat_count as usize).sum();
+        // Packed `[splat_idx, eslot, direct_rule_idx_or_sentinel, 0]` for O(1) GPU rule lookup!
+        let mut bound_meta: Vec<[u32; 4]> = Vec::with_capacity(total_cap);
         let mut ents_gpu: Vec<SemanticEntityGpu> = Vec::with_capacity(bindings.len());
-        let mut rules_gpu: Vec<SemanticRuleGpu> = Vec::new();
+        // Direct 16-slot table per entity (`rule_offset = eslot * 16`) eliminates 16-iter linear scans!
+        let mut rules_gpu: Vec<SemanticRuleGpu> = Vec::with_capacity(bindings.len() * 16);
 
         for b in bindings {
             if b.splat_count == 0 || b.rules.is_empty() {
@@ -280,14 +318,32 @@ impl GpuSemanticMotion {
             }
             let eslot = ents_gpu.len() as u32;
             let rule_offset = rules_gpu.len() as u32;
-            let mut rule_count = 0u32;
+            let mut slot_filled = [false; 16];
+            for s in 0u32..16u32 {
+                rules_gpu.push(SemanticRuleGpu {
+                    header: [0, s, 0, 0], // KIND_STATIC
+                    motion_a: [0.0; 4],
+                    anchor_tilt: [0.0; 4],
+                    axis_pad: [0.0, 0.0, 1.0, 0.0],
+                });
+            }
+            let mut any_non_static = false;
             for r in &b.rules {
+                let slot_u = (r.slot as usize) & 0xF;
+                if slot_filled[slot_u] {
+                    continue;
+                }
+                slot_filled[slot_u] = true;
+                let kind_u = r.kind as u32;
+                if kind_u != 0 {
+                    any_non_static = true;
+                }
                 let packed_rgb = (r.trail_color[0] as u32)
                     | ((r.trail_color[1] as u32) << 8)
                     | ((r.trail_color[2] as u32) << 16)
                     | (1u32 << 24);
-                rules_gpu.push(SemanticRuleGpu {
-                    header: [r.kind as u32, (r.slot as u32) & 0xF, packed_rgb, 0],
+                rules_gpu[rule_offset as usize + slot_u] = SemanticRuleGpu {
+                    header: [kind_u, slot_u as u32, packed_rgb, 0],
                     motion_a: [r.amplitude, r.frequency, r.wind_coupling, r.curl_scale],
                     anchor_tilt: [
                         r.local_anchor[0],
@@ -296,27 +352,52 @@ impl GpuSemanticMotion {
                         r.normal_tilt,
                     ],
                     axis_pad: [r.axis[0], r.axis[1], r.axis[2], 0.0],
-                });
-                rule_count += 1;
+                };
+            }
+            if !any_non_static {
+                rules_gpu.truncate(rule_offset as usize);
+                continue;
             }
             ents_gpu.push(SemanticEntityGpu {
                 model: b.model.to_cols_array_2d(),
                 inv_model: b.model.inverse().to_cols_array_2d(),
-                meta: [rule_offset, rule_count, 0, (b.entity_id & 0xFFFF_FFFF) as u32],
+                meta: [rule_offset, 16, 0, (b.entity_id & 0xFFFF_FFFF) as u32],
             });
             for k in 0..b.splat_count {
-                bound_pairs.push([b.splat_start + k, eslot]);
+                let splat_idx = b.splat_start + k;
+                if let Some(rest) = rest_splats {
+                    if let Some(sp) = rest.get(splat_idx as usize) {
+                        let anim_byte = (sp.anim_extra[3].to_bits() >> 24) & 0xFF;
+                        let sem_slot = if anim_byte == 0 {
+                            Some(0u32)
+                        } else if (SEMANTIC_SLOT_BASE..SEMANTIC_SLOT_BASE + 16).contains(&anim_byte) {
+                            Some(anim_byte - SEMANTIC_SLOT_BASE)
+                        } else {
+                            None
+                        };
+                        let Some(slot_u) = sem_slot else {
+                            continue;
+                        };
+                        let ri = rule_offset + slot_u;
+                        if rules_gpu[ri as usize].header[0] == 0 {
+                            continue;
+                        }
+                        bound_meta.push([splat_idx, eslot, ri, 0]);
+                        continue;
+                    }
+                }
+                bound_meta.push([splat_idx, eslot, RULE_IDX_LOOKUP_BY_SLOT, 0]);
             }
         }
 
-        if bound_pairs.is_empty() || ents_gpu.is_empty() || rules_gpu.is_empty() {
+        if bound_meta.is_empty() || ents_gpu.is_empty() || rules_gpu.is_empty() {
             self.clear();
             return;
         }
 
         self.bound_splats_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("semantic_motion_bound_splats"),
-            contents: bytemuck::cast_slice(&bound_pairs),
+            contents: bytemuck::cast_slice(&bound_meta),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         self.entities_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -329,10 +410,11 @@ impl GpuSemanticMotion {
             contents: bytemuck::cast_slice(&rules_gpu),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-        self.total_bound_splats = bound_pairs.len() as u32;
+        self.total_bound_splats = bound_meta.len() as u32;
         self.entity_count = ents_gpu.len() as u32;
         self.active = true;
         self.needs_restore = false;
+        self.has_prev_live = false;
         self.bg = None;
     }
 
@@ -406,10 +488,29 @@ impl GpuSemanticMotion {
         if !self.needs_dispatch() || !pool.is_live_allocated() {
             return;
         }
+        if self.bound_pool_gen != pool.generation {
+            self.has_prev_live = false;
+        }
         self.ensure_bind_group(device, pool, wind);
         let active_flag = if self.active { 1u32 } else { 0u32 };
+        let dt_clamped = params.dt.clamp(1e-4, 0.1);
+        // Reuse previous live_splats position for motion delta on contiguous frames (eliminates 2nd pose eval!).
+        // Frame 0 or time discontinuities keep exact analytical t_prev evaluation.
+        let use_prev_live = if self.active
+            && self.has_prev_live
+            && ((params.sim_time - self.last_sim_time) - dt_clamped).abs() <= 1e-3
+        {
+            1u32
+        } else {
+            0u32
+        };
         let u = SemanticMotionUniformGpu {
-            counts: [self.total_bound_splats, self.entity_count, active_flag, 0],
+            counts: [
+                self.total_bound_splats,
+                self.entity_count,
+                active_flag,
+                use_prev_live,
+            ],
             wind_origin_voxel: [
                 params.origin_min[0],
                 params.origin_min[1],
@@ -420,7 +521,7 @@ impl GpuSemanticMotion {
                 params.grid_dims[0] as f32,
                 params.grid_dims[1] as f32,
                 params.grid_dims[2] as f32,
-                params.dt.clamp(1e-4, 0.1),
+                dt_clamped,
             ],
             global_dir_speed: [
                 params.global_direction[0],
@@ -448,8 +549,12 @@ impl GpuSemanticMotion {
         drop(pass);
 
         self.dispatch_count = self.dispatch_count.saturating_add(1);
-        if !self.active {
+        if self.active {
+            self.has_prev_live = true;
+            self.last_sim_time = params.sim_time;
+        } else {
             self.needs_restore = false;
+            self.has_prev_live = false;
         }
     }
 }

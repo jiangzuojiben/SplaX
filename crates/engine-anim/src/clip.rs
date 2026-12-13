@@ -68,110 +68,170 @@ pub struct BoneTrack {
     pub keyframes: Vec<Keyframe>,
 }
 
+enum ChannelBracket<T> {
+    Empty,
+    Single(T),
+    Span {
+        t0: f32,
+        v0: T,
+        ease: Easing,
+        t1: f32,
+        v1: T,
+    },
+}
+
+fn find_channel_bracket<T: Copy>(
+    keyframes: &[Keyframe],
+    time: f32,
+    extract: impl Fn(&Keyframe) -> Option<T>,
+) -> ChannelBracket<T> {
+    if keyframes.is_empty() {
+        return ChannelBracket::Empty;
+    }
+
+    // Fast path (99.9% of clips): keyframes already have finite non-decreasing timestamps ->
+    // zero allocations + O(log K) binary search via `partition_point`!
+    let mut sorted_finite = true;
+    let mut prev_t = f32::NEG_INFINITY;
+    for k in keyframes {
+        if !k.time.is_finite() || k.time < prev_t {
+            sorted_finite = false;
+            break;
+        }
+        prev_t = k.time;
+    }
+
+    if sorted_finite {
+        let split = keyframes.partition_point(|k| k.time < time);
+        let right = keyframes[split..]
+            .iter()
+            .find_map(|k| extract(k).map(|v| (k.time, v)));
+        let left = keyframes[..split]
+            .iter()
+            .rev()
+            .find_map(|k| extract(k).map(|v| (k.time, v, k.easing)));
+
+        return match (left, right) {
+            (None, None) => ChannelBracket::Empty,
+            (None, Some((_, v1))) => ChannelBracket::Single(v1),
+            (Some((_, v0, _)), None) => ChannelBracket::Single(v0),
+            (Some((t0, v0, ease)), Some((t1, v1))) => {
+                if t1 <= time {
+                    ChannelBracket::Single(v1)
+                } else {
+                    ChannelBracket::Span {
+                        t0,
+                        v0,
+                        ease,
+                        t1,
+                        v1,
+                    }
+                }
+            }
+        };
+    }
+
+    // Fallback for unsorted or non-finite keyframes: sort raw values first (no Euler->Quat trig yet!).
+    let mut keys: Vec<(f32, T, Easing)> = keyframes
+        .iter()
+        .filter(|k| k.time.is_finite())
+        .filter_map(|k| extract(k).map(|v| (k.time, v, k.easing)))
+        .collect();
+    if keys.is_empty() {
+        return ChannelBracket::Empty;
+    }
+    keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if time <= keys[0].0 {
+        return ChannelBracket::Single(keys[0].1);
+    }
+    let last = keys.len() - 1;
+    if time >= keys[last].0 {
+        return ChannelBracket::Single(keys[last].1);
+    }
+    let idx = keys.partition_point(|k| k.0 < time);
+    if idx == 0 {
+        return ChannelBracket::Single(keys[0].1);
+    }
+    let (t0, v0, ease) = keys[idx - 1];
+    let (t1, v1, _) = keys[idx];
+    ChannelBracket::Span {
+        t0,
+        v0,
+        ease,
+        t1,
+        v1,
+    }
+}
+
 impl BoneTrack {
     /// Sample position channel at `time`, falling back to `rest_pos` if no position keys exist.
     pub fn sample_pos(&self, time: f32, rest_pos: Vec3) -> Vec3 {
         let time = if time.is_finite() { time } else { 0.0 };
-        let mut keys: Vec<(f32, Vec3, Easing)> = self
-            .keyframes
-            .iter()
-            .filter(|k| k.time.is_finite())
-            .filter_map(|k| {
-                k.pos
-                    .map(|p| (k.time, sanitize_vec3(Vec3::from(p), rest_pos), k.easing))
-            })
-            .collect();
-        if keys.is_empty() {
-            return rest_pos;
-        }
-        keys.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if time <= keys[0].0 {
-            return keys[0].1;
-        }
-        let last = keys.len() - 1;
-        if time >= keys[last].0 {
-            return keys[last].1;
-        }
-        for i in 0..last {
-            let (t0, v0, ease) = keys[i];
-            let (t1, v1, _) = keys[i + 1];
-            if time >= t0 && time <= t1 {
+        match find_channel_bracket(&self.keyframes, time, |k| k.pos) {
+            ChannelBracket::Empty => rest_pos,
+            ChannelBracket::Single(p) => sanitize_vec3(Vec3::from(p), rest_pos),
+            ChannelBracket::Span {
+                t0,
+                v0,
+                ease,
+                t1,
+                v1,
+            } => {
+                let p0 = sanitize_vec3(Vec3::from(v0), rest_pos);
+                let p1 = sanitize_vec3(Vec3::from(v1), rest_pos);
                 let span = (t1 - t0).max(1e-6);
                 let w = ease.eval((time - t0) / span);
-                return v0.lerp(v1, w);
+                p0.lerp(p1, w)
             }
         }
-        keys[last].1
     }
 
     /// Sample rotation channel at `time` using shortest-path quaternion Slerp.
+    /// Converts ONLY the 1–2 bracketing keyframes from Euler degrees to `Quat`.
     pub fn sample_rot(&self, time: f32, rest_rot: Quat) -> Quat {
         let time = if time.is_finite() { time } else { 0.0 };
-        let mut keys: Vec<(f32, Quat, Easing)> = self
-            .keyframes
-            .iter()
-            .filter(|k| k.time.is_finite())
-            .filter_map(|k| k.rot_deg.map(|r| (k.time, euler_deg_to_quat(r), k.easing)))
-            .collect();
-        if keys.is_empty() {
-            return rest_rot;
-        }
-        keys.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if time <= keys[0].0 {
-            return keys[0].1;
-        }
-        let last = keys.len() - 1;
-        if time >= keys[last].0 {
-            return keys[last].1;
-        }
-        for i in 0..last {
-            let (t0, q0, ease) = keys[i];
-            let (t1, mut q1, _) = keys[i + 1];
-            if time >= t0 && time <= t1 {
+        match find_channel_bracket(&self.keyframes, time, |k| k.rot_deg) {
+            ChannelBracket::Empty => rest_rot,
+            ChannelBracket::Single(r) => euler_deg_to_quat(r),
+            ChannelBracket::Span {
+                t0,
+                v0,
+                ease,
+                t1,
+                v1,
+            } => {
+                let q0 = euler_deg_to_quat(v0);
+                let mut q1 = euler_deg_to_quat(v1);
                 let span = (t1 - t0).max(1e-6);
                 let w = ease.eval((time - t0) / span);
                 if q0.dot(q1) < 0.0 {
                     q1 = -q1;
                 }
-                return sanitize_quat(q0.slerp(q1, w));
+                sanitize_quat(q0.slerp(q1, w))
             }
         }
-        keys[last].1
     }
 
     /// Sample scale channel at `time`, falling back to `rest_scale` if no scale keys exist.
     pub fn sample_scale(&self, time: f32, rest_scale: Vec3) -> Vec3 {
         let time = if time.is_finite() { time } else { 0.0 };
-        let mut keys: Vec<(f32, Vec3, Easing)> = self
-            .keyframes
-            .iter()
-            .filter(|k| k.time.is_finite())
-            .filter_map(|k| {
-                k.scale
-                    .map(|s| (k.time, sanitize_vec3(Vec3::from(s), rest_scale), k.easing))
-            })
-            .collect();
-        if keys.is_empty() {
-            return rest_scale;
-        }
-        keys.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if time <= keys[0].0 {
-            return keys[0].1;
-        }
-        let last = keys.len() - 1;
-        if time >= keys[last].0 {
-            return keys[last].1;
-        }
-        for i in 0..last {
-            let (t0, v0, ease) = keys[i];
-            let (t1, v1, _) = keys[i + 1];
-            if time >= t0 && time <= t1 {
+        match find_channel_bracket(&self.keyframes, time, |k| k.scale) {
+            ChannelBracket::Empty => rest_scale,
+            ChannelBracket::Single(s) => sanitize_vec3(Vec3::from(s), rest_scale),
+            ChannelBracket::Span {
+                t0,
+                v0,
+                ease,
+                t1,
+                v1,
+            } => {
+                let s0 = sanitize_vec3(Vec3::from(v0), rest_scale);
+                let s1 = sanitize_vec3(Vec3::from(v1), rest_scale);
                 let span = (t1 - t0).max(1e-6);
                 let w = ease.eval((time - t0) / span);
-                return v0.lerp(v1, w);
+                s0.lerp(s1, w)
             }
         }
-        keys[last].1
     }
 }
 
@@ -256,16 +316,16 @@ impl AnimClip {
         self.sample_pose_with_looping(rig, time, player_quantize_fps, smooth_root_motion, self.looping)
     }
 
-    /// Sample full local bone poses for `rig` at `time` with an explicit `looping` override
-    /// (respecting `AnimState.looping`, `MotionLayer.looping`, and `ActiveCrossfade.from_looping`).
-    pub fn sample_pose_with_looping(
+    /// Sample full local bone poses for `rig` at `time` into a reusable `poses` buffer.
+    pub fn sample_pose_with_looping_into(
         &self,
         rig: &SkeletonRig,
         time: f32,
         player_quantize_fps: Option<f32>,
         smooth_root_motion: bool,
         looping: bool,
-    ) -> Vec<BonePose> {
+        poses: &mut Vec<BonePose>,
+    ) {
         let eff_fps = self.quantize_fps.or(player_quantize_fps);
         let dur = if self.duration.is_finite() {
             self.duration.max(1e-5)
@@ -281,7 +341,7 @@ impl AnimClip {
         };
         let q_t = quantize_clip_time(cont_t, dur, looping, eff_fps);
 
-        let mut poses = rig.rest_poses();
+        rig.rest_poses_into(poses);
         for track in &self.tracks {
             let Some(b_idx) = rig.bone_index(&track.bone_name) else {
                 continue;
@@ -299,6 +359,27 @@ impl AnimClip {
                 scale: track.sample_scale(q_t, rest.scale),
             };
         }
+    }
+
+    /// Sample full local bone poses for `rig` at `time` with an explicit `looping` override
+    /// (respecting `AnimState.looping`, `MotionLayer.looping`, and `ActiveCrossfade.from_looping`).
+    pub fn sample_pose_with_looping(
+        &self,
+        rig: &SkeletonRig,
+        time: f32,
+        player_quantize_fps: Option<f32>,
+        smooth_root_motion: bool,
+        looping: bool,
+    ) -> Vec<BonePose> {
+        let mut poses = Vec::with_capacity(rig.bones.len());
+        self.sample_pose_with_looping_into(
+            rig,
+            time,
+            player_quantize_fps,
+            smooth_root_motion,
+            looping,
+            &mut poses,
+        );
         poses
     }
 
@@ -321,52 +402,67 @@ impl AnimClip {
         } else {
             1.0
         };
-        let mut sorted: Vec<AnimNotifyEvent> = self
-            .notifies
-            .iter()
-            .filter(|ev| ev.time.is_finite())
-            .cloned()
-            .collect();
-        sorted.sort_by(|a, b| a.time.total_cmp(&b.time));
+
+        let mut sorted_finite = true;
+        let mut prev_t = f32::NEG_INFINITY;
+        for ev in &self.notifies {
+            if !ev.time.is_finite() || ev.time < prev_t {
+                sorted_finite = false;
+                break;
+            }
+            prev_t = ev.time;
+        }
+
+        let mut sorted_buf: Vec<AnimNotifyEvent>;
+        let ordered: &[AnimNotifyEvent] = if sorted_finite {
+            &self.notifies
+        } else {
+            sorted_buf = self
+                .notifies
+                .iter()
+                .filter(|ev| ev.time.is_finite())
+                .cloned()
+                .collect();
+            sorted_buf.sort_by(|a, b| a.time.total_cmp(&b.time));
+            &sorted_buf
+        };
 
         let mut fired = Vec::new();
         if just_started && wrapped {
-            // First full cycle [0.0, dur], followed by wrapped head [0.0, curr_time]
-            for ev in &sorted {
+            for ev in ordered {
                 let et = ev.time.clamp(0.0, dur);
                 if et >= 0.0 && et <= dur + 1e-6 {
                     fired.push(ev.clone());
                 }
             }
-            for ev in &sorted {
+            for ev in ordered {
                 let et = ev.time.clamp(0.0, dur);
                 if et >= 0.0 && et <= curr_time + 1e-6 {
                     fired.push(ev.clone());
                 }
             }
         } else if just_started {
-            for ev in &sorted {
+            for ev in ordered {
                 let et = ev.time.clamp(0.0, dur);
                 if et >= 0.0 && et <= curr_time + 1e-6 {
                     fired.push(ev.clone());
                 }
             }
         } else if wrapped {
-            // Strict chronological order: tail (prev_time, dur] FIRST, then head [0.0, curr_time]
-            for ev in &sorted {
+            for ev in ordered {
                 let et = ev.time.clamp(0.0, dur);
                 if et > prev_time + 1e-6 && et <= dur + 1e-6 {
                     fired.push(ev.clone());
                 }
             }
-            for ev in &sorted {
+            for ev in ordered {
                 let et = ev.time.clamp(0.0, dur);
                 if et >= 0.0 && et <= curr_time + 1e-6 {
                     fired.push(ev.clone());
                 }
             }
         } else {
-            for ev in &sorted {
+            for ev in ordered {
                 let et = ev.time.clamp(0.0, dur);
                 if et > prev_time + 1e-6 && et <= curr_time + 1e-6 {
                     fired.push(ev.clone());

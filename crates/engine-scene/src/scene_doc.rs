@@ -2818,33 +2818,29 @@ pub fn resolve_picked_entity(
 pub fn resolve_active_directional_light_with_id(
     world: &GameWorld,
 ) -> Option<(EntityId, Vec3, DirectionalLightComp)> {
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
+    let mut best: Option<(EntityId, engine_ecs::hecs::Entity)> = None;
+    for (e, (&id, light)) in world.ecs.query::<(&EntityId, &DirectionalLightComp)>().iter() {
+        if !light.enabled || !world.is_entity_effective_active(e) {
             continue;
         }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        let Ok(light) = world.ecs.get::<&DirectionalLightComp>(e) else {
-            continue;
-        };
-        if !light.enabled {
-            continue;
+        if best.is_none_or(|(bid, _)| id.0 < bid.0) {
+            best = Some((id, e));
         }
-        let global = world
-            .ecs
-            .get::<&GlobalTransform>(e)
-            .map(|g| g.0)
-            .unwrap_or(Mat4::IDENTITY);
-        let sun_dir = global.transform_vector3(Vec3::Z).normalize_or_zero();
-        let sun_dir = if sun_dir.length_squared() > 1e-4 {
-            sun_dir
-        } else {
-            Vec3::new(0.45, 0.78, 0.42).normalize()
-        };
-        return Some((id, sun_dir, (*light).clone()));
     }
-    None
+    let (id, e) = best?;
+    let light = world.ecs.get::<&DirectionalLightComp>(e).ok()?;
+    let global = world
+        .ecs
+        .get::<&GlobalTransform>(e)
+        .map(|g| g.0)
+        .unwrap_or(Mat4::IDENTITY);
+    let sun_dir = global.transform_vector3(Vec3::Z).normalize_or_zero();
+    let sun_dir = if sun_dir.length_squared() > 1e-4 {
+        sun_dir
+    } else {
+        Vec3::new(0.45, 0.78, 0.42).normalize()
+    };
+    Some((id, sun_dir, (*light).clone()))
 }
 
 /// Find the first active enabled `DirectionalLightComp` entity in `world` and return
@@ -2937,164 +2933,181 @@ pub fn collect_scene_lighting_input(
         }
     }
 
-    let mut found_sky = false;
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
+    // Sparse `hecs` archetype queries: O(active lights) instead of scanning all 2,000+ scene entities!
+    let mut best_sky: Option<(EntityId, engine_ecs::hecs::Entity)> = None;
+    for (e, (&id, _sky)) in world.ecs.query::<(&EntityId, &SkyLightComp)>().iter() {
+        if world.is_entity_effective_active(e) && best_sky.is_none_or(|(bid, _)| id.0 < bid.0) {
+            best_sky = Some((id, e));
+        }
+    }
+    if let Some((_, e)) = best_sky {
+        if let Ok(sky) = world.ecs.get::<&SkyLightComp>(e) {
+            out.sky = SceneSkyLight {
+                zenith_srgb: sky.zenith_color,
+                horizon_srgb: sky.horizon_color,
+                ground_srgb: sky.ground_color,
+                intensity: sky.intensity,
+                procedural_atmosphere: sky.mode == SkyLightMode::ProceduralAtmosphere,
+                enabled: sky.enabled,
+            };
+        }
+    }
+
+    let max_collect_local = MAX_LOCAL_LIGHTS * 4;
+    let mut local_entries: Vec<(u64, u8, SceneLocalLight)> = Vec::new();
+    for (e, (&id, pl)) in world.ecs.query::<(&EntityId, &PointLightComp)>().iter() {
+        if !pl.enabled || pl.intensity <= 0.0 || pl.radius <= 0.01 || !world.is_entity_effective_active(e) {
             continue;
         }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
         let global = world
             .ecs
             .get::<&GlobalTransform>(e)
             .map(|g| g.0)
             .unwrap_or(Mat4::IDENTITY);
         let world_pos = global.transform_point3(Vec3::ZERO);
-        // Light emission forward direction is local -Z
-        let emit_dir = {
-            let d = global.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
-            if d.length_squared() > 1e-4 {
-                d
-            } else {
-                Vec3::NEG_Y
-            }
-        };
-
-        if !found_sky {
-            if let Ok(sky) = world.ecs.get::<&SkyLightComp>(e) {
-                found_sky = true;
-                out.sky = SceneSkyLight {
-                    zenith_srgb: sky.zenith_color,
-                    horizon_srgb: sky.horizon_color,
-                    ground_srgb: sky.ground_color,
-                    intensity: sky.intensity,
-                    procedural_atmosphere: sky.mode == SkyLightMode::ProceduralAtmosphere,
-                    enabled: sky.enabled,
-                };
-            }
-        }
-
-        let max_collect_local = MAX_LOCAL_LIGHTS * 4;
-        if out.local_lights.len() < max_collect_local {
-            if let Ok(pl) = world.ecs.get::<&PointLightComp>(e) {
-                if pl.enabled && pl.intensity > 0.0 && pl.radius > 0.01 {
-                    out.local_lights.push(SceneLocalLight {
-                        kind: LocalLightKind::Point,
-                        position: world_pos.to_array(),
-                        direction: emit_dir.to_array(),
-                        color_srgb: pl.color,
-                        intensity: pl.intensity,
-                        radius: pl.radius,
-                        source_radius: pl.source_radius,
-                        inner_cone_deg: 0.0,
-                        outer_cone_deg: 0.0,
-                        falloff_exponent: pl.falloff_exponent,
-                        use_inverse_squared: pl.use_inverse_squared,
-                        rect_width: 0.0,
-                        rect_height: 0.0,
-                        cast_shadows: settings.lighting.shadows_enabled && pl.cast_shadows,
-                        cookie_uri: String::new(),
-                        cookie_rotation_deg: 0.0,
-                    });
-                }
-            }
-        }
-
-        if out.local_lights.len() < max_collect_local {
-            if let Ok(sl) = world.ecs.get::<&SpotLightComp>(e) {
-                if sl.enabled && sl.intensity > 0.0 && sl.radius > 0.01 {
-                    let mut cookie_uri = sl.cookie_uri.trim().to_string();
-                    if cookie_uri.is_empty() {
-                        if let Ok(vs) = world.ecs.get::<&VideoSourceComp>(e) {
-                            let slot = vs.target_slot.trim();
-                            if !slot.is_empty() {
-                                cookie_uri = format!("dyn://{slot}");
-                            }
-                        }
-                    }
-                    out.local_lights.push(SceneLocalLight {
-                        kind: LocalLightKind::Spot,
-                        position: world_pos.to_array(),
-                        direction: emit_dir.to_array(),
-                        color_srgb: sl.color,
-                        intensity: sl.intensity,
-                        radius: sl.radius,
-                        source_radius: sl.source_radius,
-                        inner_cone_deg: sl.inner_cone_deg.clamp(1.0, 88.0),
-                        outer_cone_deg: sl.outer_cone_deg.clamp(2.0, 89.0),
-                        falloff_exponent: sl.falloff_exponent,
-                        use_inverse_squared: sl.use_inverse_squared,
-                        rect_width: 0.0,
-                        rect_height: 0.0,
-                        cast_shadows: settings.lighting.shadows_enabled && sl.cast_shadows,
-                        cookie_uri,
-                        cookie_rotation_deg: sl.cookie_rotation_deg,
-                    });
-                }
-            }
-        }
-
-        if out.area_lights.len() < MAX_AREA_LIGHTS * 2 {
-            if let Ok(rl) = world.ecs.get::<&RectLightComp>(e) {
-                if rl.enabled && rl.intensity > 0.0 && rl.radius > 0.01 {
-                    // Extract full orthonormal world basis (normal = -Z, right = +X, up = +Y)
-                    // respecting arbitrary 3D roll / pitch / yaw and scale on the light entity.
-                    let raw_x = global.transform_vector3(Vec3::X);
-                    let raw_y = global.transform_vector3(Vec3::Y);
-                    let scale_x = raw_x.length().max(1e-4);
-                    let scale_y = raw_y.length().max(1e-4);
-                    let mut right = (raw_x / scale_x) - emit_dir * (raw_x / scale_x).dot(emit_dir);
-                    if right.length_squared() < 1e-6 {
-                        let fallback_up = if emit_dir.y.abs() > 0.96 {
-                            Vec3::X
-                        } else {
-                            Vec3::Y
-                        };
-                        right = fallback_up.cross(emit_dir);
-                    }
-                    let right = right.normalize_or_zero();
-                    let up = right.cross(emit_dir).normalize_or_zero();
-
-                    // Auto-link same-entity VideoSourceComp if `texture_uri` was left empty!
-                    let mut texture_uri = rl.texture_uri.trim().to_string();
-                    if texture_uri.is_empty() {
-                        if let Ok(vs) = world.ecs.get::<&VideoSourceComp>(e) {
-                            let slot = vs.target_slot.trim();
-                            if !slot.is_empty() {
-                                texture_uri = format!("dyn://{slot}");
-                            }
-                        }
-                    }
-
-                    out.area_lights.push(SceneAreaLight {
-                        shape: rl.shape,
-                        position: world_pos.to_array(),
-                        normal: emit_dir.to_array(),
-                        right: right.to_array(),
-                        up: up.to_array(),
-                        color_srgb: rl.color,
-                        intensity: rl.intensity,
-                        radius: rl.radius,
-                        width: (rl.width * scale_x).max(0.05),
-                        height: (rl.height * scale_y).max(0.05),
-                        tube_radius: (rl.tube_radius * scale_y).clamp(0.01, 4.0),
-                        barn_door_angle_deg: rl.barn_door_angle_deg.clamp(10.0, 88.0),
-                        barn_door_length: rl.barn_door_length.max(0.0),
-                        two_sided: rl.two_sided,
-                        cast_shadows: settings.lighting.shadows_enabled && rl.cast_shadows,
-                        shadow_mode: rl.shadow_mode,
-                        voxel_shadow_strength: rl.voxel_shadow_strength.clamp(0.0, 1.0),
-                        texture_uri,
-                        texture_uv_scale: rl.texture_uv_scale,
-                        visible_to_camera: rl.visible_to_camera,
-                        camera_visibility_scale: rl.camera_visibility_scale.clamp(0.0, 16.0),
-                        softbox_vignette: rl.softbox_vignette.clamp(0.0, 1.0),
-                    });
-                }
-            }
-        }
+        let d = global.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+        let emit_dir = if d.length_squared() > 1e-4 { d } else { Vec3::NEG_Y };
+        local_entries.push((
+            id.0,
+            0,
+            SceneLocalLight {
+                kind: LocalLightKind::Point,
+                position: world_pos.to_array(),
+                direction: emit_dir.to_array(),
+                color_srgb: pl.color,
+                intensity: pl.intensity,
+                radius: pl.radius,
+                source_radius: pl.source_radius,
+                inner_cone_deg: 0.0,
+                outer_cone_deg: 0.0,
+                falloff_exponent: pl.falloff_exponent,
+                use_inverse_squared: pl.use_inverse_squared,
+                rect_width: 0.0,
+                rect_height: 0.0,
+                cast_shadows: settings.lighting.shadows_enabled && pl.cast_shadows,
+                cookie_uri: String::new(),
+                cookie_rotation_deg: 0.0,
+            },
+        ));
     }
+    for (e, (&id, sl)) in world.ecs.query::<(&EntityId, &SpotLightComp)>().iter() {
+        if !sl.enabled || sl.intensity <= 0.0 || sl.radius <= 0.01 || !world.is_entity_effective_active(e) {
+            continue;
+        }
+        let global = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        let world_pos = global.transform_point3(Vec3::ZERO);
+        let d = global.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+        let emit_dir = if d.length_squared() > 1e-4 { d } else { Vec3::NEG_Y };
+        let mut cookie_uri = sl.cookie_uri.trim().to_string();
+        if cookie_uri.is_empty() {
+            if let Ok(vs) = world.ecs.get::<&VideoSourceComp>(e) {
+                let slot = vs.target_slot.trim();
+                if !slot.is_empty() {
+                    cookie_uri = format!("dyn://{slot}");
+                }
+            }
+        }
+        local_entries.push((
+            id.0,
+            1,
+            SceneLocalLight {
+                kind: LocalLightKind::Spot,
+                position: world_pos.to_array(),
+                direction: emit_dir.to_array(),
+                color_srgb: sl.color,
+                intensity: sl.intensity,
+                radius: sl.radius,
+                source_radius: sl.source_radius,
+                inner_cone_deg: sl.inner_cone_deg.clamp(1.0, 88.0),
+                outer_cone_deg: sl.outer_cone_deg.clamp(2.0, 89.0),
+                falloff_exponent: sl.falloff_exponent,
+                use_inverse_squared: sl.use_inverse_squared,
+                rect_width: 0.0,
+                rect_height: 0.0,
+                cast_shadows: settings.lighting.shadows_enabled && sl.cast_shadows,
+                cookie_uri,
+                cookie_rotation_deg: sl.cookie_rotation_deg,
+            },
+        ));
+    }
+    local_entries.sort_unstable_by_key(|(eid, kind_ord, _)| (*eid, *kind_ord));
+    out.local_lights
+        .extend(local_entries.into_iter().take(max_collect_local).map(|(_, _, l)| l));
+
+    let max_collect_area = MAX_AREA_LIGHTS * 2;
+    let mut area_entries: Vec<(u64, SceneAreaLight)> = Vec::new();
+    for (e, (&id, rl)) in world.ecs.query::<(&EntityId, &RectLightComp)>().iter() {
+        if !rl.enabled || rl.intensity <= 0.0 || rl.radius <= 0.01 || !world.is_entity_effective_active(e) {
+            continue;
+        }
+        let global = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        let world_pos = global.transform_point3(Vec3::ZERO);
+        let d = global.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+        let emit_dir = if d.length_squared() > 1e-4 { d } else { Vec3::NEG_Y };
+        let raw_x = global.transform_vector3(Vec3::X);
+        let raw_y = global.transform_vector3(Vec3::Y);
+        let scale_x = raw_x.length().max(1e-4);
+        let scale_y = raw_y.length().max(1e-4);
+        let mut right = (raw_x / scale_x) - emit_dir * (raw_x / scale_x).dot(emit_dir);
+        if right.length_squared() < 1e-6 {
+            let fallback_up = if emit_dir.y.abs() > 0.96 {
+                Vec3::X
+            } else {
+                Vec3::Y
+            };
+            right = fallback_up.cross(emit_dir);
+        }
+        let right = right.normalize_or_zero();
+        let up = right.cross(emit_dir).normalize_or_zero();
+
+        let mut texture_uri = rl.texture_uri.trim().to_string();
+        if texture_uri.is_empty() {
+            if let Ok(vs) = world.ecs.get::<&VideoSourceComp>(e) {
+                let slot = vs.target_slot.trim();
+                if !slot.is_empty() {
+                    texture_uri = format!("dyn://{slot}");
+                }
+            }
+        }
+        area_entries.push((
+            id.0,
+            SceneAreaLight {
+                shape: rl.shape,
+                position: world_pos.to_array(),
+                normal: emit_dir.to_array(),
+                right: right.to_array(),
+                up: up.to_array(),
+                color_srgb: rl.color,
+                intensity: rl.intensity,
+                radius: rl.radius,
+                width: (rl.width * scale_x).max(0.05),
+                height: (rl.height * scale_y).max(0.05),
+                tube_radius: (rl.tube_radius * scale_y).clamp(0.01, 4.0),
+                barn_door_angle_deg: rl.barn_door_angle_deg.clamp(10.0, 88.0),
+                barn_door_length: rl.barn_door_length.max(0.0),
+                two_sided: rl.two_sided,
+                cast_shadows: settings.lighting.shadows_enabled && rl.cast_shadows,
+                shadow_mode: rl.shadow_mode,
+                voxel_shadow_strength: rl.voxel_shadow_strength.clamp(0.0, 1.0),
+                texture_uri,
+                texture_uv_scale: rl.texture_uv_scale,
+                visible_to_camera: rl.visible_to_camera,
+                camera_visibility_scale: rl.camera_visibility_scale.clamp(0.0, 16.0),
+                softbox_vignette: rl.softbox_vignette.clamp(0.0, 1.0),
+            },
+        ));
+    }
+    area_entries.sort_unstable_by_key(|(eid, _)| *eid);
+    out.area_lights
+        .extend(area_entries.into_iter().take(max_collect_area).map(|(_, a)| a));
 
     out
 }
@@ -3248,31 +3261,28 @@ pub fn resolve_primary_camera(
     world: &GameWorld,
     base_cam: &OrbitCamera,
 ) -> Option<(OrbitCamera, EntityId)> {
-    let mut fallback: Option<(OrbitCamera, EntityId)> = None;
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
+    let mut best_primary: Option<(EntityId, engine_ecs::hecs::Entity)> = None;
+    let mut best_fallback: Option<(EntityId, engine_ecs::hecs::Entity)> = None;
+    for (e, (&id, cc)) in world.ecs.query::<(&EntityId, &CameraComp)>().iter() {
+        if !world.is_entity_effective_active(e) {
             continue;
         }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        let Ok(cc) = world.ecs.get::<&CameraComp>(e) else {
-            continue;
-        };
-        let global = world
-            .ecs
-            .get::<&GlobalTransform>(e)
-            .map(|g| g.0)
-            .unwrap_or(Mat4::IDENTITY);
-        let cam = orbit_camera_from_comp(&cc, global, base_cam);
         if cc.is_primary {
-            return Some((cam, id));
-        }
-        if fallback.is_none() {
-            fallback = Some((cam, id));
+            if best_primary.is_none_or(|(bid, _)| id.0 < bid.0) {
+                best_primary = Some((id, e));
+            }
+        } else if best_fallback.is_none_or(|(bid, _)| id.0 < bid.0) {
+            best_fallback = Some((id, e));
         }
     }
-    fallback
+    let (id, e) = best_primary.or(best_fallback)?;
+    let cc = world.ecs.get::<&CameraComp>(e).ok()?;
+    let global = world
+        .ecs
+        .get::<&GlobalTransform>(e)
+        .map(|g| g.0)
+        .unwrap_or(Mat4::IDENTITY);
+    Some((orbit_camera_from_comp(&cc, global, base_cam), id))
 }
 
 /// Resolve all active secondary `CameraComp` entities that target an offscreen `DynamicTexturePool` RTT slot.
@@ -3280,22 +3290,16 @@ pub fn resolve_rtt_cameras(
     world: &GameWorld,
     base_cam: &OrbitCamera,
 ) -> Vec<(String, OrbitCamera)> {
-    let mut out = Vec::new();
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
+    let mut items: Vec<(u64, String, OrbitCamera)> = Vec::new();
+    for (e, (&id, cc)) in world.ecs.query::<(&EntityId, &CameraComp)>().iter() {
+        if cc.is_primary || !world.is_entity_effective_active(e) {
             continue;
         }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        let Ok(cc) = world.ecs.get::<&CameraComp>(e) else {
-            continue;
-        };
         let Some(slot) = cc.render_target.as_deref() else {
             continue;
         };
         let slot = slot.trim();
-        if cc.is_primary || slot.is_empty() {
+        if slot.is_empty() {
             continue;
         }
         let global = world
@@ -3303,9 +3307,10 @@ pub fn resolve_rtt_cameras(
             .get::<&GlobalTransform>(e)
             .map(|g| g.0)
             .unwrap_or(Mat4::IDENTITY);
-        out.push((slot.to_string(), orbit_camera_from_comp(&cc, global, base_cam)));
+        items.push((id.0, slot.to_string(), orbit_camera_from_comp(&cc, global, base_cam)));
     }
-    out
+    items.sort_unstable_by_key(|(eid, _, _)| *eid);
+    items.into_iter().map(|(_, s, c)| (s, c)).collect()
 }
 
 /// Bake / assemble an entire `GameWorld` into a world-space `WorldBuffer`, caching all local-space
@@ -3499,13 +3504,16 @@ pub fn bake_world(world: &GameWorld, res_override: Option<f32>) -> WorldBuffer {
 
 /// Helper to read all active `ProceduralSdfComp` entities from a `GameWorld` with resolved world `GlobalTransform`.
 pub fn collect_world_solids(world: &GameWorld) -> Vec<(EntityId, String, SolidNode)> {
-    let mut out = Vec::new();
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
+    let mut active_sdfs: Vec<(EntityId, engine_ecs::hecs::Entity)> = Vec::new();
+    for (e, (&id, _sdf)) in world.ecs.query::<(&EntityId, &ProceduralSdfComp)>().iter() {
+        if world.is_entity_effective_active(e) {
+            active_sdfs.push((id, e));
         }
-        if let Some(e) = world.hecs_entity(id) {
-            if let Ok(sdf) = world.ecs.get::<&ProceduralSdfComp>(e) {
+    }
+    active_sdfs.sort_unstable_by_key(|(id, _)| id.0);
+    let mut out = Vec::with_capacity(active_sdfs.len());
+    for (id, e) in active_sdfs {
+        if let Ok(sdf) = world.ecs.get::<&ProceduralSdfComp>(e) {
                 let local_tr = world
                     .ecs
                     .get::<&Transform>(e)
@@ -3547,7 +3555,6 @@ pub fn collect_world_solids(world: &GameWorld) -> Vec<(EntityId, String, SolidNo
                 ));
             }
         }
-    }
     out
 }
 

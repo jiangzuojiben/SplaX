@@ -11,7 +11,9 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, OnceLock, RwLock};
 
 pub const CVOL_MAGIC: [u8; 4] = *b"CVOL";
 pub const CVOL_VERSION: u32 = 1;
@@ -118,6 +120,33 @@ impl SparseVolumeFrame {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct FrameIdentity {
+    brick_data_ptr: usize,
+    brick_data_len: usize,
+    indirection_ptr: usize,
+    indirection_len: usize,
+    brick_count: u32,
+    voxel_dims: [u32; 3],
+}
+
+impl FrameIdentity {
+    #[inline]
+    fn of(frame: &SparseVolumeFrame) -> Self {
+        Self {
+            brick_data_ptr: frame.brick_data.as_ptr() as usize,
+            brick_data_len: frame.brick_data.len(),
+            indirection_ptr: frame.indirection_grid.as_ptr() as usize,
+            indirection_len: frame.indirection_grid.len(),
+            brick_count: frame.brick_count,
+            voxel_dims: frame.voxel_dims,
+        }
+    }
+}
+
+type MipFrameArcSlots = Vec<Option<(FrameIdentity, Arc<SparseVolumeFrame>)>>;
+static MIP_FRAME_ARC_CACHE: OnceLock<RwLock<HashMap<usize, MipFrameArcSlots>>> = OnceLock::new();
+
 /// Complete mip level (all animation frames at one voxel resolution).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VolumeMipLevel {
@@ -128,6 +157,63 @@ pub struct VolumeMipLevel {
 impl VolumeMipLevel {
     pub fn total_memory_bytes(&self) -> usize {
         self.frames.iter().map(SparseVolumeFrame::memory_bytes).sum()
+    }
+
+    /// Return a cached `Arc<SparseVolumeFrame>` for `idx` in O(1) without cloning brick buffers
+    /// every render frame. Works through shared `&VolumeMipLevel` (e.g. `Arc<VolumeAsset>`), and
+    /// automatically evicts entries when `VolumeMipLevel` is dropped.
+    pub fn frame_arc(&self, idx: usize) -> Option<Arc<SparseVolumeFrame>> {
+        let frame = self.frames.get(idx)?;
+        let key = self.frames.as_ptr() as usize;
+        let sig = FrameIdentity::of(frame);
+        let cache = MIP_FRAME_ARC_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+
+        if let Ok(map) = cache.read() {
+            if let Some(slots) = map.get(&key) {
+                if let Some(Some((cached_sig, arc))) = slots.get(idx) {
+                    if *cached_sig == sig {
+                        return Some(Arc::clone(arc));
+                    }
+                }
+            }
+        }
+
+        let arc = Arc::new(frame.clone());
+        if let Ok(mut map) = cache.write() {
+            let slots = map.entry(key).or_default();
+            if slots.len() < self.frames.len() {
+                slots.resize_with(self.frames.len(), || None);
+            } else if slots.len() > self.frames.len() {
+                slots.truncate(self.frames.len());
+            }
+            if let Some(Some((cached_sig, existing))) = slots.get(idx) {
+                if *cached_sig == sig {
+                    return Some(Arc::clone(existing));
+                }
+            }
+            slots[idx] = Some((sig, Arc::clone(&arc)));
+        }
+        Some(arc)
+    }
+
+    /// Explicitly clear cached `Arc<SparseVolumeFrame>` handles for this mip level
+    /// (useful if `self.frames` is mutated in place).
+    pub fn clear_frame_arc_cache(&self) {
+        if self.frames.capacity() == 0 {
+            return;
+        }
+        let Some(cache) = MIP_FRAME_ARC_CACHE.get() else {
+            return;
+        };
+        let key = self.frames.as_ptr() as usize;
+        let removed = cache.write().ok().and_then(|mut map| map.remove(&key));
+        drop(removed);
+    }
+}
+
+impl Drop for VolumeMipLevel {
+    fn drop(&mut self) {
+        self.clear_frame_arc_cache();
     }
 }
 
@@ -157,6 +243,15 @@ impl VolumeAsset {
             return None;
         }
         Some(&mip.frames[frame_idx % mip.frames.len()])
+    }
+
+    /// Zero-copy cached `Arc<SparseVolumeFrame>` accessor mirroring `frame_at`.
+    pub fn frame_arc_at(&self, mip_level: usize, frame_idx: usize) -> Option<Arc<SparseVolumeFrame>> {
+        let mip = self.mip(mip_level)?;
+        if mip.frames.is_empty() {
+            return None;
+        }
+        mip.frame_arc(frame_idx % mip.frames.len())
     }
 
     pub fn bounds_vec3(&self) -> (Vec3, Vec3) {
@@ -397,4 +492,65 @@ fn read_u32(bytes: &[u8], cur: &mut usize) -> Result<u32, String> {
 #[inline]
 fn read_f32(bytes: &[u8], cur: &mut usize) -> Result<f32, String> {
     Ok(f32::from_bits(read_u32(bytes, cur)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_dummy_frame(brick_count: u32) -> SparseVolumeFrame {
+        SparseVolumeFrame {
+            bounds_min: [-0.5; 3],
+            bounds_max: [0.5; 3],
+            voxel_dims: [4, 4, 4],
+            brick_dims: [1, 1, 1],
+            bitmask_dims: [1, 1, 1],
+            gi_occ_dims: [1, 1, 1],
+            brick_count,
+            has_temperature: false,
+            bitmask_grid: vec![1],
+            indirection_grid: vec![0],
+            gi_occlusion_grid: vec![255],
+            brick_meta: vec![BrickMetaGpu::default(); brick_count as usize],
+            brick_data: vec![0x1111_1111; brick_count as usize * BRICK_DATA_U32S_4BIT],
+        }
+    }
+
+    #[test]
+    fn volume_mip_frame_arc_caches_zero_copy_and_evicts_on_drop() {
+        let asset = VolumeAsset {
+            name: "arc_cache_test".into(),
+            frame_rate: 12.0,
+            bounds_min: [-0.5; 3],
+            bounds_max: [0.5; 3],
+            mips: vec![VolumeMipLevel {
+                voxel_size: 0.25,
+                frames: vec![make_dummy_frame(1), make_dummy_frame(2)],
+            }],
+        };
+
+        let key = asset.mips[0].frames.as_ptr() as usize;
+        let a0 = asset.mips[0].frame_arc(0).unwrap();
+        let a1 = asset.mips[0].frame_arc(0).unwrap();
+        let a2 = asset.frame_arc_at(0, 0).unwrap();
+        assert!(Arc::ptr_eq(&a0, &a1));
+        assert!(Arc::ptr_eq(&a0, &a2));
+        assert_eq!(a0.brick_count, 1);
+
+        let b0 = asset.frame_arc_at(0, 1).unwrap();
+        assert_eq!(b0.brick_count, 2);
+        assert!(asset.mips[0].frame_arc(99).is_none());
+
+        let bytes = asset.to_bytes();
+        let rt = VolumeAsset::from_bytes(&bytes).unwrap();
+        assert_eq!(rt.frame_arc_at(0, 1).unwrap().brick_count, 2);
+
+        drop(asset);
+        let evicted = MIP_FRAME_ARC_CACHE
+            .get()
+            .and_then(|c| c.read().ok())
+            .map(|m| !m.contains_key(&key))
+            .unwrap_or(true);
+        assert!(evicted, "dropping VolumeMipLevel must evict its Arc cache entry");
+    }
 }

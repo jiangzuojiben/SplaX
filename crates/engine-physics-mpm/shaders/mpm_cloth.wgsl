@@ -32,12 +32,13 @@ fn apply_link(
     rest_len: f32,
     stiff: f32,
     tear_ratio: f32,
-    mask_idx: u32,
+    mask: u32,
     bit: u32,
+    new_tear: ptr<function, u32>,
     accum_d: ptr<function, vec3<f32>>,
     accum_w: ptr<function, f32>
 ) {
-    if ((atomicLoad(&tear_mask[mask_idx]) & bit) != 0u) {
+    if ((mask & bit) != 0u) {
         return;
     }
     let np = pos_mass[nbr_p].xyz;
@@ -45,7 +46,7 @@ fn apply_link(
     let dist = length(diff);
     if (dist < 1e-5) { return; }
     if (tear_ratio > 1.0 && dist > rest_len * tear_ratio) {
-        atomicOr(&tear_mask[mask_idx], bit);
+        *new_tear = *new_tear | bit;
         return;
     }
     let err = (dist - rest_len) / dist;
@@ -93,24 +94,31 @@ fn cs_cloth_jacobi_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var d = vec3<f32>(0.0);
     var w = 0.0;
+    // Load tear bitmask once per vertex instead of 12 duplicate atomicLoads
+    let mask = atomicLoad(&tear_mask[tid]);
+    var new_tear = 0u;
 
     // 4-neighbor structural stretch links
-    if (c > 0u) { apply_link(my_pos, p - 1u, sp, stiff, tear, tid, 1u, &d, &w); }
-    if (c + 1u < sh.cols) { apply_link(my_pos, p + 1u, sp, stiff, tear, tid, 2u, &d, &w); }
-    if (r > 0u) { apply_link(my_pos, p - sh.cols, sp, stiff, tear, tid, 4u, &d, &w); }
-    if (r + 1u < sh.rows) { apply_link(my_pos, p + sh.cols, sp, stiff, tear, tid, 8u, &d, &w); }
+    if (c > 0u) { apply_link(my_pos, p - 1u, sp, stiff, tear, mask, 1u, &new_tear, &d, &w); }
+    if (c + 1u < sh.cols) { apply_link(my_pos, p + 1u, sp, stiff, tear, mask, 2u, &new_tear, &d, &w); }
+    if (r > 0u) { apply_link(my_pos, p - sh.cols, sp, stiff, tear, mask, 4u, &new_tear, &d, &w); }
+    if (r + 1u < sh.rows) { apply_link(my_pos, p + sh.cols, sp, stiff, tear, mask, 8u, &new_tear, &d, &w); }
 
     // Diagonal shear links
-    if (c > 0u && r > 0u) { apply_link(my_pos, p - sh.cols - 1u, diag_sp, stiff * 0.7, tear, tid, 16u, &d, &w); }
-    if (c + 1u < sh.cols && r > 0u) { apply_link(my_pos, p - sh.cols + 1u, diag_sp, stiff * 0.7, tear, tid, 32u, &d, &w); }
-    if (c > 0u && r + 1u < sh.rows) { apply_link(my_pos, p + sh.cols - 1u, diag_sp, stiff * 0.7, tear, tid, 64u, &d, &w); }
-    if (c + 1u < sh.cols && r + 1u < sh.rows) { apply_link(my_pos, p + sh.cols + 1u, diag_sp, stiff * 0.7, tear, tid, 128u, &d, &w); }
+    if (c > 0u && r > 0u) { apply_link(my_pos, p - sh.cols - 1u, diag_sp, stiff * 0.7, tear, mask, 16u, &new_tear, &d, &w); }
+    if (c + 1u < sh.cols && r > 0u) { apply_link(my_pos, p - sh.cols + 1u, diag_sp, stiff * 0.7, tear, mask, 32u, &new_tear, &d, &w); }
+    if (c > 0u && r + 1u < sh.rows) { apply_link(my_pos, p + sh.cols - 1u, diag_sp, stiff * 0.7, tear, mask, 64u, &new_tear, &d, &w); }
+    if (c + 1u < sh.cols && r + 1u < sh.rows) { apply_link(my_pos, p + sh.cols + 1u, diag_sp, stiff * 0.7, tear, mask, 128u, &new_tear, &d, &w); }
 
     // 2-hop bending links
-    if (c > 1u) { apply_link(my_pos, p - 2u, bend_sp, bend, 0.0, tid, 256u, &d, &w); }
-    if (c + 2u < sh.cols) { apply_link(my_pos, p + 2u, bend_sp, bend, 0.0, tid, 512u, &d, &w); }
-    if (r > 1u) { apply_link(my_pos, p - sh.cols * 2u, bend_sp, bend, 0.0, tid, 1024u, &d, &w); }
-    if (r + 2u < sh.rows) { apply_link(my_pos, p + sh.cols * 2u, bend_sp, bend, 0.0, tid, 2048u, &d, &w); }
+    if (c > 1u) { apply_link(my_pos, p - 2u, bend_sp, bend, 0.0, mask, 256u, &new_tear, &d, &w); }
+    if (c + 2u < sh.cols) { apply_link(my_pos, p + 2u, bend_sp, bend, 0.0, mask, 512u, &new_tear, &d, &w); }
+    if (r > 1u) { apply_link(my_pos, p - sh.cols * 2u, bend_sp, bend, 0.0, mask, 1024u, &new_tear, &d, &w); }
+    if (r + 2u < sh.rows) { apply_link(my_pos, p + sh.cols * 2u, bend_sp, bend, 0.0, mask, 2048u, &new_tear, &d, &w); }
+
+    if (new_tear != 0u) {
+        atomicOr(&tear_mask[tid], new_tear);
+    }
 
     // Damped Jacobi average guarantees race-free convergence with spectral radius < 1
     cloth_corr[tid] = vec4<f32>(d / max(w * 0.55, 1.0), bitcast<f32>(p));

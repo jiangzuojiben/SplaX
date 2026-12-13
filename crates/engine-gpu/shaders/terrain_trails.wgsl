@@ -35,6 +35,8 @@ struct TrailTerrainTransform {
 struct TrailPassUniform {
     // x = total_trail_splats, y = contact_count, z = terrain_count, w = pad
     counts: vec4<u32>,
+    // xy = (min_x, min_z), zw = (max_x, max_z) world XZ AABB union of current + previous contacts
+    active_aabb_xz: vec4<f32>,
     terrains: array<TrailTerrainTransform, 8>,
 };
 
@@ -65,14 +67,25 @@ fn cs_terrain_trails(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     var sp = rest_splats[splat_idx];
-    let nc = min(u.counts.y, arrayLength(&contacts));
-    if (nc == 0u || reaction == 0u) {
-        live_splats[splat_idx] = sp;
+    if (reaction == 0u) {
         return;
     }
 
     let local_pos = sp.pos_density.xyz;
     let world_pos = select((tt.model * vec4<f32>(local_pos, 1.0)).xyz, local_pos, is_world_space);
+
+    // Fast 1-branch XZ AABB early-reject for untouched splats outside current+previous trail footprint!
+    if (world_pos.x < u.active_aabb_xz.x || world_pos.x > u.active_aabb_xz.z
+        || world_pos.z < u.active_aabb_xz.y || world_pos.z > u.active_aabb_xz.w)
+    {
+        return;
+    }
+
+    let nc = min(u.counts.y, arrayLength(&contacts));
+    if (nc == 0u) {
+        live_splats[splat_idx] = sp;
+        return;
+    }
 
     var delta_pos = vec3<f32>(0.0);
     var darken = 0.0;
@@ -84,34 +97,37 @@ fn cs_terrain_trails(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     for (var ci = 0u; ci < nc; ci = ci + 1u) {
         let c = contacts[ci];
-        let c_xz = c.pos_rad_str.xy;
-        let rad = max(c.pos_rad_str.z, 0.05);
+        let chan = u32(c.age_dur_chan.z + 0.5);
         let str = max(c.pos_rad_str.w, 0.0);
         let age = max(c.age_dur_chan.x, 0.0);
         let dur = max(c.age_dur_chan.y, 0.05);
-        let chan = u32(c.age_dur_chan.z + 0.5);
 
         if (age >= dur || str <= 1e-4) {
             continue;
         }
-        let fade = clamp(1.0 - age / dur, 0.0, 1.0);
-        let diff_xz = world_pos.xz - c_xz;
-        let dist = length(diff_xz);
 
         // Channel 0: Print (footprints / slam craters -> darken & slightly depress Footprint/PressGrass cells)
         if (chan == 0u && (reaction == 1u || reaction == 2u)) {
-            if (dist < rad) {
+            let rad = max(c.pos_rad_str.z, 0.05);
+            let diff_xz = world_pos.xz - c.pos_rad_str.xy;
+            let dist_sq = dot(diff_xz, diff_xz);
+            if (dist_sq < rad * rad) {
+                let dist = sqrt(dist_sq);
+                let fade = clamp(1.0 - age / dur, 0.0, 1.0);
                 let t = 1.0 - dist / rad;
                 let w = t * t * fade * str;
                 delta_pos.y -= print_depth * w;
                 darken = max(darken, clamp(0.36 * w, 0.0, 0.55));
             }
-        }
-
-        // Channel 1: Press (grass/reed displacement -> bend radially outward + slight dip)
-        if (chan == 1u && reaction == 2u) {
+        } else if (chan == 1u && reaction == 2u) {
+            // Channel 1: Press (grass/reed displacement -> bend radially outward + slight dip)
+            let rad = max(c.pos_rad_str.z, 0.05);
             let eff_r = rad * 1.25;
-            if (dist < eff_r) {
+            let diff_xz = world_pos.xz - c.pos_rad_str.xy;
+            let dist_sq = dot(diff_xz, diff_xz);
+            if (dist_sq < eff_r * eff_r) {
+                let dist = sqrt(dist_sq);
+                let fade = clamp(1.0 - age / dur, 0.0, 1.0);
                 let t = 1.0 - dist / eff_r;
                 let w = t * fade * str;
                 let dir_xz = select(vec2<f32>(1.0, 0.0), diff_xz / max(dist, 1e-4), dist > 1e-4);
@@ -119,14 +135,20 @@ fn cs_terrain_trails(@builtin(global_invocation_id) gid: vec3<u32>) {
                 delta_pos.z += dir_xz.y * press_disp * w;
                 delta_pos.y -= 0.045 * w;
             }
-        }
-
-        // Channel 2: Ripple (expanding concentric water rings -> height wave + white crest shimmer)
-        if (chan == 2u && reaction == 3u) {
+        } else if (chan == 2u && reaction == 3u) {
+            // Channel 2: Ripple (expanding concentric water rings -> height wave + white crest shimmer)
+            let rad = max(c.pos_rad_str.z, 0.05);
             let ring_r = rad * 0.35 + age * ripple_speed;
             let band_w = max(rad * 0.42, 0.14);
-            let ring_d = dist - ring_r;
-            if (abs(ring_d) < band_w * 2.5) {
+            let half_band = band_w * 2.5;
+            let outer_r = ring_r + half_band;
+            let inner_r = max(ring_r - half_band, 0.0);
+            let diff_xz = world_pos.xz - c.pos_rad_str.xy;
+            let dist_sq = dot(diff_xz, diff_xz);
+            if (dist_sq < outer_r * outer_r && (inner_r <= 0.0 || dist_sq > inner_r * inner_r)) {
+                let dist = sqrt(dist_sq);
+                let ring_d = dist - ring_r;
+                let fade = clamp(1.0 - age / dur, 0.0, 1.0);
                 let env = exp(-(ring_d * ring_d) / (band_w * band_w)) * fade * str;
                 let wave = cos(ring_d * (3.14159265 / band_w));
                 delta_pos.y += wave * 0.038 * env;

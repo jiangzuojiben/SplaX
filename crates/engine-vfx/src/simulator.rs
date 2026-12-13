@@ -19,6 +19,7 @@ use engine_splat::types::{
 };
 use glam::{Mat4, Vec3};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 struct FastRng(u32);
@@ -47,11 +48,41 @@ impl FastRng {
     }
 }
 
+/// Shared immutable runtime behavior per emitter/layer so spawning a particle performs a single
+/// O(1) `Arc::clone` instead of deep-cloning curves, gradients, sub-emitters, and module lists.
+#[derive(Clone, Debug)]
+enum ParticleBehavior {
+    Legacy {
+        kin: KinematicsDef,
+        app: AppearanceDef,
+        sub_emitters: Vec<SubEmitterDef>,
+    },
+    Niagara {
+        sub_emitters: Vec<SubEmitterDef>,
+        update: Vec<VfxUpdateModule>,
+        renderers: Vec<VfxRendererDef>,
+        /// Precomputed `(max_points, sample_interval)` if a `ParticleTrailRendererDef` is attached.
+        trail_spec: Option<(usize, f32)>,
+        /// Precomputed `(freq_range, min_brightness)` if a `TwinkleAlpha` update module is attached.
+        twinkle_spec: Option<([f32; 2], f32)>,
+    },
+}
+
+impl ParticleBehavior {
+    #[inline]
+    fn sub_emitters(&self) -> &[SubEmitterDef] {
+        match self {
+            Self::Legacy { sub_emitters, .. } | Self::Niagara { sub_emitters, .. } => sub_emitters,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ActiveLayerState {
     elapsed: f32,
     rate_accum: f32,
     burst_cycles_fired: Vec<u32>,
+    behavior: Arc<ParticleBehavior>,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +104,7 @@ struct ActiveEmitterState {
     rate_accum: f32,
     burst_cycles_fired: Vec<u32>,
     live_count: u32,
+    behavior: Arc<ParticleBehavior>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,16 +134,11 @@ struct LiveParticle {
     depth: u8,
     owner_handle: u64,
     owner_emitter_idx: u16,
-    kin: KinematicsDef,
-    app: AppearanceDef,
-    sub_emitters: Vec<SubEmitterDef>,
-    /// Niagara modular stack (empty for legacy recipe particles)
-    niagara_update: Vec<VfxUpdateModule>,
-    niagara_renderers: Vec<VfxRendererDef>,
+    behavior: Arc<ParticleBehavior>,
     /// Smooth BoxWrapVolume boundary alpha attenuation `[0..1]`
     wrap_alpha: f32,
-    /// Per-particle 3D trail history ring (populated when a `ParticleTrailRendererDef` is attached)
-    trail_points: Vec<Vec3>,
+    /// Per-particle 3D trail history ring (O(1) `pop_front` / `push_back`)
+    trail_points: VecDeque<Vec3>,
     trail_accum: f32,
 }
 
@@ -157,6 +184,9 @@ pub struct VfxSimulator {
     pub instances: Vec<ActiveVfxInstance>,
     pub system_instances: Vec<ActiveVfxSystemInstance>,
     particles: Vec<LiveParticle>,
+    scratch_particles: Vec<LiveParticle>,
+    scratch_new_particles: Vec<LiveParticle>,
+    sys_handle_to_idx: HashMap<u64, usize>,
     pub lightning_bolts: Vec<LiveLightningBolt>,
     pub transient_marks: VecDeque<TransientContactMark>,
     contact_cooldowns: HashMap<(String, String, u8), f32>,
@@ -183,6 +213,9 @@ impl Default for VfxSimulator {
             instances: Vec::new(),
             system_instances: Vec::new(),
             particles: Vec::new(),
+            scratch_particles: Vec::new(),
+            scratch_new_particles: Vec::new(),
+            sys_handle_to_idx: HashMap::new(),
             lightning_bolts: Vec::new(),
             transient_marks: VecDeque::new(),
             contact_cooldowns: HashMap::new(),
@@ -197,6 +230,9 @@ impl VfxSimulator {
         self.instances.clear();
         self.system_instances.clear();
         self.particles.clear();
+        self.scratch_particles.clear();
+        self.scratch_new_particles.clear();
+        self.sys_handle_to_idx.clear();
         self.lightning_bolts.clear();
         self.transient_marks.clear();
         self.contact_cooldowns.clear();
@@ -251,39 +287,39 @@ impl VfxSimulator {
             depth: 0,
             owner_handle: 0,
             owner_emitter_idx: 0,
-            kin: KinematicsDef {
-                lifetime_range: [life, life],
-                speed_range: [0.0, 0.0],
-                gravity_mult: 1.45,
-                drag: 0.25,
-                speed_over_life: engine_curve::Curve1D::constant(1.0),
-                curl_noise_strength: 0.0,
-                collide_world: true,
-                bounce: 0.36,
-                friction: 0.48,
-                kill_on_hit: false,
-                wind_influence: 0.35,
-            },
-            app: AppearanceDef {
-                base_size: chip_sigma,
-                size_over_life: engine_curve::Curve1D::linear(1.0, 0.85),
-                stretch_by_velocity: 0.0,
-                color_over_life: engine_curve::ColorGradient::two_tone(
-                    [color[0], color[1], color[2], 255],
-                    dark,
-                ),
-                alpha_over_life: engine_curve::Curve1D::linear(1.0, 0.92),
-                footprint: FootprintShape::Square,
-                shading: VfxShadingMode::OpaqueLit,
-                emissive_intensity: 0.0,
-                palette_align: PaletteAlignMode::SceneQuantize,
-                outline_group_id: 243,
-            },
-            sub_emitters: Vec::new(),
-            niagara_update: Vec::new(),
-            niagara_renderers: Vec::new(),
+            behavior: Arc::new(ParticleBehavior::Legacy {
+                kin: KinematicsDef {
+                    lifetime_range: [life, life],
+                    speed_range: [0.0, 0.0],
+                    gravity_mult: 1.45,
+                    drag: 0.25,
+                    speed_over_life: engine_curve::Curve1D::constant(1.0),
+                    curl_noise_strength: 0.0,
+                    collide_world: true,
+                    bounce: 0.36,
+                    friction: 0.48,
+                    kill_on_hit: false,
+                    wind_influence: 0.35,
+                },
+                app: AppearanceDef {
+                    base_size: chip_sigma,
+                    size_over_life: engine_curve::Curve1D::linear(1.0, 0.85),
+                    stretch_by_velocity: 0.0,
+                    color_over_life: engine_curve::ColorGradient::two_tone(
+                        [color[0], color[1], color[2], 255],
+                        dark,
+                    ),
+                    alpha_over_life: engine_curve::Curve1D::linear(1.0, 0.92),
+                    footprint: FootprintShape::Square,
+                    shading: VfxShadingMode::OpaqueLit,
+                    emissive_intensity: 0.0,
+                    palette_align: PaletteAlignMode::SceneQuantize,
+                    outline_group_id: 243,
+                },
+                sub_emitters: Vec::new(),
+            }),
             wrap_alpha: 1.0,
-            trail_points: Vec::new(),
+            trail_points: VecDeque::new(),
             trail_accum: 0.0,
         });
     }
@@ -407,11 +443,41 @@ impl VfxSimulator {
                     .iter()
                     .filter(|m| matches!(m, VfxSpawnModule::Burst(_)))
                     .count();
+                let trail_spec = em.renderers.iter().find_map(|r| match r {
+                    VfxRendererDef::ParticleTrail(tr) => Some((
+                        tr.max_points.clamp(2, 16) as usize,
+                        tr.sample_interval.max(0.01),
+                    )),
+                    _ => None,
+                });
+                let twinkle_spec = em.update_modules.iter().find_map(|m| match m {
+                    VfxUpdateModule::TwinkleAlpha {
+                        freq_range,
+                        min_brightness,
+                    } => Some((*freq_range, *min_brightness)),
+                    _ => None,
+                });
+                let behavior = if em.update_modules.is_empty() && em.renderers.is_empty() {
+                    Arc::new(ParticleBehavior::Legacy {
+                        kin: KinematicsDef::default(),
+                        app: AppearanceDef::default(),
+                        sub_emitters: em.sub_emitters.clone(),
+                    })
+                } else {
+                    Arc::new(ParticleBehavior::Niagara {
+                        sub_emitters: em.sub_emitters.clone(),
+                        update: em.update_modules.clone(),
+                        renderers: em.renderers.clone(),
+                        trail_spec,
+                        twinkle_spec,
+                    })
+                };
                 ActiveEmitterState {
                     elapsed: 0.0,
                     rate_accum: 0.0,
                     burst_cycles_fired: vec![0; burst_count],
                     live_count: 0,
+                    behavior,
                 }
             })
             .collect();
@@ -511,6 +577,11 @@ impl VfxSimulator {
                 elapsed: 0.0,
                 rate_accum: 0.0,
                 burst_cycles_fired: vec![0; l.emission.bursts.len()],
+                behavior: Arc::new(ParticleBehavior::Legacy {
+                    kin: l.kinematics.clone(),
+                    app: l.appearance.clone(),
+                    sub_emitters: l.sub_emitters.clone(),
+                }),
             })
             .collect();
         self.instances.push(ActiveVfxInstance {
@@ -616,7 +687,8 @@ impl VfxSimulator {
         }
 
         let mut pending_sub_spawns: Vec<(String, Vec3, Vec3, f32, u8)> = Vec::new();
-        let mut new_particles: Vec<LiveParticle> = Vec::new();
+        let mut new_particles = std::mem::take(&mut self.scratch_new_particles);
+        new_particles.clear();
 
         // 1. Emit new particles from active instances
         let max_p = self.max_particles;
@@ -709,13 +781,9 @@ impl VfxSimulator {
                         depth: inst.depth,
                         owner_handle: inst.handle,
                         owner_emitter_idx: li as u16,
-                        kin: layer.kinematics.clone(),
-                        app: layer.appearance.clone(),
-                        sub_emitters: layer.sub_emitters.clone(),
-                        niagara_update: Vec::new(),
-                        niagara_renderers: Vec::new(),
+                        behavior: Arc::clone(&st.behavior),
                         wrap_alpha: 1.0,
-                        trail_points: Vec::new(),
+                        trail_points: VecDeque::new(),
                         trail_accum: 0.0,
                     });
                 }
@@ -788,10 +856,13 @@ impl VfxSimulator {
                 let emitter_room = (em.max_particles as usize).saturating_sub(st.live_count as usize);
                 let global_room = max_p.saturating_sub(current_p + new_particles.len());
                 let to_spawn = emit_count.min(emitter_room).min(global_room);
-                let has_trail = em
-                    .renderers
-                    .iter()
-                    .any(|r| matches!(r, VfxRendererDef::ParticleTrail(_)));
+                let has_trail = matches!(
+                    st.behavior.as_ref(),
+                    ParticleBehavior::Niagara {
+                        trail_spec: Some(_),
+                        ..
+                    }
+                );
                 let base_size = em
                     .renderers
                     .iter()
@@ -811,10 +882,13 @@ impl VfxSimulator {
                     } else {
                         0.0
                     };
-                    let mut trail_pts = Vec::new();
-                    if has_trail {
-                        trail_pts.push(pos);
-                    }
+                    let trail_pts = if has_trail {
+                        let mut d = VecDeque::with_capacity(8);
+                        d.push_back(pos);
+                        d
+                    } else {
+                        VecDeque::new()
+                    };
                     st.live_count = st.live_count.saturating_add(1);
                     new_particles.push(LiveParticle {
                         pos,
@@ -829,11 +903,7 @@ impl VfxSimulator {
                         depth: s_inst.depth,
                         owner_handle: s_inst.handle,
                         owner_emitter_idx: ei as u16,
-                        kin: KinematicsDef::default(),
-                        app: AppearanceDef::default(),
-                        sub_emitters: em.sub_emitters.clone(),
-                        niagara_update: em.update_modules.clone(),
-                        niagara_renderers: em.renderers.clone(),
+                        behavior: Arc::clone(&st.behavior),
                         wrap_alpha: 1.0,
                         trail_points: trail_pts,
                         trail_accum: 0.0,
@@ -842,7 +912,8 @@ impl VfxSimulator {
             }
         }
         self.rng = rng;
-        self.particles.extend(new_particles);
+        self.particles.extend(new_particles.drain(..));
+        self.scratch_new_particles = new_particles;
 
         // Prune finished non-looping instances
         self.instances.retain(|inst| {
@@ -858,14 +929,25 @@ impl VfxSimulator {
                 })
         });
 
+        // Build O(1) handle -> system_instances index map & reset live counts before particle integration
+        let mut handle_map = std::mem::take(&mut self.sys_handle_to_idx);
+        handle_map.clear();
+        for (idx, s_inst) in self.system_instances.iter_mut().enumerate() {
+            handle_map.insert(s_inst.handle, idx);
+            for st in &mut s_inst.emitter_states {
+                st.live_count = 0;
+            }
+        }
+
         // 2. Integrate live particles (legacy kinematics OR Niagara composable update stack)
-        let mut alive = Vec::with_capacity(self.particles.len());
+        let mut alive = std::mem::take(&mut self.scratch_particles);
+        alive.clear();
         let mut rng2 = self.rng;
         for mut p in self.particles.drain(..) {
             p.age += dt;
             if p.age >= p.lifetime {
                 if p.depth < MAX_SUB_EMITTER_DEPTH {
-                    for sub in &p.sub_emitters {
+                    for sub in p.behavior.sub_emitters() {
                         if sub.trigger == SubEmitterTrigger::OnDeath
                             && rng2.next_f32() <= sub.probability
                         {
@@ -883,273 +965,281 @@ impl VfxSimulator {
             }
             p.prev_pos = p.pos;
             let age_t = (p.age / p.lifetime).clamp(0.0, 1.0);
-            if !p.niagara_renderers.is_empty() {
-                // Keep emitter origin synced if owner instance moved
-                if let Some(owner) = self
-                    .system_instances
-                    .iter()
-                    .find(|s| s.handle == p.owner_handle)
-                {
-                    p.origin = owner.pos;
-                }
-                let mut speed_scale = 1.0f32;
-                let mut wrap_box: Option<(Vec3, f32)> = None;
-                let mut sdf_col: Option<(f32, f32, bool)> = None;
-                for m in &p.niagara_update {
-                    match m {
-                        VfxUpdateModule::Gravity { scale } => {
-                            p.vel.y -= 9.81 * scale * dt;
-                        }
-                        VfxUpdateModule::Drag { linear } => {
-                            let damp = (1.0 - linear * dt).clamp(0.0, 1.0);
-                            p.vel *= damp;
-                        }
-                        VfxUpdateModule::WindField {
-                            coupling,
-                            turbulence_gain,
-                        } => {
-                            if *coupling > 1e-4 {
-                                let (w_vel, w_turb) = sample_wind(p.pos);
-                                let eff_drag = wind_drag.max(0.45);
-                                let c = (coupling * eff_drag * dt).clamp(0.0, 0.85);
-                                p.vel += (w_vel - p.vel) * c;
-                                if w_turb > 1e-3 && *turbulence_gain > 1e-4 {
-                                    let ph = p.age * 5.2 + p.seed as f32 * 0.27;
-                                    let jit = Vec3::new(
-                                        ph.sin(),
-                                        (ph * 0.85).cos() * 0.5,
-                                        (ph * 1.17).cos(),
-                                    );
-                                    p.vel += jit * (w_turb * turbulence_gain * 0.35 * dt);
-                                }
+            let mut alive_this = true;
+            match &*p.behavior {
+                ParticleBehavior::Niagara {
+                    update, trail_spec, ..
+                } => {
+                    // Keep emitter origin synced in O(1) if owner instance moved
+                    let owner_idx = handle_map.get(&p.owner_handle).copied();
+                    if let Some(oi) = owner_idx {
+                        p.origin = self.system_instances[oi].pos;
+                    }
+                    let mut speed_scale = 1.0f32;
+                    let mut wrap_box: Option<(Vec3, f32)> = None;
+                    let mut sdf_col: Option<(f32, f32, bool)> = None;
+                    for m in update {
+                        match m {
+                            VfxUpdateModule::Gravity { scale } => {
+                                p.vel.y -= 9.81 * scale * dt;
                             }
-                        }
-                        VfxUpdateModule::CurlNoiseForce {
-                            strength,
-                            frequency,
-                            pan_speed,
-                        } => {
-                            if *strength > 1e-5 {
-                                let sp = (p.pos - p.origin) * frequency.max(0.05)
-                                    + Vec3::from(*pan_speed) * p.age
-                                    + Vec3::splat(p.seed as f32 * 0.037);
-                                let cx = sp.y.sin() * sp.z.cos()
-                                    - (sp.y * 1.37 + 1.1).cos() * (sp.x * 0.83).sin();
-                                let cy = sp.z.sin() * sp.x.cos()
-                                    - (sp.z * 1.29 + 2.3).cos() * (sp.y * 0.91).sin();
-                                let cz = sp.x.sin() * sp.y.cos()
-                                    - (sp.x * 1.19 + 3.7).cos() * (sp.z * 0.79).sin();
-                                p.vel += Vec3::new(cx, cy * 0.65, cz) * (*strength * dt);
+                            VfxUpdateModule::Drag { linear } => {
+                                let damp = (1.0 - linear * dt).clamp(0.0, 1.0);
+                                p.vel *= damp;
                             }
-                        }
-                        VfxUpdateModule::VortexForce {
-                            axis,
-                            pull_strength,
-                            swirl_strength,
-                            radius,
-                        } => {
-                            let ax = Vec3::from(*axis).normalize_or_zero();
-                            let ax = if ax.length_squared() > 1e-4 { ax } else { Vec3::Y };
-                            let rel = p.pos - p.origin;
-                            let radial = rel - ax * rel.dot(ax);
-                            let d = radial.length();
-                            if d > 1e-4 && d < radius.max(0.1) {
-                                let atten = 1.0 - d / radius.max(0.1);
-                                let r_dir = radial / d;
-                                let tang = ax.cross(r_dir).normalize_or_zero();
-                                p.vel += (tang * *swirl_strength - r_dir * *pull_strength)
-                                    * (atten * dt);
-                            }
-                        }
-                        VfxUpdateModule::PointAttractor {
-                            local_offset,
-                            strength,
-                            falloff_radius,
-                        } => {
-                            let target = p.origin + Vec3::from(*local_offset) * p.scale;
-                            let to_t = target - p.pos;
-                            let d = to_t.length();
-                            let r = falloff_radius.max(0.1);
-                            if d > 1e-4 && d < r {
-                                let atten = 1.0 - d / r;
-                                p.vel += (to_t / d) * (*strength * atten * dt);
-                            }
-                        }
-                        VfxUpdateModule::BoxWrapVolume {
-                            half_extents,
-                            edge_fade_frac,
-                        } => {
-                            wrap_box = Some((
-                                Vec3::from(*half_extents).max(Vec3::splat(0.1)) * p.scale,
-                                edge_fade_frac.clamp(0.02, 0.48),
-                            ));
-                        }
-                        VfxUpdateModule::TwinkleAlpha { .. } => {}
-                        VfxUpdateModule::SpeedOverLife { curve } => {
-                            speed_scale *= curve.eval(age_t).clamp(0.0, 4.0);
-                        }
-                        VfxUpdateModule::SdfWorldCollision {
-                            bounce,
-                            friction,
-                            kill_on_hit,
-                        } => {
-                            sdf_col = Some((*bounce, *friction, *kill_on_hit));
-                        }
-                    }
-                }
-                p.pos += p.vel * (speed_scale * dt);
-
-                // Apply BoxWrapVolume toroidal wrap + smooth edge fade (prevents trail jump across seam!)
-                p.wrap_alpha = 1.0;
-                if let Some((he, fade_frac)) = wrap_box {
-                    let mut rel = p.pos - p.origin;
-                    let mut wrapped = false;
-                    for a in 0..3 {
-                        let span = he[a] * 2.0;
-                        if rel[a] > he[a] {
-                            rel[a] -= span;
-                            wrapped = true;
-                        } else if rel[a] < -he[a] {
-                            rel[a] += span;
-                            wrapped = true;
-                        }
-                    }
-                    if wrapped {
-                        p.pos = p.origin + rel;
-                        p.prev_pos = p.pos;
-                        p.trail_points.clear();
-                        p.trail_points.push(p.pos);
-                    }
-                    let mut min_edge = 1.0f32;
-                    for a in 0..3 {
-                        let norm_dist = 1.0 - (rel[a].abs() / he[a].max(1e-4)).clamp(0.0, 1.0);
-                        let f = (norm_dist / fade_frac).clamp(0.0, 1.0);
-                        min_edge = min_edge.min(f * f * (3.0 - 2.0 * f));
-                    }
-                    p.wrap_alpha = min_edge;
-                }
-
-                if let Some((bounce, friction, kill_on_hit)) = sdf_col {
-                    if let Some((sd, nrm)) = probe_solid(p.pos) {
-                        if sd < p.base_size * 0.5 {
-                            p.pos += nrm * (p.base_size * 0.5 - sd + 0.01);
-                            let vn = p.vel.dot(nrm);
-                            if vn < 0.0 {
-                                let v_n = nrm * vn;
-                                let v_t = p.vel - v_n;
-                                p.vel = v_t * (1.0 - friction.clamp(0.0, 1.0))
-                                    - v_n * bounce.clamp(0.0, 1.0);
-                                if kill_on_hit {
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Record per-particle 3D trail history ring for ParticleTrailRendererDef
-                if let Some((max_pts, interval)) = p.niagara_renderers.iter().find_map(|r| match r {
-                    VfxRendererDef::ParticleTrail(tr) => {
-                        Some((tr.max_points.clamp(2, 16) as usize, tr.sample_interval.max(0.01)))
-                    }
-                    _ => None,
-                }) {
-                    p.trail_accum += dt;
-                    if p.trail_accum >= interval {
-                        p.trail_accum = 0.0;
-                        p.trail_points.push(p.pos);
-                        if p.trail_points.len() > max_pts {
-                            p.trail_points.remove(0);
-                        }
-                    } else if let Some(last) = p.trail_points.last_mut() {
-                        *last = p.pos;
-                    } else {
-                        p.trail_points.push(p.pos);
-                    }
-                }
-
-                alive.push(p);
-                continue;
-            }
-            p.vel.y -= 9.81 * p.kin.gravity_mult * dt;
-            if p.kin.drag > 0.0 {
-                let damp = (1.0 - p.kin.drag * dt).clamp(0.0, 1.0);
-                p.vel *= damp;
-            }
-            if p.kin.curl_noise_strength > 0.0 {
-                let phase = p.age * 4.5 + p.seed as f32 * 0.13;
-                let swirl = Vec3::new(phase.sin(), (phase * 0.7).cos() * 0.4, (phase * 1.3).cos());
-                p.vel += swirl * (p.kin.curl_noise_strength * dt);
-            }
-            if wind_drag > 1e-4 && p.kin.wind_influence > 1e-4 {
-                let (w_vel, w_turb) = sample_wind(p.pos);
-                let couple = (p.kin.wind_influence * wind_drag * dt).clamp(0.0, 0.85);
-                p.vel += (w_vel - p.vel) * couple;
-                if w_turb > 1e-3 {
-                    let phase = p.age * 6.8 + p.seed as f32 * 0.27;
-                    let jitter = Vec3::new(phase.sin(), (phase * 0.9).cos() * 0.45, (phase * 1.2).cos());
-                    p.vel += jitter * (w_turb * p.kin.wind_influence * 0.35 * dt);
-                }
-            }
-            let speed_scale = p.kin.speed_over_life.eval(age_t).clamp(0.0, 4.0);
-            p.pos += p.vel * (speed_scale * dt);
-
-            if p.kin.collide_world {
-                if let Some((sd, nrm)) = probe_solid(p.pos) {
-                    if sd < p.base_size * 0.5 {
-                        p.pos += nrm * (p.base_size * 0.5 - sd + 0.01);
-                        let vn = p.vel.dot(nrm);
-                        if vn < 0.0 {
-                            let v_n = nrm * vn;
-                            let v_t = p.vel - v_n;
-                            p.vel = v_t * (1.0 - p.kin.friction.clamp(0.0, 1.0))
-                                - v_n * p.kin.bounce.clamp(0.0, 1.0);
-                            if p.depth < MAX_SUB_EMITTER_DEPTH {
-                                for sub in &p.sub_emitters {
-                                    if sub.trigger == SubEmitterTrigger::OnCollision
-                                        && rng2.next_f32() <= sub.probability
-                                    {
-                                        pending_sub_spawns.push((
-                                            sub.recipe_uri.clone(),
-                                            p.pos,
-                                            nrm,
-                                            0.65,
-                                            p.depth + 1,
-                                        ));
+                            VfxUpdateModule::WindField {
+                                coupling,
+                                turbulence_gain,
+                            } => {
+                                if *coupling > 1e-4 {
+                                    let (w_vel, w_turb) = sample_wind(p.pos);
+                                    let eff_drag = wind_drag.max(0.45);
+                                    let c = (coupling * eff_drag * dt).clamp(0.0, 0.85);
+                                    p.vel += (w_vel - p.vel) * c;
+                                    if w_turb > 1e-3 && *turbulence_gain > 1e-4 {
+                                        let ph = p.age * 5.2 + p.seed as f32 * 0.27;
+                                        let jit = Vec3::new(
+                                            ph.sin(),
+                                            (ph * 0.85).cos() * 0.5,
+                                            (ph * 1.17).cos(),
+                                        );
+                                        p.vel += jit * (w_turb * turbulence_gain * 0.35 * dt);
                                     }
                                 }
                             }
-                            if p.kin.kill_on_hit {
-                                continue;
+                            VfxUpdateModule::CurlNoiseForce {
+                                strength,
+                                frequency,
+                                pan_speed,
+                            } => {
+                                if *strength > 1e-5 {
+                                    let sp = (p.pos - p.origin) * frequency.max(0.05)
+                                        + Vec3::from(*pan_speed) * p.age
+                                        + Vec3::splat(p.seed as f32 * 0.037);
+                                    let cx = sp.y.sin() * sp.z.cos()
+                                        - (sp.y * 1.37 + 1.1).cos() * (sp.x * 0.83).sin();
+                                    let cy = sp.z.sin() * sp.x.cos()
+                                        - (sp.z * 1.29 + 2.3).cos() * (sp.y * 0.91).sin();
+                                    let cz = sp.x.sin() * sp.y.cos()
+                                        - (sp.x * 1.19 + 3.7).cos() * (sp.z * 0.79).sin();
+                                    p.vel += Vec3::new(cx, cy * 0.65, cz) * (*strength * dt);
+                                }
+                            }
+                            VfxUpdateModule::VortexForce {
+                                axis,
+                                pull_strength,
+                                swirl_strength,
+                                radius,
+                            } => {
+                                let ax = Vec3::from(*axis).normalize_or_zero();
+                                let ax = if ax.length_squared() > 1e-4 { ax } else { Vec3::Y };
+                                let rel = p.pos - p.origin;
+                                let radial = rel - ax * rel.dot(ax);
+                                let d = radial.length();
+                                if d > 1e-4 && d < radius.max(0.1) {
+                                    let atten = 1.0 - d / radius.max(0.1);
+                                    let r_dir = radial / d;
+                                    let tang = ax.cross(r_dir).normalize_or_zero();
+                                    p.vel += (tang * *swirl_strength - r_dir * *pull_strength)
+                                        * (atten * dt);
+                                }
+                            }
+                            VfxUpdateModule::PointAttractor {
+                                local_offset,
+                                strength,
+                                falloff_radius,
+                            } => {
+                                let target = p.origin + Vec3::from(*local_offset) * p.scale;
+                                let to_t = target - p.pos;
+                                let d = to_t.length();
+                                let r = falloff_radius.max(0.1);
+                                if d > 1e-4 && d < r {
+                                    let atten = 1.0 - d / r;
+                                    p.vel += (to_t / d) * (*strength * atten * dt);
+                                }
+                            }
+                            VfxUpdateModule::BoxWrapVolume {
+                                half_extents,
+                                edge_fade_frac,
+                            } => {
+                                wrap_box = Some((
+                                    Vec3::from(*half_extents).max(Vec3::splat(0.1)) * p.scale,
+                                    edge_fade_frac.clamp(0.02, 0.48),
+                                ));
+                            }
+                            VfxUpdateModule::TwinkleAlpha { .. } => {}
+                            VfxUpdateModule::SpeedOverLife { curve } => {
+                                speed_scale *= curve.eval(age_t).clamp(0.0, 4.0);
+                            }
+                            VfxUpdateModule::SdfWorldCollision {
+                                bounce,
+                                friction,
+                                kill_on_hit,
+                            } => {
+                                sdf_col = Some((*bounce, *friction, *kill_on_hit));
+                            }
+                        }
+                    }
+                    p.pos += p.vel * (speed_scale * dt);
+
+                    // Apply BoxWrapVolume toroidal wrap + smooth edge fade (prevents trail jump across seam!)
+                    p.wrap_alpha = 1.0;
+                    if let Some((he, fade_frac)) = wrap_box {
+                        let mut rel = p.pos - p.origin;
+                        let mut wrapped = false;
+                        for a in 0..3 {
+                            let span = he[a] * 2.0;
+                            if rel[a] > he[a] {
+                                rel[a] -= span;
+                                wrapped = true;
+                            } else if rel[a] < -he[a] {
+                                rel[a] += span;
+                                wrapped = true;
+                            }
+                        }
+                        if wrapped {
+                            p.pos = p.origin + rel;
+                            p.prev_pos = p.pos;
+                            p.trail_points.clear();
+                            p.trail_points.push_back(p.pos);
+                        }
+                        let mut min_edge = 1.0f32;
+                        for a in 0..3 {
+                            let norm_dist =
+                                1.0 - (rel[a].abs() / he[a].max(1e-4)).clamp(0.0, 1.0);
+                            let f = (norm_dist / fade_frac).clamp(0.0, 1.0);
+                            min_edge = min_edge.min(f * f * (3.0 - 2.0 * f));
+                        }
+                        p.wrap_alpha = min_edge;
+                    }
+
+                    if let Some((bounce, friction, kill_on_hit)) = sdf_col {
+                        if let Some((sd, nrm)) = probe_solid(p.pos) {
+                            if sd < p.base_size * 0.5 {
+                                p.pos += nrm * (p.base_size * 0.5 - sd + 0.01);
+                                let vn = p.vel.dot(nrm);
+                                if vn < 0.0 {
+                                    let v_n = nrm * vn;
+                                    let v_t = p.vel - v_n;
+                                    p.vel = v_t * (1.0 - friction.clamp(0.0, 1.0))
+                                        - v_n * bounce.clamp(0.0, 1.0);
+                                    if kill_on_hit {
+                                        alive_this = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if alive_this {
+                        // Record per-particle 3D trail history ring in O(1) via VecDeque
+                        if let Some((max_pts, interval)) = *trail_spec {
+                            p.trail_accum += dt;
+                            if p.trail_accum >= interval {
+                                p.trail_accum = 0.0;
+                                p.trail_points.push_back(p.pos);
+                                if p.trail_points.len() > max_pts {
+                                    p.trail_points.pop_front();
+                                }
+                            } else if let Some(last) = p.trail_points.back_mut() {
+                                *last = p.pos;
+                            } else {
+                                p.trail_points.push_back(p.pos);
+                            }
+                        }
+
+                        if let Some(oi) = owner_idx {
+                            if let Some(st) = self.system_instances[oi]
+                                .emitter_states
+                                .get_mut(p.owner_emitter_idx as usize)
+                            {
+                                st.live_count = st.live_count.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                ParticleBehavior::Legacy {
+                    kin, sub_emitters, ..
+                } => {
+                    p.vel.y -= 9.81 * kin.gravity_mult * dt;
+                    if kin.drag > 0.0 {
+                        let damp = (1.0 - kin.drag * dt).clamp(0.0, 1.0);
+                        p.vel *= damp;
+                    }
+                    if kin.curl_noise_strength > 0.0 {
+                        let phase = p.age * 4.5 + p.seed as f32 * 0.13;
+                        let swirl =
+                            Vec3::new(phase.sin(), (phase * 0.7).cos() * 0.4, (phase * 1.3).cos());
+                        p.vel += swirl * (kin.curl_noise_strength * dt);
+                    }
+                    if wind_drag > 1e-4 && kin.wind_influence > 1e-4 {
+                        let (w_vel, w_turb) = sample_wind(p.pos);
+                        let couple = (kin.wind_influence * wind_drag * dt).clamp(0.0, 0.85);
+                        p.vel += (w_vel - p.vel) * couple;
+                        if w_turb > 1e-3 {
+                            let phase = p.age * 6.8 + p.seed as f32 * 0.27;
+                            let jitter = Vec3::new(
+                                phase.sin(),
+                                (phase * 0.9).cos() * 0.45,
+                                (phase * 1.2).cos(),
+                            );
+                            p.vel += jitter * (w_turb * kin.wind_influence * 0.35 * dt);
+                        }
+                    }
+                    let speed_scale = kin.speed_over_life.eval(age_t).clamp(0.0, 4.0);
+                    p.pos += p.vel * (speed_scale * dt);
+
+                    if kin.collide_world {
+                        if let Some((sd, nrm)) = probe_solid(p.pos) {
+                            if sd < p.base_size * 0.5 {
+                                p.pos += nrm * (p.base_size * 0.5 - sd + 0.01);
+                                let vn = p.vel.dot(nrm);
+                                if vn < 0.0 {
+                                    let v_n = nrm * vn;
+                                    let v_t = p.vel - v_n;
+                                    p.vel = v_t * (1.0 - kin.friction.clamp(0.0, 1.0))
+                                        - v_n * kin.bounce.clamp(0.0, 1.0);
+                                    if p.depth < MAX_SUB_EMITTER_DEPTH {
+                                        for sub in sub_emitters {
+                                            if sub.trigger == SubEmitterTrigger::OnCollision
+                                                && rng2.next_f32() <= sub.probability
+                                            {
+                                                pending_sub_spawns.push((
+                                                    sub.recipe_uri.clone(),
+                                                    p.pos,
+                                                    nrm,
+                                                    0.65,
+                                                    p.depth + 1,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if kin.kill_on_hit {
+                                        alive_this = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if alive_this {
+                        if let Some(&oi) = handle_map.get(&p.owner_handle) {
+                            if let Some(st) = self.system_instances[oi]
+                                .emitter_states
+                                .get_mut(p.owner_emitter_idx as usize)
+                            {
+                                st.live_count = st.live_count.saturating_add(1);
                             }
                         }
                     }
                 }
             }
-            alive.push(p);
+            if alive_this {
+                alive.push(p);
+            }
         }
-        self.particles = alive;
+        self.scratch_particles = std::mem::replace(&mut self.particles, alive);
+        self.sys_handle_to_idx = handle_map;
         self.rng = rng2;
-
-        // Recompute per-emitter live counts for Niagara AmbientVolumeFill
-        for s_inst in &mut self.system_instances {
-            for st in &mut s_inst.emitter_states {
-                st.live_count = 0;
-            }
-        }
-        for p in &self.particles {
-            if !p.niagara_renderers.is_empty() {
-                if let Some(s_inst) = self
-                    .system_instances
-                    .iter_mut()
-                    .find(|s| s.handle == p.owner_handle)
-                {
-                    if let Some(st) = s_inst.emitter_states.get_mut(p.owner_emitter_idx as usize) {
-                        st.live_count = st.live_count.saturating_add(1);
-                    }
-                }
-            }
-        }
 
         // 3. Fire queued sub-emitters
         for (uri, pos, nrm, scale, depth) in pending_sub_spawns {
@@ -1303,6 +1393,10 @@ impl VfxSimulator {
         out.instances.push(inst);
 
         // 1. Live VFX Particles (both legacy recipes and Niagara modular renderers)
+        let est_p = self.particles.len();
+        out.splats.reserve(est_p);
+        out.inst_ids.reserve(est_p);
+        out.motion_deltas.reserve(est_p);
         let mut custom_mat_cache: HashMap<(u8, u32, u32, u32, u32), u16> = HashMap::new();
         let pack_trail_tag = |rgb: [u8; 3]| -> f32 {
             let bits = (rgb[0] as u32)
@@ -1314,301 +1408,303 @@ impl VfxSimulator {
 
         for p in &self.particles {
             let t = (p.age / p.lifetime).clamp(0.0, 1.0);
-            if !p.niagara_renderers.is_empty() {
-                // Evaluate optional TwinkleAlpha shimmer
-                let twinkle = p
-                    .niagara_update
-                    .iter()
-                    .find_map(|m| match m {
-                        VfxUpdateModule::TwinkleAlpha {
-                            freq_range,
-                            min_brightness,
-                        } => {
+            match p.behavior.as_ref() {
+                ParticleBehavior::Niagara {
+                    renderers,
+                    twinkle_spec,
+                    ..
+                } => {
+                    // Evaluate optional precomputed TwinkleAlpha shimmer
+                    let twinkle = match *twinkle_spec {
+                        Some((freq_range, min_brightness)) => {
                             let u_seed = (p.seed as f32) / 255.0;
                             let hz = freq_range[0] + (freq_range[1] - freq_range[0]) * u_seed;
                             let ph = u_seed * std::f32::consts::TAU;
                             let s = 0.5 + 0.5 * (p.age * hz * std::f32::consts::TAU + ph).sin();
                             let min_b = min_brightness.clamp(0.05, 1.0);
-                            Some(min_b + (1.0 - min_b) * s)
+                            min_b + (1.0 - min_b) * s
                         }
-                        _ => None,
-                    })
-                    .unwrap_or(1.0);
-                let delta_wp = p.prev_pos - p.pos;
+                        None => 1.0,
+                    };
+                    let delta_wp = p.prev_pos - p.pos;
 
-                for renderer in &p.niagara_renderers {
-                    match renderer {
-                        VfxRendererDef::Splat(sr) => {
-                            let sz = (p.base_size * sr.size_over_life.eval(t))
-                                .clamp(sr.min_world_radius.max(0.004), 3.0);
-                            let alpha_curve = sr.alpha_over_life.eval(t).clamp(0.0, 1.0);
-                            let rgba = sr.color_over_life.eval_rgba8(t);
-                            let alpha = ((rgba[3] as f32 / 255.0)
-                                * alpha_curve
-                                * p.wrap_alpha
-                                * twinkle)
-                                .clamp(0.0, 1.0);
-                            if alpha < 0.04 {
-                                continue;
-                            }
-                            let rgb = snap_rgb_if_needed(
-                                [rgba[0], rgba[1], rgba[2]],
-                                sr.palette_align,
-                                palette,
-                            );
-                            let is_vol = sr.shading == VfxShadingMode::VolumetricGlow;
-                            let mat_slot = match sr.shading {
-                                VfxShadingMode::OpaqueLit => slot_lit,
-                                VfxShadingMode::VolumetricGlow => slot_vol,
-                                VfxShadingMode::OpaqueUnlit | VfxShadingMode::OpaqueEmissive => {
-                                    let key = (
-                                        sr.shading as u8,
-                                        (sr.emissive_color[0] * 100.0) as u32,
-                                        (sr.emissive_color[1] * 100.0) as u32,
-                                        (sr.emissive_color[2] * 100.0) as u32,
-                                        (sr.emissive_intensity * 100.0) as u32,
-                                    );
-                                    if let Some(&slot) = custom_mat_cache.get(&key) {
-                                        slot
-                                    } else {
-                                        let slot = base_material_count
-                                            .saturating_add(out.materials.len() as u16);
-                                        let custom_mat = MaterialComp {
-                                            shading_model: ShadingModel::Unlit,
-                                            emissive_color: sr.emissive_color,
-                                            emissive_intensity: sr.emissive_intensity,
-                                            roughness: 0.9,
-                                            ..Default::default()
-                                        }
-                                        .to_gpu(false);
-                                        out.materials.push(custom_mat);
-                                        custom_mat_cache.insert(key, slot);
-                                        slot
-                                    }
-                                }
-                            };
-                            let ramp_id = match sr.palette_align {
-                                PaletteAlignMode::LockColorRamp { ramp_id } => ramp_id.clamp(1, 7),
-                                _ => 0,
-                            };
-                            let kind_id = if is_vol {
-                                (sr.outline_group_id & 0x7FFF) | SPLAT_KIND_VOLUMETRIC_MEDIA
-                            } else {
-                                sr.outline_group_id & 0x7FFF
-                            };
-                            let speed = p.vel.length();
-                            let (t1, t2, nrm, s1, s2, sn) = match sr.orientation {
-                                ParticleOrientation::VelocityStretched { factor, max_aspect }
-                                    if factor > 0.0 && speed > 0.05 =>
-                                {
-                                    let dir = p.vel / speed;
-                                    let (b1, b2) = tangent_basis(dir);
-                                    let stretch = (sz + speed * factor)
-                                        .clamp(sz, sz * max_aspect.max(1.0));
-                                    (dir, b1, b2, stretch, sz * 0.72, sz * 0.72)
-                                }
-                                ParticleOrientation::SpinningLeaf {
-                                    spin_speed,
-                                    flatness,
-                                } => {
-                                    let a = p.age * spin_speed + p.seed as f32 * 0.37;
-                                    let n = Vec3::new(a.cos(), (a * 0.7).sin(), a.sin())
-                                        .normalize_or_zero();
-                                    let n = if n.length_squared() > 1e-4 { n } else { Vec3::Y };
-                                    let (b1, b2) = tangent_basis(n);
-                                    (b1, b2, n, sz, sz * 0.82, sz * flatness.clamp(0.1, 1.0))
-                                }
-                                _ => (Vec3::X, Vec3::Z, Vec3::Y, sz, sz, sz),
-                            };
-                            let cov = covariance_from_basis(t1, t2, nrm, s1, s2, sn);
-                            let mut sp = SplatGpu::new(
-                                p.pos,
-                                alpha.clamp(0.06, 1.0),
-                                cov,
-                                rgb,
-                                ramp_id,
-                                kind_id,
-                                sr.footprint,
-                                p.seed,
-                                nrm,
-                                AnimMode::Static,
-                                0.0,
-                                0.0,
-                                0.0,
-                            );
-                            sp.cov1_kind[3] =
-                                pack_kind_footprint_mat(kind_id, sr.footprint, p.seed, mat_slot);
-                            out.splats.push(sp);
-                            out.inst_ids.push(inst_id);
-                            let md = if sr.write_velocity {
-                                [
-                                    delta_wp.x,
-                                    delta_wp.y,
-                                    delta_wp.z,
-                                    pack_trail_tag(sr.trail_color),
-                                ]
-                            } else {
-                                [0.0; 4]
-                            };
-                            out.motion_deltas.push(md);
-                        }
-                        VfxRendererDef::ParticleTrail(tr) => {
-                            if p.trail_points.len() < 2 || p.wrap_alpha < 0.05 {
-                                continue;
-                            }
-                            let n_segs = p.trail_points.len() - 1;
-                            let t_rgb = snap_rgb_if_needed(
-                                tr.color_tint,
-                                PaletteAlignMode::SceneQuantize,
-                                palette,
-                            );
-                            let tr_slot = if tr.volumetric { slot_vol } else { slot_unlit };
-                            for seg in 0..n_segs {
-                                let a = p.trail_points[seg];
-                                let b = p.trail_points[seg + 1];
-                                let seg_d = b - a;
-                                let len = seg_d.length();
-                                if len < 0.005 {
+                    for renderer in renderers {
+                        match renderer {
+                            VfxRendererDef::Splat(sr) => {
+                                let sz = (p.base_size * sr.size_over_life.eval(t))
+                                    .clamp(sr.min_world_radius.max(0.004), 3.0);
+                                let alpha_curve = sr.alpha_over_life.eval(t).clamp(0.0, 1.0);
+                                let rgba = sr.color_over_life.eval_rgba8(t);
+                                let alpha = ((rgba[3] as f32 / 255.0)
+                                    * alpha_curve
+                                    * p.wrap_alpha
+                                    * twinkle)
+                                    .clamp(0.0, 1.0);
+                                if alpha < 0.04 {
                                     continue;
                                 }
-                                let dir = seg_d / len;
-                                let (b1, b2) = tangent_basis(dir);
-                                let u = (seg as f32 + 0.5) / (n_segs as f32);
-                                let taper = if tr.taper_tail { u.clamp(0.15, 1.0) } else { 1.0 };
-                                let w_r = (p.base_size * tr.width_scale * taper).clamp(0.006, 0.25);
-                                let along = (len * 0.58).clamp(w_r, 0.45);
-                                let mid = (a + b) * 0.5;
-                                let cov = covariance_from_basis(dir, b1, b2, along, w_r, w_r * 0.8);
-                                let alpha = (0.72 * p.wrap_alpha * twinkle * taper).clamp(0.05, 1.0);
-                                let mut sp = if tr.volumetric {
-                                    let mut vs = SplatGpu::new_volumetric(
-                                        mid,
-                                        alpha,
-                                        cov,
-                                        t_rgb,
-                                        0,
-                                        SPLAT_KIND_VOLUMETRIC_MEDIA,
-                                        p.seed.wrapping_add(seg as u8 * 7),
-                                        0.0,
-                                        0.0,
-                                        0.0,
-                                        AnimMode::Static,
-                                        0.0,
-                                        0.0,
-                                        0.0,
-                                    );
-                                    vs.cov1_kind[3] = pack_kind_footprint_mat(
-                                        SPLAT_KIND_VOLUMETRIC_MEDIA,
-                                        FootprintShape::SoftGaussian,
-                                        p.seed.wrapping_add(seg as u8 * 7),
-                                        tr_slot,
-                                    );
-                                    vs
-                                } else {
-                                    let mut os = SplatGpu::new(
-                                        mid,
-                                        alpha,
-                                        cov,
-                                        t_rgb,
-                                        0,
-                                        248,
-                                        FootprintShape::HardDisc,
-                                        p.seed.wrapping_add(seg as u8 * 7),
-                                        b2,
-                                        AnimMode::Static,
-                                        0.0,
-                                        0.0,
-                                        0.0,
-                                    );
-                                    os.cov1_kind[3] = pack_kind_footprint_mat(
-                                        248,
-                                        FootprintShape::HardDisc,
-                                        p.seed.wrapping_add(seg as u8 * 7),
-                                        tr_slot,
-                                    );
-                                    os
+                                let rgb = snap_rgb_if_needed(
+                                    [rgba[0], rgba[1], rgba[2]],
+                                    sr.palette_align,
+                                    palette,
+                                );
+                                let is_vol = sr.shading == VfxShadingMode::VolumetricGlow;
+                                let mat_slot = match sr.shading {
+                                    VfxShadingMode::OpaqueLit => slot_lit,
+                                    VfxShadingMode::VolumetricGlow => slot_vol,
+                                    VfxShadingMode::OpaqueUnlit | VfxShadingMode::OpaqueEmissive => {
+                                        let key = (
+                                            sr.shading as u8,
+                                            (sr.emissive_color[0] * 100.0) as u32,
+                                            (sr.emissive_color[1] * 100.0) as u32,
+                                            (sr.emissive_color[2] * 100.0) as u32,
+                                            (sr.emissive_intensity * 100.0) as u32,
+                                        );
+                                        if let Some(&slot) = custom_mat_cache.get(&key) {
+                                            slot
+                                        } else {
+                                            let slot = base_material_count
+                                                .saturating_add(out.materials.len() as u16);
+                                            let custom_mat = MaterialComp {
+                                                shading_model: ShadingModel::Unlit,
+                                                emissive_color: sr.emissive_color,
+                                                emissive_intensity: sr.emissive_intensity,
+                                                roughness: 0.9,
+                                                ..Default::default()
+                                            }
+                                            .to_gpu(false);
+                                            out.materials.push(custom_mat);
+                                            custom_mat_cache.insert(key, slot);
+                                            slot
+                                        }
+                                    }
                                 };
-                                let _ = &mut sp;
+                                let ramp_id = match sr.palette_align {
+                                    PaletteAlignMode::LockColorRamp { ramp_id } => ramp_id.clamp(1, 7),
+                                    _ => 0,
+                                };
+                                let kind_id = if is_vol {
+                                    (sr.outline_group_id & 0x7FFF) | SPLAT_KIND_VOLUMETRIC_MEDIA
+                                } else {
+                                    sr.outline_group_id & 0x7FFF
+                                };
+                                let speed = p.vel.length();
+                                let (t1, t2, nrm, s1, s2, sn) = match sr.orientation {
+                                    ParticleOrientation::VelocityStretched { factor, max_aspect }
+                                        if factor > 0.0 && speed > 0.05 =>
+                                    {
+                                        let dir = p.vel / speed;
+                                        let (b1, b2) = tangent_basis(dir);
+                                        let stretch = (sz + speed * factor)
+                                            .clamp(sz, sz * max_aspect.max(1.0));
+                                        (dir, b1, b2, stretch, sz * 0.72, sz * 0.72)
+                                    }
+                                    ParticleOrientation::SpinningLeaf {
+                                        spin_speed,
+                                        flatness,
+                                    } => {
+                                        let a = p.age * spin_speed + p.seed as f32 * 0.37;
+                                        let n = Vec3::new(a.cos(), (a * 0.7).sin(), a.sin())
+                                            .normalize_or_zero();
+                                        let n = if n.length_squared() > 1e-4 { n } else { Vec3::Y };
+                                        let (b1, b2) = tangent_basis(n);
+                                        (b1, b2, n, sz, sz * 0.82, sz * flatness.clamp(0.1, 1.0))
+                                    }
+                                    _ => (Vec3::X, Vec3::Z, Vec3::Y, sz, sz, sz),
+                                };
+                                let cov = covariance_from_basis(t1, t2, nrm, s1, s2, sn);
+                                let mut sp = SplatGpu::new(
+                                    p.pos,
+                                    alpha.clamp(0.06, 1.0),
+                                    cov,
+                                    rgb,
+                                    ramp_id,
+                                    kind_id,
+                                    sr.footprint,
+                                    p.seed,
+                                    nrm,
+                                    AnimMode::Static,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                );
+                                sp.cov1_kind[3] =
+                                    pack_kind_footprint_mat(kind_id, sr.footprint, p.seed, mat_slot);
                                 out.splats.push(sp);
                                 out.inst_ids.push(inst_id);
-                                out.motion_deltas.push([
-                                    delta_wp.x,
-                                    delta_wp.y,
-                                    delta_wp.z,
-                                    pack_trail_tag(tr.color_tint),
-                                ]);
+                                let md = if sr.write_velocity {
+                                    [
+                                        delta_wp.x,
+                                        delta_wp.y,
+                                        delta_wp.z,
+                                        pack_trail_tag(sr.trail_color),
+                                    ]
+                                } else {
+                                    [0.0; 4]
+                                };
+                                out.motion_deltas.push(md);
+                            }
+                            VfxRendererDef::ParticleTrail(tr) => {
+                                if p.trail_points.len() < 2 || p.wrap_alpha < 0.05 {
+                                    continue;
+                                }
+                                let n_segs = p.trail_points.len() - 1;
+                                let t_rgb = snap_rgb_if_needed(
+                                    tr.color_tint,
+                                    PaletteAlignMode::SceneQuantize,
+                                    palette,
+                                );
+                                let tr_slot = if tr.volumetric { slot_vol } else { slot_unlit };
+                                for seg in 0..n_segs {
+                                    let a = p.trail_points[seg];
+                                    let b = p.trail_points[seg + 1];
+                                    let seg_d = b - a;
+                                    let len = seg_d.length();
+                                    if len < 0.005 {
+                                        continue;
+                                    }
+                                    let dir = seg_d / len;
+                                    let (b1, b2) = tangent_basis(dir);
+                                    let u = (seg as f32 + 0.5) / (n_segs as f32);
+                                    let taper = if tr.taper_tail { u.clamp(0.15, 1.0) } else { 1.0 };
+                                    let w_r = (p.base_size * tr.width_scale * taper).clamp(0.006, 0.25);
+                                    let along = (len * 0.58).clamp(w_r, 0.45);
+                                    let mid = (a + b) * 0.5;
+                                    let cov = covariance_from_basis(dir, b1, b2, along, w_r, w_r * 0.8);
+                                    let alpha = (0.72 * p.wrap_alpha * twinkle * taper).clamp(0.05, 1.0);
+                                    let mut sp = if tr.volumetric {
+                                        let mut vs = SplatGpu::new_volumetric(
+                                            mid,
+                                            alpha,
+                                            cov,
+                                            t_rgb,
+                                            0,
+                                            SPLAT_KIND_VOLUMETRIC_MEDIA,
+                                            p.seed.wrapping_add(seg as u8 * 7),
+                                            0.0,
+                                            0.0,
+                                            0.0,
+                                            AnimMode::Static,
+                                            0.0,
+                                            0.0,
+                                            0.0,
+                                        );
+                                        vs.cov1_kind[3] = pack_kind_footprint_mat(
+                                            SPLAT_KIND_VOLUMETRIC_MEDIA,
+                                            FootprintShape::SoftGaussian,
+                                            p.seed.wrapping_add(seg as u8 * 7),
+                                            tr_slot,
+                                        );
+                                        vs
+                                    } else {
+                                        let mut os = SplatGpu::new(
+                                            mid,
+                                            alpha,
+                                            cov,
+                                            t_rgb,
+                                            0,
+                                            248,
+                                            FootprintShape::HardDisc,
+                                            p.seed.wrapping_add(seg as u8 * 7),
+                                            b2,
+                                            AnimMode::Static,
+                                            0.0,
+                                            0.0,
+                                            0.0,
+                                        );
+                                        os.cov1_kind[3] = pack_kind_footprint_mat(
+                                            248,
+                                            FootprintShape::HardDisc,
+                                            p.seed.wrapping_add(seg as u8 * 7),
+                                            tr_slot,
+                                        );
+                                        os
+                                    };
+                                    let _ = &mut sp;
+                                    out.splats.push(sp);
+                                    out.inst_ids.push(inst_id);
+                                    out.motion_deltas.push([
+                                        delta_wp.x,
+                                        delta_wp.y,
+                                        delta_wp.z,
+                                        pack_trail_tag(tr.color_tint),
+                                    ]);
+                                }
                             }
                         }
                     }
                 }
-                continue;
-            }
-            let sz = (p.base_size * p.app.size_over_life.eval(t)).clamp(0.012, 3.0);
-            let alpha_curve = p.app.alpha_over_life.eval(t).clamp(0.0, 1.0);
-            let rgba = p.app.color_over_life.eval_rgba8(t);
-            let alpha = ((rgba[3] as f32 / 255.0) * alpha_curve).clamp(0.0, 1.0);
-            if alpha < 0.04 {
-                continue;
-            }
-            let rgb = snap_rgb_if_needed([rgba[0], rgba[1], rgba[2]], p.app.palette_align, palette);
-            let is_vol = p.app.shading == VfxShadingMode::VolumetricGlow;
-            let mat_slot = match p.app.shading {
-                VfxShadingMode::OpaqueUnlit | VfxShadingMode::OpaqueEmissive => {
-                    if p.app.emissive_intensity >= 1.8 {
-                        if rgb[0] > rgb[2].saturating_add(35) {
-                            slot_fire_hot
-                        } else if p.app.emissive_intensity >= 2.6 {
-                            slot_elec_hot
-                        } else {
-                            slot_frost_hot
-                        }
-                    } else {
-                        slot_unlit
+                ParticleBehavior::Legacy { app, .. } => {
+                    let sz = (p.base_size * app.size_over_life.eval(t)).clamp(0.012, 3.0);
+                    let alpha_curve = app.alpha_over_life.eval(t).clamp(0.0, 1.0);
+                    let rgba = app.color_over_life.eval_rgba8(t);
+                    let alpha = ((rgba[3] as f32 / 255.0) * alpha_curve).clamp(0.0, 1.0);
+                    if alpha < 0.04 {
+                        continue;
                     }
+                    let rgb =
+                        snap_rgb_if_needed([rgba[0], rgba[1], rgba[2]], app.palette_align, palette);
+                    let is_vol = app.shading == VfxShadingMode::VolumetricGlow;
+                    let mat_slot = match app.shading {
+                        VfxShadingMode::OpaqueUnlit | VfxShadingMode::OpaqueEmissive => {
+                            if app.emissive_intensity >= 1.8 {
+                                if rgb[0] > rgb[2].saturating_add(35) {
+                                    slot_fire_hot
+                                } else if app.emissive_intensity >= 2.6 {
+                                    slot_elec_hot
+                                } else {
+                                    slot_frost_hot
+                                }
+                            } else {
+                                slot_unlit
+                            }
+                        }
+                        VfxShadingMode::OpaqueLit => slot_lit,
+                        VfxShadingMode::VolumetricGlow => slot_vol,
+                    };
+                    let ramp_id = match app.palette_align {
+                        PaletteAlignMode::LockColorRamp { ramp_id } => ramp_id.clamp(1, 7),
+                        _ => 0,
+                    };
+                    let kind_id = if is_vol {
+                        (app.outline_group_id & 0x7FFF) | SPLAT_KIND_VOLUMETRIC_MEDIA
+                    } else {
+                        app.outline_group_id & 0x7FFF
+                    };
+                    let speed = p.vel.length();
+                    let (t1, t2, nrm, s1, s2, sn) = if app.stretch_by_velocity > 0.0 && speed > 0.25 {
+                        let dir = p.vel / speed;
+                        let (b1, b2) = tangent_basis(dir);
+                        let stretch = (sz + speed * app.stretch_by_velocity).clamp(sz, sz * 6.0);
+                        (dir, b1, b2, stretch, sz * 0.72, sz * 0.72)
+                    } else {
+                        (Vec3::X, Vec3::Z, Vec3::Y, sz, sz, sz)
+                    };
+                    let cov = covariance_from_basis(t1, t2, nrm, s1, s2, sn);
+                    let mut sp = SplatGpu::new(
+                        p.pos,
+                        alpha.clamp(0.06, 1.0),
+                        cov,
+                        rgb,
+                        ramp_id,
+                        kind_id,
+                        app.footprint,
+                        p.seed,
+                        nrm,
+                        AnimMode::Static,
+                        0.0,
+                        0.0,
+                        0.0,
+                    );
+                    sp.cov1_kind[3] =
+                        pack_kind_footprint_mat(kind_id, app.footprint, p.seed, mat_slot);
+                    out.splats.push(sp);
+                    out.inst_ids.push(inst_id);
+                    let delta_wp = p.prev_pos - p.pos;
+                    out.motion_deltas
+                        .push([delta_wp.x, delta_wp.y, delta_wp.z, pack_trail_tag(rgb)]);
                 }
-                VfxShadingMode::OpaqueLit => slot_lit,
-                VfxShadingMode::VolumetricGlow => slot_vol,
-            };
-            let ramp_id = match p.app.palette_align {
-                PaletteAlignMode::LockColorRamp { ramp_id } => ramp_id.clamp(1, 7),
-                _ => 0,
-            };
-            let kind_id = if is_vol {
-                (p.app.outline_group_id & 0x7FFF) | SPLAT_KIND_VOLUMETRIC_MEDIA
-            } else {
-                p.app.outline_group_id & 0x7FFF
-            };
-            let speed = p.vel.length();
-            let (t1, t2, nrm, s1, s2, sn) = if p.app.stretch_by_velocity > 0.0 && speed > 0.25 {
-                let dir = p.vel / speed;
-                let (b1, b2) = tangent_basis(dir);
-                let stretch = (sz + speed * p.app.stretch_by_velocity).clamp(sz, sz * 6.0);
-                (dir, b1, b2, stretch, sz * 0.72, sz * 0.72)
-            } else {
-                (Vec3::X, Vec3::Z, Vec3::Y, sz, sz, sz)
-            };
-            let cov = covariance_from_basis(t1, t2, nrm, s1, s2, sn);
-            let mut sp = SplatGpu::new(
-                p.pos,
-                alpha.clamp(0.06, 1.0),
-                cov,
-                rgb,
-                ramp_id,
-                kind_id,
-                p.app.footprint,
-                p.seed,
-                nrm,
-                AnimMode::Static,
-                0.0,
-                0.0,
-                0.0,
-            );
-            sp.cov1_kind[3] = pack_kind_footprint_mat(kind_id, p.app.footprint, p.seed, mat_slot);
-            out.splats.push(sp);
-            out.inst_ids.push(inst_id);
-            let delta_wp = p.prev_pos - p.pos;
-            out.motion_deltas
-                .push([delta_wp.x, delta_wp.y, delta_wp.z, pack_trail_tag(rgb)]);
+            }
         }
 
         // 1b. Procedural 3D Jagged Lightning Bolts (crisp cyan-white HDR bloom segments)

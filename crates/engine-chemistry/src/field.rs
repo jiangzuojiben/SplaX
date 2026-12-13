@@ -1,5 +1,5 @@
 use crate::events::ChemStatusHint;
-use engine_terrain::{TerrainComp, default_biomes};
+use engine_terrain::TerrainComp;
 use glam::{Mat4, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -324,6 +324,23 @@ pub struct ChemSample {
     pub status_hint: ChemStatusHint,
 }
 
+/// Reusable double-buffering scratch memory owned by `EnvironmentFieldGrid` so
+/// `step_environment_field` performs zero heap allocations per tick after warm-up.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChemStepScratch {
+    pub prev_cells: Vec<ChemCell>,
+    pub next_cells: Vec<ChemCell>,
+    pub charge_a: Vec<f32>,
+    pub charge_b: Vec<f32>,
+}
+
+impl PartialEq for ChemStepScratch {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// Dense runtime 2.5D persistent environment field storing 8 elemental channels,
 /// static metal conductivity mask, thermal updraft velocity, and local wind perturbations.
 #[derive(Clone, Debug, PartialEq)]
@@ -338,6 +355,7 @@ pub struct EnvironmentFieldGrid {
     pub local_wind_xz: Vec<[f32; 2]>,
     pub sim_time: f32,
     pub step_count: u64,
+    pub(crate) scratch: ChemStepScratch,
 }
 
 impl EnvironmentFieldGrid {
@@ -354,7 +372,30 @@ impl EnvironmentFieldGrid {
             local_wind_xz: vec![[0.0, 0.0]; len],
             sim_time: 0.0,
             step_count: 0,
+            scratch: ChemStepScratch::default(),
         }
+    }
+
+    /// True if any cell has visible GPU surface channels above `chemistry_surface.wgsl` thresholds
+    /// (`burn`, `char_ash`, `frost`, or `charge`).
+    pub fn has_active_visual_channels(&self) -> bool {
+        self.cells
+            .iter()
+            .any(|c| c.burn > 0.02 || c.char_ash > 0.02 || c.frost > 0.02 || c.charge > 0.03)
+    }
+
+    /// True if any cell has active elemental dynamics (`burn`, `charge`, `frost`, `oil`, local wind,
+    /// updraft, or non-ambient temperature) warranting GPU texture updates.
+    pub fn grid_is_active(&self) -> bool {
+        let amb = self.config.ambient_temp_c;
+        self.cells.iter().enumerate().any(|(i, c)| {
+            c.burn > 0.01
+                || c.char_ash > 0.02
+                || c.frost > 0.02
+                || c.charge > 0.01
+                || (c.temperature - amb).abs() > 1.0
+                || self.updraft_y.get(i).copied().unwrap_or(0.0) > 0.01
+        })
     }
 
     #[inline]
@@ -473,11 +514,11 @@ impl EnvironmentFieldGrid {
     /// and biome table. Materializes the terrain grid once for fast O(N) seeding.
     pub fn seed_from_terrain(&mut self, terrain: &TerrainComp, terrain_global: Mat4) {
         let tgrid = terrain.grid_cow();
-        let biomes = if terrain.biomes.is_empty() {
-            default_biomes()
-        } else {
-            terrain.biomes.clone()
-        };
+        let biomes = terrain.effective_biomes_slice();
+        let biome_names_lower: Vec<String> = biomes
+            .iter()
+            .map(|b| b.name.to_ascii_lowercase())
+            .collect();
         let (m, inv) = if terrain_global.is_finite() && terrain_global.determinant().abs() > 1e-8 {
             (terrain_global, terrain_global.inverse())
         } else {
@@ -510,10 +551,10 @@ impl EnvironmentFieldGrid {
                     None => (0.0, None),
                 };
 
-                let biome_name = biomes
+                let biome_name = biome_names_lower
                     .get(biome_id as usize)
-                    .map(|b| b.name.to_ascii_lowercase())
-                    .unwrap_or_default();
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
 
                 let mut cell = ChemCell::ambient(ambient);
 

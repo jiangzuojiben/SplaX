@@ -6,8 +6,8 @@ use engine_chemistry::{ChemSample, ElementKind, EnvironmentFieldComp};
 use engine_core::render_settings::{AnimMode, FootprintShape};
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    CustomDataComp, EntityId, GlobalTransform, Name, ParticleVolumeComp, ProceduralAnimComp,
-    ScriptValue, Tags, Transform,
+    Children, CustomDataComp, EffectiveActive, EntityId, GlobalTransform, Name, Parent,
+    ParticleVolumeComp, ProceduralAnimComp, ScriptValue, Tags, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gameplay::{
@@ -30,9 +30,105 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use crate::snapshot::{EnhancedInputSnapshot, PlayerInputSnapshot};
 
+/// Bitflags controlling which world subsystems are populated into `FrameBridge`.
+/// Eliminates unconditional megabyte-scale Terrain / Voxel / Chemistry / NavGrid / Skeleton / UI deep clones
+/// on every hook call when the executing script(s) never touch those APIs!
+pub const BRIDGE_FEAT_WORLD: u32 = 1 << 0;
+pub const BRIDGE_FEAT_GAS: u32 = 1 << 1;
+pub const BRIDGE_FEAT_ANIM: u32 = 1 << 2;
+pub const BRIDGE_FEAT_TERRAIN: u32 = 1 << 3;
+pub const BRIDGE_FEAT_CHEM: u32 = 1 << 4;
+pub const BRIDGE_FEAT_DESTRUCT: u32 = 1 << 5;
+pub const BRIDGE_FEAT_CHAR: u32 = 1 << 6;
+pub const BRIDGE_FEAT_NAV: u32 = 1 << 7;
+pub const BRIDGE_FEAT_TRIGGER: u32 = 1 << 8;
+pub const BRIDGE_FEAT_UI: u32 = 1 << 9;
+pub const BRIDGE_FEAT_PCG: u32 = 1 << 10;
+pub const BRIDGE_FEAT_VOLUME: u32 = 1 << 11;
+pub const BRIDGE_FEAT_WIND: u32 = 1 << 12;
+pub const BRIDGE_FEAT_SPLINE: u32 = 1 << 13;
+pub const BRIDGE_FEAT_CINEMATICS: u32 = 1 << 14;
+pub const BRIDGE_FEAT_INPUT: u32 = 1 << 15;
+pub const BRIDGE_FEAT_AUDIO: u32 = 1 << 16;
+pub const BRIDGE_FEAT_DEBUG: u32 = 1 << 17;
+pub const BRIDGE_FEAT_SCENE: u32 = 1 << 18;
+pub const BRIDGE_FEAT_ALL: u32 = u32::MAX;
+
+/// Conservatively scan Luau module source ONCE at load time to detect which `FrameBridge`
+/// subsystems this module may read.
+pub fn scan_source_bridge_features(source: &str) -> u32 {
+    if source.contains("ctx[") || source.contains("pairs(ctx") || source.contains("rawget(ctx") {
+        return BRIDGE_FEAT_ALL;
+    }
+    let mut f = 0u32;
+    if source.contains("world") {
+        f |= BRIDGE_FEAT_WORLD;
+    }
+    if source.contains("gas") || source.contains("commit_ability") || source.contains("task") {
+        f |= BRIDGE_FEAT_GAS;
+    }
+    if source.contains("anim") {
+        f |= BRIDGE_FEAT_ANIM;
+    }
+    if source.contains("terrain") || source.contains("raycast") {
+        f |= BRIDGE_FEAT_TERRAIN;
+    }
+    if source.contains("chem") {
+        f |= BRIDGE_FEAT_CHEM;
+    }
+    if source.contains("destruct") {
+        f |= BRIDGE_FEAT_DESTRUCT;
+    }
+    if source.contains("char") {
+        f |= BRIDGE_FEAT_CHAR;
+    }
+    if source.contains("nav") {
+        f |= BRIDGE_FEAT_NAV;
+    }
+    if source.contains("trigger") {
+        f |= BRIDGE_FEAT_TRIGGER;
+    }
+    if source.contains("ui") {
+        f |= BRIDGE_FEAT_UI;
+    }
+    if source.contains("pcg") {
+        f |= BRIDGE_FEAT_PCG;
+    }
+    if source.contains("volume") {
+        f |= BRIDGE_FEAT_VOLUME;
+    }
+    if source.contains("wind") {
+        f |= BRIDGE_FEAT_WIND;
+    }
+    if source.contains("spline") {
+        f |= BRIDGE_FEAT_SPLINE;
+    }
+    if source.contains("sequence") || source.contains("cinematics") {
+        f |= BRIDGE_FEAT_CINEMATICS;
+    }
+    if source.contains("input") {
+        f |= BRIDGE_FEAT_INPUT;
+    }
+    if source.contains("audio") {
+        f |= BRIDGE_FEAT_AUDIO;
+    }
+    if source.contains("debug") || source.contains("cvar") || source.contains("profile") {
+        f |= BRIDGE_FEAT_DEBUG;
+    }
+    if source.contains("scene") {
+        f |= BRIDGE_FEAT_SCENE;
+    }
+    f
+}
+
 /// Per-step read/write bridge stored temporarily in `Lua::app_data` during Luau callbacks & coroutine resumes.
 /// Keeps `ctx` 100% safe across multi-frame `coroutine.yield()` boundaries with zero `unsafe` and zero dangling borrows.
 pub struct FrameBridge {
+    pub current_owner: EntityId,
+    pub current_target: Option<EntityId>,
+    pub current_ability_id: Option<String>,
+    pub current_source_label: String,
+    pub loaded_features: u32,
     pub positions: HashMap<EntityId, [f32; 3]>,
     pub rotations: HashMap<EntityId, [f32; 3]>,
     pub scales: HashMap<EntityId, [f32; 3]>,
@@ -98,12 +194,47 @@ pub struct FrameBridge {
 }
 
 impl FrameBridge {
+    pub fn set_invocation_context(
+        &mut self,
+        owner: EntityId,
+        target: Option<EntityId>,
+        ability_id: Option<&str>,
+        source_label: &str,
+    ) {
+        self.current_owner = owner;
+        self.current_target = target;
+        self.current_ability_id = ability_id.map(str::to_owned);
+        self.current_source_label.clear();
+        self.current_source_label.push_str(source_label);
+    }
+
     pub fn from_world(
         world: &GameWorld,
         dt: f32,
         sim_time: f32,
         keys_pressed: &HashSet<String>,
         keys_just_pressed: &HashSet<String>,
+    ) -> Self {
+        Self::from_world_filtered(
+            world,
+            dt,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            BRIDGE_FEAT_ALL,
+        )
+    }
+
+    /// Build a `FrameBridge` using sparse `hecs` archetype queries and feature-bitmask gating
+    /// so heavy Terrain / Chemistry / Voxel / NavGrid / Skeleton / GAS / UI components are ONLY
+    /// snapshotted when the executing script(s) actually reference those APIs!
+    pub fn from_world_filtered(
+        world: &GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        features: u32,
     ) -> Self {
         let mut positions = HashMap::new();
         let mut rotations = HashMap::new();
@@ -134,130 +265,293 @@ impl FrameBridge {
         let mut splines = HashMap::new();
         let mut sequencer_states = HashMap::new();
 
-        for &id in world.entity_ids() {
-            let Some(e) = world.hecs_entity(id) else {
-                continue;
-            };
-            let model = world
+        if (features & BRIDGE_FEAT_WORLD) != 0 {
+            let n_hint = world.entity_ids().len();
+            positions.reserve(n_hint);
+            rotations.reserve(n_hint);
+            scales.reserve(n_hint);
+            active.reserve(n_hint);
+            names.reserve(n_hint);
+
+            for (_, (&id, eff, gtr, tr)) in world
                 .ecs
-                .get::<&GlobalTransform>(e)
-                .map(|g| g.0)
-                .unwrap_or_else(|_| {
-                    world
-                        .ecs
-                        .get::<&Transform>(e)
-                        .map(|t| t.to_mat4())
-                        .unwrap_or(Mat4::IDENTITY)
-                });
-            let pos = model.transform_point3(Vec3::ZERO).to_array();
-            positions.insert(id, pos);
-            if let Ok(tr) = world.ecs.get::<&Transform>(e) {
-                rotations.insert(id, tr.rot_deg);
-                scales.insert(id, tr.scale);
+                .query::<(
+                    &EntityId,
+                    Option<&EffectiveActive>,
+                    Option<&GlobalTransform>,
+                    Option<&Transform>,
+                )>()
+                .iter()
+            {
+                let model = gtr
+                    .map(|g| g.0)
+                    .unwrap_or_else(|| tr.map(|t| t.to_mat4()).unwrap_or(Mat4::IDENTITY));
+                positions.insert(id, model.transform_point3(Vec3::ZERO).to_array());
+                if let Some(t) = tr {
+                    rotations.insert(id, t.rot_deg);
+                    scales.insert(id, t.scale);
+                }
+                active.insert(id, eff.map(|e| e.0).unwrap_or(false));
             }
-            parents.insert(id, world.parent_of(id));
-            children.insert(id, world.children_of(id).to_vec());
-            if let Ok(cd) = world.ecs.get::<&CustomDataComp>(e) {
-                custom_data.insert(id, cd.values.clone());
-            }
-            if let Ok(n) = world.ecs.get::<&Name>(e) {
+            for (_, (&id, n)) in world.ecs.query::<(&EntityId, &Name)>().iter() {
                 names.insert(id, n.0.clone());
             }
-            if let Ok(t) = world.ecs.get::<&Tags>(e) {
-                entity_tags.insert(id, t.0.clone());
+            for (_, (&id, p)) in world.ecs.query::<(&EntityId, &Parent)>().iter() {
+                parents.insert(id, Some(p.0));
             }
-            let is_act = world.is_effective_active(id);
-            active.insert(id, is_act);
-            if let Ok(mat) = world.ecs.get::<&PixelMaterialComp>(e) {
+            for (_, (&id, ch)) in world.ecs.query::<(&EntityId, &Children)>().iter() {
+                if !ch.0.is_empty() {
+                    children.insert(id, ch.0.clone());
+                }
+            }
+            for (_, (&id, cd)) in world.ecs.query::<(&EntityId, &CustomDataComp)>().iter() {
+                if !cd.values.is_empty() {
+                    custom_data.insert(id, cd.values.clone());
+                }
+            }
+            for (_, (&id, t)) in world.ecs.query::<(&EntityId, &Tags)>().iter() {
+                if !t.0.is_empty() {
+                    entity_tags.insert(id, t.0.clone());
+                }
+            }
+            for (_, (&id, mat)) in world.ecs.query::<(&EntityId, &PixelMaterialComp)>().iter() {
                 colors.insert(id, (mat.color, mat.ramp_id));
             }
-            if let Ok(asc) = world.ecs.get::<&AbilitySystemComp>(e) {
-                let mut copy = (*asc).clone();
+        }
+
+        if (features & BRIDGE_FEAT_GAS) != 0 {
+            for (_, (&id, asc)) in world.ecs.query::<(&EntityId, &AbilitySystemComp)>().iter() {
+                let mut copy = asc.clone();
                 copy.ensure_runtime_init();
                 ascs.insert(id, copy);
             }
-            if let Ok(sk) = world.ecs.get::<&SkeletonComp>(e) {
-                skeletons.insert(id, (*sk).clone());
+        }
+
+        if (features & BRIDGE_FEAT_ANIM) != 0 {
+            for (_, (&id, sk)) in world.ecs.query::<(&EntityId, &SkeletonComp)>().iter() {
+                skeletons.insert(id, sk.clone());
             }
-            if let Ok(ap) = world.ecs.get::<&AnimPlayerComp>(e) {
+            for (_, (&id, ap)) in world.ecs.query::<(&EntityId, &AnimPlayerComp)>().iter() {
                 let sk = skeletons.get(&id);
                 anim_snapshots.insert(id, ap.inspect_snapshot(sk));
             }
-            if let Ok(cc) = world.ecs.get::<&CharacterControllerComp>(e) {
+        }
+
+        if (features & BRIDGE_FEAT_CHAR) != 0 {
+            for (_, (&id, cc)) in world
+                .ecs
+                .query::<(&EntityId, &CharacterControllerComp)>()
+                .iter()
+            {
                 char_snapshots.insert(id, cc.inspect_snapshot());
             }
-            if let Ok(na) = world.ecs.get::<&NavAgentComp>(e) {
+        }
+
+        if (features & BRIDGE_FEAT_NAV) != 0 {
+            for (_, (&id, na)) in world.ecs.query::<(&EntityId, &NavAgentComp)>().iter() {
                 nav_agent_snapshots.insert(id, na.inspect_snapshot());
             }
-            if let Ok(tv) = world.ecs.get::<&TriggerVolumeComp>(e) {
+            for (_, (&id, ea, ng)) in world
+                .ecs
+                .query::<(&EntityId, &EffectiveActive, &NavGridComp)>()
+                .iter()
+            {
+                if ea.0 && ng.enabled && ng.runtime.width > 0 && ng.runtime.depth > 0 {
+                    nav_grids.push((id, ng.clone()));
+                }
+            }
+            nav_grids.sort_unstable_by_key(|(id, _)| id.0);
+        }
+
+        if (features & BRIDGE_FEAT_TRIGGER) != 0 {
+            for (_, (&id, tv)) in world.ecs.query::<(&EntityId, &TriggerVolumeComp)>().iter() {
                 trigger_snapshots.insert(id, tv.inspect_snapshot());
             }
-            if let Ok(uc) = world.ecs.get::<&engine_ui::UiCanvasComp>(e) {
-                ui_canvases.insert(id, (*uc).clone());
+        }
+
+        if (features & BRIDGE_FEAT_UI) != 0 {
+            for (_, (&id, uc)) in world
+                .ecs
+                .query::<(&EntityId, &engine_ui::UiCanvasComp)>()
+                .iter()
+            {
+                ui_canvases.insert(id, uc.clone());
             }
-            if world.is_effective_active(id) {
-                if let Ok(ng) = world.ecs.get::<&NavGridComp>(e) {
-                    if ng.enabled && ng.runtime.width > 0 && ng.runtime.depth > 0 {
-                        nav_grids.push((id, (*ng).clone()));
-                    }
+        }
+
+        if (features & BRIDGE_FEAT_TERRAIN) != 0 {
+            for (_, (&id, ea, gtr, tc)) in world
+                .ecs
+                .query::<(
+                    &EntityId,
+                    &EffectiveActive,
+                    Option<&GlobalTransform>,
+                    &TerrainComp,
+                )>()
+                .iter()
+            {
+                if ea.0 {
+                    let global = gtr.map(|g| g.0).unwrap_or(Mat4::IDENTITY);
+                    terrains.push((id, global, tc.clone()));
                 }
-                if let Ok(tc) = world.ecs.get::<&TerrainComp>(e) {
-                    let global = world
-                        .ecs
-                        .get::<&GlobalTransform>(e)
-                        .map(|g| g.0)
-                        .unwrap_or(Mat4::IDENTITY);
-                    terrains.push((id, global, (*tc).clone()));
+            }
+            terrains.sort_unstable_by_key(|(id, _, _)| id.0);
+        }
+
+        if (features & BRIDGE_FEAT_CHEM) != 0 {
+            for (_, (&id, ea, ef)) in world
+                .ecs
+                .query::<(&EntityId, &EffectiveActive, &EnvironmentFieldComp)>()
+                .iter()
+            {
+                if ea.0 {
+                    chem_fields.push((id, ef.clone()));
                 }
-                if let Ok(ef) = world.ecs.get::<&EnvironmentFieldComp>(e) {
-                    chem_fields.push((id, (*ef).clone()));
-                }
-                if let Ok(dv) = world.ecs.get::<&DestructibleVoxelComp>(e) {
+            }
+            chem_fields.sort_unstable_by_key(|(id, _)| id.0);
+        }
+
+        if (features & BRIDGE_FEAT_DESTRUCT) != 0 {
+            for (_, (&id, ea, gtr, dv)) in world
+                .ecs
+                .query::<(
+                    &EntityId,
+                    &EffectiveActive,
+                    Option<&GlobalTransform>,
+                    &DestructibleVoxelComp,
+                )>()
+                .iter()
+            {
+                if ea.0 {
                     let vol = dv.volume_cow();
                     destruct_snapshots.insert(id, (dv.integrity(), vol.solid_count()));
-                    let global = world
-                        .ecs
-                        .get::<&GlobalTransform>(e)
+                    let global = gtr.map(|g| g.0).unwrap_or(Mat4::IDENTITY);
+                    destruct_volumes.insert(id, (global, dv.clone()));
+                }
+            }
+        }
+
+        if (features & BRIDGE_FEAT_PCG) != 0 {
+            let mut best_pcg: Option<(EntityId, u32)> = None;
+            for (_, (&id, ea, pcg)) in world
+                .ecs
+                .query::<(&EntityId, &EffectiveActive, &PcgWorldComp)>()
+                .iter()
+            {
+                if ea.0 && best_pcg.map(|(bid, _)| id.0 < bid.0).unwrap_or(true) {
+                    best_pcg = Some((id, pcg.recipe.seed));
+                }
+            }
+            pcg_seed = best_pcg.map(|(_, s)| s);
+        }
+
+        if (features & BRIDGE_FEAT_VOLUME) != 0 {
+            for (_, (&id, ea, gtr, tr, vc)) in world
+                .ecs
+                .query::<(
+                    &EntityId,
+                    &EffectiveActive,
+                    Option<&GlobalTransform>,
+                    Option<&Transform>,
+                    &VolumeComp,
+                )>()
+                .iter()
+            {
+                if ea.0 && vc.enabled {
+                    let model = gtr
                         .map(|g| g.0)
-                        .unwrap_or(Mat4::IDENTITY);
-                    destruct_volumes.insert(id, (global, (*dv).clone()));
+                        .unwrap_or_else(|| tr.map(|t| t.to_mat4()).unwrap_or(Mat4::IDENTITY));
+                    volumes.push((id, model, vc.clone()));
                 }
-                if pcg_seed.is_none() {
-                    if let Ok(pcg) = world.ecs.get::<&PcgWorldComp>(e) {
-                        pcg_seed = Some(pcg.recipe.seed);
-                    }
+            }
+            volumes.sort_unstable_by_key(|(id, _, _)| id.0);
+        }
+
+        if (features & BRIDGE_FEAT_WIND) != 0 {
+            let mut best_wf: Option<(EntityId, engine_wind::WindFieldComp)> = None;
+            for (_, (&id, ea, wf)) in world
+                .ecs
+                .query::<(&EntityId, &EffectiveActive, &engine_wind::WindFieldComp)>()
+                .iter()
+            {
+                if ea.0 && wf.enabled && best_wf.as_ref().map(|(bid, _)| id.0 < bid.0).unwrap_or(true)
+                {
+                    best_wf = Some((id, wf.sanitized()));
                 }
-                if let Ok(vc) = world.ecs.get::<&VolumeComp>(e) {
-                    if vc.enabled {
-                        volumes.push((id, model, (*vc).clone()));
-                    }
+            }
+            wind_field = best_wf.map(|(_, w)| w);
+
+            let mut motors_tagged: Vec<(EntityId, engine_wind::WindMotorInstance)> = Vec::new();
+            for (_, (&id, ea, gtr, tr, wm)) in world
+                .ecs
+                .query::<(
+                    &EntityId,
+                    &EffectiveActive,
+                    Option<&GlobalTransform>,
+                    Option<&Transform>,
+                    &engine_wind::WindMotorComp,
+                )>()
+                .iter()
+            {
+                if ea.0 && wm.enabled {
+                    let model = gtr
+                        .map(|g| g.0)
+                        .unwrap_or_else(|| tr.map(|t| t.to_mat4()).unwrap_or(Mat4::IDENTITY));
+                    motors_tagged.push((
+                        id,
+                        engine_wind::WindMotorInstance::from_component(wm, model, glam::Vec3::ZERO),
+                    ));
                 }
-                if wind_field.is_none() {
-                    if let Ok(wf) = world.ecs.get::<&engine_wind::WindFieldComp>(e) {
-                        if wf.enabled {
-                            wind_field = Some(wf.sanitized());
-                        }
-                    }
+            }
+            motors_tagged.sort_unstable_by_key(|(id, _)| id.0);
+            wind_motors = motors_tagged.into_iter().map(|(_, m)| m).collect();
+        }
+
+        if (features & BRIDGE_FEAT_SPLINE) != 0 {
+            for (_, (&id, ea, gtr, tr, sp)) in world
+                .ecs
+                .query::<(
+                    &EntityId,
+                    &EffectiveActive,
+                    Option<&GlobalTransform>,
+                    Option<&Transform>,
+                    &engine_curve::SplineComp,
+                )>()
+                .iter()
+            {
+                if ea.0 {
+                    let model = gtr
+                        .map(|g| g.0)
+                        .unwrap_or_else(|| tr.map(|t| t.to_mat4()).unwrap_or(Mat4::IDENTITY));
+                    splines.insert(id, (model, sp.clone()));
                 }
-                if let Ok(wm) = world.ecs.get::<&engine_wind::WindMotorComp>(e) {
-                    if wm.enabled {
-                        wind_motors.push(engine_wind::WindMotorInstance::from_component(
-                            &wm,
-                            model,
-                            glam::Vec3::ZERO,
-                        ));
-                    }
-                }
-                if let Ok(sp) = world.ecs.get::<&engine_curve::SplineComp>(e) {
-                    splines.insert(id, (model, (*sp).clone()));
-                }
-                if let Ok(seq) = world.ecs.get::<&engine_cinematics::SequencerComp>(e) {
+            }
+        }
+
+        if (features & BRIDGE_FEAT_CINEMATICS) != 0 {
+            for (_, (&id, ea, seq)) in world
+                .ecs
+                .query::<(&EntityId, &EffectiveActive, &engine_cinematics::SequencerComp)>()
+                .iter()
+            {
+                if ea.0 {
                     sequencer_states.insert(id, (seq.runtime.playing, seq.runtime.time));
                 }
             }
         }
 
+        let (kp, kjp) = if (features & BRIDGE_FEAT_INPUT) != 0 {
+            (keys_pressed.clone(), keys_just_pressed.clone())
+        } else {
+            (HashSet::new(), HashSet::new())
+        };
+
         Self {
+            current_owner: EntityId(0),
+            current_target: None,
+            current_ability_id: None,
+            current_source_label: String::new(),
+            loaded_features: features,
             positions,
             rotations,
             scales,
@@ -280,7 +574,7 @@ impl FrameBridge {
             nav_grids,
             trigger_snapshots,
             ui_canvases,
-            audio_backend_label: "Native + Wwise Emulation".to_string(),
+            audio_backend_label: String::new(),
             audio_bus_peaks_db: HashMap::new(),
             pcg_seed,
             volumes,
@@ -288,8 +582,8 @@ impl FrameBridge {
             wind_motors,
             splines,
             sequencer_states,
-            keys_pressed: keys_pressed.clone(),
-            keys_just_pressed: keys_just_pressed.clone(),
+            keys_pressed: kp,
+            keys_just_pressed: kjp,
             keys_just_released: HashSet::new(),
             mouse_pos: [0.0, 0.0],
             mouse_delta: [0.0, 0.0],
@@ -613,9 +907,34 @@ pub fn parse_luau_effect_def(tbl: &Table) -> LuaResult<GameplayEffectDef> {
     })
 }
 
+/// Cached stateless `ctx` SDK prototype & metatable stored once per `Lua` VM in `app_data`.
+/// Eliminates allocating ~35 Luau tables and ~252 boxed Rust closures on every entity hook call!
+struct CachedCtxProto {
+    _proto_key: mlua::RegistryKey,
+    ctx_mt_key: mlua::RegistryKey,
+}
+
+fn get_or_init_ctx_metatable(lua: &Lua) -> LuaResult<Table> {
+    if let Some(cached) = lua.app_data_ref::<CachedCtxProto>() {
+        return lua.registry_value::<Table>(&cached.ctx_mt_key);
+    }
+    let proto = build_stateless_ctx_prototype(lua)?;
+    let ctx_mt = lua.create_table()?;
+    ctx_mt.set("__index", proto.clone())?;
+    let proto_key = lua.create_registry_value(proto)?;
+    let ctx_mt_key = lua.create_registry_value(ctx_mt.clone())?;
+    lua.set_app_data(CachedCtxProto {
+        _proto_key: proto_key,
+        ctx_mt_key,
+    });
+    Ok(ctx_mt)
+}
+
 /// Build the rich `ctx` table passed into Luau `ScriptComp` callbacks, `GameplayAbility` coroutines,
-/// and `GameplayCue` handlers. Dynamic frame fields (`dt`, `sim_time`) are served through a metatable
-/// `__index` directly from `FrameBridge` so suspended coroutines ALWAYS see fresh `dt` / `sim_time`!
+/// and `GameplayCue` handlers. Shares one pre-registered stateless SDK prototype table per `Lua` VM
+/// via metatable `__index` (zero sub-table / 252-closure churn per hook!), while dynamic frame fields
+/// (`dt`, `sim_time`) and invocation identity (`current_owner`, `current_source_label`) stay live
+/// across multi-frame `coroutine.yield()` boundaries via `FrameBridge`!
 pub fn build_script_context(
     lua: &Lua,
     owner: EntityId,
@@ -625,6 +944,12 @@ pub fn build_script_context(
     params: &BTreeMap<String, ScriptValue>,
     task_factory: Option<&Function>,
 ) -> LuaResult<Table> {
+    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+        b.borrow_mut()
+            .set_invocation_context(owner, target, ability_id, source_label);
+    }
+    let ctx_mt = get_or_init_ctx_metatable(lua)?;
+
     let ctx = lua.create_table()?;
     ctx.set("owner", owner.0)?;
     if let Some(tid) = target {
@@ -632,8 +957,60 @@ pub fn build_script_context(
     }
     if let Some(aid) = ability_id {
         ctx.set("ability_id", aid)?;
+        let aid_str = aid.to_string();
+        ctx.set(
+            "commit_ability",
+            lua.create_function(move |lua, ()| -> LuaResult<(bool, Option<String>)> {
+                let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() else {
+                    return Ok((false, Some("No active FrameBridge".to_string())));
+                };
+                let mut br = b.borrow_mut();
+                let res = br
+                    .ascs
+                    .get_mut(&owner)
+                    .ok_or_else(|| "Owner has no AbilitySystemComp".to_string())
+                    .and_then(|asc| asc.commit_ability(&aid_str, owner.0));
+                match res {
+                    Ok(_) => {
+                        br.commands.push(ScriptCommand::CommitAbility {
+                            entity: owner,
+                            ability_id: aid_str.clone(),
+                        });
+                        Ok((true, None))
+                    }
+                    Err(reason) => Ok((false, Some(reason))),
+                }
+            })?,
+        )?;
     }
     ctx.set("params", script_params_to_table(lua, params)?)?;
+    if let Some(tf) = task_factory {
+        let task_api: Table = tf.call(())?;
+        ctx.set("task", task_api)?;
+    }
+    let _ = ctx.set_metatable(Some(ctx_mt));
+    Ok(ctx)
+}
+
+fn parse_chem_elem(s: &str) -> ElementKind {
+    match s.to_ascii_lowercase().as_str() {
+        "fire" | "heat" | "burn" => ElementKind::Fire,
+        "water" | "rain" | "wet" => ElementKind::Water,
+        "oil" | "sludge" => ElementKind::Oil,
+        "frost" | "ice" | "cold" => ElementKind::Frost,
+        "electricity" | "electric" | "lightning" | "shock" => ElementKind::Electricity,
+        "wind" => ElementKind::Wind,
+        "fuel" | "grass" => ElementKind::Fuel,
+        "extinguish" | "douse" => ElementKind::Extinguish,
+        _ => ElementKind::Fire,
+    }
+}
+
+/// Build ONCE per `Lua` VM: stateless SDK prototype table holding all sub-tables (`ctx.world`, `ctx.gas`,
+/// `ctx.anim`, `ctx.terrain`, `ctx.chem`, `ctx.input`, `ctx.ui`, `ctx.audio`, `ctx.debug`, etc.) plus
+/// chained metatable `__index` serving live `dt` / `sim_time` from `FrameBridge`.
+fn build_stateless_ctx_prototype(lua: &Lua) -> LuaResult<Table> {
+    let ctx = lua.create_table()?;
 
     // Dynamic metatable for `ctx.dt` and `ctx.sim_time` so suspended coroutines never see stale frame times!
     let mt = lua.create_table()?;
@@ -661,29 +1038,31 @@ pub fn build_script_context(
     )?;
     let _ = ctx.set_metatable(Some(mt));
 
-    // Logging helpers
-    let src_info = source_label.to_string();
+    // Logging helpers (read current_source_label dynamically from FrameBridge)
     ctx.set(
         "log",
-        lua.create_function(move |lua, msg: String| {
+        lua.create_function(|lua, msg: String| {
             if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                b.borrow_mut().logs.push(ScriptLogEntry {
+                let mut br = b.borrow_mut();
+                let source = br.current_source_label.clone();
+                br.logs.push(ScriptLogEntry {
                     level: ScriptLogLevel::Info,
-                    source: src_info.clone(),
+                    source,
                     message: msg,
                 });
             }
             Ok(())
         })?,
     )?;
-    let src_warn = source_label.to_string();
     ctx.set(
         "warn",
-        lua.create_function(move |lua, msg: String| {
+        lua.create_function(|lua, msg: String| {
             if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                b.borrow_mut().logs.push(ScriptLogEntry {
+                let mut br = b.borrow_mut();
+                let source = br.current_source_label.clone();
+                br.logs.push(ScriptLogEntry {
                     level: ScriptLogLevel::Warn,
-                    source: src_warn.clone(),
+                    source,
                     message: msg,
                 });
             }
@@ -694,7 +1073,7 @@ pub fn build_script_context(
     // Cue emitter: ctx.cue(tag, payload?)
     ctx.set(
         "cue",
-        lua.create_function(move |lua, (tag, payload_opt): (String, Option<Value>)| {
+        lua.create_function(|lua, (tag, payload_opt): (String, Option<Value>)| {
             let (position, payload) = match payload_opt {
                 Some(ref val) => {
                     let pos = if let Value::Table(ref t) = *val {
@@ -710,12 +1089,15 @@ pub fn build_script_context(
                 None => (None, serde_json::Value::Null),
             };
             if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                b.borrow_mut().commands.push(ScriptCommand::EmitGameplayCue {
+                let mut br = b.borrow_mut();
+                let owner = br.current_owner;
+                let target = br.current_target.unwrap_or(owner);
+                br.commands.push(ScriptCommand::EmitGameplayCue {
                     cue: GameplayCueEvent {
                         cue_tag: GameplayTag::new(tag),
                         op: GameplayCueOp::Executed,
                         source_entity: owner.0,
-                        target_entity: target.unwrap_or(owner).0,
+                        target_entity: target.0,
                         magnitude: 0.0,
                         position,
                         payload,
@@ -1165,7 +1547,7 @@ pub fn build_script_context(
     gas_api.set(
         "apply_effect",
         lua.create_function(
-            move |lua, (target_id, ge_tbl, sbc_opt): (u64, Table, Option<Table>)| {
+            |lua, (target_id, ge_tbl, sbc_opt): (u64, Table, Option<Table>)| {
                 let def = parse_luau_effect_def(&ge_tbl)?;
                 let mut sbc = BTreeMap::new();
                 if let Some(st) = sbc_opt {
@@ -1179,6 +1561,7 @@ pub fn build_script_context(
                 }
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     let mut br = b.borrow_mut();
+                    let owner = br.current_owner;
                     // Keep bridge ASC snapshot in sync for non-CustomCalc effects so subsequent
                     // same-tick `get_attr`, `has_tag`, and `commit_ability` observe consistent state!
                     let has_custom = def
@@ -1247,8 +1630,8 @@ pub fn build_script_context(
     gas_api.set(
         "send_event",
         lua.create_function(
-            move |lua,
-                  (target_id, tag, mag_opt, payload_opt): (
+            |lua,
+             (target_id, tag, mag_opt, payload_opt): (
                 u64,
                 String,
                 Option<f32>,
@@ -1259,7 +1642,9 @@ pub fn build_script_context(
                     .unwrap_or(serde_json::Value::Null);
                 let mag = finite_f32(mag_opt.unwrap_or(0.0), 0.0);
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut().commands.push(ScriptCommand::SendGameplayEvent {
+                    let mut br = b.borrow_mut();
+                    let owner = br.current_owner;
+                    br.commands.push(ScriptCommand::SendGameplayEvent {
                         event: GameplayEvent {
                             tag: GameplayTag::new(tag),
                             instigator: owner.0,
@@ -1280,11 +1665,12 @@ pub fn build_script_context(
     anim_api.set(
         "play",
         lua.create_function(
-            move |lua, (clip_or_state, crossfade_opt, ent_opt): (String, Option<f32>, Option<u64>)| -> LuaResult<()> {
-                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+            |lua, (clip_or_state, crossfade_opt, ent_opt): (String, Option<f32>, Option<u64>)| -> LuaResult<()> {
                 let crossfade = finite_f32(crossfade_opt.unwrap_or(0.0), 0.0).clamp(0.0, 5.0);
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut().commands.push(ScriptCommand::AnimPlay {
+                    let mut br = b.borrow_mut();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.commands.push(ScriptCommand::AnimPlay {
                         entity,
                         clip_or_state,
                         crossfade,
@@ -1297,8 +1683,7 @@ pub fn build_script_context(
     anim_api.set(
         "play_layer",
         lua.create_function(
-            move |lua, (layer_name, clip_name, opts_opt, ent_opt): (String, String, Option<Table>, Option<u64>)| -> LuaResult<()> {
-                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+            |lua, (layer_name, clip_name, opts_opt, ent_opt): (String, String, Option<Table>, Option<u64>)| -> LuaResult<()> {
                 let mut mask: Option<BoneMask> = None;
                 let mut mode: Option<LayerBlendMode> = None;
                 let mut blend_in = 0.08f32;
@@ -1335,7 +1720,9 @@ pub fn build_script_context(
                     }
                 }
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut().commands.push(ScriptCommand::AnimPlayLayer {
+                    let mut br = b.borrow_mut();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.commands.push(ScriptCommand::AnimPlayLayer {
                         entity,
                         layer_name,
                         clip_name,
@@ -1353,10 +1740,11 @@ pub fn build_script_context(
     anim_api.set(
         "stop_layer",
         lua.create_function(
-            move |lua, (layer_name, ent_opt): (String, Option<u64>)| -> LuaResult<()> {
-                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+            |lua, (layer_name, ent_opt): (String, Option<u64>)| -> LuaResult<()> {
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut().commands.push(ScriptCommand::AnimStopLayer {
+                    let mut br = b.borrow_mut();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.commands.push(ScriptCommand::AnimStopLayer {
                         entity,
                         layer_name,
                     });
@@ -1368,11 +1756,12 @@ pub fn build_script_context(
     anim_api.set(
         "set_float",
         lua.create_function(
-            move |lua, (param, val, ent_opt): (String, f32, Option<u64>)| -> LuaResult<()> {
-                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+            |lua, (param, val, ent_opt): (String, f32, Option<u64>)| -> LuaResult<()> {
                 let v = finite_f32(val, 0.0);
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut().commands.push(ScriptCommand::AnimSetParam {
+                    let mut br = b.borrow_mut();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.commands.push(ScriptCommand::AnimSetParam {
                         entity,
                         param,
                         value: AnimParamValue::Float(v),
@@ -1385,10 +1774,11 @@ pub fn build_script_context(
     anim_api.set(
         "set_bool",
         lua.create_function(
-            move |lua, (param, val, ent_opt): (String, bool, Option<u64>)| -> LuaResult<()> {
-                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+            |lua, (param, val, ent_opt): (String, bool, Option<u64>)| -> LuaResult<()> {
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut().commands.push(ScriptCommand::AnimSetParam {
+                    let mut br = b.borrow_mut();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.commands.push(ScriptCommand::AnimSetParam {
                         entity,
                         param,
                         value: AnimParamValue::Bool(val),
@@ -1401,10 +1791,11 @@ pub fn build_script_context(
     anim_api.set(
         "set_int",
         lua.create_function(
-            move |lua, (param, val, ent_opt): (String, i32, Option<u64>)| -> LuaResult<()> {
-                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+            |lua, (param, val, ent_opt): (String, i32, Option<u64>)| -> LuaResult<()> {
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut().commands.push(ScriptCommand::AnimSetParam {
+                    let mut br = b.borrow_mut();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.commands.push(ScriptCommand::AnimSetParam {
                         entity,
                         param,
                         value: AnimParamValue::Int(val),
@@ -1417,10 +1808,11 @@ pub fn build_script_context(
     anim_api.set(
         "set_trigger",
         lua.create_function(
-            move |lua, (param, ent_opt): (String, Option<u64>)| -> LuaResult<()> {
-                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+            |lua, (param, ent_opt): (String, Option<u64>)| -> LuaResult<()> {
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut().commands.push(ScriptCommand::AnimSetParam {
+                    let mut br = b.borrow_mut();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.commands.push(ScriptCommand::AnimSetParam {
                         entity,
                         param,
                         value: AnimParamValue::Trigger(true),
@@ -1433,12 +1825,13 @@ pub fn build_script_context(
     anim_api.set(
         "set_ik_target",
         lua.create_function(
-            move |lua, (ik_name, pos_val, weight_opt, enabled_opt, ent_opt): (String, Value, Option<f32>, Option<bool>, Option<u64>)| -> LuaResult<()> {
-                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+            |lua, (ik_name, pos_val, weight_opt, enabled_opt, ent_opt): (String, Value, Option<f32>, Option<bool>, Option<u64>)| -> LuaResult<()> {
                 let target_world = parse_vec3(&pos_val)?;
                 let weight = weight_opt.map(|w| finite_f32(w, 1.0).clamp(0.0, 1.0));
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut().commands.push(ScriptCommand::AnimSetIkTarget {
+                    let mut br = b.borrow_mut();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.commands.push(ScriptCommand::AnimSetIkTarget {
                         entity,
                         ik_name,
                         target_world,
@@ -1453,14 +1846,14 @@ pub fn build_script_context(
     anim_api.set(
         "set_quantize_fps",
         lua.create_function(
-            move |lua, (fps_opt, ent_opt): (Option<f32>, Option<u64>)| -> LuaResult<()> {
-                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+            |lua, (fps_opt, ent_opt): (Option<f32>, Option<u64>)| -> LuaResult<()> {
                 let fps = fps_opt
                     .filter(|&f| f.is_finite() && f >= 1.0)
                     .map(|f| f.clamp(1.0, 240.0));
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut()
-                        .commands
+                    let mut br = b.borrow_mut();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.commands
                         .push(ScriptCommand::AnimSetQuantizeFps { entity, fps });
                 }
                 Ok(())
@@ -1470,13 +1863,13 @@ pub fn build_script_context(
     anim_api.set(
         "squash_stretch",
         lua.create_function(
-            move |lua, (scale_y, dur_opt, ent_opt): (f32, Option<f32>, Option<u64>)| -> LuaResult<()> {
-                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+            |lua, (scale_y, dur_opt, ent_opt): (f32, Option<f32>, Option<u64>)| -> LuaResult<()> {
                 let sy = finite_f32(scale_y, 0.75).clamp(0.35, 2.2);
                 let duration = finite_f32(dur_opt.unwrap_or(0.22), 0.22).clamp(0.02, 2.0);
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut()
-                        .commands
+                    let mut br = b.borrow_mut();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.commands
                         .push(ScriptCommand::AnimSquashStretch {
                             entity,
                             scale_y: sy,
@@ -1489,21 +1882,27 @@ pub fn build_script_context(
     )?;
     anim_api.set(
         "get_state",
-        lua.create_function(move |lua, ent_opt: Option<u64>| -> LuaResult<Option<String>> {
-            let entity = ent_opt.map(EntityId).unwrap_or(owner);
+        lua.create_function(|lua, ent_opt: Option<u64>| -> LuaResult<Option<String>> {
             let res = lua
                 .app_data_ref::<RefCell<FrameBridge>>()
-                .and_then(|b| b.borrow().anim_snapshots.get(&entity).map(|s| s.current_state.clone()));
+                .and_then(|b| {
+                    let br = b.borrow();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.anim_snapshots.get(&entity).map(|s| s.current_state.clone())
+                });
             Ok(res)
         })?,
     )?;
     anim_api.set(
         "get_time",
-        lua.create_function(move |lua, ent_opt: Option<u64>| -> LuaResult<Option<f32>> {
-            let entity = ent_opt.map(EntityId).unwrap_or(owner);
+        lua.create_function(|lua, ent_opt: Option<u64>| -> LuaResult<Option<f32>> {
             let res = lua
                 .app_data_ref::<RefCell<FrameBridge>>()
-                .and_then(|b| b.borrow().anim_snapshots.get(&entity).map(|s| s.state_time));
+                .and_then(|b| {
+                    let br = b.borrow();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.anim_snapshots.get(&entity).map(|s| s.state_time)
+                });
             Ok(res)
         })?,
     )?;
@@ -1682,19 +2081,6 @@ pub fn build_script_context(
 
     // ── ctx.chem (Persistent Environment Field & Elemental Chemistry API) ──
     let chem_api = lua.create_table()?;
-    let parse_elem = |s: &str| -> ElementKind {
-        match s.to_ascii_lowercase().as_str() {
-            "fire" | "heat" | "burn" => ElementKind::Fire,
-            "water" | "rain" | "wet" => ElementKind::Water,
-            "oil" | "sludge" => ElementKind::Oil,
-            "frost" | "ice" | "cold" => ElementKind::Frost,
-            "electricity" | "electric" | "lightning" | "shock" => ElementKind::Electricity,
-            "wind" => ElementKind::Wind,
-            "fuel" | "grass" => ElementKind::Fuel,
-            "extinguish" | "douse" => ElementKind::Extinguish,
-            _ => ElementKind::Fire,
-        }
-    };
     chem_api.set(
         "sample",
         lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<Value> {
@@ -1760,7 +2146,7 @@ pub fn build_script_context(
                 if !x.is_finite() || !z.is_finite() || !r.is_finite() || r <= 0.0 || !s.is_finite() || s <= 0.0 {
                     return Ok(());
                 }
-                let elem = parse_elem(&element_str);
+                let elem = parse_chem_elem(&element_str);
                 let rc = r.clamp(0.05, 16.0);
                 let sc = s.clamp(0.05, 4.0);
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
@@ -2430,41 +2816,7 @@ pub fn build_script_context(
     )?;
     ctx.set("volume", volume_api)?;
 
-    // ── Ability-specific APIs: ctx.task & ctx.commit_ability() ──
-    if let Some(aid) = ability_id {
-        let aid_str = aid.to_string();
-        ctx.set(
-            "commit_ability",
-            lua.create_function(move |lua, ()| -> LuaResult<(bool, Option<String>)> {
-                let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() else {
-                    return Ok((false, Some("No active FrameBridge".to_string())));
-                };
-                let mut br = b.borrow_mut();
-                let res = br
-                    .ascs
-                    .get_mut(&owner)
-                    .ok_or_else(|| "Owner has no AbilitySystemComp".to_string())
-                    .and_then(|asc| asc.commit_ability(&aid_str, owner.0));
-                match res {
-                    Ok(_) => {
-                        br.commands.push(ScriptCommand::CommitAbility {
-                            entity: owner,
-                            ability_id: aid_str.clone(),
-                        });
-                        Ok((true, None))
-                    }
-                    Err(reason) => Ok((false, Some(reason))),
-                }
-            })?,
-        )?;
-    }
-
-    if let Some(tf) = task_factory {
-        let task_api: Table = tf.call(())?;
-        ctx.set("task", task_api)?;
-    }
-
-    crate::sdk_bridge::attach_sdk_apis(lua, &ctx, owner, None, None)?;
+    crate::sdk_bridge::attach_sdk_apis(lua, &ctx, EntityId(0), None, None)?;
 
     Ok(ctx)
 }

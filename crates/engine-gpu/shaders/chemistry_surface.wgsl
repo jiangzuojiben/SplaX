@@ -91,8 +91,10 @@ fn cs_chemistry_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Idempotently start from immutable rest RGB (preserving live_splats deformed positions from trails/skinning!)
     let packed_col = bitcast<u32>(rest_sp.cov0_color.w);
     if (u.counts.w == 0u || u.counts.y == 0u || u.counts.z == 0u) {
-        sp.cov0_color.w = rest_sp.cov0_color.w;
-        live_splats[splat_idx] = sp;
+        if (bitcast<u32>(sp.cov0_color.w) != packed_col) {
+            sp.cov0_color.w = rest_sp.cov0_color.w;
+            live_splats[splat_idx] = sp;
+        }
         return;
     }
 
@@ -105,8 +107,10 @@ fn cs_chemistry_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let uv = (world_pos.xz - u.field_bounds.xy) * u.field_bounds.zw;
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        sp.cov0_color.w = rest_sp.cov0_color.w;
-        live_splats[splat_idx] = sp;
+        if (bitcast<u32>(sp.cov0_color.w) != packed_col) {
+            sp.cov0_color.w = rest_sp.cov0_color.w;
+            live_splats[splat_idx] = sp;
+        }
         return;
     }
 
@@ -116,19 +120,35 @@ fn cs_chemistry_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
     let frost = clamp(chem.z, 0.0, 1.0);
     let charge = clamp(chem.w, 0.0, 1.0);
 
+    let has_char = (react & 1u) != 0u && char_ash > 0.02;
+    let has_frost = (react & 2u) != 0u && frost > 0.02;
+    let has_burn = (react & 1u) != 0u && burn > 0.02;
+    let has_charge = (react & 4u) != 0u && charge > 0.03;
+
+    // Fast branch-skip BOTH fbm2 calls for untouched splats; restore cleanly if previously tinted.
+    if (!has_char && !has_frost && !has_burn && !has_charge) {
+        if (bitcast<u32>(sp.cov0_color.w) != packed_col) {
+            sp.cov0_color.w = rest_sp.cov0_color.w;
+            live_splats[splat_idx] = sp;
+        }
+        return;
+    }
+
     var r = f32(packed_col & 0xffu) / 255.0;
     var g = f32((packed_col >> 8u) & 0xffu) / 255.0;
     var b = f32((packed_col >> 16u) & 0xffu) / 255.0;
     var ramp = (packed_col >> 24u) & 0xffu;
 
     let t = u.time_params.x;
-    // Organic world-space noise breaks up 64x64 grid blockiness into stylized elemental edges
-    let n_static = fbm2(world_pos.xz * 2.6 + vec2<f32>(world_pos.y * 1.4, -world_pos.y * 0.9));
-    let n_anim = fbm2(world_pos.xz * 3.1 - vec2<f32>(t * 1.9, t * 2.4));
+    // Organic world-space noise evaluated lazily only for active elemental channels
+    var n_static = 0.5;
+    if (has_char || has_frost) {
+        n_static = fbm2(world_pos.xz * 2.6 + vec2<f32>(world_pos.y * 1.4, -world_pos.y * 0.9));
+    }
     var override_ramp = false;
 
     // 1. Char / soot darkening (persistent scorched ground with ragged ash rim)
-    if ((react & 1u) != 0u && char_ash > 0.02) {
+    if (has_char) {
         let char_mask = smoothstep(0.03, 0.28, char_ash + (n_static - 0.5) * 0.16);
         let ca = clamp(char_mask * char_ash * u.time_params.z * 1.15, 0.0, 0.90);
         if (ca > 0.10) {
@@ -141,7 +161,7 @@ fn cs_chemistry_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // 2. Frost / ice crust cyan-white sheen with crystalline facets & sharp frost edge
-    if ((react & 2u) != 0u && frost > 0.02) {
+    if (has_frost) {
         let frost_edge = smoothstep(0.04, 0.22, frost + (n_static - 0.48) * 0.22);
         let sparkle = smoothstep(0.68, 0.92, value_noise2(world_pos.xz * 7.5 + vec2<f32>(world_pos.y * 4.0, t * 0.35)));
         let fr = clamp(frost_edge * (0.45 + 0.55 * frost) * u.time_params.w, 0.0, 0.92);
@@ -157,7 +177,8 @@ fn cs_chemistry_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // 3. Active fire ember glow (BotW-style stepped crimson -> bright orange -> hot gold core)
-    if ((react & 1u) != 0u && burn > 0.02) {
+    if (has_burn) {
+        let n_anim = fbm2(world_pos.xz * 3.1 - vec2<f32>(t * 1.9, t * 2.4));
         let fire_wave = burn + (n_anim - 0.45) * 0.28;
         let flicker = 0.84 + 0.16 * sin(t * 19.0 + world_pos.x * 7.3 + world_pos.z * 5.9);
         let ba = clamp(smoothstep(0.04, 0.30, fire_wave) * u.time_params.y * flicker, 0.0, 0.96);
@@ -179,7 +200,7 @@ fn cs_chemistry_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // 4. Electric charge high-frequency jagged cyan-white conduction veins
-    if ((react & 4u) != 0u && charge > 0.03) {
+    if (has_charge) {
         let vein = abs(value_noise2(world_pos.xz * 4.2 + vec2<f32>(t * 9.0, -t * 7.5)) - 0.5) * 2.0;
         let bolt_line = smoothstep(0.45, 0.08, vein);
         let arc_pulse = 0.65 + 0.35 * sin(t * 46.0 + world_pos.x * 13.0 - world_pos.z * 11.0);
@@ -203,7 +224,8 @@ fn cs_chemistry_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ug = u32(clamp(round(g * 255.0), 0.0, 255.0));
     let ub = u32(clamp(round(b * 255.0), 0.0, 255.0));
     let new_packed = ur | (ug << 8u) | (ub << 16u) | (ramp << 24u);
-    sp.cov0_color.w = bitcast<f32>(new_packed);
-
-    live_splats[splat_idx] = sp;
+    if (bitcast<u32>(sp.cov0_color.w) != new_packed) {
+        sp.cov0_color.w = bitcast<f32>(new_packed);
+        live_splats[splat_idx] = sp;
+    }
 }

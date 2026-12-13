@@ -102,23 +102,71 @@ pub fn step_spring_bones(
     root_world: Mat4,
     dt: f32,
 ) {
-    if !dt.is_finite() || dt <= 0.0 {
+    if !dt.is_finite() || dt <= 0.0 || !rig.bones.iter().any(|b| b.spring.is_some()) {
         return;
     }
+    let order = rig.topological_order();
+    let mut scratch = Vec::with_capacity(rig.bones.len());
+    step_spring_bones_with_scratch(
+        rig,
+        local_poses,
+        spring_states,
+        root_world,
+        dt,
+        &order,
+        &mut scratch,
+    );
+}
+
+/// Zero-allocation, O(N) incremental topological spring-bone solver reusing `order` and `model_scratch`.
+pub fn step_spring_bones_with_scratch(
+    rig: &SkeletonRig,
+    local_poses: &mut [BonePose],
+    spring_states: &mut [SpringBoneRuntime],
+    root_world: Mat4,
+    dt: f32,
+    order: &[usize],
+    model_scratch: &mut Vec<Mat4>,
+) {
+    if !dt.is_finite() || dt <= 0.0 || !rig.bones.iter().any(|b| b.spring.is_some()) {
+        return;
+    }
+    let n = rig.bones.len();
     let clamped_dt = dt.min(0.1);
     let substeps = ((clamped_dt / (1.0 / 120.0)).ceil() as u32).clamp(1, 8);
     let sub_dt = clamped_dt / substeps as f32;
 
-    let order = rig.topological_order();
-    for idx in order {
+    model_scratch.clear();
+    model_scratch.resize(n, Mat4::IDENTITY);
+
+    for &idx in order {
+        if idx >= n {
+            continue;
+        }
+        let parent_m = rig.bones[idx]
+            .parent
+            .filter(|&p| p < n && p != idx)
+            .map(|p| model_scratch[p])
+            .unwrap_or(Mat4::IDENTITY);
+        let local_m = local_poses
+            .get(idx)
+            .copied()
+            .unwrap_or_else(|| rig.bones[idx].rest_pose())
+            .to_mat4();
+        let combined = parent_m * local_m;
+        model_scratch[idx] = if combined.is_finite() {
+            combined
+        } else {
+            Mat4::IDENTITY
+        };
+
         let Some(sp) = rig.bones[idx].spring else {
             continue;
         };
         if idx >= local_poses.len() || idx >= spring_states.len() {
             continue;
         }
-        let model = rig.compute_model_matrices(local_poses);
-        let bw = root_world * model[idx];
+        let bw = root_world * model_scratch[idx];
         if !bw.is_finite() {
             continue;
         }
@@ -180,5 +228,13 @@ pub fn step_spring_bones(
         let bwq = extract_world_quat(bw);
         let local_delta = sanitize_quat(bwq.inverse() * delta_w * bwq);
         local_poses[idx].rot = sanitize_quat(local_poses[idx].rot * local_delta);
+
+        // Update model_scratch[idx] in-place so child spring bones see the updated parent transform!
+        let updated = parent_m * local_poses[idx].to_mat4();
+        model_scratch[idx] = if updated.is_finite() {
+            updated
+        } else {
+            Mat4::IDENTITY
+        };
     }
 }

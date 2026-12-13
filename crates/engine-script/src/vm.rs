@@ -1,5 +1,9 @@
 use crate::commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel, ScriptStepOutput};
-use crate::gas_bridge::{FrameBridge, build_script_context};
+use crate::gas_bridge::{
+    BRIDGE_FEAT_ALL, BRIDGE_FEAT_AUDIO, BRIDGE_FEAT_DEBUG, BRIDGE_FEAT_GAS, BRIDGE_FEAT_INPUT,
+    BRIDGE_FEAT_SCENE, BRIDGE_FEAT_UI, BRIDGE_FEAT_WORLD, FrameBridge, build_script_context,
+    scan_source_bridge_features,
+};
 use crate::reloader::ScriptHotReloader;
 pub use crate::snapshot::{ScriptBackendKind, ScriptRuntimeSnapshot, normalize_module_name};
 use crate::tasks::{
@@ -9,8 +13,8 @@ use engine_anim::{AnimPlayerComp, BoneSocketComp, SkeletonComp};
 use engine_chemistry::EnvironmentFieldComp;
 use engine_core::time::{Duration, Instant};
 use engine_ecs::components::{
-    Active, CustomDataComp, DirectionalLightComp, EntityId, PointLightComp, RectLightComp,
-    ScriptComp, ScriptValue, SpotLightComp, Tags, Transform,
+    Active, CustomDataComp, DirectionalLightComp, EffectiveActive, EntityId, PointLightComp,
+    RectLightComp, ScriptComp, ScriptValue, SpotLightComp, Tags, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gameplay::{
@@ -38,6 +42,156 @@ const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const HOT_RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_CONSOLE_LOGS: usize = 256;
 const MAX_COMMAND_FLUSH_DEPTH: usize = 6;
+
+const HOOK_ON_ENTER_TREE: u32 = 1 << 0;
+const HOOK_ON_READY: u32 = 1 << 1;
+const HOOK_ON_INIT: u32 = 1 << 2;
+const HOOK_ON_FRAME: u32 = 1 << 3;
+const HOOK_ON_PHYSICS_TICK: u32 = 1 << 4;
+const HOOK_ON_TICK: u32 = 1 << 5;
+const HOOK_ON_EVENT: u32 = 1 << 6;
+const HOOK_ON_INPUT: u32 = 1 << 7;
+const HOOK_ON_UNHANDLED_INPUT: u32 = 1 << 8;
+const HOOK_ON_ACTION: u32 = 1 << 9;
+const HOOK_ON_TRIGGER_ENTER: u32 = 1 << 10;
+const HOOK_ON_TRIGGER_STAY: u32 = 1 << 11;
+const HOOK_ON_TRIGGER_EXIT: u32 = 1 << 12;
+const HOOK_ON_RELOAD: u32 = 1 << 13;
+const HOOK_ON_CUE: u32 = 1 << 14;
+const HOOK_ON_EXIT_TREE: u32 = 1 << 15;
+const HOOK_ON_DESTROY: u32 = 1 << 16;
+const HOOK_ON_ACTIVATE: u32 = 1 << 17;
+const HOOK_ON_END: u32 = 1 << 18;
+
+fn compute_module_hooks_mask(tbl: &Table) -> u32 {
+    const CHECKS: [(&str, u32); 19] = [
+        ("on_enter_tree", HOOK_ON_ENTER_TREE),
+        ("on_ready", HOOK_ON_READY),
+        ("on_init", HOOK_ON_INIT),
+        ("on_frame", HOOK_ON_FRAME),
+        ("on_physics_tick", HOOK_ON_PHYSICS_TICK),
+        ("on_tick", HOOK_ON_TICK),
+        ("on_event", HOOK_ON_EVENT),
+        ("on_input", HOOK_ON_INPUT),
+        ("on_unhandled_input", HOOK_ON_UNHANDLED_INPUT),
+        ("on_action", HOOK_ON_ACTION),
+        ("on_trigger_enter", HOOK_ON_TRIGGER_ENTER),
+        ("on_trigger_stay", HOOK_ON_TRIGGER_STAY),
+        ("on_trigger_exit", HOOK_ON_TRIGGER_EXIT),
+        ("on_reload", HOOK_ON_RELOAD),
+        ("on_cue", HOOK_ON_CUE),
+        ("on_exit_tree", HOOK_ON_EXIT_TREE),
+        ("on_destroy", HOOK_ON_DESTROY),
+        ("on_activate", HOOK_ON_ACTIVATE),
+        ("on_end", HOOK_ON_END),
+    ];
+    let mut mask = 0u32;
+    for (name, bit) in CHECKS {
+        if tbl.get::<Function>(name).is_ok() {
+            mask |= bit;
+        }
+    }
+    mask
+}
+
+#[inline]
+fn hook_name_to_bit(hook_name: &str) -> u32 {
+    match hook_name {
+        "on_enter_tree" => HOOK_ON_ENTER_TREE,
+        "on_ready" => HOOK_ON_READY,
+        "on_init" => HOOK_ON_INIT,
+        "on_frame" => HOOK_ON_FRAME,
+        "on_physics_tick" => HOOK_ON_PHYSICS_TICK,
+        "on_tick" => HOOK_ON_TICK,
+        "on_event" => HOOK_ON_EVENT,
+        "on_input" => HOOK_ON_INPUT,
+        "on_unhandled_input" => HOOK_ON_UNHANDLED_INPUT,
+        "on_action" => HOOK_ON_ACTION,
+        "on_trigger_enter" => HOOK_ON_TRIGGER_ENTER,
+        "on_trigger_stay" => HOOK_ON_TRIGGER_STAY,
+        "on_trigger_exit" => HOOK_ON_TRIGGER_EXIT,
+        "on_reload" => HOOK_ON_RELOAD,
+        "on_cue" => HOOK_ON_CUE,
+        "on_exit_tree" => HOOK_ON_EXIT_TREE,
+        "on_destroy" => HOOK_ON_DESTROY,
+        "on_activate" => HOOK_ON_ACTIVATE,
+        "on_end" => HOOK_ON_END,
+        _ => 0,
+    }
+}
+
+/// Returns `true` if any command in `cmds` mutates `GameWorld` or runtime state visible
+/// to subsequent scripts on the same tick (requiring a fresh `FrameBridge` snapshot).
+#[inline]
+fn commands_mutate_world(cmds: &[ScriptCommand]) -> bool {
+    cmds.iter().any(|cmd| {
+        !matches!(
+            cmd,
+            ScriptCommand::ApplyImpulse { .. }
+                | ScriptCommand::TerrainAddTrail { .. }
+                | ScriptCommand::DestructBlast { .. }
+                | ScriptCommand::AudioPostEvent { .. }
+                | ScriptCommand::AudioPlayFile { .. }
+                | ScriptCommand::AudioStopEntity { .. }
+                | ScriptCommand::AudioStopPlaying { .. }
+                | ScriptCommand::AudioStopAll
+                | ScriptCommand::AudioSetRtpc { .. }
+                | ScriptCommand::AudioSetSwitch { .. }
+                | ScriptCommand::AudioSetState { .. }
+                | ScriptCommand::AudioPostTrigger { .. }
+                | ScriptCommand::AudioLoadBank { .. }
+                | ScriptCommand::AudioSetBus { .. }
+                | ScriptCommand::AddFluidImpulse { .. }
+                | ScriptCommand::InputAction(_)
+                | ScriptCommand::DebugAction(_)
+                | ScriptCommand::VfxAction(_)
+                | ScriptCommand::WindAction(_)
+                | ScriptCommand::SequenceAction(_)
+                | ScriptCommand::RenderExt(_)
+                | ScriptCommand::Texture(_)
+                | ScriptCommand::SplatPatch(_)
+                | ScriptCommand::SplatSetActiveCount(_)
+                | ScriptCommand::PaintStampDecal(_)
+                | ScriptCommand::CameraAction(_)
+                | ScriptCommand::SceneAction(_)
+                | ScriptCommand::SetCursorLocked(_)
+        )
+    })
+}
+
+/// Collect ONLY active, enabled `ScriptComp` entities using a sparse `hecs` archetype query
+/// (avoiding O(N) full-world entity scans 5x/frame), sorted deterministically by `EntityId`.
+fn collect_active_script_entities(world: &GameWorld) -> Vec<(EntityId, ScriptComp)> {
+    let mut out = Vec::new();
+    for (_, (&id, ea, sc)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &ScriptComp)>()
+        .iter()
+    {
+        if ea.0 && sc.enabled && !sc.script_path.trim().is_empty() {
+            out.push((id, sc.clone()));
+        }
+    }
+    out.sort_unstable_by_key(|(id, _)| id.0);
+    out
+}
+
+/// Collect ONLY active `AbilitySystemComp` entity IDs using a sparse `hecs` query,
+/// sorted deterministically by `EntityId`.
+fn collect_active_asc_ids(world: &GameWorld) -> Vec<EntityId> {
+    let mut out = Vec::new();
+    for (_, (&id, ea, _)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &AbilitySystemComp)>()
+        .iter()
+    {
+        if ea.0 {
+            out.push(id);
+        }
+    }
+    out.sort_unstable_by_key(|id| id.0);
+    out
+}
 
 struct ActiveTimer {
     id: u64,
@@ -73,6 +227,14 @@ pub struct LuauRuntime {
     hot_reload_enabled: bool,
     inline_modules: HashMap<String, String>,
     loaded_modules: HashMap<String, RegistryKey>,
+    /// Per-module cached hook presence bitmask (`HOOK_ON_*`) computed once at load time.
+    loaded_module_hooks: HashMap<String, u32>,
+    /// Per-module cached `FrameBridge` subsystem feature bitmask (`BRIDGE_FEAT_*`) scanned at load time.
+    loaded_module_features: HashMap<String, u32>,
+    /// Negative cache of failed/missing modules (cleared on hot-reload / cache reset) to avoid
+    /// repeating disk/VFS probes and spamming 1,500+ error logs per frame.
+    failed_modules: HashMap<String, String>,
+    failed_modules_logged: HashSet<String>,
     task_factory_key: RegistryKey,
     game_state_key: RegistryKey,
     entity_states: HashMap<EntityId, RegistryKey>,
@@ -180,6 +342,10 @@ impl LuauRuntime {
             hot_reload_enabled: true,
             inline_modules: HashMap::new(),
             loaded_modules: HashMap::new(),
+            loaded_module_hooks: HashMap::new(),
+            loaded_module_features: HashMap::new(),
+            failed_modules: HashMap::new(),
+            failed_modules_logged: HashSet::new(),
             task_factory_key,
             game_state_key,
             entity_states: HashMap::new(),
@@ -326,6 +492,43 @@ impl LuauRuntime {
         self.lua.registry_value::<Table>(&self.game_state_key)
     }
 
+    fn required_bridge_features(&self) -> u32 {
+        self.lua
+            .app_data_ref::<RefCell<RequireState>>()
+            .map(|r| r.borrow().required_features)
+            .unwrap_or(0)
+    }
+
+    fn module_features(&self, module_name: &str) -> u32 {
+        let req = self.required_bridge_features();
+        if let Some(&f) = self.loaded_module_features.get(module_name) {
+            return f | req;
+        }
+        if let Ok(norm) = normalize_module_name(module_name) {
+            if let Some(&f) = self.loaded_module_features.get(&norm) {
+                return f | req;
+            }
+        }
+        BRIDGE_FEAT_ALL
+    }
+
+    fn report_module_load_error_once(
+        &mut self,
+        module_path: &str,
+        err: String,
+        out: &mut ScriptStepOutput,
+    ) {
+        let key = normalize_module_name(module_path).unwrap_or_else(|_| module_path.to_string());
+        if self.failed_modules_logged.insert(key) {
+            self.push_log(ScriptLogLevel::Error, module_path, err.clone());
+            out.logs.push(ScriptLogEntry {
+                level: ScriptLogLevel::Error,
+                source: module_path.to_string(),
+                message: err,
+            });
+        }
+    }
+
     fn make_frame_bridge(
         &self,
         world: &GameWorld,
@@ -334,32 +537,70 @@ impl LuauRuntime {
         keys_pressed: &HashSet<String>,
         keys_just_pressed: &HashSet<String>,
     ) -> FrameBridge {
-        let mut bridge = FrameBridge::from_world(world, dt, sim_time, keys_pressed, keys_just_pressed);
-        bridge.audio_backend_label = self.audio_backend_label.clone();
-        bridge.audio_bus_peaks_db = self.audio_bus_peaks_db.clone();
-        bridge.keys_just_released = self.runtime_snapshot.keys_just_released.clone();
+        self.make_frame_bridge_filtered(
+            world,
+            dt,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            BRIDGE_FEAT_ALL,
+        )
+    }
+
+    fn make_frame_bridge_filtered(
+        &self,
+        world: &GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        features: u32,
+    ) -> FrameBridge {
+        let mut bridge = FrameBridge::from_world_filtered(
+            world,
+            dt,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            features,
+        );
+        if (features & BRIDGE_FEAT_AUDIO) != 0 {
+            bridge.audio_backend_label = self.audio_backend_label.clone();
+            bridge.audio_bus_peaks_db = self.audio_bus_peaks_db.clone();
+        }
         bridge.mouse_pos = self.runtime_snapshot.mouse_pos;
         bridge.mouse_delta = self.runtime_snapshot.mouse_delta;
         bridge.mouse_wheel = self.runtime_snapshot.mouse_wheel;
         bridge.mouse_pressed = self.runtime_snapshot.mouse_pressed;
         bridge.mouse_just_pressed = self.runtime_snapshot.mouse_just_pressed;
-        bridge.input_actions = self.runtime_snapshot.input_actions.clone();
-        bridge.enhanced_input = self.runtime_snapshot.enhanced_input.clone();
-        bridge.cvar_snapshot = self.runtime_snapshot.cvar_snapshot.clone();
-        bridge.profiler_stats = self.runtime_snapshot.profiler_stats.clone();
+        if (features & BRIDGE_FEAT_INPUT) != 0 {
+            bridge.keys_just_released = self.runtime_snapshot.keys_just_released.clone();
+            bridge.input_actions = self.runtime_snapshot.input_actions.clone();
+            bridge.enhanced_input = self.runtime_snapshot.enhanced_input.clone();
+        }
+        if (features & BRIDGE_FEAT_DEBUG) != 0 {
+            bridge.cvar_snapshot = self.runtime_snapshot.cvar_snapshot.clone();
+            bridge.profiler_stats = self.runtime_snapshot.profiler_stats.clone();
+        }
         bridge.camera_eye = self.runtime_snapshot.camera_eye;
         bridge.camera_target = self.runtime_snapshot.camera_target;
         bridge.camera_fov_deg = self.runtime_snapshot.camera_fov_deg;
         bridge.viewport_size = self.runtime_snapshot.viewport_size;
-        bridge.clicked_ui_nodes = self.runtime_snapshot.clicked_ui_nodes.clone();
-        bridge.current_scene_uri = self.runtime_snapshot.current_scene_uri.clone();
+        if (features & BRIDGE_FEAT_UI) != 0 {
+            bridge.clicked_ui_nodes = self.runtime_snapshot.clicked_ui_nodes.clone();
+        }
+        if (features & BRIDGE_FEAT_SCENE) != 0 {
+            bridge.current_scene_uri = self.runtime_snapshot.current_scene_uri.clone();
+        }
         bridge.vfs = self.vfs.clone();
         bridge.next_audio_playing_id = self.next_audio_playing_id;
         bridge.next_timer_id = self.next_timer_id;
         bridge.next_bus_handle = self.next_bus_handle;
         bridge.is_autoload_context = self.is_autoload_context;
-        for (&eid, fl) in &self.active_flashes {
-            bridge.colors.insert(eid, (fl.saved_color, fl.saved_ramp));
+        if (features & BRIDGE_FEAT_WORLD) != 0 {
+            for (&eid, fl) in &self.active_flashes {
+                bridge.colors.insert(eid, (fl.saved_color, fl.saved_ramp));
+            }
         }
         bridge
     }
@@ -415,12 +656,17 @@ impl LuauRuntime {
         for (_, key) in self.loaded_modules.drain() {
             let _ = self.lua.remove_registry_value(key);
         }
+        self.loaded_module_hooks.clear();
+        self.loaded_module_features.clear();
+        self.failed_modules.clear();
+        self.failed_modules_logged.clear();
         if let Some(reg) = self.lua.app_data_ref::<RefCell<RequireState>>() {
             let mut st = reg.borrow_mut();
             for (_, key) in st.require_cache.drain() {
                 let _ = self.lua.remove_registry_value(key);
             }
             st.loading_stack.clear();
+            st.required_features = 0;
         }
     }
 
@@ -625,31 +871,124 @@ impl LuauRuntime {
         ))
     }
 
-    fn load_module_table(&mut self, module_name: &str) -> Result<Table, String> {
+    /// Ensure `module_name` is loaded (or negative-cached on error) and return its cached
+    /// `(hooks_mask, features_mask)` without fetching the Lua `Table` from the registry.
+    fn ensure_module_meta(&mut self, module_name: &str) -> Result<(u32, u32), String> {
+        // Zero-alloc fast path when `module_name` is already normalized.
+        if let Some(&hooks) = self.loaded_module_hooks.get(module_name) {
+            let feats = self
+                .loaded_module_features
+                .get(module_name)
+                .copied()
+                .unwrap_or(BRIDGE_FEAT_ALL);
+            return Ok((hooks, feats | self.required_bridge_features()));
+        }
+        if let Some(err) = self.failed_modules.get(module_name) {
+            return Err(err.clone());
+        }
         let norm = normalize_module_name(module_name)?;
-        if let Some(key) = self.loaded_modules.get(&norm) {
-            return self
+        if let Some(&hooks) = self.loaded_module_hooks.get(&norm) {
+            let feats = self
+                .loaded_module_features
+                .get(&norm)
+                .copied()
+                .unwrap_or(BRIDGE_FEAT_ALL);
+            return Ok((hooks, feats | self.required_bridge_features()));
+        }
+        if let Some(err) = self.failed_modules.get(&norm) {
+            return Err(err.clone());
+        }
+        let (_, hooks, feats) = self.load_module_meta_norm(norm)?;
+        Ok((hooks, feats | self.required_bridge_features()))
+    }
+
+    fn load_module_meta(&mut self, module_name: &str) -> Result<(Table, u32, u32), String> {
+        if let Some(key) = self.loaded_modules.get(module_name) {
+            let tbl = self
                 .lua
                 .registry_value::<Table>(key)
-                .map_err(|e| format!("Cached module '{norm}' error: {e}"));
+                .map_err(|e| format!("Cached module '{module_name}' error: {e}"))?;
+            let hooks = self
+                .loaded_module_hooks
+                .get(module_name)
+                .copied()
+                .unwrap_or(u32::MAX);
+            let feats = self
+                .loaded_module_features
+                .get(module_name)
+                .copied()
+                .unwrap_or(BRIDGE_FEAT_ALL);
+            return Ok((tbl, hooks, feats | self.required_bridge_features()));
         }
-        let source = self.resolve_module_source(&norm)?;
+        if let Some(err) = self.failed_modules.get(module_name) {
+            return Err(err.clone());
+        }
+        let norm = normalize_module_name(module_name)?;
+        if let Some(key) = self.loaded_modules.get(&norm) {
+            let tbl = self
+                .lua
+                .registry_value::<Table>(key)
+                .map_err(|e| format!("Cached module '{norm}' error: {e}"))?;
+            let hooks = self
+                .loaded_module_hooks
+                .get(&norm)
+                .copied()
+                .unwrap_or(u32::MAX);
+            let feats = self
+                .loaded_module_features
+                .get(&norm)
+                .copied()
+                .unwrap_or(BRIDGE_FEAT_ALL);
+            return Ok((tbl, hooks, feats | self.required_bridge_features()));
+        }
+        if let Some(err) = self.failed_modules.get(&norm) {
+            return Err(err.clone());
+        }
+        let (tbl, hooks, feats) = self.load_module_meta_norm(norm)?;
+        Ok((tbl, hooks, feats | self.required_bridge_features()))
+    }
+
+    fn load_module_meta_norm(&mut self, norm: String) -> Result<(Table, u32, u32), String> {
+        let source = match self.resolve_module_source(&norm) {
+            Ok(s) => s,
+            Err(err) => {
+                self.failed_modules.insert(norm, err.clone());
+                return Err(err);
+            }
+        };
+        let feats = scan_source_bridge_features(&source);
         self.reset_interrupt_budget();
-        let val: Value = self
+        let val: Value = match self
             .lua
             .load(&source)
             .set_name(format!("@{norm}"))
             .eval()
-            .map_err(|e| format!("Failed to load Luau module '{norm}': {e}"))?;
-        let Value::Table(tbl) = val else {
-            return Err(format!("Luau module '{norm}' must return a table"));
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let err = format!("Failed to load Luau module '{norm}': {e}");
+                self.failed_modules.insert(norm, err.clone());
+                return Err(err);
+            }
         };
+        let Value::Table(tbl) = val else {
+            let err = format!("Luau module '{norm}' must return a table");
+            self.failed_modules.insert(norm, err.clone());
+            return Err(err);
+        };
+        let hooks = compute_module_hooks_mask(&tbl);
         let key = self
             .lua
             .create_registry_value(tbl.clone())
             .map_err(|e| e.to_string())?;
+        self.loaded_module_hooks.insert(norm.clone(), hooks);
+        self.loaded_module_features.insert(norm.clone(), feats);
         self.loaded_modules.insert(norm, key);
-        Ok(tbl)
+        Ok((tbl, hooks, feats))
+    }
+
+    fn load_module_table(&mut self, module_name: &str) -> Result<Table, String> {
+        self.load_module_meta(module_name).map(|(tbl, _, _)| tbl)
     }
 
     /// Evaluate a Luau `ExecutionCalculation` function (`"module:func"` or `"calcs/damage:calc_slam"`)
@@ -876,30 +1215,33 @@ impl LuauRuntime {
         let reloaded_mods = self.poll_hot_reload();
         if !reloaded_mods.is_empty() {
             let reloaded_set: HashSet<String> = reloaded_mods.into_iter().collect();
-            let ids_now: Vec<EntityId> = world.entity_ids().to_vec();
-            for eid in ids_now {
-                if !self.initialized_entities.contains(&eid) || !world.is_effective_active(eid) {
+            let active_scripts = collect_active_script_entities(world);
+            let mut reload_bridge: Option<FrameBridge> = None;
+            for (eid, sc) in active_scripts {
+                if !self.initialized_entities.contains(&eid) {
                     continue;
                 }
-                let sc_opt = world
-                    .hecs_entity(eid)
-                    .and_then(|e| world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone()));
-                if let Some(sc) = sc_opt {
-                    let norm = normalize_module_name(&sc.script_path).unwrap_or_default();
-                    if sc.enabled && (reloaded_set.contains(&norm) || !reloaded_set.is_empty()) {
-                        let cmds = self.invoke_script_hook(
-                            world,
-                            eid,
-                            &sc.script_path,
-                            "on_reload",
-                            &sc.params,
-                            dt,
-                            sim_time,
-                            keys_pressed,
-                            keys_just_pressed,
-                            None,
-                            &mut out,
-                        );
+                let norm = normalize_module_name(&sc.script_path).unwrap_or_default();
+                if reloaded_set.contains(&norm) || !reloaded_set.is_empty() {
+                    let cmds = self.invoke_script_hook_with_bridge(
+                        world,
+                        eid,
+                        &sc.script_path,
+                        "on_reload",
+                        &sc.params,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        None,
+                        &mut out,
+                        &mut reload_bridge,
+                        0,
+                    );
+                    if !cmds.is_empty() {
+                        if commands_mutate_world(&cmds) {
+                            reload_bridge = None;
+                        }
                         self.flush_commands(
                             world,
                             cmds,
@@ -927,12 +1269,9 @@ impl LuauRuntime {
         self.dispatch_input_events(world, dt, sim_time, keys_pressed, keys_just_pressed, &mut out);
 
         // 1. Ensure runtime init on all active AbilitySystemComp entities & tick their GEs/timers
-        let entity_ids: Vec<EntityId> = world.entity_ids().to_vec();
+        let active_asc_ids = collect_active_asc_ids(world);
         let mut newly_cancelled: Vec<(EntityId, u64)> = Vec::new();
-        for &id in &entity_ids {
-            if !world.is_effective_active(id) {
-                continue;
-            }
+        for &id in &active_asc_ids {
             let Some(e) = world.hecs_entity(id) else {
                 continue;
             };
@@ -959,9 +1298,12 @@ impl LuauRuntime {
         }
 
         // 2. Input-key & Enhanced Input Action triggered GameplayAbilities (`AbilityDef.input_key` / `input_action`)
+        if !active_asc_ids.is_empty()
+            && (!keys_just_pressed.is_empty()
+                || !self.runtime_snapshot.enhanced_input.players.is_empty())
         {
             let mut to_activate: Vec<(EntityId, String)> = Vec::new();
-            for &id in &entity_ids {
+            for &id in &active_asc_ids {
                 if !world.is_effective_active(id) {
                     continue;
                 }
@@ -1033,17 +1375,20 @@ impl LuauRuntime {
             }
         }
 
-        // 3. Init any newly active `ScriptComp` entities (`on_init`)
-        for &id in &entity_ids {
-            self.ensure_script_initialized(
-                world,
-                id,
-                dt,
-                sim_time,
-                keys_pressed,
-                keys_just_pressed,
-                &mut out,
-            );
+        // 3. Init any newly active `ScriptComp` entities (`on_enter_tree` / `on_ready` / `on_init`)
+        let initial_scripts = collect_active_script_entities(world);
+        for (id, _) in &initial_scripts {
+            if !self.initialized_entities.contains(id) {
+                self.ensure_script_initialized(
+                    world,
+                    *id,
+                    dt,
+                    sim_time,
+                    keys_pressed,
+                    keys_just_pressed,
+                    &mut out,
+                );
+            }
         }
 
         // 4. Advance & resume suspended coroutine `AbilityTask`s
@@ -1109,27 +1454,47 @@ impl LuauRuntime {
         }
 
         // 6. Tick all active `ScriptComp` entities (`on_physics_tick(ctx, self, dt)` + legacy `on_tick(ctx, dt)`)
-        let current_ids: Vec<EntityId> = world.entity_ids().to_vec();
-        for &id in &current_ids {
-            if !world.is_effective_active(id) {
-                continue;
+        //    Queries ONLY active `ScriptComp` entities, skips modules without tick hooks via bitmask,
+        //    and reuses a single `FrameBridge` snapshot across read-only / non-world-mutating hooks!
+        let tick_scripts = collect_active_script_entities(world);
+        if !tick_scripts.is_empty() {
+            // Ensure any mid-tick spawned script entities are initialized first.
+            for (id, _) in &tick_scripts {
+                if !self.initialized_entities.contains(id) {
+                    self.ensure_script_initialized(
+                        world,
+                        *id,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        &mut out,
+                    );
+                }
             }
-            self.ensure_script_initialized(
-                world,
-                id,
-                dt,
-                sim_time,
-                keys_pressed,
-                keys_just_pressed,
-                &mut out,
-            );
-            let Some(e) = world.hecs_entity(id) else {
-                continue;
-            };
-            let sc_opt = world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone());
-            if let Some(sc) = sc_opt {
-                if sc.enabled && !sc.script_path.trim().is_empty() {
-                    let phys_cmds = self.invoke_script_hook(
+            // Pre-resolve cached hook bitmasks & compute the union of needed FrameBridge subsystems.
+            let mut runnable: Vec<(EntityId, ScriptComp, u32)> = Vec::new();
+            let mut union_features = 0u32;
+            for (id, sc) in tick_scripts {
+                match self.ensure_module_meta(&sc.script_path) {
+                    Ok((hooks, feats)) => {
+                        if (hooks & (HOOK_ON_PHYSICS_TICK | HOOK_ON_TICK)) != 0 {
+                            union_features |= feats;
+                            runnable.push((id, sc, hooks));
+                        }
+                    }
+                    Err(err) => {
+                        self.report_module_load_error_once(&sc.script_path, err, &mut out);
+                    }
+                }
+            }
+            let mut shared_bridge: Option<FrameBridge> = None;
+            for (id, sc, hooks) in runnable {
+                if shared_bridge.is_none() && !world.is_effective_active(id) {
+                    continue;
+                }
+                if (hooks & HOOK_ON_PHYSICS_TICK) != 0 {
+                    let phys_cmds = self.invoke_script_hook_with_bridge(
                         world,
                         id,
                         &sc.script_path,
@@ -1141,18 +1506,30 @@ impl LuauRuntime {
                         keys_just_pressed,
                         None,
                         &mut out,
+                        &mut shared_bridge,
+                        union_features,
                     );
-                    self.flush_commands(
-                        world,
-                        phys_cmds,
-                        dt,
-                        sim_time,
-                        keys_pressed,
-                        keys_just_pressed,
-                        &mut out,
-                        0,
-                    );
-                    let cmds = self.invoke_script_hook(
+                    if !phys_cmds.is_empty() {
+                        if commands_mutate_world(&phys_cmds) {
+                            shared_bridge = None;
+                        }
+                        self.flush_commands(
+                            world,
+                            phys_cmds,
+                            dt,
+                            sim_time,
+                            keys_pressed,
+                            keys_just_pressed,
+                            &mut out,
+                            0,
+                        );
+                    }
+                }
+                if (hooks & HOOK_ON_TICK) != 0 {
+                    if shared_bridge.is_none() && !world.is_effective_active(id) {
+                        continue;
+                    }
+                    let cmds = self.invoke_script_hook_with_bridge(
                         world,
                         id,
                         &sc.script_path,
@@ -1164,17 +1541,24 @@ impl LuauRuntime {
                         keys_just_pressed,
                         None,
                         &mut out,
+                        &mut shared_bridge,
+                        union_features,
                     );
-                    self.flush_commands(
-                        world,
-                        cmds,
-                        dt,
-                        sim_time,
-                        keys_pressed,
-                        keys_just_pressed,
-                        &mut out,
-                        0,
-                    );
+                    if !cmds.is_empty() {
+                        if commands_mutate_world(&cmds) {
+                            shared_bridge = None;
+                        }
+                        self.flush_commands(
+                            world,
+                            cmds,
+                            dt,
+                            sim_time,
+                            keys_pressed,
+                            keys_just_pressed,
+                            &mut out,
+                            0,
+                        );
+                    }
                 }
             }
         }
@@ -1295,9 +1679,27 @@ impl LuauRuntime {
         if let Some(sc) = script_opt {
             if sc.enabled && !sc.script_path.trim().is_empty() {
                 self.initialized_entities.insert(id);
+                let hooks = match self.ensure_module_meta(&sc.script_path) {
+                    Ok((h, _)) => h,
+                    Err(err) => {
+                        self.report_module_load_error_once(&sc.script_path, err, out);
+                        return;
+                    }
+                };
+                if (hooks & (HOOK_ON_ENTER_TREE | HOOK_ON_READY | HOOK_ON_INIT)) == 0 {
+                    return;
+                }
                 // Godot-style tree entry -> ready (fallback to legacy `on_init`)
-                for hook in ["on_enter_tree", "on_ready", "on_init"] {
-                    let cmds = self.invoke_script_hook(
+                let mut init_bridge: Option<FrameBridge> = None;
+                for (hook, bit) in [
+                    ("on_enter_tree", HOOK_ON_ENTER_TREE),
+                    ("on_ready", HOOK_ON_READY),
+                    ("on_init", HOOK_ON_INIT),
+                ] {
+                    if (hooks & bit) == 0 {
+                        continue;
+                    }
+                    let cmds = self.invoke_script_hook_with_bridge(
                         world,
                         id,
                         &sc.script_path,
@@ -1309,17 +1711,24 @@ impl LuauRuntime {
                         keys_just_pressed,
                         None,
                         out,
-                    );
-                    self.flush_commands(
-                        world,
-                        cmds,
-                        dt,
-                        sim_time,
-                        keys_pressed,
-                        keys_just_pressed,
-                        out,
+                        &mut init_bridge,
                         0,
                     );
+                    if !cmds.is_empty() {
+                        if commands_mutate_world(&cmds) {
+                            init_bridge = None;
+                        }
+                        self.flush_commands(
+                            world,
+                            cmds,
+                            dt,
+                            sim_time,
+                            keys_pressed,
+                            keys_just_pressed,
+                            out,
+                            0,
+                        );
+                    }
                 }
             }
         }
@@ -1415,7 +1824,15 @@ impl LuauRuntime {
             }
         };
 
-        let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+        let ab_features = self.module_features(&mod_path) | BRIDGE_FEAT_GAS;
+        let bridge = self.make_frame_bridge_filtered(
+            world,
+            dt,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            ab_features,
+        );
         self.lua.set_app_data(RefCell::new(bridge));
 
         let ctx_res = build_script_context(
@@ -1624,7 +2041,21 @@ impl LuauRuntime {
             }
 
             let mut task = self.running_tasks.remove(pos);
-            let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+            let ab_features = self.module_features(&task.module_path) | BRIDGE_FEAT_GAS;
+            let mut bridge = self.make_frame_bridge_filtered(
+                world,
+                dt,
+                sim_time,
+                keys_pressed,
+                keys_just_pressed,
+                ab_features,
+            );
+            bridge.set_invocation_context(
+                task.owner,
+                task.target,
+                Some(&task.ability_id),
+                &task.ability_id,
+            );
             self.lua.set_app_data(RefCell::new(bridge));
 
             let resume_res: mlua::Result<(ThreadStatus, Value)> = (|| {
@@ -1808,43 +2239,51 @@ impl LuauRuntime {
         if depth >= MAX_COMMAND_FLUSH_DEPTH {
             return;
         }
-        if let Ok(tbl) = self.load_module_table(module_path) {
-            if let Ok(on_end) = tbl.get::<Function>("on_end") {
-                let bridge =
-                    self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
-                self.lua.set_app_data(RefCell::new(bridge));
-                if let Ok(ctx) = build_script_context(
-                    &self.lua,
-                    owner,
-                    target,
-                    Some(ability_id),
-                    ability_id,
-                    &BTreeMap::new(),
-                    None,
-                ) {
-                    self.reset_interrupt_budget();
-                    if let Err(err) = on_end.call::<()>((ctx, cancelled)) {
-                        let msg = format!("Ability '{ability_id}' on_end error: {err}");
-                        self.push_log(ScriptLogLevel::Error, ability_id, msg.clone());
-                        out.logs.push(ScriptLogEntry {
-                            level: ScriptLogLevel::Error,
-                            source: ability_id.to_string(),
-                            message: msg,
-                        });
+        if let Ok((tbl, hooks, feats)) = self.load_module_meta(module_path) {
+            if (hooks & HOOK_ON_END) != 0 {
+                if let Ok(on_end) = tbl.get::<Function>("on_end") {
+                    let bridge = self.make_frame_bridge_filtered(
+                        world,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        feats | BRIDGE_FEAT_GAS,
+                    );
+                    self.lua.set_app_data(RefCell::new(bridge));
+                    if let Ok(ctx) = build_script_context(
+                        &self.lua,
+                        owner,
+                        target,
+                        Some(ability_id),
+                        ability_id,
+                        &BTreeMap::new(),
+                        None,
+                    ) {
+                        self.reset_interrupt_budget();
+                        if let Err(err) = on_end.call::<()>((ctx, cancelled)) {
+                            let msg = format!("Ability '{ability_id}' on_end error: {err}");
+                            self.push_log(ScriptLogLevel::Error, ability_id, msg.clone());
+                            out.logs.push(ScriptLogEntry {
+                                level: ScriptLogLevel::Error,
+                                source: ability_id.to_string(),
+                                message: msg,
+                            });
+                        }
                     }
+                    let (cmds, logs) = self.take_bridge_outputs();
+                    self.record_logs(&logs, out);
+                    self.flush_commands(
+                        world,
+                        cmds,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        out,
+                        depth + 1,
+                    );
                 }
-                let (cmds, logs) = self.take_bridge_outputs();
-                self.record_logs(&logs, out);
-                self.flush_commands(
-                    world,
-                    cmds,
-                    dt,
-                    sim_time,
-                    keys_pressed,
-                    keys_just_pressed,
-                    out,
-                    depth + 1,
-                );
             }
         }
     }
@@ -1864,23 +2303,77 @@ impl LuauRuntime {
         event_opt: Option<&GameplayEvent>,
         out: &mut ScriptStepOutput,
     ) -> Vec<ScriptCommand> {
-        let tbl = match self.load_module_table(module_path) {
-            Ok(t) => t,
+        let mut scratch: Option<FrameBridge> = None;
+        self.invoke_script_hook_with_bridge(
+            world,
+            owner,
+            module_path,
+            hook_name,
+            params,
+            dt,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            event_opt,
+            out,
+            &mut scratch,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_script_hook_with_bridge(
+        &mut self,
+        world: &GameWorld,
+        owner: EntityId,
+        module_path: &str,
+        hook_name: &str,
+        params: &BTreeMap<String, ScriptValue>,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        event_opt: Option<&GameplayEvent>,
+        out: &mut ScriptStepOutput,
+        reusable_bridge: &mut Option<FrameBridge>,
+        extra_features: u32,
+    ) -> Vec<ScriptCommand> {
+        let (tbl, hooks_mask, mod_features) = match self.load_module_meta(module_path) {
+            Ok(v) => v,
             Err(err) => {
-                self.push_log(ScriptLogLevel::Error, module_path, err.clone());
-                out.logs.push(ScriptLogEntry {
-                    level: ScriptLogLevel::Error,
-                    source: module_path.to_string(),
-                    message: err,
-                });
+                self.report_module_load_error_once(module_path, err, out);
                 return Vec::new();
             }
         };
+        let bit = hook_name_to_bit(hook_name);
+        if bit != 0 && (hooks_mask & bit) == 0 {
+            return Vec::new();
+        }
         let Ok(func) = tbl.get::<Function>(hook_name) else {
             return Vec::new();
         };
 
-        let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+        let needed_features = mod_features | extra_features;
+        let bridge = match reusable_bridge.take() {
+            Some(mut b) if (b.loaded_features & needed_features) == needed_features => {
+                b.dt = dt;
+                b.sim_time = sim_time;
+                b.next_audio_playing_id = self.next_audio_playing_id;
+                b.next_timer_id = self.next_timer_id;
+                b.next_bus_handle = self.next_bus_handle;
+                b.is_autoload_context = self.is_autoload_context;
+                b.active_profile_scopes.clear();
+                b
+            }
+            _ => self.make_frame_bridge_filtered(
+                world,
+                dt,
+                sim_time,
+                keys_pressed,
+                keys_just_pressed,
+                needed_features,
+            ),
+        };
         self.lua.set_app_data(RefCell::new(bridge));
         let self_tbl = self.ensure_entity_state(owner).ok();
         let game_tbl = self.game_state_table().ok();
@@ -1921,7 +2414,7 @@ impl LuauRuntime {
             Ok(())
         })();
 
-        let (cmds, logs) = self.take_bridge_outputs();
+        let (bridge_back, cmds, logs) = self.take_bridge_and_outputs();
         self.record_logs(&logs, out);
 
         if let Err(err) = call_res {
@@ -1932,6 +2425,9 @@ impl LuauRuntime {
                 source: module_path.to_string(),
                 message: msg,
             });
+        }
+        if !commands_mutate_world(&cmds) {
+            *reusable_bridge = bridge_back;
         }
         cmds
     }
@@ -1948,14 +2444,24 @@ impl LuauRuntime {
         keys_just_pressed: &HashSet<String>,
         out: &mut ScriptStepOutput,
     ) -> Vec<ScriptCommand> {
-        let Ok(tbl) = self.load_module_table(module_path) else {
+        let Ok((tbl, hooks, feats)) = self.load_module_meta(module_path) else {
             return Vec::new();
         };
+        if (hooks & HOOK_ON_CUE) == 0 {
+            return Vec::new();
+        }
         let Ok(func) = tbl.get::<Function>("on_cue") else {
             return Vec::new();
         };
 
-        let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+        let bridge = self.make_frame_bridge_filtered(
+            world,
+            dt,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            feats,
+        );
         self.lua.set_app_data(RefCell::new(bridge));
 
         let call_res: mlua::Result<()> = (|| {
@@ -2166,23 +2672,29 @@ impl LuauRuntime {
         keys_just_pressed: &HashSet<String>,
         out: &mut ScriptStepOutput,
     ) -> Vec<ScriptCommand> {
-        let tbl = match self.load_module_table(module_path) {
-            Ok(t) => t,
+        let (tbl, hooks, feats) = match self.load_module_meta(module_path) {
+            Ok(v) => v,
             Err(err) => {
-                self.push_log(ScriptLogLevel::Error, module_path, err.clone());
-                out.logs.push(ScriptLogEntry {
-                    level: ScriptLogLevel::Error,
-                    source: module_path.to_string(),
-                    message: err,
-                });
+                self.report_module_load_error_once(module_path, err, out);
                 return Vec::new();
             }
         };
+        let bit = hook_name_to_bit(hook_name);
+        if bit != 0 && (hooks & bit) == 0 {
+            return Vec::new();
+        }
         let Ok(func) = tbl.get::<Function>(hook_name) else {
             return Vec::new();
         };
 
-        let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+        let bridge = self.make_frame_bridge_filtered(
+            world,
+            dt,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            feats,
+        );
         self.lua.set_app_data(RefCell::new(bridge));
 
         let call_res: mlua::Result<()> = (|| {
@@ -3122,6 +3634,7 @@ impl LuauRuntime {
                         if let Some(e) = world.hecs_entity(entity) {
                             if let Ok(mut asc) = world.ecs.get::<&mut AbilitySystemComp>(e) {
                                 asc.attributes.set_base(&attr, value);
+                                asc.mark_dirty();
                             }
                         }
                     }
@@ -3532,14 +4045,21 @@ impl LuauRuntime {
     }
 
     fn take_bridge_outputs(&mut self) -> (Vec<ScriptCommand>, Vec<ScriptLogEntry>) {
+        let (_, cmds, logs) = self.take_bridge_and_outputs();
+        (cmds, logs)
+    }
+
+    fn take_bridge_and_outputs(
+        &mut self,
+    ) -> (Option<FrameBridge>, Vec<ScriptCommand>, Vec<ScriptLogEntry>) {
         let Some(rc) = self.lua.remove_app_data::<RefCell<FrameBridge>>() else {
-            return (Vec::new(), Vec::new());
+            return (None, Vec::new(), Vec::new());
         };
-        let br = rc.into_inner();
+        let mut br = rc.into_inner();
         self.next_audio_playing_id = br.next_audio_playing_id;
         self.next_timer_id = br.next_timer_id;
         self.next_bus_handle = br.next_bus_handle;
-        for (id, owner, remaining, interval, callback_key) in br.new_timers {
+        for (id, owner, remaining, interval, callback_key) in br.new_timers.drain(..) {
             self.active_timers.push(ActiveTimer {
                 id,
                 owner,
@@ -3549,9 +4069,10 @@ impl LuauRuntime {
             });
         }
         if !br.cancelled_timers.is_empty() {
+            let cancelled = std::mem::take(&mut br.cancelled_timers);
             let mut kept = Vec::with_capacity(self.active_timers.len());
             for t in self.active_timers.drain(..) {
-                if br.cancelled_timers.contains(&t.id) {
+                if cancelled.contains(&t.id) {
                     let _ = self.lua.remove_registry_value(t.callback_key);
                 } else {
                     kept.push(t);
@@ -3559,7 +4080,7 @@ impl LuauRuntime {
             }
             self.active_timers = kept;
         }
-        for (handle, topic, callback_key, persistent) in br.new_bus_listeners {
+        for (handle, topic, callback_key, persistent) in br.new_bus_listeners.drain(..) {
             self.bus_listeners.push(BusListener {
                 handle,
                 topic,
@@ -3568,9 +4089,10 @@ impl LuauRuntime {
             });
         }
         if !br.removed_bus_listeners.is_empty() {
+            let removed = std::mem::take(&mut br.removed_bus_listeners);
             let mut kept = Vec::with_capacity(self.bus_listeners.len());
             for l in self.bus_listeners.drain(..) {
-                if br.removed_bus_listeners.contains(&l.handle) {
+                if removed.contains(&l.handle) {
                     let _ = self.lua.remove_registry_value(l.callback_key);
                 } else {
                     kept.push(l);
@@ -3578,10 +4100,14 @@ impl LuauRuntime {
             }
             self.bus_listeners = kept;
         }
-        (br.commands, br.logs)
+        let cmds = std::mem::take(&mut br.commands);
+        let logs = std::mem::take(&mut br.logs);
+        (Some(br), cmds, logs)
     }
 
     /// Run Godot-style `on_frame(ctx, self, dt)` per render frame on active `ScriptComp` entities.
+    /// Queries ONLY active `ScriptComp` entities via sparse `hecs` query, skips immediately when no
+    /// active module defines `on_frame`, and reuses a single `FrameBridge` snapshot across read-only hooks!
     pub fn step_frame(
         &mut self,
         world: &mut GameWorld,
@@ -3594,40 +4120,62 @@ impl LuauRuntime {
         if !dt.is_finite() || dt <= 0.0 {
             return out;
         }
-        let ids: Vec<EntityId> = world.entity_ids().to_vec();
-        for id in ids {
-            if !world.is_effective_active(id) {
+        let active_scripts = collect_active_script_entities(world);
+        if active_scripts.is_empty() {
+            return out;
+        }
+        let mut frame_runners: Vec<(EntityId, ScriptComp)> = Vec::new();
+        let mut union_features = 0u32;
+        for (id, sc) in active_scripts {
+            match self.ensure_module_meta(&sc.script_path) {
+                Ok((hooks, feats)) => {
+                    if (hooks & HOOK_ON_FRAME) != 0 {
+                        union_features |= feats;
+                        frame_runners.push((id, sc));
+                    }
+                }
+                Err(err) => {
+                    self.report_module_load_error_once(&sc.script_path, err, &mut out);
+                }
+            }
+        }
+        if frame_runners.is_empty() {
+            return out;
+        }
+        let mut shared_bridge: Option<FrameBridge> = None;
+        for (id, sc) in frame_runners {
+            if shared_bridge.is_none() && !world.is_effective_active(id) {
                 continue;
             }
-            let sc_opt = world
-                .hecs_entity(id)
-                .and_then(|e| world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone()));
-            if let Some(sc) = sc_opt {
-                if sc.enabled && !sc.script_path.trim().is_empty() {
-                    let cmds = self.invoke_script_hook(
-                        world,
-                        id,
-                        &sc.script_path,
-                        "on_frame",
-                        &sc.params,
-                        dt,
-                        sim_time,
-                        keys_pressed,
-                        keys_just_pressed,
-                        None,
-                        &mut out,
-                    );
-                    self.flush_commands(
-                        world,
-                        cmds,
-                        dt,
-                        sim_time,
-                        keys_pressed,
-                        keys_just_pressed,
-                        &mut out,
-                        0,
-                    );
+            let cmds = self.invoke_script_hook_with_bridge(
+                world,
+                id,
+                &sc.script_path,
+                "on_frame",
+                &sc.params,
+                dt,
+                sim_time,
+                keys_pressed,
+                keys_just_pressed,
+                None,
+                &mut out,
+                &mut shared_bridge,
+                union_features,
+            );
+            if !cmds.is_empty() {
+                if commands_mutate_world(&cmds) {
+                    shared_bridge = None;
                 }
+                self.flush_commands(
+                    world,
+                    cmds,
+                    dt,
+                    sim_time,
+                    keys_pressed,
+                    keys_just_pressed,
+                    &mut out,
+                    0,
+                );
             }
         }
         out
@@ -3729,14 +4277,21 @@ impl LuauRuntime {
         }
         let empty_params = BTreeMap::new();
         for mod_name in mods {
-            let Ok(tbl) = self.load_module_table(&mod_name) else {
+            let Ok((tbl, _, feats)) = self.load_module_meta(&mod_name) else {
                 continue;
             };
             let Ok(func) = tbl.get::<Function>(hook_name) else {
                 continue;
             };
             self.is_autoload_context = true;
-            let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+            let bridge = self.make_frame_bridge_filtered(
+                world,
+                dt,
+                sim_time,
+                keys_pressed,
+                keys_just_pressed,
+                feats,
+            );
             self.lua.set_app_data(RefCell::new(bridge));
             let self_tbl = self.ensure_autoload_state(&mod_name).ok();
             let game_tbl = self.game_state_table().ok();
@@ -3794,30 +4349,29 @@ impl LuauRuntime {
         }
         let empty_params = BTreeMap::new();
         for mod_name in mods {
-            let tbl = match self.load_module_table(&mod_name) {
-                Ok(t) => t,
+            let (tbl, hooks, feats) = match self.load_module_meta(&mod_name) {
+                Ok(v) => v,
                 Err(err) => {
                     if self.autoload_initialized.insert(mod_name.clone()) {
-                        self.push_log(ScriptLogLevel::Error, &mod_name, err.clone());
-                        out.logs.push(ScriptLogEntry {
-                            level: ScriptLogLevel::Error,
-                            source: mod_name.clone(),
-                            message: err,
-                        });
+                        self.report_module_load_error_once(&mod_name, err, out);
                     }
                     continue;
                 }
             };
             if self.autoload_initialized.insert(mod_name.clone()) {
-                for init_hook in ["on_ready", "on_init"] {
+                for (init_hook, bit) in [("on_ready", HOOK_ON_READY), ("on_init", HOOK_ON_INIT)] {
+                    if (hooks & bit) == 0 {
+                        continue;
+                    }
                     if let Ok(func) = tbl.get::<Function>(init_hook) {
                         self.is_autoload_context = true;
-                        let bridge = self.make_frame_bridge(
+                        let bridge = self.make_frame_bridge_filtered(
                             world,
                             dt,
                             sim_time,
                             keys_pressed,
                             keys_just_pressed,
+                            feats,
                         );
                         self.lua.set_app_data(RefCell::new(bridge));
                         let self_tbl = self.ensure_autoload_state(&mod_name).ok();
@@ -3868,11 +4422,23 @@ impl LuauRuntime {
                     }
                 }
             }
-            for tick_hook in ["on_physics_tick", "on_tick"] {
+            for (tick_hook, bit) in [
+                ("on_physics_tick", HOOK_ON_PHYSICS_TICK),
+                ("on_tick", HOOK_ON_TICK),
+            ] {
+                if (hooks & bit) == 0 {
+                    continue;
+                }
                 if let Ok(func) = tbl.get::<Function>(tick_hook) {
                     self.is_autoload_context = true;
-                    let bridge =
-                        self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+                    let bridge = self.make_frame_bridge_filtered(
+                        world,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        feats,
+                    );
                     self.lua.set_app_data(RefCell::new(bridge));
                     let self_tbl = self.ensure_autoload_state(&mod_name).ok();
                     let game_tbl = self.game_state_table().ok();
@@ -4204,53 +4770,82 @@ impl LuauRuntime {
         if events.is_empty() {
             return;
         }
-        let ids: Vec<EntityId> = world.entity_ids().to_vec();
+        let active_scripts = collect_active_script_entities(world);
+        if active_scripts.is_empty() {
+            return;
+        }
+        let mut action_scripts: Vec<(EntityId, u8, ScriptComp)> = Vec::new();
+        let mut union_features = BRIDGE_FEAT_INPUT;
+        for (id, sc) in active_scripts {
+            let Ok((hooks, feats)) = self.ensure_module_meta(&sc.script_path) else {
+                continue;
+            };
+            if (hooks & HOOK_ON_ACTION) == 0 {
+                continue;
+            }
+            let player_idx = world
+                .hecs_entity(id)
+                .and_then(|e| {
+                    world
+                        .ecs
+                        .get::<&engine_input::PlayerInputComp>(e)
+                        .ok()
+                        .map(|pi| pi.player_index)
+                })
+                .unwrap_or(0);
+            union_features |= feats;
+            action_scripts.push((id, player_idx, sc));
+        }
+        if action_scripts.is_empty() {
+            return;
+        }
+        let mut shared_bridge: Option<FrameBridge> = None;
         for ev in events {
             let mut handled = false;
-            for &id in &ids {
+            for (id, player_idx, sc) in &action_scripts {
                 if handled {
                     break;
                 }
-                if !world.is_effective_active(id) {
+                if *player_idx != ev.player_index {
                     continue;
                 }
-                let Some(e) = world.hecs_entity(id) else {
-                    continue;
-                };
-                // Respect PlayerInputComp.player_index if attached on this entity
-                if let Ok(pi) = world.ecs.get::<&engine_input::PlayerInputComp>(e) {
-                    if pi.player_index != ev.player_index {
-                        continue;
-                    }
-                } else if ev.player_index != 0 {
+                if shared_bridge.is_none() && !world.is_effective_active(*id) {
                     continue;
                 }
-                let sc_opt = world
-                    .ecs
-                    .get::<&ScriptComp>(e)
-                    .ok()
-                    .map(|s| (*s).clone());
-                let Some(sc) = sc_opt else {
-                    continue;
-                };
-                if !sc.enabled || sc.script_path.trim().is_empty() {
-                    continue;
-                }
-                let Ok(tbl) = self.load_module_table(&sc.script_path) else {
+                let Ok((tbl, _, feats)) = self.load_module_meta(&sc.script_path) else {
                     continue;
                 };
                 let Ok(func) = tbl.get::<Function>("on_action") else {
                     continue;
                 };
-                let bridge =
-                    self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+                let needed = feats | union_features;
+                let bridge = match shared_bridge.take() {
+                    Some(mut b) if (b.loaded_features & needed) == needed => {
+                        b.dt = dt;
+                        b.sim_time = sim_time;
+                        b.next_audio_playing_id = self.next_audio_playing_id;
+                        b.next_timer_id = self.next_timer_id;
+                        b.next_bus_handle = self.next_bus_handle;
+                        b.is_autoload_context = self.is_autoload_context;
+                        b.active_profile_scopes.clear();
+                        b
+                    }
+                    _ => self.make_frame_bridge_filtered(
+                        world,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        needed,
+                    ),
+                };
                 self.lua.set_app_data(RefCell::new(bridge));
-                let self_tbl = self.ensure_entity_state(id).ok();
+                let self_tbl = self.ensure_entity_state(*id).ok();
                 let game_tbl = self.game_state_table().ok();
                 let call_res: mlua::Result<bool> = (|| {
                     let ctx = build_script_context(
                         &self.lua,
-                        id,
+                        *id,
                         None,
                         None,
                         &sc.script_path,
@@ -4286,21 +4881,26 @@ impl LuauRuntime {
                     let ret: Value = func.call((ctx, st, ev_tbl))?;
                     Ok(matches!(ret, Value::Boolean(true)))
                 })();
-                let (cmds, logs) = self.take_bridge_outputs();
+                let (bridge_back, cmds, logs) = self.take_bridge_and_outputs();
                 self.record_logs(&logs, out);
                 if let Ok(true) = call_res {
                     handled = true;
                 }
-                self.flush_commands(
-                    world,
-                    cmds,
-                    dt,
-                    sim_time,
-                    keys_pressed,
-                    keys_just_pressed,
-                    out,
-                    0,
-                );
+                if !commands_mutate_world(&cmds) {
+                    shared_bridge = bridge_back;
+                }
+                if !cmds.is_empty() {
+                    self.flush_commands(
+                        world,
+                        cmds,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        out,
+                        0,
+                    );
+                }
             }
         }
     }
@@ -4315,6 +4915,24 @@ impl LuauRuntime {
         out: &mut ScriptStepOutput,
     ) {
         if keys_just_pressed.is_empty() && self.runtime_snapshot.keys_just_released.is_empty() {
+            return;
+        }
+        let active_scripts = collect_active_script_entities(world);
+        if active_scripts.is_empty() {
+            return;
+        }
+        let mut input_scripts: Vec<(EntityId, ScriptComp, u32)> = Vec::new();
+        let mut union_features = BRIDGE_FEAT_INPUT;
+        for (id, sc) in active_scripts {
+            let Ok((hooks, feats)) = self.ensure_module_meta(&sc.script_path) else {
+                continue;
+            };
+            if (hooks & (HOOK_ON_INPUT | HOOK_ON_UNHANDLED_INPUT)) != 0 {
+                union_features |= feats;
+                input_scripts.push((id, sc, hooks));
+            }
+        }
+        if input_scripts.is_empty() {
             return;
         }
         let mut events: Vec<(&'static str, String)> = Vec::new();
@@ -4334,42 +4952,55 @@ impl LuauRuntime {
             };
             events.push((kind, k.clone()));
         }
-        let ids: Vec<EntityId> = world.entity_ids().to_vec();
+        let mut shared_bridge: Option<FrameBridge> = None;
         for (kind, key) in events {
             let mut handled = false;
             // Pass 1: Godot-style `on_input` across all active entities (stops when consumed)
-            for &id in &ids {
+            for (id, sc, hooks) in &input_scripts {
                 if handled {
                     break;
                 }
-                if !world.is_effective_active(id) {
+                if (hooks & HOOK_ON_INPUT) == 0 {
                     continue;
                 }
-                let sc_opt = world
-                    .hecs_entity(id)
-                    .and_then(|e| world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone()));
-                let Some(sc) = sc_opt else {
-                    continue;
-                };
-                if !sc.enabled || sc.script_path.trim().is_empty() {
+                if shared_bridge.is_none() && !world.is_effective_active(*id) {
                     continue;
                 }
-                let Ok(tbl) = self.load_module_table(&sc.script_path) else {
+                let Ok((tbl, _, feats)) = self.load_module_meta(&sc.script_path) else {
                     continue;
                 };
                 let Ok(func) = tbl.get::<Function>("on_input") else {
                     continue;
                 };
-                let bridge =
-                    self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+                let needed = feats | union_features;
+                let bridge = match shared_bridge.take() {
+                    Some(mut b) if (b.loaded_features & needed) == needed => {
+                        b.dt = dt;
+                        b.sim_time = sim_time;
+                        b.next_audio_playing_id = self.next_audio_playing_id;
+                        b.next_timer_id = self.next_timer_id;
+                        b.next_bus_handle = self.next_bus_handle;
+                        b.is_autoload_context = self.is_autoload_context;
+                        b.active_profile_scopes.clear();
+                        b
+                    }
+                    _ => self.make_frame_bridge_filtered(
+                        world,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        needed,
+                    ),
+                };
                 self.lua.set_app_data(RefCell::new(bridge));
-                let self_tbl = self.ensure_entity_state(id).ok();
+                let self_tbl = self.ensure_entity_state(*id).ok();
                 let game_tbl = self.game_state_table().ok();
                 let mpos = self.runtime_snapshot.mouse_pos;
                 let call_res: mlua::Result<bool> = (|| {
                     let ctx = build_script_context(
                         &self.lua,
-                        id,
+                        *id,
                         None,
                         None,
                         &sc.script_path,
@@ -4394,58 +5025,71 @@ impl LuauRuntime {
                     let ret: Value = func.call((ctx, st, ev_tbl))?;
                     Ok(matches!(ret, Value::Boolean(true)))
                 })();
-                let (cmds, logs) = self.take_bridge_outputs();
+                let (bridge_back, cmds, logs) = self.take_bridge_and_outputs();
                 self.record_logs(&logs, out);
                 if let Ok(true) = call_res {
                     handled = true;
                 }
-                self.flush_commands(
-                    world,
-                    cmds,
-                    dt,
-                    sim_time,
-                    keys_pressed,
-                    keys_just_pressed,
-                    out,
-                    0,
-                );
+                if !commands_mutate_world(&cmds) {
+                    shared_bridge = bridge_back;
+                }
+                if !cmds.is_empty() {
+                    self.flush_commands(
+                        world,
+                        cmds,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        out,
+                        0,
+                    );
+                }
             }
             // Pass 2: Godot-style `on_unhandled_input` ONLY if no entity consumed the event in Pass 1
             if !handled {
-                for &id in &ids {
-                    if !world.is_effective_active(id) {
+                for (id, sc, hooks) in &input_scripts {
+                    if (hooks & HOOK_ON_UNHANDLED_INPUT) == 0 {
                         continue;
                     }
-                    let sc_opt = world
-                        .hecs_entity(id)
-                        .and_then(|e| world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone()));
-                    let Some(sc) = sc_opt else {
-                        continue;
-                    };
-                    if !sc.enabled || sc.script_path.trim().is_empty() {
+                    if shared_bridge.is_none() && !world.is_effective_active(*id) {
                         continue;
                     }
-                    let Ok(tbl) = self.load_module_table(&sc.script_path) else {
+                    let Ok((tbl, _, feats)) = self.load_module_meta(&sc.script_path) else {
                         continue;
                     };
                     let Ok(func) = tbl.get::<Function>("on_unhandled_input") else {
                         continue;
                     };
-                    let bridge = self.make_frame_bridge(
-                        world,
-                        dt,
-                        sim_time,
-                        keys_pressed,
-                        keys_just_pressed,
-                    );
+                    let needed = feats | union_features;
+                    let bridge = match shared_bridge.take() {
+                        Some(mut b) if (b.loaded_features & needed) == needed => {
+                            b.dt = dt;
+                            b.sim_time = sim_time;
+                            b.next_audio_playing_id = self.next_audio_playing_id;
+                            b.next_timer_id = self.next_timer_id;
+                            b.next_bus_handle = self.next_bus_handle;
+                            b.is_autoload_context = self.is_autoload_context;
+                            b.active_profile_scopes.clear();
+                            b
+                        }
+                        _ => self.make_frame_bridge_filtered(
+                            world,
+                            dt,
+                            sim_time,
+                            keys_pressed,
+                            keys_just_pressed,
+                            needed,
+                        ),
+                    };
                     self.lua.set_app_data(RefCell::new(bridge));
-                    let self_tbl = self.ensure_entity_state(id).ok();
+                    let self_tbl = self.ensure_entity_state(*id).ok();
                     let game_tbl = self.game_state_table().ok();
                     let mpos = self.runtime_snapshot.mouse_pos;
                     let _ = (|| -> mlua::Result<()> {
                         let ctx = build_script_context(
                             &self.lua,
-                            id,
+                            *id,
                             None,
                             None,
                             &sc.script_path,
@@ -4470,18 +5114,23 @@ impl LuauRuntime {
                         func.call::<()>((ctx, st, ev_tbl))?;
                         Ok(())
                     })();
-                    let (cmds, logs) = self.take_bridge_outputs();
+                    let (bridge_back, cmds, logs) = self.take_bridge_and_outputs();
                     self.record_logs(&logs, out);
-                    self.flush_commands(
-                        world,
-                        cmds,
-                        dt,
-                        sim_time,
-                        keys_pressed,
-                        keys_just_pressed,
-                        out,
-                        0,
-                    );
+                    if !commands_mutate_world(&cmds) {
+                        shared_bridge = bridge_back;
+                    }
+                    if !cmds.is_empty() {
+                        self.flush_commands(
+                            world,
+                            cmds,
+                            dt,
+                            sim_time,
+                            keys_pressed,
+                            keys_just_pressed,
+                            out,
+                            0,
+                        );
+                    }
                 }
             }
         }
@@ -4532,6 +5181,8 @@ struct RequireState {
     require_cache: HashMap<String, RegistryKey>,
     /// Stack of `(module_name, is_dir_init)` so `require("./bar")` inside `foo/init.luau` resolves to `foo/bar`.
     loading_stack: Vec<(String, bool)>,
+    /// Union of `BRIDGE_FEAT_*` scanned from all `require()`d helper modules since last cache clear.
+    required_features: u32,
 }
 
 impl Default for RequireState {
@@ -4543,6 +5194,7 @@ impl Default for RequireState {
             inline_modules: HashMap::new(),
             require_cache: HashMap::new(),
             loading_stack: Vec::new(),
+            required_features: 0,
         }
     }
 }
@@ -4613,8 +5265,11 @@ fn install_safe_require(lua: &Lua, scripts_root: &Path) -> Result<(), String> {
 
             let eval_res = match source_res {
                 Ok((src, is_dir_init)) => {
+                    let req_feats = scan_source_bridge_features(&src);
                     if let Some(reg) = lua.app_data_ref::<RefCell<RequireState>>() {
-                        reg.borrow_mut().loading_stack.push((norm.clone(), is_dir_init));
+                        let mut st = reg.borrow_mut();
+                        st.required_features |= req_feats;
+                        st.loading_stack.push((norm.clone(), is_dir_init));
                     }
                     let r = lua.load(&src).set_name(format!("@{norm}")).eval::<Value>();
                     if let Some(reg) = lua.app_data_ref::<RefCell<RequireState>>() {

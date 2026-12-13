@@ -124,6 +124,9 @@ pub struct GpuWindField {
     active: bool,
     dispatch_count: u64,
     volume_generation: u64,
+    /// Last uploaded raw bytes for motors/obstacles to skip redundant `queue.write_buffer` calls.
+    cached_motors_bytes: Vec<u8>,
+    cached_obstacles_bytes: Vec<u8>,
 }
 
 fn create_wind_3d_tex(
@@ -395,6 +398,8 @@ impl GpuWindField {
             active: false,
             dispatch_count: 0,
             volume_generation: 1,
+            cached_motors_bytes: Vec::new(),
+            cached_obstacles_bytes: Vec::new(),
         }
     }
 
@@ -499,17 +504,31 @@ impl GpuWindField {
         let mcount = motors.len().min(MAX_GPU_WIND_MOTORS);
         let ocount = obstacles.len().min(MAX_GPU_WIND_OBSTACLES);
 
-        let mut padded_m = [WindMotorGpu::default(); MAX_GPU_WIND_MOTORS];
         if mcount > 0 {
-            padded_m[..mcount].copy_from_slice(&motors[..mcount]);
+            let bytes: &[u8] = bytemuck::cast_slice(&motors[..mcount]);
+            let unchanged = self.cached_motors_bytes.len() >= bytes.len()
+                && &self.cached_motors_bytes[..bytes.len()] == bytes;
+            if !unchanged {
+                if self.cached_motors_bytes.len() < bytes.len() {
+                    self.cached_motors_bytes.resize(bytes.len(), 0);
+                }
+                self.cached_motors_bytes[..bytes.len()].copy_from_slice(bytes);
+                queue.write_buffer(&self.motors_buf, 0, bytes);
+            }
         }
-        queue.write_buffer(&self.motors_buf, 0, bytemuck::cast_slice(&padded_m));
 
-        let mut padded_o = [WindObstacleGpu::default(); MAX_GPU_WIND_OBSTACLES];
         if ocount > 0 {
-            padded_o[..ocount].copy_from_slice(&obstacles[..ocount]);
+            let bytes: &[u8] = bytemuck::cast_slice(&obstacles[..ocount]);
+            let unchanged = self.cached_obstacles_bytes.len() >= bytes.len()
+                && &self.cached_obstacles_bytes[..bytes.len()] == bytes;
+            if !unchanged {
+                if self.cached_obstacles_bytes.len() < bytes.len() {
+                    self.cached_obstacles_bytes.resize(bytes.len(), 0);
+                }
+                self.cached_obstacles_bytes[..bytes.len()].copy_from_slice(bytes);
+                queue.write_buffer(&self.obstacles_buf, 0, bytes);
+            }
         }
-        queue.write_buffer(&self.obstacles_buf, 0, bytemuck::cast_slice(&padded_o));
 
         let (gt, gw) = match input.guiding_target {
             Some(p) => (p, input.guiding_weight.clamp(0.0, 1.0)),
@@ -577,15 +596,16 @@ impl GpuWindField {
         }
 
         if input.analytical_only {
+            // `cs_wind_analytical_bake` never reads `vel_in`; write directly into `vel_views[cur_vel_idx]`
+            // via `bgs[1 - cur_vel_idx][cur_aux_idx]` so `cur_vel_idx` and `volume_generation` stay stable!
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("wind_analytical_bake_pass"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.analytical_pipe);
-            pass.set_bind_group(0, &self.bgs[self.cur_vel_idx][self.cur_aux_idx], &[]);
+            pass.set_bind_group(0, &self.bgs[1 - self.cur_vel_idx][self.cur_aux_idx], &[]);
             pass.dispatch_workgroups(wg_x, wg_y, wg_z);
             drop(pass);
-            self.cur_vel_idx = 1 - self.cur_vel_idx;
             self.cur_aux_idx = 1 - self.cur_aux_idx;
         } else {
             // 1. Scroll + Global Wind Relax + Wind Motors + Obstacle Deflection
@@ -601,7 +621,7 @@ impl GpuWindField {
             self.cur_vel_idx = 1 - self.cur_vel_idx;
             self.cur_aux_idx = 1 - self.cur_aux_idx;
 
-            // 2. Divergence + Jacobi Pressure Projection (optional for pure advection speed mode)
+            // 2. Divergence + Jacobi Pressure Projection (only writes `aux_out`, never flips `cur_vel_idx`!)
             let j_iters = input.jacobi_iterations.min(12);
             if j_iters > 0 {
                 {
@@ -613,7 +633,6 @@ impl GpuWindField {
                     pass.set_bind_group(0, &self.bgs[self.cur_vel_idx][self.cur_aux_idx], &[]);
                     pass.dispatch_workgroups(wg_x, wg_y, wg_z);
                 }
-                self.cur_vel_idx = 1 - self.cur_vel_idx;
                 self.cur_aux_idx = 1 - self.cur_aux_idx;
 
                 for _ in 0..j_iters {
@@ -626,12 +645,12 @@ impl GpuWindField {
                         pass.set_bind_group(0, &self.bgs[self.cur_vel_idx][self.cur_aux_idx], &[]);
                         pass.dispatch_workgroups(wg_x, wg_y, wg_z);
                     }
-                    self.cur_vel_idx = 1 - self.cur_vel_idx;
                     self.cur_aux_idx = 1 - self.cur_aux_idx;
                 }
             }
 
             // 3. Pressure Gradient Projection + Vorticity Confinement + Semi-Lagrangian Advection
+            // Even second flip of `cur_vel_idx` keeps output texture view stable across frames!
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("wind_project_advect_pass"),
@@ -642,7 +661,6 @@ impl GpuWindField {
                 pass.dispatch_workgroups(wg_x, wg_y, wg_z);
             }
             self.cur_vel_idx = 1 - self.cur_vel_idx;
-            self.cur_aux_idx = 1 - self.cur_aux_idx;
         }
 
         self.initialized = true;

@@ -4,7 +4,7 @@
 //! Zero `wgpu`, zero `egui`, zero `mlua`, zero `engine-ecs` dependencies — 100% L1 headless
 //! and WebAssembly (`wasm32-unknown-unknown`) portable.
 
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -74,6 +74,8 @@ pub struct UiGlyphAtlas {
     generation: u64,
     font: Option<FontArc>,
     glyphs: HashMap<GlyphKey, CachedGlyph>,
+    ascii_glyph_ids: [GlyphId; 128],
+    glyph_id_cache: HashMap<char, GlyphId>,
 }
 
 impl Default for UiGlyphAtlas {
@@ -100,8 +102,13 @@ impl UiGlyphAtlas {
     pub fn from_font_bytes(bytes: Vec<u8>) -> Result<Self, String> {
         let font =
             FontArc::try_from_vec(bytes).map_err(|e| format!("Invalid TrueType/OpenType font: {e}"))?;
+        let mut ascii_glyph_ids = [GlyphId(0); 128];
+        for (i, slot) in ascii_glyph_ids.iter_mut().enumerate() {
+            *slot = font.glyph_id(i as u8 as char);
+        }
         let mut atlas = Self::new_empty();
         atlas.font = Some(font);
+        atlas.ascii_glyph_ids = ascii_glyph_ids;
         Ok(atlas)
     }
 
@@ -120,6 +127,8 @@ impl UiGlyphAtlas {
             generation: 1,
             font: None,
             glyphs: HashMap::new(),
+            ascii_glyph_ids: [GlyphId(0); 128],
+            glyph_id_cache: HashMap::new(),
         }
     }
 
@@ -174,25 +183,80 @@ impl UiGlyphAtlas {
         (ascent, line_h)
     }
 
+    #[inline]
+    pub(crate) fn font_ref(&self) -> Option<&FontArc> {
+        self.font.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn lookup_glyph_id(&self, ch: char) -> GlyphId {
+        let code = ch as u32;
+        if code < 128 {
+            return self.ascii_glyph_ids[code as usize];
+        }
+        if let Some(&gid) = self.glyph_id_cache.get(&ch) {
+            return gid;
+        }
+        self.font
+            .as_ref()
+            .map(|f| f.glyph_id(ch))
+            .unwrap_or(GlyphId(0))
+    }
+
+    #[inline]
+    pub(crate) fn glyph_id_cached(&mut self, ch: char) -> GlyphId {
+        let code = ch as u32;
+        if code < 128 {
+            return self.ascii_glyph_ids[code as usize];
+        }
+        if let Some(&gid) = self.glyph_id_cache.get(&ch) {
+            return gid;
+        }
+        let gid = self
+            .font
+            .as_ref()
+            .map(|f| f.glyph_id(ch))
+            .unwrap_or(GlyphId(0));
+        self.glyph_id_cache.insert(ch, gid);
+        gid
+    }
+
+    #[inline]
+    pub(crate) fn get_cached(&self, ch: char, px_key: u16, crisp: bool) -> Option<CachedGlyph> {
+        self.glyphs
+            .get(&GlyphKey {
+                ch,
+                px_size: px_key,
+                crisp,
+            })
+            .copied()
+    }
+
     /// Measure multi-line text dimensions `[width_px, height_px]` accurately for `Smiley Sans`.
     pub fn measure_text(&self, text: &str, font_scale: f32, style: UiFontStyle) -> [f32; 2] {
         if style == UiFontStyle::Legacy5x7 || self.font.is_none() {
             return measure_text_px_legacy_5x7(text, font_scale);
+        }
+        if text.is_empty() {
+            return [0.0, 0.0];
         }
         let Some(ref font) = self.font else {
             return measure_text_px_legacy_5x7(text, font_scale);
         };
         let px_size = Self::font_scale_to_px(font_scale);
         let sf = font.as_scaled(PxScale::from(px_size));
-        let (_, line_h) = self.line_metrics(px_size);
+        let ascent = sf.ascent();
+        let descent = sf.descent();
+        let gap = sf.line_gap().max(px_size * 0.12);
+        let line_h = (ascent - descent + gap).max(px_size);
         let mut max_w = 0.0f32;
         let mut lines = 0usize;
         for line in text.lines() {
             lines += 1;
             let mut pen_x = 0.0f32;
-            let mut prev: Option<ab_glyph::GlyphId> = None;
+            let mut prev: Option<GlyphId> = None;
             for ch in line.chars() {
-                let gid = font.glyph_id(ch);
+                let gid = self.lookup_glyph_id(ch);
                 if let Some(p) = prev {
                     pen_x += sf.kern(p, gid);
                 }
@@ -217,7 +281,7 @@ impl UiGlyphAtlas {
             return 0.0;
         };
         let sf = font.as_scaled(PxScale::from(px_size));
-        sf.kern(font.glyph_id(prev), font.glyph_id(next))
+        sf.kern(self.lookup_glyph_id(prev), self.lookup_glyph_id(next))
     }
 
     /// Fetch or lazily rasterize a glyph into the `R8Unorm` shelf atlas.
@@ -231,10 +295,10 @@ impl UiGlyphAtlas {
         if let Some(&cached) = self.glyphs.get(&key) {
             return Some(cached);
         }
+        let gid = self.glyph_id_cached(ch);
         let font = self.font.clone()?;
         let scale = PxScale::from(px_key as f32);
         let sf = font.as_scaled(scale);
-        let gid = font.glyph_id(ch);
         let advance_px = sf.h_advance(gid);
         let glyph = gid.with_scale_and_position(scale, point(0.0, 0.0));
 

@@ -3,8 +3,9 @@
 use engine_core::time::Instant;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Mutex;
 
 pub const DEFAULT_PROFILE_HISTORY: usize = 240;
 
@@ -49,6 +50,36 @@ pub struct ProfilerStats {
     pub stages: Vec<StageSummary>,
 }
 
+#[derive(Default)]
+struct StatsCacheInner {
+    cached_gen: u64,
+    has_cached: bool,
+    cached_stats: ProfilerStats,
+    frame_ms: Vec<f32>,
+    stage_map: HashMap<String, usize>,
+    stage_names: Vec<String>,
+    stage_vals: Vec<Vec<f32>>,
+    frame_acc: Vec<f32>,
+    frame_seen: Vec<u32>,
+    frame_touched: Vec<usize>,
+    frame_epoch: u32,
+}
+
+#[derive(Default)]
+struct StatsCache(Mutex<StatsCacheInner>);
+
+impl Clone for StatsCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for StatsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StatsCache(..)")
+    }
+}
+
 /// Rolling multi-stage frame profiler supporting nested scopes and Perfetto / Chrome Tracing export.
 #[derive(Clone, Debug)]
 pub struct FrameProfiler {
@@ -60,6 +91,8 @@ pub struct FrameProfiler {
     current_frame_start_us: u64,
     current_scopes: Vec<ProfileScopeEntry>,
     open_stack: Vec<(String, String, u64)>,
+    history_gen: u64,
+    stats_cache: StatsCache,
 }
 
 impl Default for FrameProfiler {
@@ -79,6 +112,8 @@ impl FrameProfiler {
             current_frame_start_us: 0,
             current_scopes: Vec::new(),
             open_stack: Vec::new(),
+            history_gen: 0,
+            stats_cache: StatsCache::default(),
         }
     }
 
@@ -154,22 +189,37 @@ impl FrameProfiler {
         }
         let end_us = self.now_us();
         let total_us = end_us.saturating_sub(self.current_frame_start_us);
+        let recycled_scopes = if self.history.len() >= self.max_frames {
+            self.history
+                .pop_front()
+                .map(|mut old| {
+                    old.scopes.clear();
+                    old.scopes
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let scopes = std::mem::replace(&mut self.current_scopes, recycled_scopes);
         let sample = FrameSample {
             frame: self.current_frame,
             start_us: self.current_frame_start_us,
             total_ms: total_us as f32 / 1000.0,
-            scopes: std::mem::take(&mut self.current_scopes),
+            scopes,
         };
-        if self.history.len() >= self.max_frames {
-            self.history.pop_front();
-        }
         self.history.push_back(sample);
+        self.history_gen = self.history_gen.wrapping_add(1);
     }
 
     pub fn clear(&mut self) {
         self.history.clear();
         self.current_scopes.clear();
         self.open_stack.clear();
+        self.history_gen = self.history_gen.wrapping_add(1);
+    }
+
+    pub fn latest_frame(&self) -> u64 {
+        self.history.back().map(|f| f.frame).unwrap_or(0)
     }
 
     pub fn history(&self) -> &VecDeque<FrameSample> {
@@ -183,46 +233,100 @@ impl FrameProfiler {
                 ..Default::default()
             };
         }
-        let mut frame_ms: Vec<f32> = self.history.iter().map(|f| f.total_ms).collect();
-        let sum: f32 = frame_ms.iter().sum();
-        let avg = sum / frame_ms.len() as f32;
-        frame_ms.sort_by(|a, b| a.total_cmp(b));
-        let p50 = percentile(&frame_ms, 0.50);
-        let p95 = percentile(&frame_ms, 0.95);
-        let p99 = percentile(&frame_ms, 0.99);
-        let max_v = frame_ms.last().copied().unwrap_or(0.0);
+        let mut cache = match self.stats_cache.0.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if cache.has_cached && cache.cached_gen == self.history_gen {
+            let mut out = cache.cached_stats.clone();
+            out.enabled = self.enabled;
+            return out;
+        }
 
-        let mut per_stage: BTreeMap<String, Vec<f32>> = BTreeMap::new();
-        for f in &self.history {
-            let mut frame_acc: BTreeMap<&str, f32> = BTreeMap::new();
-            for s in &f.scopes {
-                *frame_acc.entry(s.name.as_str()).or_insert(0.0) += s.duration_us as f32 / 1000.0;
-            }
-            for (name, ms) in frame_acc {
-                per_stage.entry(name.to_string()).or_default().push(ms);
+        // Reset reusable scratch buffers without freeing backing allocations.
+        let cache = &mut *cache;
+        cache.frame_ms.clear();
+        cache.frame_ms.reserve(self.history.len().saturating_sub(cache.frame_ms.capacity()));
+        if cache.stage_names.len() > 256 {
+            cache.stage_map.clear();
+            cache.stage_names.clear();
+            cache.stage_vals.clear();
+            cache.frame_acc.clear();
+            cache.frame_seen.clear();
+            cache.frame_epoch = 0;
+        } else {
+            for vals in &mut cache.stage_vals {
+                vals.clear();
             }
         }
 
-        let mut stages: Vec<StageSummary> = per_stage
-            .into_iter()
-            .map(|(name, mut vals)| {
-                let last_ms = vals.last().copied().unwrap_or(0.0);
-                let calls = vals.len();
-                let s_avg = vals.iter().sum::<f32>() / calls.max(1) as f32;
-                vals.sort_by(|a, b| a.total_cmp(b));
-                StageSummary {
-                    name,
-                    avg_ms: s_avg,
-                    p95_ms: percentile(&vals, 0.95),
-                    max_ms: vals.last().copied().unwrap_or(0.0),
-                    last_ms,
-                    calls,
-                }
-            })
-            .collect();
-        stages.sort_by(|a, b| b.avg_ms.total_cmp(&a.avg_ms));
+        let mut sum = 0.0f32;
+        for f in &self.history {
+            cache.frame_ms.push(f.total_ms);
+            sum += f.total_ms;
 
-        ProfilerStats {
+            cache.frame_epoch = cache.frame_epoch.wrapping_add(1);
+            if cache.frame_epoch == 0 {
+                cache.frame_seen.fill(0);
+                cache.frame_epoch = 1;
+            }
+            let epoch = cache.frame_epoch;
+            cache.frame_touched.clear();
+
+            for s in &f.scopes {
+                let idx = if let Some(&existing) = cache.stage_map.get(s.name.as_str()) {
+                    existing
+                } else {
+                    let new_idx = cache.stage_names.len();
+                    cache.stage_names.push(s.name.clone());
+                    cache.stage_map.insert(s.name.clone(), new_idx);
+                    cache.stage_vals.push(Vec::with_capacity(self.history.len().min(64)));
+                    cache.frame_acc.push(0.0);
+                    cache.frame_seen.push(0);
+                    new_idx
+                };
+                if cache.frame_seen[idx] != epoch {
+                    cache.frame_seen[idx] = epoch;
+                    cache.frame_acc[idx] = 0.0;
+                    cache.frame_touched.push(idx);
+                }
+                cache.frame_acc[idx] += s.duration_us as f32 / 1000.0;
+            }
+
+            for &idx in &cache.frame_touched {
+                cache.stage_vals[idx].push(cache.frame_acc[idx]);
+            }
+        }
+
+        let avg = sum / cache.frame_ms.len() as f32;
+        cache.frame_ms.sort_by(|a, b| a.total_cmp(b));
+        let p50 = percentile(&cache.frame_ms, 0.50);
+        let p95 = percentile(&cache.frame_ms, 0.95);
+        let p99 = percentile(&cache.frame_ms, 0.99);
+        let max_v = cache.frame_ms.last().copied().unwrap_or(0.0);
+
+        let mut stages: Vec<StageSummary> = Vec::with_capacity(cache.stage_names.len());
+        for idx in 0..cache.stage_names.len() {
+            let vals = &mut cache.stage_vals[idx];
+            if vals.is_empty() {
+                continue;
+            }
+            let last_ms = vals.last().copied().unwrap_or(0.0);
+            let calls = vals.len();
+            let s_avg = vals.iter().sum::<f32>() / calls.max(1) as f32;
+            vals.sort_by(|a, b| a.total_cmp(b));
+            stages.push(StageSummary {
+                name: cache.stage_names[idx].clone(),
+                avg_ms: s_avg,
+                p95_ms: percentile(vals, 0.95),
+                max_ms: vals.last().copied().unwrap_or(0.0),
+                last_ms,
+                calls,
+            });
+        }
+        stages.sort_by(|a, b| b.avg_ms.total_cmp(&a.avg_ms).then_with(|| a.name.cmp(&b.name)));
+
+        let stats = ProfilerStats {
             enabled: self.enabled,
             sample_count: self.history.len(),
             latest_frame: self.history.back().map(|f| f.frame).unwrap_or(0),
@@ -233,7 +337,11 @@ impl FrameProfiler {
             frame_ms_p99: p99,
             frame_ms_max: max_v,
             stages,
-        }
+        };
+        cache.cached_gen = self.history_gen;
+        cache.has_cached = true;
+        cache.cached_stats = stats.clone();
+        stats
     }
 
     /// Export recorded frames in Chrome Trace Event Format (`chrome://tracing` & `ui.perfetto.dev`).

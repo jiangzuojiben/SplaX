@@ -54,6 +54,11 @@ pub trait ReflectComponent: Send + Sync + 'static {
             None
         }
     }
+    /// Fast-path extraction of an entity's outline/pick group ID (e.g. `PixelMaterialComp::outline_group_id`)
+    /// without allocating a `serde_json::Value` tree.
+    fn outline_group_id(&self, _ecs: &hecs::World, _e: hecs::Entity) -> Option<u16> {
+        None
+    }
 }
 
 /// Zero-boilerplate generic `ReflectComponent` adapter for any `Clone + Default + Serialize + DeserializeOwned + JsonSchema` component.
@@ -63,6 +68,7 @@ pub struct TypedComponent<T> {
     sanitize_fn: Option<fn(&mut T)>,
     reset_runtime_fn: Option<fn(&mut T)>,
     summary_fn: Option<fn(&T) -> String>,
+    outline_group_id_fn: Option<fn(&T) -> u16>,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -89,6 +95,7 @@ where
             sanitize_fn: None,
             reset_runtime_fn: None,
             summary_fn: None,
+            outline_group_id_fn: None,
             _marker: PhantomData,
         }
     }
@@ -110,6 +117,11 @@ where
 
     pub fn with_summary_fn(mut self, f: fn(&T) -> String) -> Self {
         self.summary_fn = Some(f);
+        self
+    }
+
+    pub fn with_outline_group_id(mut self, f: fn(&T) -> u16) -> Self {
+        self.outline_group_id_fn = Some(f);
         self
     }
 
@@ -209,6 +221,12 @@ where
             Some(self.meta.display_name.to_string())
         }
     }
+
+    fn outline_group_id(&self, ecs: &hecs::World, e: hecs::Entity) -> Option<u16> {
+        let f = self.outline_group_id_fn?;
+        let comp = ecs.get::<&T>(e).ok()?;
+        Some(f(&comp))
+    }
 }
 
 /// Open, plugin-extensible registry of all reflected ECS components.
@@ -216,6 +234,7 @@ where
 pub struct ComponentRegistry {
     entries: BTreeMap<&'static str, Arc<dyn ReflectComponent>>,
     order: Vec<&'static str>,
+    ordered_entries: Vec<Arc<dyn ReflectComponent>>,
 }
 
 impl ComponentRegistry {
@@ -256,8 +275,11 @@ impl ComponentRegistry {
 
     pub fn register_arc(&mut self, comp: Arc<dyn ReflectComponent>) {
         let id = comp.meta().type_id;
-        if !self.entries.contains_key(id) {
+        if let Some(pos) = self.order.iter().position(|&existing| existing == id) {
+            self.ordered_entries[pos] = Arc::clone(&comp);
+        } else {
             self.order.push(id);
+            self.ordered_entries.push(Arc::clone(&comp));
         }
         self.entries.insert(id, comp);
     }
@@ -279,7 +301,7 @@ impl ComponentRegistry {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn ReflectComponent>> {
-        self.order.iter().filter_map(|id| self.entries.get(id))
+        self.ordered_entries.iter()
     }
 
     pub fn type_ids(&self) -> &[&'static str] {
@@ -338,6 +360,14 @@ fn global_lock() -> &'static RwLock<ComponentRegistry> {
 pub fn register_global_component<C: ReflectComponent>(comp: C) {
     if let Ok(mut guard) = global_lock().write() {
         guard.register(comp);
+    }
+}
+
+/// Register a type-erased `Arc<dyn ReflectComponent>` directly into the process-wide default
+/// `ComponentRegistry` without needing a manual delegate wrapper (preserves all default trait hooks).
+pub fn register_global_component_arc(comp: Arc<dyn ReflectComponent>) {
+    if let Ok(mut guard) = global_lock().write() {
+        guard.register_arc(comp);
     }
 }
 

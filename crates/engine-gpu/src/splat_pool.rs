@@ -5,7 +5,7 @@ pub use engine_splat::types::{
     MaterialGpu, SPLAT_KIND_VOLUMETRIC_MEDIA,
 };
 use engine_splat::types::{ProjectedSplat, ShInstanceMetaGpu, SplatGpu, SplatSliceHandle};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const POOL_BLOCK_ALIGN: u32 = 256;
 pub const CLUSTER_SIZE: u32 = 256;
@@ -138,7 +138,12 @@ pub struct GpuSplatPool {
     pub base_cluster_count: u32,
     pub cluster_capacity: u32,
     pub clusters_cpu: Vec<SplatClusterGpu>,
+    /// Per-instance bounding cluster index range `[start..end)` (or `(u32::MAX, 0)` if none)
+    /// for O(k) dynamic flag updates in `mark_instance_dynamic_shadow`.
+    instance_cluster_ranges: Vec<(u32, u32)>,
     clusters_dirty: AtomicBool,
+    dirty_cluster_min: AtomicU32,
+    dirty_cluster_max: AtomicU32,
     sort_slot_capacity: u32,
     /// Sideband packed quantized `u8` SH1-3 coefficients (`array<u32>`). Dummy 4B buffer when empty.
     pub sh_coeffs_buf: wgpu::Buffer,
@@ -175,6 +180,16 @@ pub struct GpuSplatPool {
     vol_tagged_bounds: Option<([f32; 3], [f32; 3])>,
     /// True if any dynamic Play-mode overlay splat (VFX / Ribbon) carries `SPLAT_KIND_VOLUMETRIC_MEDIA`.
     has_vol_overlay_splats: bool,
+    /// Cached result of scanning active instances/materials for Track B `VolumetricMedia` (O(1) `has_vol_media()`).
+    has_vol_instances: bool,
+    /// Contiguous base splat ranges carrying per-splat `SPLAT_KIND_VOLUMETRIC_MEDIA` tags.
+    vol_tagged_base_ranges: Vec<std::ops::Range<u32>>,
+    /// Contiguous overlay splat ranges belonging to Track B `VolumetricMedia`.
+    vol_overlay_ranges: Vec<std::ops::Range<u32>>,
+    /// Coalesced contiguous splat index ranges covering ALL Track B `VolumetricMedia` splats.
+    pub vol_splat_ranges: Vec<std::ops::Range<u32>>,
+    /// Coalesced contiguous splat index ranges covering dynamic/MPM/overlay shadow casters.
+    pub mpm_splat_ranges: Vec<std::ops::Range<u32>>,
     /// Conservative world-space AABB covering dynamic volumetric overlay splats.
     vol_overlay_bounds: Option<([f32; 3], [f32; 3])>,
     /// Conservative world-space AABB covering ALL uploaded splats (fallback when an instance switches to VolumetricMedia at runtime).
@@ -182,6 +197,9 @@ pub struct GpuSplatPool {
     /// Monotonic counters (used to assert zero-reupload on Transform/Active/Material edits).
     splat_upload_count: u64,
     instance_write_count: u64,
+    /// Monotonic counter bumped ONLY on base instance/rest mutations (NOT on dynamic VFX overlays),
+    /// preventing transient VFX overlays from falsely busting `GpuClusterCuller` static convergence.
+    base_instance_write_count: u64,
     material_write_count: u64,
     /// Static vs Dynamic Shadow Separation state:
     /// Contiguous `(instance_idx, start_splat, end_splat)` runs for base splats `[0..base_splat_count]`.
@@ -269,7 +287,10 @@ impl GpuSplatPool {
             base_cluster_count: 0,
             cluster_capacity,
             clusters_cpu: Vec::new(),
+            instance_cluster_ranges: vec![(u32::MAX, 0)],
             clusters_dirty: AtomicBool::new(false),
+            dirty_cluster_min: AtomicU32::new(u32::MAX),
+            dirty_cluster_max: AtomicU32::new(0),
             sort_slot_capacity: padded,
             sh_coeffs_buf,
             sh_instance_meta_buf,
@@ -295,10 +316,16 @@ impl GpuSplatPool {
             has_vol_tagged_splats: false,
             vol_tagged_bounds: None,
             has_vol_overlay_splats: false,
+            has_vol_instances: false,
+            vol_tagged_base_ranges: Vec::new(),
+            vol_overlay_ranges: Vec::new(),
+            vol_splat_ranges: Vec::new(),
+            mpm_splat_ranges: Vec::new(),
             vol_overlay_bounds: None,
             scene_splat_bounds: None,
             splat_upload_count: 0,
             instance_write_count: 0,
+            base_instance_write_count: 0,
             material_write_count: 0,
             base_instance_runs: if initial_count > 0 {
                 vec![(0, 0, initial_count as u32)]
@@ -312,29 +339,181 @@ impl GpuSplatPool {
         }
     }
 
-    /// True if any splat, active instance, overlay, or material in the pool routes to Track B `VolumetricMedia`.
+    /// True if any splat, active instance, overlay, or material in the pool routes to Track B `VolumetricMedia` (O(1)).
+    #[inline]
     pub fn has_vol_media(&self) -> bool {
         if self.splat_count == 0 {
             return false;
         }
-        if self.has_vol_tagged_splats || self.has_vol_overlay_splats {
-            return true;
+        self.has_vol_tagged_splats || self.has_vol_overlay_splats || self.has_vol_instances
+    }
+
+    /// Coalesced contiguous splat index ranges covering ALL Track B `VolumetricMedia` splats.
+    #[inline]
+    pub fn vol_splat_ranges(&self) -> &[std::ops::Range<u32>] {
+        &self.vol_splat_ranges
+    }
+
+    /// Conservative upper bound on total Track B `VolumetricMedia` splats across `vol_splat_ranges`.
+    #[inline]
+    pub fn vol_splat_count_upper_bound(&self) -> u32 {
+        self.vol_splat_ranges
+            .iter()
+            .map(|r| r.end.saturating_sub(r.start))
+            .sum()
+    }
+
+    /// Coalesced contiguous splat index ranges covering dynamic/MPM/overlay shadow casters.
+    #[inline]
+    pub fn dynamic_shadow_splat_ranges(&self) -> &[std::ops::Range<u32>] {
+        &self.mpm_splat_ranges
+    }
+
+    fn record_instance_cluster_range(&mut self, inst_idx: u32, start: u32, end: u32) {
+        if start >= end {
+            return;
         }
+        let idx = inst_idx as usize;
+        if idx >= self.instance_cluster_ranges.len() {
+            self.instance_cluster_ranges.resize(idx + 1, (u32::MAX, 0));
+        }
+        let r = &mut self.instance_cluster_ranges[idx];
+        r.0 = r.0.min(start);
+        r.1 = r.1.max(end);
+    }
+
+    fn mark_dirty_cluster_range(&self, min_c: u32, max_c_excl: u32) {
+        if min_c < max_c_excl {
+            self.dirty_cluster_min.fetch_min(min_c, Ordering::AcqRel);
+            self.dirty_cluster_max.fetch_max(max_c_excl, Ordering::AcqRel);
+            self.clusters_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    fn clear_dirty_cluster_range(&self) {
+        self.dirty_cluster_min.store(u32::MAX, Ordering::Release);
+        self.dirty_cluster_max.store(0, Ordering::Release);
+        self.clusters_dirty.store(false, Ordering::Release);
+    }
+
+    fn recompute_vol_caches(&mut self) {
+        let any_vol_mat = self.materials_cpu.iter().any(|m| m.is_volumetric_media());
+        let mut has_vol_inst = false;
         for inst in &self.instances_cpu {
             if !inst.is_active() {
                 continue;
             }
             if inst.is_volumetric_media() {
-                return true;
+                has_vol_inst = true;
+                break;
             }
-            let mid = inst.material_id() as usize;
-            if let Some(m) = self.materials_cpu.get(mid) {
-                if m.is_volumetric_media() {
-                    return true;
+            if any_vol_mat {
+                if let Some(m) = self.materials_cpu.get(inst.material_id() as usize) {
+                    if m.is_volumetric_media() {
+                        has_vol_inst = true;
+                        break;
+                    }
                 }
             }
         }
-        false
+        self.has_vol_instances = has_vol_inst;
+
+        self.vol_splat_ranges.clear();
+        if self.splat_count == 0
+            || (!self.has_vol_tagged_splats
+                && !self.has_vol_overlay_splats
+                && !has_vol_inst
+                && !any_vol_mat)
+        {
+            return;
+        }
+
+        let mut raw: Vec<std::ops::Range<u32>> = Vec::new();
+        for r in &self.vol_tagged_base_ranges {
+            let s = r.start.min(self.base_splat_count);
+            let e = r.end.min(self.base_splat_count);
+            if s < e {
+                raw.push(s..e);
+            }
+        }
+        if self.base_instance_runs.is_empty() && self.base_splat_count > 0 {
+            if has_vol_inst {
+                raw.push(0..self.base_splat_count);
+            }
+        } else {
+            for &(inst_idx, start, end) in &self.base_instance_runs {
+                if start >= end {
+                    continue;
+                }
+                if let Some(inst) = self.instances_cpu.get(inst_idx as usize) {
+                    if !inst.is_active() {
+                        continue;
+                    }
+                    let mat_vol = any_vol_mat
+                        && (self
+                            .materials_cpu
+                            .get(inst.material_id() as usize)
+                            .is_some_and(|m| m.is_volumetric_media())
+                            || (inst.entity_id_flags[2] & INSTANCE_FLAG_PER_SPLAT_MAT) != 0);
+                    if inst.is_volumetric_media() || mat_vol {
+                        raw.push(start..end);
+                    }
+                }
+            }
+        }
+        for r in &self.vol_overlay_ranges {
+            let s = r.start.min(self.splat_count);
+            let e = r.end.min(self.splat_count);
+            if s < e {
+                raw.push(s..e);
+            }
+        }
+
+        if raw.is_empty() {
+            return;
+        }
+        raw.sort_unstable_by_key(|r| r.start);
+        for r in raw {
+            if let Some(last) = self.vol_splat_ranges.last_mut() {
+                if r.start <= last.end {
+                    last.end = last.end.max(r.end);
+                    continue;
+                }
+            }
+            self.vol_splat_ranges.push(r);
+        }
+    }
+
+    fn recompute_mpm_splat_ranges(&mut self) {
+        self.mpm_splat_ranges.clear();
+        if self.splat_count == 0 {
+            return;
+        }
+        let push_merged = |list: &mut Vec<std::ops::Range<u32>>, start: u32, end: u32| {
+            if start >= end {
+                return;
+            }
+            if let Some(last) = list.last_mut() {
+                if last.end == start {
+                    last.end = end;
+                    return;
+                }
+            }
+            list.push(start..end);
+        };
+        for &(inst_idx, start, end) in &self.base_instance_runs {
+            if self
+                .dynamic_shadow_instances
+                .get(inst_idx as usize)
+                .copied()
+                .unwrap_or(false)
+            {
+                push_merged(&mut self.mpm_splat_ranges, start, end);
+            }
+        }
+        if self.splat_count > self.base_splat_count {
+            push_merged(&mut self.mpm_splat_ranges, self.base_splat_count, self.splat_count);
+        }
     }
 
     /// Conservative world-space AABB for Track B `VolumetricMedia` splats (used to size MBOIT shadow slots).
@@ -359,6 +538,11 @@ impl GpuSplatPool {
 
     pub fn instance_write_count(&self) -> u64 {
         self.instance_write_count
+    }
+
+    /// Monotonic counter bumped ONLY on base instance/rest mutations (unaffected by transient live VFX overlays).
+    pub fn base_instance_write_count(&self) -> u64 {
+        self.base_instance_write_count
     }
 
     pub fn material_write_count(&self) -> u64 {
@@ -386,14 +570,26 @@ impl GpuSplatPool {
     }
 
     /// Upload any lazily mutated cluster flags (e.g. from `mark_instance_dynamic_shadow`) to GPU.
+    /// Uploads ONLY the dirty byte sub-range `[dirty_min..dirty_max)` instead of the entire cluster buffer!
     pub fn flush_dirty_clusters(&self, queue: &wgpu::Queue) {
         if self.clusters_dirty.swap(false, Ordering::AcqRel) && !self.clusters_cpu.is_empty() {
-            write_buffer_chunked(
-                queue,
-                &self.clusters_buf,
-                0,
-                bytemuck::cast_slice(&self.clusters_cpu),
-            );
+            let raw_min = self.dirty_cluster_min.swap(u32::MAX, Ordering::AcqRel);
+            let raw_max = self.dirty_cluster_max.swap(0, Ordering::AcqRel);
+            let len = self.clusters_cpu.len();
+            let (start, end) = if raw_min < raw_max {
+                ((raw_min as usize).min(len), (raw_max as usize).min(len))
+            } else {
+                (0, len)
+            };
+            if start < end {
+                let byte_off = (start as u64) * std::mem::size_of::<SplatClusterGpu>() as u64;
+                write_buffer_chunked(
+                    queue,
+                    &self.clusters_buf,
+                    byte_off,
+                    bytemuck::cast_slice(&self.clusters_cpu[start..end]),
+                );
+            }
         }
     }
 
@@ -408,16 +604,26 @@ impl GpuSplatPool {
             self.dynamic_shadow_instances[idx] = true;
             // Static map must be rebaked once without this instance so it doesn't leave a ghost shadow.
             self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
-            let mut marked_any = false;
-            for c in &mut self.clusters_cpu {
-                if c.instance_idx == instance_idx && (c.flags() & CLUSTER_FLAG_DYNAMIC) == 0 {
-                    c.set_flag(CLUSTER_FLAG_DYNAMIC);
-                    marked_any = true;
+            let mut dmin = u32::MAX;
+            let mut dmax = 0u32;
+            if let Some(&(c_start, c_end)) = self.instance_cluster_ranges.get(idx) {
+                if c_start < c_end {
+                    let lo = (c_start as usize).min(self.clusters_cpu.len());
+                    let hi = (c_end as usize).min(self.clusters_cpu.len());
+                    for cid in lo..hi {
+                        let c = &mut self.clusters_cpu[cid];
+                        if c.instance_idx == instance_idx && (c.flags() & CLUSTER_FLAG_DYNAMIC) == 0 {
+                            c.set_flag(CLUSTER_FLAG_DYNAMIC);
+                            dmin = dmin.min(cid as u32);
+                            dmax = dmax.max(cid as u32 + 1);
+                        }
+                    }
                 }
             }
-            if marked_any {
-                self.clusters_dirty.store(true, Ordering::Release);
+            if dmin < dmax {
+                self.mark_dirty_cluster_range(dmin, dmax);
             }
+            self.recompute_mpm_splat_ranges();
         }
         self.dynamic_shadow_ver = self.dynamic_shadow_ver.saturating_add(1);
     }
@@ -528,6 +734,22 @@ impl GpuSplatPool {
         self.motion_delta_buf = motion_delta;
         self.live_allocated = true;
         self.generation = next_generation();
+    }
+
+    /// Resolve the single contiguous base splat slice `(start_splat, count)` owned by `inst_idx`.
+    /// Returns `None` if `inst_idx` has no base splats or spans non-contiguous interleaved runs.
+    pub fn instance_splat_range(&self, inst_idx: u32) -> Option<(u32, u32)> {
+        let mut range: Option<(u32, u32)> = None;
+        for &(i, start, end) in &self.base_instance_runs {
+            if i == inst_idx && end > start {
+                match range {
+                    None => range = Some((start, end)),
+                    Some((rs, re)) if re == start => range = Some((rs, end)),
+                    Some(_) => return None,
+                }
+            }
+        }
+        range.map(|(s, e)| (s, e - s))
     }
 
     /// Resolve the contiguous base splat slice `(start_splat, count)` owned by `inst_idx`, if any.
@@ -727,6 +949,9 @@ impl GpuSplatPool {
         let mut vmax = [f32::NEG_INFINITY; 3];
         let mut smin = [f32::INFINITY; 3];
         let mut smax = [f32::NEG_INFINITY; 3];
+        self.vol_tagged_base_ranges.clear();
+        self.vol_overlay_ranges.clear();
+        let mut cur_vol_run: Option<(u32, u32)> = None;
         for (i, s) in splats.iter().enumerate() {
             let anim_mode = (s.anim_extra[3].to_bits() >> 24) & 0xFF;
             if anim_mode != 0 {
@@ -759,7 +984,19 @@ impl GpuSplatPool {
                 smin[k] = smin[k].min(wp[k]);
                 smax[k] = smax[k].max(wp[k]);
             }
-            if s.is_volumetric_media() || inst_vol {
+            let s_vol = s.is_volumetric_media();
+            if s_vol {
+                let idx_u32 = i as u32;
+                match cur_vol_run {
+                    Some((rs, re)) if re == idx_u32 => cur_vol_run = Some((rs, idx_u32 + 1)),
+                    Some((rs, re)) => {
+                        self.vol_tagged_base_ranges.push(rs..re);
+                        cur_vol_run = Some((idx_u32, idx_u32 + 1));
+                    }
+                    None => cur_vol_run = Some((idx_u32, idx_u32 + 1)),
+                }
+            }
+            if s_vol || inst_vol {
                 any_vol = true;
                 for k in 0..3 {
                     vmin[k] = vmin[k].min(wp[k]);
@@ -767,7 +1004,12 @@ impl GpuSplatPool {
                 }
             }
         }
+        if let Some((rs, re)) = cur_vol_run {
+            self.vol_tagged_base_ranges.push(rs..re);
+        }
         self.has_vol_tagged_splats = any_vol;
+        self.has_vol_overlay_splats = false;
+        self.vol_overlay_bounds = None;
         self.has_shader_anim_splats = any_shader_anim;
         self.vol_tagged_bounds = if any_vol && vmin[0].is_finite() {
             Some((
@@ -788,7 +1030,12 @@ impl GpuSplatPool {
 
         // Build tight 256-splat GPU-Driven clusters along contiguous per-instance runs.
         self.clusters_cpu.clear();
-        for &(inst_idx, run_start, run_end) in &self.base_instance_runs {
+        self.instance_cluster_ranges.clear();
+        self.instance_cluster_ranges
+            .resize(self.instances_cpu.len(), (u32::MAX, 0));
+        let runs_len = self.base_instance_runs.len();
+        for ri in 0..runs_len {
+            let (inst_idx, run_start, run_end) = self.base_instance_runs[ri];
             let inst_dyn = self
                 .dynamic_shadow_instances
                 .get(inst_idx as usize)
@@ -798,6 +1045,7 @@ impl GpuSplatPool {
                 .instances_cpu
                 .get(inst_idx as usize)
                 .is_some_and(|ins| ins.is_volumetric_media());
+            let c_start = self.clusters_cpu.len() as u32;
             build_clusters_for_run(
                 splats,
                 inst_idx,
@@ -807,6 +1055,8 @@ impl GpuSplatPool {
                 inst_vol,
                 &mut self.clusters_cpu,
             );
+            let c_end = self.clusters_cpu.len() as u32;
+            self.record_instance_cluster_range(inst_idx, c_start, c_end);
         }
         self.cluster_count = self.clusters_cpu.len() as u32;
         self.base_cluster_count = self.cluster_count;
@@ -819,7 +1069,9 @@ impl GpuSplatPool {
                 bytemuck::cast_slice(&self.clusters_cpu),
             );
         }
-        self.clusters_dirty.store(false, Ordering::Release);
+        self.clear_dirty_cluster_range();
+        self.recompute_vol_caches();
+        self.recompute_mpm_splat_ranges();
 
         SplatSliceHandle {
             offset: 0,
@@ -914,8 +1166,14 @@ impl GpuSplatPool {
         if self.dynamic_shadow_instances.len() < effective.len() {
             self.dynamic_shadow_instances.resize(effective.len(), false);
         }
+        if self.instance_cluster_ranges.len() < effective.len() {
+            self.instance_cluster_ranges
+                .resize(effective.len(), (u32::MAX, 0));
+        }
         self.instance_write_count = self.instance_write_count.saturating_add(1);
+        self.base_instance_write_count = self.base_instance_write_count.saturating_add(1);
         self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
+        self.recompute_vol_caches();
     }
 
     /// O(1) single-instance GPU update (96 bytes): zero CPU re-bake, zero splat buffer re-upload!
@@ -929,12 +1187,25 @@ impl GpuSplatPool {
         if idx >= self.instances_cpu.len() {
             return false;
         }
-        let changed = bytemuck::bytes_of(&self.instances_cpu[idx]) != bytemuck::bytes_of(&instance);
+        let old = self.instances_cpu[idx];
+        let changed = bytemuck::bytes_of(&old) != bytemuck::bytes_of(&instance);
+        let vol_relevant_changed = changed
+            && (old.is_active() != instance.is_active()
+                || old.is_volumetric_media() != instance.is_volumetric_media()
+                || old.material_id() != instance.material_id()
+                || ((old.entity_id_flags[2] & INSTANCE_FLAG_PER_SPLAT_MAT)
+                    != (instance.entity_id_flags[2] & INSTANCE_FLAG_PER_SPLAT_MAT)));
         self.instances_cpu[idx] = instance;
         let offset = (idx as u64) * std::mem::size_of::<GpuInstance>() as u64;
         queue.write_buffer(&self.instances_buf, offset, bytemuck::bytes_of(&instance));
         self.instance_write_count = self.instance_write_count.saturating_add(1);
         if changed {
+            if idx < self.base_instance_count as usize {
+                self.base_instance_write_count = self.base_instance_write_count.saturating_add(1);
+            }
+            if vol_relevant_changed {
+                self.recompute_vol_caches();
+            }
             if self.use_live {
                 // In Play mode, promote moving props to dynamic shadow overlay once so subsequent
                 // frames never rebake the static architecture shadow map!
@@ -973,9 +1244,12 @@ impl GpuSplatPool {
         self.materials_cpu.extend_from_slice(effective);
         self.material_write_count = self.material_write_count.saturating_add(1);
         self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
+        self.recompute_vol_caches();
     }
 
     /// O(1) single-material GPU update (64 bytes): zero CPU re-bake, zero splat buffer re-upload!
+    /// Only bumps `static_shadow_ver` when shadow-relevant fields change (shading model volumetric
+    /// toggle, `override_meta`, shadow flags, or `opacity`/`footprint` while `override_meta` is active).
     pub fn update_material_slot(
         &mut self,
         queue: &wgpu::Queue,
@@ -986,11 +1260,27 @@ impl GpuSplatPool {
         if idx >= self.materials_cpu.len() {
             return false;
         }
+        let old = self.materials_cpu[idx];
+        let old_override_meta = ((old.packed_ext[2] >> 16) & 1) != 0;
+        let new_override_meta = ((material.packed_ext[2] >> 16) & 1) != 0;
+        let old_is_vol = old.is_volumetric_media();
+        let new_is_vol = material.is_volumetric_media();
+        let shadow_relevant_changed = old_is_vol != new_is_vol
+            || old_override_meta != new_override_meta
+            || ((old.packed_ext[1] >> 24) != (material.packed_ext[1] >> 24))
+            || ((old_override_meta || new_override_meta)
+                && (old.base_color_opacity[3].to_bits() != material.base_color_opacity[3].to_bits()
+                    || ((old.packed_ext[1] >> 16) & 0x7) != ((material.packed_ext[1] >> 16) & 0x7)));
         self.materials_cpu[idx] = material;
         let offset = (idx as u64) * std::mem::size_of::<MaterialGpu>() as u64;
         queue.write_buffer(&self.materials_buf, offset, bytemuck::bytes_of(&material));
         self.material_write_count = self.material_write_count.saturating_add(1);
-        self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
+        if shadow_relevant_changed {
+            self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
+        }
+        if old_is_vol != new_is_vol {
+            self.recompute_vol_caches();
+        }
         true
     }
 
@@ -1035,7 +1325,6 @@ impl GpuSplatPool {
         }
         let byte_offset = (start_idx as u64) * std::mem::size_of::<SplatGpu>() as u64;
         queue.write_buffer(&self.live_splats_buf, byte_offset, bytemuck::cast_slice(splats));
-        self.clusters_dirty.store(true, Ordering::Release);
         true
     }
 
@@ -1070,20 +1359,156 @@ impl GpuSplatPool {
             }
         }
         self.splat_upload_count = self.splat_upload_count.saturating_add(1);
-        let mut marked_any = false;
+        let mut dmin = u32::MAX;
+        let mut dmax = 0u32;
         let p_start = start as u32;
         let p_end = end as u32;
-        for c in &mut self.clusters_cpu {
+        for (cid, c) in self.clusters_cpu.iter_mut().enumerate() {
             let c_end = c.first_splat + c.count();
             if c.first_splat < p_end && c_end > p_start && (c.flags() & CLUSTER_FLAG_DYNAMIC) == 0 {
                 c.set_flag(CLUSTER_FLAG_DYNAMIC);
-                marked_any = true;
+                dmin = dmin.min(cid as u32);
+                dmax = dmax.max(cid as u32 + 1);
             }
         }
-        if marked_any {
-            self.clusters_dirty.store(true, Ordering::Release);
+        if dmin < dmax {
+            self.mark_dirty_cluster_range(dmin, dmax);
         }
         Ok(count)
+    }
+
+    /// Surgical in-place GPU patch for an entire base entity splat slice (e.g. wildfire-carved
+    /// `DestructibleVoxelComp` in Play mode), updating BOTH `rest_splats_buf` (so `chemistry_surface.wgsl`
+    /// reads fresh exposed-face colors & zeroed tail slots) and `live_splats_buf` (when allocated)
+    /// with ZERO full-world rebuild and ZERO MPM reset! Recomputes only `inst_idx`'s clusters in O(k)
+    /// and promotes `inst_idx` to dynamic shadows once.
+    pub fn patch_instance_splats_in_place(
+        &mut self,
+        queue: &wgpu::Queue,
+        inst_idx: u32,
+        offset: u32,
+        splats: &[SplatGpu],
+    ) -> Result<usize, String> {
+        if splats.is_empty() {
+            return Ok(0);
+        }
+        let start = offset as usize;
+        let end = start.saturating_add(splats.len());
+        if end > self.base_splat_count as usize {
+            return Err(format!(
+                "patch_instance_splats_in_place range [{start}..{end}) exceeds base_splat_count ({})",
+                self.base_splat_count
+            ));
+        }
+        let byte_offset = (start as u64) * (std::mem::size_of::<SplatGpu>() as u64);
+        let bytes = bytemuck::cast_slice(splats);
+        write_buffer_chunked(queue, &self.rest_splats_buf, byte_offset, bytes);
+        if self.live_allocated {
+            write_buffer_chunked(queue, &self.live_splats_buf, byte_offset, bytes);
+        }
+        self.splat_upload_count = self.splat_upload_count.saturating_add(1);
+
+        // Promote to dynamic shadow overlay once (so subsequent burns never rebake static shadows).
+        self.mark_instance_dynamic_shadow(inst_idx);
+
+        // Refresh only `inst_idx`'s cluster bounds/opacity in O(entity_splats) so shifted splats
+        // stay accurately bounded for GPU frustum culling and empty zeroed tail clusters cull out.
+        let inst_vol = self
+            .instances_cpu
+            .get(inst_idx as usize)
+            .is_some_and(|ins| ins.is_volumetric_media());
+        if let Some(&(c_start, c_end)) = self.instance_cluster_ranges.get(inst_idx as usize) {
+            if c_start < c_end {
+                let lo = (c_start as usize).min(self.clusters_cpu.len());
+                let hi = (c_end as usize).min(self.clusters_cpu.len());
+                let mut dmin = u32::MAX;
+                let mut dmax = 0u32;
+                let p_start = offset;
+                let p_end = offset.saturating_add(splats.len() as u32);
+                for cid in lo..hi {
+                    let c = &mut self.clusters_cpu[cid];
+                    if c.instance_idx != inst_idx {
+                        continue;
+                    }
+                    let c_cnt = c.count();
+                    let c_lo = c.first_splat;
+                    let c_hi = c_lo.saturating_add(c_cnt);
+                    if c_lo >= p_start && c_hi <= p_end && c_cnt > 0 {
+                        let s_lo = (c_lo - p_start) as usize;
+                        let s_hi = (c_hi - p_start) as usize;
+                        let preserve_flags = c.flags()
+                            & (CLUSTER_FLAG_DYNAMIC
+                                | CLUSTER_FLAG_SUBDIVIDED
+                                | CLUSTER_FLAG_BOUNDARY_ORDERED);
+                        let mut aabb_min = [f32::INFINITY; 3];
+                        let mut aabb_max = [f32::NEG_INFINITY; 3];
+                        let mut max_scale = 0.0f32;
+                        let mut max_opacity = 0.0f32;
+                        let mut any_vol = inst_vol;
+                        let mut all_opaque = !inst_vol;
+                        for s in &splats[s_lo..s_hi] {
+                            let op = s.pos_density[3].clamp(0.0, 1.0);
+                            let trace = (s.cov0_color[0] + s.cov1_kind[0] + s.cov1_kind[2]).max(0.0);
+                            // Skip zeroed tail-padding slots so they don't stretch the cluster AABB to origin.
+                            if op <= 0.0 && trace <= 0.0 {
+                                all_opaque = false;
+                                continue;
+                            }
+                            let p = [s.pos_density[0], s.pos_density[1], s.pos_density[2]];
+                            let s_rad = trace.sqrt();
+                            let inflate = (3.0 * s_rad).max(1e-3);
+                            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                                for k in 0..3 {
+                                    aabb_min[k] = aabb_min[k].min(p[k] - inflate);
+                                    aabb_max[k] = aabb_max[k].max(p[k] + inflate);
+                                }
+                            }
+                            max_scale = max_scale.max(s_rad);
+                            max_opacity = max_opacity.max(op);
+                            if op < 0.90 {
+                                all_opaque = false;
+                            }
+                            if s.is_volumetric_media() {
+                                any_vol = true;
+                                all_opaque = false;
+                            }
+                        }
+                        if !aabb_min[0].is_finite() {
+                            aabb_min = [0.0; 3];
+                            aabb_max = [0.0; 3];
+                        }
+                        let ex = 0.5 * (aabb_max[0] - aabb_min[0]);
+                        let ey = 0.5 * (aabb_max[1] - aabb_min[1]);
+                        let ez = 0.5 * (aabb_max[2] - aabb_min[2]);
+                        let sphere_radius = (ex * ex + ey * ey + ez * ez).sqrt();
+                        let mut flags = preserve_flags | CLUSTER_FLAG_DYNAMIC;
+                        if any_vol {
+                            flags |= CLUSTER_FLAG_HAS_VOL;
+                        }
+                        if all_opaque {
+                            flags |= CLUSTER_FLAG_OPAQUE_ONLY;
+                        }
+                        let max_op_u8 = (max_opacity * 255.0).round().clamp(0.0, 255.0) as u32;
+                        *c = SplatClusterGpu {
+                            aabb_min,
+                            max_scale,
+                            aabb_max,
+                            instance_idx: inst_idx,
+                            first_splat: c_lo,
+                            count_opacity_flags: SplatClusterGpu::pack_meta(c_cnt, max_op_u8, flags),
+                            sphere_radius,
+                            lod_budget: c_cnt as f32,
+                        };
+                        dmin = dmin.min(cid as u32);
+                        dmax = dmax.max(cid as u32 + 1);
+                    }
+                }
+                if dmin < dmax {
+                    self.mark_dirty_cluster_range(dmin, dmax);
+                }
+            }
+        }
+        Ok(splats.len())
     }
 
     /// GPU-side zero-stall copy from `rest_splats_buf` into `live_splats_buf` on Play / Reset.
@@ -1241,11 +1666,18 @@ impl GpuSplatPool {
             self.base_material_count = self.material_count;
         }
         self.has_vol_tagged_splats = false;
+        self.has_vol_overlay_splats = false;
         self.vol_tagged_bounds = None;
+        self.vol_overlay_bounds = None;
+        self.vol_tagged_base_ranges.clear();
+        self.vol_overlay_ranges.clear();
         self.has_shader_anim_splats = false;
         self.scene_splat_bounds = scene_bounds;
 
         self.clusters_cpu.clear();
+        self.instance_cluster_ranges.clear();
+        self.instance_cluster_ranges
+            .resize(self.instances_cpu.len(), (u32::MAX, 0));
         let mut off = 0usize;
         for &(inst_idx, csz) in coarse_chunk_specs {
             let len = (csz as usize).min(init_len.saturating_sub(off));
@@ -1270,6 +1702,8 @@ impl GpuSplatPool {
                     c.set_flag(CLUSTER_FLAG_BOUNDARY_ORDERED);
                 }
             }
+            let new_len = self.clusters_cpu.len() as u32;
+            self.record_instance_cluster_range(inst_idx, prev_len as u32, new_len);
             off += len;
         }
         self.cluster_count = self.clusters_cpu.len() as u32;
@@ -1288,7 +1722,9 @@ impl GpuSplatPool {
                 bytemuck::cast_slice(&self.clusters_cpu),
             );
         }
-        self.clusters_dirty.store(false, Ordering::Release);
+        self.clear_dirty_cluster_range();
+        self.recompute_vol_caches();
+        self.recompute_mpm_splat_ranges();
         self.splat_upload_count = self.splat_upload_count.saturating_add(1);
         self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
     }
@@ -1307,17 +1743,45 @@ impl GpuSplatPool {
         subdivided_parent_clusters: &[u32],
         boundary_ordered: bool,
     ) -> (usize, u32) {
-        let first_new = self.clusters_cpu.len() as u32;
-        let added = self.append_streamed_chunks(
+        self.append_streamed_chunks_inner(
             device,
             queue,
             splats,
             chunk_sizes,
+            None,
             instance_idx,
             subdivided_parent_clusters,
             boundary_ordered,
-        );
-        (added, first_new)
+        )
+    }
+
+    /// M5: O(chunks) streaming upload using precomputed per-chunk 3-sigma `(aabb_min, aabb_max)`
+    /// bounds from `SpxgV2ChunkEntry`, constructing `SplatClusterGpu` directly without scanning
+    /// every splat with `sqrt()` on the main thread, and coalescing parent `SUBDIVIDED` flag writes.
+    /// Returns `(added_splats, first_new_cluster_idx)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_streamed_chunks_with_bounds(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        splats: &[SplatGpu],
+        chunk_sizes: &[u16],
+        chunk_bounds: &[([f32; 3], [f32; 3])],
+        instance_idx: u32,
+        subdivided_parent_clusters: &[u32],
+        boundary_ordered: bool,
+    ) -> (usize, u32) {
+        let bounds_opt = (chunk_bounds.len() == chunk_sizes.len()).then_some(chunk_bounds);
+        self.append_streamed_chunks_inner(
+            device,
+            queue,
+            splats,
+            chunk_sizes,
+            bounds_opt,
+            instance_idx,
+            subdivided_parent_clusters,
+            boundary_ordered,
+        )
     }
 
     /// M5: Incrementally upload a batch of streamed fine-LOD chunks without reallocating buffers,
@@ -1334,82 +1798,226 @@ impl GpuSplatPool {
         subdivided_parent_clusters: &[u32],
         boundary_ordered: bool,
     ) -> usize {
+        self.append_streamed_chunks_inner(
+            device,
+            queue,
+            splats,
+            chunk_sizes,
+            None,
+            instance_idx,
+            subdivided_parent_clusters,
+            boundary_ordered,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_streamed_chunks_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        splats: &[SplatGpu],
+        chunk_sizes: &[u16],
+        chunk_bounds: Option<&[([f32; 3], [f32; 3])]>,
+        instance_idx: u32,
+        subdivided_parent_clusters: &[u32],
+        boundary_ordered: bool,
+    ) -> (usize, u32) {
+        let first_new_cluster = self.clusters_cpu.len();
         let base_s = self.base_splat_count as usize;
         let avail = (self.capacity_padded as usize).saturating_sub(base_s);
         let add_n = splats.len().min(avail);
         if add_n == 0 {
-            return 0;
+            return (0, first_new_cluster as u32);
         }
         let slice = &splats[..add_n];
         let splat_byte_off = (base_s as u64) * std::mem::size_of::<SplatGpu>() as u64;
         let id_byte_off = (base_s as u64) * std::mem::size_of::<u32>() as u64;
-        let inst_ids = vec![instance_idx; add_n];
-        write_buffer_chunked(queue, &self.rest_splats_buf, splat_byte_off, bytemuck::cast_slice(slice));
-        write_buffer_chunked(queue, &self.splat_instance_ids_buf, id_byte_off, bytemuck::cast_slice(&inst_ids));
-        if self.live_allocated {
-            write_buffer_chunked(queue, &self.live_splats_buf, splat_byte_off, bytemuck::cast_slice(slice));
-        }
 
         self.splat_instance_ids_cpu.truncate(base_s);
-        self.splat_instance_ids_cpu.extend_from_slice(&inst_ids);
-        self.base_splat_count = (base_s + add_n) as u32;
+        self.splat_instance_ids_cpu.resize(base_s + add_n, instance_idx);
+        let inst_ids_slice = &self.splat_instance_ids_cpu[base_s..base_s + add_n];
+
+        write_buffer_chunked(
+            queue,
+            &self.rest_splats_buf,
+            splat_byte_off,
+            bytemuck::cast_slice(slice),
+        );
+        write_buffer_chunked(
+            queue,
+            &self.splat_instance_ids_buf,
+            id_byte_off,
+            bytemuck::cast_slice(inst_ids_slice),
+        );
+        if self.live_allocated {
+            write_buffer_chunked(
+                queue,
+                &self.live_splats_buf,
+                splat_byte_off,
+                bytemuck::cast_slice(slice),
+            );
+        }
+
+        let new_base_end = (base_s + add_n) as u32;
+        if let Some(last) = self.base_instance_runs.last_mut() {
+            if last.0 == instance_idx && last.2 == base_s as u32 {
+                last.2 = new_base_end;
+            } else {
+                self.base_instance_runs
+                    .push((instance_idx, base_s as u32, new_base_end));
+            }
+        } else {
+            self.base_instance_runs
+                .push((instance_idx, base_s as u32, new_base_end));
+        }
+        self.base_splat_count = new_base_end;
         self.splat_count = self.splat_count.max(self.base_splat_count);
         self.padded_count = Self::padded_for(self.splat_count as usize);
 
-        let first_new_cluster = self.clusters_cpu.len();
+        let inst_vol = self
+            .instances_cpu
+            .get(instance_idx as usize)
+            .is_some_and(|ins| ins.is_volumetric_media());
         let mut off = 0usize;
-        for &csz in chunk_sizes {
-            let len = (csz as usize).min(add_n.saturating_sub(off));
-            if len == 0 {
-                break;
-            }
-            let prev_len = self.clusters_cpu.len();
-            build_clusters_for_slice(
-                &slice[off..off + len],
-                instance_idx,
-                (base_s + off) as u32,
-                false,
-                false,
-                &mut self.clusters_cpu,
-            );
+        if let Some(bounds) = chunk_bounds {
+            let mut flags = 0u32;
             if boundary_ordered {
-                for c in &mut self.clusters_cpu[prev_len..] {
-                    c.set_flag(CLUSTER_FLAG_BOUNDARY_ORDERED);
-                }
+                flags |= CLUSTER_FLAG_BOUNDARY_ORDERED;
             }
-            off += len;
+            if inst_vol {
+                flags |= CLUSTER_FLAG_HAS_VOL;
+            }
+            self.clusters_cpu.reserve(chunk_sizes.len());
+            for (&csz, &(raw_min, raw_max)) in chunk_sizes.iter().zip(bounds.iter()) {
+                let len = (csz as usize).min(add_n.saturating_sub(off));
+                if len == 0 {
+                    break;
+                }
+                let (aabb_min, aabb_max) = if raw_min[0].is_finite()
+                    && raw_min[1].is_finite()
+                    && raw_min[2].is_finite()
+                    && raw_max[0].is_finite()
+                    && raw_max[1].is_finite()
+                    && raw_max[2].is_finite()
+                {
+                    (raw_min, raw_max)
+                } else {
+                    ([0.0; 3], [0.0; 3])
+                };
+                let ex = (0.5 * (aabb_max[0] - aabb_min[0])).max(0.0);
+                let ey = (0.5 * (aabb_max[1] - aabb_min[1])).max(0.0);
+                let ez = (0.5 * (aabb_max[2] - aabb_min[2])).max(0.0);
+                let sphere_radius = (ex * ex + ey * ey + ez * ez).sqrt();
+                let max_scale = (sphere_radius * 0.25).max(1e-3);
+                let mut sub_off = 0usize;
+                while sub_off < len {
+                    let sub_len = (len - sub_off).min(CLUSTER_SIZE as usize);
+                    self.clusters_cpu.push(SplatClusterGpu {
+                        aabb_min,
+                        max_scale,
+                        aabb_max,
+                        instance_idx,
+                        first_splat: (base_s + off + sub_off) as u32,
+                        count_opacity_flags: SplatClusterGpu::pack_meta(
+                            sub_len as u32,
+                            255,
+                            flags,
+                        ),
+                        sphere_radius,
+                        lod_budget: sub_len as f32,
+                    });
+                    sub_off += sub_len;
+                }
+                off += len;
+            }
+        } else {
+            for &csz in chunk_sizes {
+                let len = (csz as usize).min(add_n.saturating_sub(off));
+                if len == 0 {
+                    break;
+                }
+                let prev_len = self.clusters_cpu.len();
+                build_clusters_for_slice(
+                    &slice[off..off + len],
+                    instance_idx,
+                    (base_s + off) as u32,
+                    false,
+                    inst_vol,
+                    &mut self.clusters_cpu,
+                );
+                if boundary_ordered {
+                    for c in &mut self.clusters_cpu[prev_len..] {
+                        c.set_flag(CLUSTER_FLAG_BOUNDARY_ORDERED);
+                    }
+                }
+                off += len;
+            }
         }
+        let end_new_cluster = self.clusters_cpu.len() as u32;
+        self.record_instance_cluster_range(instance_idx, first_new_cluster as u32, end_new_cluster);
+
         // Atomically mark every completed parent cluster as SUBDIVIDED so GPU cullers skip it!
+        let mut dirty_parents: Vec<u32> = Vec::with_capacity(subdivided_parent_clusters.len());
         for &parent_cid in subdivided_parent_clusters {
             if let Some(p) = self.clusters_cpu.get_mut(parent_cid as usize) {
                 p.set_flag(CLUSTER_FLAG_SUBDIVIDED);
+                dirty_parents.push(parent_cid);
             }
         }
 
         self.cluster_count = self.clusters_cpu.len() as u32;
         self.base_cluster_count = self.cluster_count;
+        let prev_cluster_cap = self.cluster_capacity;
         self.ensure_cluster_and_sort_capacity(device);
 
-        // Upload new tail clusters + updated parent clusters
-        if !subdivided_parent_clusters.is_empty() {
-            for &parent_cid in subdivided_parent_clusters {
-                if let Some(p) = self.clusters_cpu.get(parent_cid as usize) {
-                    let p_off = (parent_cid as u64) * std::mem::size_of::<SplatClusterGpu>() as u64;
-                    queue.write_buffer(&self.clusters_buf, p_off, bytemuck::bytes_of(p));
+        if self.cluster_capacity != prev_cluster_cap {
+            // Reallocated clusters_buf -> upload full cluster table once.
+            if !self.clusters_cpu.is_empty() {
+                write_buffer_chunked(
+                    queue,
+                    &self.clusters_buf,
+                    0,
+                    bytemuck::cast_slice(&self.clusters_cpu),
+                );
+            }
+        } else {
+            // Batch updated parent cluster flags into coalesced contiguous writes (gap <= 64 clusters = 3 KiB)
+            // instead of 100-200 individual 48-byte `queue.write_buffer` calls!
+            if !dirty_parents.is_empty() {
+                dirty_parents.sort_unstable();
+                dirty_parents.dedup();
+                let mut i = 0usize;
+                while i < dirty_parents.len() {
+                    let run_start = dirty_parents[i] as usize;
+                    let mut run_end = run_start;
+                    i += 1;
+                    while i < dirty_parents.len() && (dirty_parents[i] as usize) <= run_end + 64 {
+                        run_end = dirty_parents[i] as usize;
+                        i += 1;
+                    }
+                    let p_off = (run_start as u64) * std::mem::size_of::<SplatClusterGpu>() as u64;
+                    write_buffer_chunked(
+                        queue,
+                        &self.clusters_buf,
+                        p_off,
+                        bytemuck::cast_slice(&self.clusters_cpu[run_start..=run_end]),
+                    );
                 }
             }
+            if self.clusters_cpu.len() > first_new_cluster {
+                let tail_off =
+                    (first_new_cluster as u64) * std::mem::size_of::<SplatClusterGpu>() as u64;
+                write_buffer_chunked(
+                    queue,
+                    &self.clusters_buf,
+                    tail_off,
+                    bytemuck::cast_slice(&self.clusters_cpu[first_new_cluster..]),
+                );
+            }
         }
-        if self.clusters_cpu.len() > first_new_cluster {
-            let tail_off = (first_new_cluster as u64) * std::mem::size_of::<SplatClusterGpu>() as u64;
-            write_buffer_chunked(
-                queue,
-                &self.clusters_buf,
-                tail_off,
-                bytemuck::cast_slice(&self.clusters_cpu[first_new_cluster..]),
-            );
-        }
-        self.clusters_dirty.store(false, Ordering::Release);
-        add_n
+        self.clear_dirty_cluster_range();
+        (add_n, first_new_cluster as u32)
     }
 
     /// Explicitly trigger a static CSM shadow refresh (e.g. on SPXG v2 streaming milestones / completion).
@@ -1618,16 +2226,61 @@ impl GpuSplatPool {
 
         // Append dynamic overlay clusters after `base_cluster_count` (all marked CLUSTER_FLAG_DYNAMIC).
         self.clusters_cpu.truncate(self.base_cluster_count as usize);
+        self.instance_cluster_ranges
+            .truncate(self.instances_cpu.len());
+        for r in &mut self.instance_cluster_ranges {
+            if r.1 > self.base_cluster_count {
+                r.1 = self.base_cluster_count;
+                if r.0 >= r.1 {
+                    *r = (u32::MAX, 0);
+                }
+            }
+        }
+        self.vol_overlay_ranges.clear();
         if !overlay_splats.is_empty() {
+            let mut cur_vol_run: Option<(u32, u32)> = None;
             let mut cur_inst = overlay_inst_ids[0];
             let mut run_start = 0usize;
             for i in 1..=overlay_splats.len() {
                 let boundary = i == overlay_splats.len() || overlay_inst_ids[i] != cur_inst;
                 if boundary {
-                    let inst_vol = self
-                        .instances_cpu
-                        .get(cur_inst as usize)
-                        .is_some_and(|ins| ins.is_volumetric_media());
+                    let inst_opt = self.instances_cpu.get(cur_inst as usize);
+                    let inst_vol = inst_opt.is_some_and(|ins| {
+                        ins.is_volumetric_media()
+                            || self
+                                .materials_cpu
+                                .get(ins.material_id() as usize)
+                                .is_some_and(|m| m.is_volumetric_media())
+                    });
+                    if inst_vol {
+                        let rs = (base_s + run_start) as u32;
+                        let re = (base_s + i) as u32;
+                        match cur_vol_run {
+                            Some((ps, pe)) if pe >= rs => cur_vol_run = Some((ps, pe.max(re))),
+                            Some((ps, pe)) => {
+                                self.vol_overlay_ranges.push(ps..pe);
+                                cur_vol_run = Some((rs, re));
+                            }
+                            None => cur_vol_run = Some((rs, re)),
+                        }
+                    } else {
+                        for (j, sp) in overlay_splats[run_start..i].iter().enumerate() {
+                            if sp.is_volumetric_media() {
+                                let idx_u32 = (base_s + run_start + j) as u32;
+                                match cur_vol_run {
+                                    Some((ps, pe)) if pe == idx_u32 => {
+                                        cur_vol_run = Some((ps, idx_u32 + 1))
+                                    }
+                                    Some((ps, pe)) => {
+                                        self.vol_overlay_ranges.push(ps..pe);
+                                        cur_vol_run = Some((idx_u32, idx_u32 + 1));
+                                    }
+                                    None => cur_vol_run = Some((idx_u32, idx_u32 + 1)),
+                                }
+                            }
+                        }
+                    }
+                    let c_start = self.clusters_cpu.len() as u32;
                     build_clusters_for_slice(
                         &overlay_splats[run_start..i],
                         cur_inst,
@@ -1636,11 +2289,16 @@ impl GpuSplatPool {
                         inst_vol,
                         &mut self.clusters_cpu,
                     );
+                    let c_end = self.clusters_cpu.len() as u32;
+                    self.record_instance_cluster_range(cur_inst, c_start, c_end);
                     if i < overlay_splats.len() {
                         cur_inst = overlay_inst_ids[i];
                         run_start = i;
                     }
                 }
+            }
+            if let Some((ps, pe)) = cur_vol_run {
+                self.vol_overlay_ranges.push(ps..pe);
             }
         }
         self.cluster_count = self.clusters_cpu.len() as u32;
@@ -1654,6 +2312,8 @@ impl GpuSplatPool {
                 bytemuck::cast_slice(&self.clusters_cpu[self.base_cluster_count as usize..]),
             );
         }
+        self.recompute_vol_caches();
+        self.recompute_mpm_splat_ranges();
     }
 
     /// Strip any Play-mode dynamic overlay tail and restore `splat_count` / `instance_count` / `material_count`.
@@ -1666,12 +2326,25 @@ impl GpuSplatPool {
         self.clusters_cpu.truncate(self.base_cluster_count as usize);
         self.has_vol_overlay_splats = false;
         self.vol_overlay_bounds = None;
+        self.vol_overlay_ranges.clear();
         self.splat_instance_ids_cpu
             .truncate(self.base_splat_count as usize);
         self.instances_cpu
             .truncate(self.base_instance_count.max(1) as usize);
         self.materials_cpu
             .truncate(self.base_material_count.max(1) as usize);
+        self.instance_cluster_ranges
+            .truncate(self.base_instance_count.max(1) as usize);
+        for r in &mut self.instance_cluster_ranges {
+            if r.1 > self.base_cluster_count {
+                r.1 = self.base_cluster_count;
+                if r.0 >= r.1 {
+                    *r = (u32::MAX, 0);
+                }
+            }
+        }
+        self.recompute_vol_caches();
+        self.recompute_mpm_splat_ranges();
     }
 
     fn ensure_cluster_and_sort_capacity(&mut self, device: &wgpu::Device) {
@@ -1815,7 +2488,20 @@ fn build_clusters_for_slice(
             // Exact upper bound on sqrt(lambda_max) of 3x3 symmetric PSD covariance: sqrt(trace)
             let trace = (s.cov0_color[0] + s.cov1_kind[0] + s.cov1_kind[2]).max(0.0);
             let s_rad = trace.sqrt();
-            let inflate = (3.0 * s_rad).max(1e-3);
+            let anim_mode = (s.anim_extra[3].to_bits() >> 24) & 0xFF;
+            let mut anim_pad = 0.0f32;
+            if anim_mode != 0 && anim_mode < 64 {
+                any_dyn = true;
+                let range = s.anim_extra[2].abs();
+                let speed = s.anim_extra[1].abs();
+                if speed > 0.0 && range > 0.0 {
+                    anim_pad = match anim_mode {
+                        4 => (p[0] * p[0] + p[2] * p[2]).sqrt() + 0.08,
+                        _ => range + 0.08,
+                    };
+                }
+            }
+            let inflate = (3.0 * s_rad + anim_pad).max(1e-3);
             if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
                 for k in 0..3 {
                     aabb_min[k] = aabb_min[k].min(p[k] - inflate);
@@ -1831,10 +2517,6 @@ fn build_clusters_for_slice(
             if s.is_volumetric_media() {
                 any_vol = true;
                 all_opaque = false;
-            }
-            let anim_mode = (s.anim_extra[3].to_bits() >> 24) & 0xFF;
-            if anim_mode != 0 {
-                any_dyn = true;
             }
         }
 

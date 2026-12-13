@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub const DEFAULT_RING_CAPACITY: usize = 4096;
@@ -508,10 +508,16 @@ struct RotatingFileSink {
     max_bytes: u64,
     keep_files: usize,
     written_bytes: u64,
-    file: Option<File>,
+    file: Option<BufWriter<File>>,
+    pending_lines: u32,
+    last_flush: Instant,
 }
 
 impl RotatingFileSink {
+    const BUF_CAPACITY: usize = 16 * 1024;
+    const FLUSH_INTERVAL_LINES: u32 = 32;
+    const FLUSH_INTERVAL_MS: u128 = 250;
+
     #[cfg(not(target_arch = "wasm32"))]
     fn open(path: PathBuf, max_bytes: u64, keep_files: usize) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
@@ -531,11 +537,22 @@ impl RotatingFileSink {
             max_bytes: max_bytes.max(64 * 1024),
             keep_files: keep_files.clamp(1, 10),
             written_bytes: existing_len,
-            file: Some(file),
+            file: Some(BufWriter::with_capacity(Self::BUF_CAPACITY, file)),
+            pending_lines: 0,
+            last_flush: Instant::now(),
         })
     }
 
+    fn flush(&mut self) {
+        if let Some(ref mut f) = self.file {
+            let _ = f.flush();
+        }
+        self.pending_lines = 0;
+        self.last_flush = Instant::now();
+    }
+
     fn rotate(&mut self) {
+        self.flush();
         self.file = None;
         for idx in (1..=self.keep_files).rev() {
             let src = if idx == 1 {
@@ -555,7 +572,10 @@ impl RotatingFileSink {
             .write(true)
             .truncate(true)
             .open(&self.path)
-            .ok();
+            .ok()
+            .map(|f| BufWriter::with_capacity(Self::BUF_CAPACITY, f));
+        self.pending_lines = 0;
+        self.last_flush = Instant::now();
     }
 
     fn write_record(&mut self, rec: &LogRecord) {
@@ -566,11 +586,26 @@ impl RotatingFileSink {
             }
             if let Some(ref mut f) = self.file {
                 if writeln!(f, "{line}").is_ok() {
-                    let _ = f.flush();
                     self.written_bytes += need;
+                    self.pending_lines = self.pending_lines.saturating_add(1);
+                    let must_flush = rec.level >= LogLevel::Error
+                        || rec.code.as_deref() == Some("SESSION_START")
+                        || self.pending_lines >= Self::FLUSH_INTERVAL_LINES
+                        || self.last_flush.elapsed().as_millis() >= Self::FLUSH_INTERVAL_MS;
+                    if must_flush {
+                        let _ = f.flush();
+                        self.pending_lines = 0;
+                        self.last_flush = Instant::now();
+                    }
                 }
             }
         }
+    }
+}
+
+impl Drop for RotatingFileSink {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -583,6 +618,8 @@ fn rotated_path(base: &Path, index: usize) -> PathBuf {
 struct LogHubInner {
     capacity: usize,
     ring: VecDeque<LogRecord>,
+    ring_errors: u64,
+    ring_warns: u64,
     min_level: LogLevel,
     category_levels: HashMap<LogCategory, LogLevel>,
     marks: BTreeMap<String, u64>,
@@ -594,10 +631,23 @@ struct LogHubInner {
     sim_time: f32,
 }
 
+impl LogHubInner {
+    fn recompute_effective_min_level(&self) -> u8 {
+        self.category_levels
+            .values()
+            .copied()
+            .fold(self.min_level, std::cmp::min) as u8
+    }
+}
+
 /// Process-wide unified structured logging hub.
 pub struct LogHub {
     start: Instant,
     next_seq: AtomicU64,
+    effective_min_level: AtomicU8,
+    error_count: AtomicU64,
+    warn_count: AtomicU64,
+    total_count: AtomicU64,
     inner: Mutex<LogHubInner>,
 }
 
@@ -606,9 +656,15 @@ impl LogHub {
         Self {
             start: Instant::now(),
             next_seq: AtomicU64::new(1),
+            effective_min_level: AtomicU8::new(LogLevel::Info as u8),
+            error_count: AtomicU64::new(0),
+            warn_count: AtomicU64::new(0),
+            total_count: AtomicU64::new(0),
             inner: Mutex::new(LogHubInner {
                 capacity: capacity.max(64),
                 ring: VecDeque::with_capacity(capacity.min(4096)),
+                ring_errors: 0,
+                ring_warns: 0,
                 min_level: LogLevel::Info,
                 category_levels: HashMap::new(),
                 marks: BTreeMap::new(),
@@ -632,12 +688,19 @@ impl LogHub {
     pub fn set_min_level(&self, level: LogLevel) {
         if let Ok(mut g) = self.inner.lock() {
             g.min_level = level;
+            let eff = g.recompute_effective_min_level();
+            self.effective_min_level.store(eff, Ordering::Relaxed);
         }
         log::set_max_level(LogLevel::Trace.to_log_filter());
     }
 
     pub fn min_level(&self) -> LogLevel {
         self.inner.lock().map(|g| g.min_level).unwrap_or(LogLevel::Info)
+    }
+
+    /// Lock-free effective minimum `LogLevel as u8` across global and per-category overrides.
+    pub fn effective_min_level(&self) -> u8 {
+        self.effective_min_level.load(Ordering::Relaxed)
     }
 
     pub fn set_category_level(&self, category: LogCategory, level: Option<LogLevel>) {
@@ -647,6 +710,8 @@ impl LogHub {
             } else {
                 g.category_levels.remove(&category);
             }
+            let eff = g.recompute_effective_min_level();
+            self.effective_min_level.store(eff, Ordering::Relaxed);
         }
     }
 
@@ -703,6 +768,14 @@ impl LogHub {
         }
     }
 
+    pub fn flush_file_sink(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            if let Some(ref mut sink) = g.file_sink {
+                sink.flush();
+            }
+        }
+    }
+
     pub fn file_sink_path(&self) -> Option<PathBuf> {
         self.inner
             .lock()
@@ -712,6 +785,21 @@ impl LogHub {
 
     pub fn latest_seq(&self) -> u64 {
         self.next_seq.load(Ordering::Relaxed).saturating_sub(1)
+    }
+
+    /// Lock-free count of `Error` records currently retained in the ring buffer.
+    pub fn error_count(&self) -> u64 {
+        self.error_count.load(Ordering::Relaxed)
+    }
+
+    /// Lock-free count of `Warn` records currently retained in the ring buffer.
+    pub fn warn_count(&self) -> u64 {
+        self.warn_count.load(Ordering::Relaxed)
+    }
+
+    /// Lock-free count of total records currently retained in the ring buffer.
+    pub fn total_count(&self) -> u64 {
+        self.total_count.load(Ordering::Relaxed)
     }
 
     /// Place a named cursor bookmark at the current `latest_seq` (for Coding Agent incremental queries).
@@ -734,6 +822,11 @@ impl LogHub {
     pub fn clear(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.ring.clear();
+            g.ring_errors = 0;
+            g.ring_warns = 0;
+            self.error_count.store(0, Ordering::Relaxed);
+            self.warn_count.store(0, Ordering::Relaxed);
+            self.total_count.store(0, Ordering::Relaxed);
         }
     }
 
@@ -749,6 +842,10 @@ impl LogHub {
         entity_id: Option<u64>,
         fields: Option<serde_json::Value>,
     ) -> u64 {
+        // Lock-free fast-reject when below effective minimum level across global + category overrides.
+        if (level as u8) < self.effective_min_level.load(Ordering::Relaxed) {
+            return self.latest_seq();
+        }
         let source = source.into();
         let message = message.into();
         let effective_entity = entity_id.or_else(current_entity_id);
@@ -797,9 +894,23 @@ impl LogHub {
             sink.write_record(&rec);
         }
         if g.ring.len() >= g.capacity {
-            g.ring.pop_front();
+            if let Some(evicted) = g.ring.pop_front() {
+                match evicted.level {
+                    LogLevel::Error => g.ring_errors = g.ring_errors.saturating_sub(1),
+                    LogLevel::Warn => g.ring_warns = g.ring_warns.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+        match rec.level {
+            LogLevel::Error => g.ring_errors = g.ring_errors.saturating_add(1),
+            LogLevel::Warn => g.ring_warns = g.ring_warns.saturating_add(1),
+            _ => {}
         }
         g.ring.push_back(rec);
+        self.error_count.store(g.ring_errors, Ordering::Relaxed);
+        self.warn_count.store(g.ring_warns, Ordering::Relaxed);
+        self.total_count.store(g.ring.len() as u64, Ordering::Relaxed);
         seq
     }
 
@@ -1205,19 +1316,23 @@ pub fn global_log_hub() -> &'static LogHub {
 struct GlobalLogBridge;
 
 impl log::Log for GlobalLogBridge {
-    fn enabled(&self, _metadata: &log::Metadata) -> bool {
-        true
-    }
-
-    fn log(&self, record: &log::Record) {
-        let target = record.target();
-        // Suppress noisy third-party wgpu/naga/egui internal trace spam unless explicitly enabled
-        let level = LogLevel::from_log_crate(record.level());
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        let level = LogLevel::from_log_crate(metadata.level());
+        let target = metadata.target();
         if (target.starts_with("wgpu") || target.starts_with("naga") || target.starts_with("egui"))
             && level < LogLevel::Warn
         {
+            return false;
+        }
+        (level as u8) >= global_log_hub().effective_min_level()
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
             return;
         }
+        let target = record.target();
+        let level = LogLevel::from_log_crate(record.level());
         let category = LogCategory::from_rust_target(target);
         let location = match (record.file(), record.line()) {
             (Some(f), Some(l)) => Some(LogLocation {
@@ -1239,7 +1354,9 @@ impl log::Log for GlobalLogBridge {
         );
     }
 
-    fn flush(&self) {}
+    fn flush(&self) {
+        global_log_hub().flush_file_sink();
+    }
 }
 
 static LOGGER_BRIDGE: GlobalLogBridge = GlobalLogBridge;

@@ -22,9 +22,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
 use web_time::Instant;
@@ -112,6 +110,17 @@ impl SpxgV2ChunkEntry {
             0.5 * (self.aabb_min[1] + self.aabb_max[1]),
             0.5 * (self.aabb_min[2] + self.aabb_max[2]),
         )
+    }
+
+    /// Precomputed bounding sphere `(center, radius)` derived directly from stored `aabb_min`/`aabb_max`
+    /// so `GpuSplatPool` streaming can populate cluster bounds in O(1) without scanning all splats.
+    #[inline]
+    pub fn bounds_sphere(&self) -> ([f32; 3], f32) {
+        let min = Vec3::from(self.aabb_min);
+        let max = Vec3::from(self.aabb_max);
+        let center = 0.5 * (min + max);
+        let radius = 0.5 * (max - min).length();
+        (center.to_array(), radius)
     }
 }
 
@@ -612,22 +621,33 @@ pub fn read_spxg_v2_metadata_from_file(file: &mut std::fs::File) -> Result<SpxgV
     parse_spxg_v2_metadata_from_bytes(&dir_buf)
 }
 
-/// Decompress a single LZ4 `SPXG v2` page into a `Vec<SplatGpu>`.
+/// Decompress a single LZ4 `SPXG v2` page directly into a `Vec<SplatGpu>` (zero intermediate
+/// `Vec<u8>` allocation or memcpy).
 pub fn decompress_spxg_v2_page(
     compressed: &[u8],
     page: &SpxgV2PageEntry,
 ) -> Result<Vec<SplatGpu>, String> {
-    let raw = lz4_flex::block::decompress_size_prepended(compressed)
+    let (prepended_len, payload) = lz4_flex::block::uncompressed_size(compressed)
         .map_err(|e| format!("SPXG v2 LZ4 page decompression failed: {e}"))?;
     let expected = page.splat_count as usize * std::mem::size_of::<SplatGpu>();
-    if raw.len() != expected {
+    if prepended_len != expected {
         return Err(format!(
-            "SPXG v2 page byte length mismatch: expected {expected}, got {}",
-            raw.len()
+            "SPXG v2 page byte length mismatch: expected {expected}, got {prepended_len}"
         ));
     }
     let mut splats = vec![SplatGpu::zeroed(); page.splat_count as usize];
-    bytemuck::cast_slice_mut(&mut splats).copy_from_slice(&raw);
+    if expected > 0 {
+        let written = lz4_flex::block::decompress_into(
+            payload,
+            bytemuck::cast_slice_mut(&mut splats),
+        )
+        .map_err(|e| format!("SPXG v2 LZ4 page decompression failed: {e}"))?;
+        if written != expected {
+            return Err(format!(
+                "SPXG v2 page byte length mismatch: expected {expected}, got {written}"
+            ));
+        }
+    }
     Ok(splats)
 }
 
@@ -825,7 +845,7 @@ pub struct SpxgV2Streamer {
     resident_splat_count: u32,
     resident_page_count: u32,
     #[cfg(not(target_arch = "wasm32"))]
-    cam_pos: Arc<Mutex<Vec3>>,
+    cam_pos: Arc<[AtomicU32; 3]>,
     #[cfg(not(target_arch = "wasm32"))]
     cancel: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -918,7 +938,11 @@ impl SpxgV2Streamer {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let cam_pos = Arc::new(Mutex::new(initial_camera_pos));
+            let cam_pos = Arc::new([
+                AtomicU32::new(initial_camera_pos.x.to_bits()),
+                AtomicU32::new(initial_camera_pos.y.to_bits()),
+                AtomicU32::new(initial_camera_pos.z.to_bits()),
+            ]);
             let cancel = Arc::new(AtomicBool::new(false));
             let (rx, worker) = if coarse_pages < total_pages {
                 let (tx, rx) = mpsc::sync_channel::<WorkerDecodedPage>(32);
@@ -995,8 +1019,10 @@ impl SpxgV2Streamer {
     /// Update the active camera position used to prioritize remaining fine LOD pages.
     pub fn update_camera_focus(&mut self, pos: Vec3) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(mut guard) = self.cam_pos.lock() {
-            *guard = pos;
+        {
+            self.cam_pos[0].store(pos.x.to_bits(), Ordering::Relaxed);
+            self.cam_pos[1].store(pos.y.to_bits(), Ordering::Relaxed);
+            self.cam_pos[2].store(pos.z.to_bits(), Ordering::Relaxed);
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1151,68 +1177,108 @@ enum StreamSource {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn load_atomic_cam_pos(cam_pos: &[AtomicU32; 3]) -> Vec3 {
+    let x = f32::from_bits(cam_pos[0].load(Ordering::Relaxed));
+    let y = f32::from_bits(cam_pos[1].load(Ordering::Relaxed));
+    let z = f32::from_bits(cam_pos[2].load(Ordering::Relaxed));
+    let v = Vec3::new(x, y, z);
+    if v.is_finite() { v } else { Vec3::ZERO }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_stream_worker(
     source: StreamSource,
     pages: Vec<SpxgV2PageEntry>,
     page_centers: Vec<Vec3>,
     coarse_pages: usize,
-    cam_pos: Arc<Mutex<Vec3>>,
+    cam_pos: Arc<[AtomicU32; 3]>,
     cancel: Arc<AtomicBool>,
     tx: mpsc::SyncSender<WorkerDecodedPage>,
 ) {
+    const CAM_RECHECK_BATCH: usize = 16;
+    const CAM_RESORT_DIST_SQ: f32 = 0.25;
+
     let mut file_opt = match &source {
         StreamSource::File(p) => std::fs::File::open(p).ok(),
         StreamSource::Bytes(_) => None,
     };
 
-    let mut pending: Vec<usize> = (coarse_pages..pages.len()).collect();
+    // Partition pending fine pages by LOD level so we only sort/pop the active highest LOD bucket
+    // (reduces O(P^2) linear scans + per-page mutex locks to O(P log P) batched lock-free pops!).
+    let max_pending_lod = pages[coarse_pages..]
+        .iter()
+        .map(SpxgV2PageEntry::lod_level)
+        .max()
+        .unwrap_or(0) as usize;
+    let mut lod_buckets: Vec<Vec<usize>> = vec![Vec::new(); max_pending_lod + 1];
+    for (p_idx, p) in pages.iter().enumerate().skip(coarse_pages) {
+        lod_buckets[p.lod_level() as usize].push(p_idx);
+    }
+
     let mut io_buf: Vec<u8> = Vec::new();
 
-    while !pending.is_empty() && !cancel.load(Ordering::Acquire) {
-        // Re-prioritize remaining pages by `(lod_level DESC, distance_to_camera ASC)` so the
-        // player's current viewpoint sharpens first!
-        let cam = cam_pos.lock().map(|g| *g).unwrap_or(Vec3::ZERO);
-        let mut best_pos = 0usize;
-        let mut best_lod = 0u8;
-        let mut best_d2 = f32::INFINITY;
-        for (idx_in_pending, &p_idx) in pending.iter().enumerate() {
-            let lod = pages[p_idx].lod_level();
-            let d2 = page_centers[p_idx].distance_squared(cam);
-            if idx_in_pending == 0 || lod > best_lod || (lod == best_lod && d2 < best_d2) {
-                best_pos = idx_in_pending;
-                best_lod = lod;
-                best_d2 = d2;
-            }
+    // Pop buckets from highest remaining LOD down to LOD 0 (`lod_level DESC`).
+    for mut bucket in lod_buckets.into_iter().rev() {
+        if bucket.is_empty() {
+            continue;
         }
-        let page_index = pending.swap_remove(best_pos);
-        let p = &pages[page_index];
+        let mut sorted_cam = load_atomic_cam_pos(&cam_pos);
+        // Sort by `distance_squared(cam) DESC` so the nearest page sits at the end for O(1) `pop()`.
+        bucket.sort_unstable_by(|&a, &b| {
+            let da = page_centers[a].distance_squared(sorted_cam);
+            let db = page_centers[b].distance_squared(sorted_cam);
+            db.total_cmp(&da)
+        });
 
-        let decoded = match &source {
-            StreamSource::File(_) => {
-                let Some(f) = file_opt.as_mut() else {
-                    break;
-                };
-                io_buf.resize(p.compressed_len as usize, 0);
-                if f.seek(SeekFrom::Start(p.file_offset())).is_err()
-                    || f.read_exact(&mut io_buf).is_err()
-                {
-                    break;
-                }
-                decompress_spxg_v2_page(&io_buf, p)
+        let mut since_recheck = 0usize;
+        while let Some(page_index) = bucket.pop() {
+            if cancel.load(Ordering::Acquire) {
+                return;
             }
-            StreamSource::Bytes(bytes) => {
-                let off = p.file_offset() as usize;
-                let end = off + p.compressed_len as usize;
-                if end > bytes.len() {
-                    break;
-                }
-                decompress_spxg_v2_page(&bytes[off..end], p)
-            }
-        };
 
-        if let Ok(splats) = decoded {
-            if tx.send(WorkerDecodedPage { page_index, splats }).is_err() {
-                break;
+            let p = &pages[page_index];
+            let decoded = match &source {
+                StreamSource::File(_) => {
+                    let Some(f) = file_opt.as_mut() else {
+                        return;
+                    };
+                    io_buf.resize(p.compressed_len as usize, 0);
+                    if f.seek(SeekFrom::Start(p.file_offset())).is_err()
+                        || f.read_exact(&mut io_buf).is_err()
+                    {
+                        return;
+                    }
+                    decompress_spxg_v2_page(&io_buf, p)
+                }
+                StreamSource::Bytes(bytes) => {
+                    let off = p.file_offset() as usize;
+                    let end = off + p.compressed_len as usize;
+                    if end > bytes.len() {
+                        return;
+                    }
+                    decompress_spxg_v2_page(&bytes[off..end], p)
+                }
+            };
+
+            if let Ok(splats) = decoded {
+                if tx.send(WorkerDecodedPage { page_index, splats }).is_err() {
+                    return;
+                }
+            }
+
+            since_recheck += 1;
+            if since_recheck >= CAM_RECHECK_BATCH && bucket.len() > 1 {
+                since_recheck = 0;
+                let cur_cam = load_atomic_cam_pos(&cam_pos);
+                if cur_cam.distance_squared(sorted_cam) > CAM_RESORT_DIST_SQ {
+                    sorted_cam = cur_cam;
+                    bucket.sort_unstable_by(|&a, &b| {
+                        let da = page_centers[a].distance_squared(sorted_cam);
+                        let db = page_centers[b].distance_squared(sorted_cam);
+                        db.total_cmp(&da)
+                    });
+                }
             }
         }
     }

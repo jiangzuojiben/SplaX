@@ -366,6 +366,30 @@ pub struct EntitySummary {
     pub components: Vec<String>,
 }
 
+/// Reusable persistent scratch buffers & cached dense topological hierarchy order for
+/// zero-allocation `GameWorld::rebuild_children_and_transforms()`.
+#[derive(Default)]
+struct HierarchyScratch {
+    topology_valid: bool,
+    dense_ids: Vec<EntityId>,
+    entities: Vec<hecs::Entity>,
+    id_to_dense: HashMap<EntityId, usize>,
+    cached_parents: Vec<Option<EntityId>>,
+    parent_idx: Vec<usize>,
+    eval_parent_idx: Vec<usize>,
+    topo_order: Vec<usize>,
+    locals: Vec<Mat4>,
+    self_active: Vec<bool>,
+    globals: Vec<Mat4>,
+    eff_active: Vec<bool>,
+    child_counts: Vec<usize>,
+    child_offsets: Vec<usize>,
+    child_cursor: Vec<usize>,
+    children_flat: Vec<usize>,
+    visit_state: Vec<u8>,
+    dfs_stack: Vec<usize>,
+}
+
 /// Authoritative `hecs`-backed ECS world with stable persistent `EntityId` mapping,
 /// open `ComponentRegistry` reflection, hierarchy transform & activation propagation,
 /// and O(N) lossless Edit<->Play snapshot cloning.
@@ -377,6 +401,8 @@ pub struct GameWorld {
     id_to_entity: HashMap<EntityId, hecs::Entity>,
     order: Vec<EntityId>,
     next_id: u64,
+    metadata_version: u64,
+    hierarchy: HierarchyScratch,
 }
 
 impl Default for GameWorld {
@@ -399,7 +425,22 @@ impl GameWorld {
             id_to_entity: HashMap::new(),
             order: Vec::new(),
             next_id: 1,
+            metadata_version: 1,
+            hierarchy: HierarchyScratch::default(),
         }
+    }
+
+    /// Monotonic counter bumped on entity spawn, despawn, and parent/name/active/tag/component edits
+    /// (not bumped on pure transform drags) so Outliner & runtime caches can skip unchanged frames in O(1).
+    #[inline]
+    pub fn metadata_version(&self) -> u64 {
+        self.metadata_version
+    }
+
+    /// Manually bump `metadata_version` after direct external `world.ecs` metadata mutations.
+    #[inline]
+    pub fn bump_metadata_version(&mut self) {
+        self.metadata_version = self.metadata_version.wrapping_add(1);
     }
 
     pub fn entity_count(&self) -> usize {
@@ -414,10 +455,15 @@ impl GameWorld {
         self.id_to_entity.get(&id).copied()
     }
 
+    #[inline]
+    pub fn is_entity_self_active(&self, e: hecs::Entity) -> bool {
+        self.ecs.get::<&Active>(e).map(|a| a.0).unwrap_or(false)
+    }
+
     pub fn is_self_active(&self, id: EntityId) -> bool {
         self.id_to_entity
             .get(&id)
-            .and_then(|&e| self.ecs.get::<&Active>(e).ok().map(|a| a.0))
+            .map(|&e| self.is_entity_self_active(e))
             .unwrap_or(false)
     }
 
@@ -435,12 +481,30 @@ impl GameWorld {
         let Some(e) = self.hecs_entity(id) else {
             return false;
         };
-        self.ecs.insert_one(e, comp).is_ok()
+        if self.ecs.insert_one(e, comp).is_ok() {
+            let tid = std::any::TypeId::of::<T>();
+            if tid == std::any::TypeId::of::<Parent>() {
+                self.hierarchy.topology_valid = false;
+            }
+            if tid != std::any::TypeId::of::<Transform>()
+                && tid != std::any::TypeId::of::<GlobalTransform>()
+            {
+                self.bump_metadata_version();
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn remove_comp<T: hecs::Component>(&mut self, id: EntityId) -> Option<T> {
         let e = self.hecs_entity(id)?;
-        self.ecs.remove_one::<T>(e).ok()
+        let removed = self.ecs.remove_one::<T>(e).ok()?;
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Parent>() {
+            self.hierarchy.topology_valid = false;
+        }
+        self.bump_metadata_version();
+        Some(removed)
     }
 
     pub fn spawn_blueprint(&mut self, bp: EntityBlueprint) -> EntityId {
@@ -539,6 +603,8 @@ impl GameWorld {
 
         self.id_to_entity.insert(id, e);
         self.order.push(id);
+        self.hierarchy.topology_valid = false;
+        self.bump_metadata_version();
         id
     }
 
@@ -557,6 +623,8 @@ impl GameWorld {
         for oe in orphans {
             let _ = self.ecs.remove_one::<Parent>(oe);
         }
+        self.hierarchy.topology_valid = false;
+        self.bump_metadata_version();
         self.rebuild_children_and_transforms();
         Some(bp)
     }
@@ -667,6 +735,13 @@ impl GameWorld {
         }
 
         // Apply all validated mutations cleanly.
+        let parent_changed = patch.parent.is_some();
+        let metadata_changed = patch.name.is_some()
+            || patch.active.is_some()
+            || patch.tags.is_some()
+            || parent_changed
+            || !resolved_components.is_empty();
+
         if let Some(name) = patch.name {
             let _ = self.ecs.insert_one(e, Name(name));
         }
@@ -702,6 +777,12 @@ impl GameWorld {
             }
         }
 
+        if parent_changed {
+            self.hierarchy.topology_valid = false;
+        }
+        if metadata_changed {
+            self.bump_metadata_version();
+        }
         self.rebuild_children_and_transforms();
         Ok(before)
     }
@@ -744,10 +825,20 @@ impl GameWorld {
         })
     }
 
+    /// Fast-path effective-active check when the `hecs::Entity` handle is already in hand
+    /// (avoids redundant `id_to_entity` HashMap lookup).
+    #[inline]
+    pub fn is_entity_effective_active(&self, e: hecs::Entity) -> bool {
+        self.ecs
+            .get::<&EffectiveActive>(e)
+            .map(|ea| ea.0)
+            .unwrap_or(false)
+    }
+
     pub fn is_effective_active(&self, id: EntityId) -> bool {
         self.id_to_entity
             .get(&id)
-            .and_then(|&e| self.ecs.get::<&EffectiveActive>(e).ok().map(|ea| ea.0))
+            .map(|&e| self.is_entity_effective_active(e))
             .unwrap_or(false)
     }
 
@@ -844,6 +935,7 @@ impl GameWorld {
             cloned.order.push(id);
         }
         cloned.next_id = self.next_id;
+        cloned.metadata_version = self.metadata_version.wrapping_add(1);
         cloned.rebuild_children_and_transforms();
         cloned
     }
@@ -853,6 +945,23 @@ impl GameWorld {
             self.spawn_blueprint_deferred(bp);
         }
         self.rebuild_children_and_transforms();
+    }
+
+    fn entity_outline_group_id(&self, e: hecs::Entity) -> Option<u16> {
+        for refl in self.registry.iter() {
+            if let Some(ogid) = refl.outline_group_id(&self.ecs, e) {
+                return Some(ogid);
+            }
+            if refl.meta().type_id == "material" && refl.has(&self.ecs, e) {
+                if let Some(v) = refl.serialize_value(&self.ecs, e) {
+                    return v
+                        .get("outline_group_id")
+                        .and_then(|x| x.as_u64())
+                        .map(|n| n as u16);
+                }
+            }
+        }
+        None
     }
 
     pub fn entity_summary(&self, id: EntityId) -> Option<EntitySummary> {
@@ -875,22 +984,29 @@ impl GameWorld {
             .unwrap_or_default();
         let parent = self.ecs.get::<&Parent>(e).ok().map(|p| p.0);
 
-        let mut components = vec!["Transform".to_string()];
+        let mut components = Vec::with_capacity(4);
+        components.push("Transform".to_string());
         let mut kind_id = None;
         for refl in self.registry.iter() {
             if let Some(lbl) = refl.summary_label(&self.ecs, e) {
                 components.push(lbl);
-                if refl.meta().type_id == "material" {
-                    if let Some(v) = refl.serialize_value(&self.ecs, e) {
-                        kind_id = v
-                            .get("outline_group_id")
-                            .and_then(|x| x.as_u64())
-                            .map(|n| n as u16);
+                if kind_id.is_none() {
+                    if let Some(ogid) = refl.outline_group_id(&self.ecs, e) {
+                        kind_id = Some(ogid);
+                    } else if refl.meta().type_id == "material" {
+                        // Legacy fallback until all plugin wrappers delegate `outline_group_id`
+                        // and `PixelMaterialComp` registers `.with_outline_group_id(...)`.
+                        if let Some(v) = refl.serialize_value(&self.ecs, e) {
+                            kind_id = v
+                                .get("outline_group_id")
+                                .and_then(|x| x.as_u64())
+                                .map(|n| n as u16);
+                        }
                     }
                 }
             }
         }
-        let active_in_hierarchy = self.is_effective_active(id);
+        let active_in_hierarchy = self.is_entity_effective_active(e);
         Some(EntitySummary {
             id,
             name,
@@ -905,113 +1021,252 @@ impl GameWorld {
     }
 
     pub fn list_entities(&self, tag_filter: Option<&str>) -> Vec<EntitySummary> {
-        self.order
-            .iter()
-            .filter_map(|&id| self.entity_summary(id))
-            .filter(|s| {
-                tag_filter
-                    .map(|t| s.tags.iter().any(|x| x.eq_ignore_ascii_case(t)))
-                    .unwrap_or(true)
-            })
-            .collect()
+        if let Some(tag) = tag_filter {
+            let mut out = Vec::new();
+            for &id in &self.order {
+                let Some(&e) = self.id_to_entity.get(&id) else {
+                    continue;
+                };
+                let matches_tag = self
+                    .ecs
+                    .get::<&Tags>(e)
+                    .map(|tags| tags.0.iter().any(|x| x.eq_ignore_ascii_case(tag)))
+                    .unwrap_or(false);
+                if matches_tag {
+                    if let Some(summary) = self.entity_summary(id) {
+                        out.push(summary);
+                    }
+                }
+            }
+            out
+        } else {
+            self.order
+                .iter()
+                .filter_map(|&id| self.entity_summary(id))
+                .collect()
+        }
     }
 
     pub fn find_by_kind_id(&self, kind_id: u16) -> Option<EntitySummary> {
-        self.order
-            .iter()
-            .filter_map(|&id| self.entity_summary(id))
-            .find(|s| s.kind_id == Some(kind_id))
-    }
-
-    /// Recompute `Children` links and propagate `Transform` -> `GlobalTransform` and `Active` -> `EffectiveActive` top-down (cycle-safe).
-    pub fn rebuild_children_and_transforms(&mut self) {
-        let mut child_map: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
-        let mut local_map: HashMap<EntityId, Mat4> = HashMap::new();
-        let mut active_map: HashMap<EntityId, bool> = HashMap::new();
-        let mut parent_map: HashMap<EntityId, EntityId> = HashMap::new();
-
         for &id in &self.order {
             let Some(&e) = self.id_to_entity.get(&id) else {
                 continue;
             };
-            let tr = self
-                .ecs
-                .get::<&Transform>(e)
-                .map(|t| t.to_mat4())
-                .unwrap_or(Mat4::IDENTITY);
-            local_map.insert(id, tr);
-            let act = self.ecs.get::<&Active>(e).map(|a| a.0).unwrap_or(true);
-            active_map.insert(id, act);
-            if let Ok(p) = self.ecs.get::<&Parent>(e) {
-                if self.id_to_entity.contains_key(&p.0) && p.0 != id {
-                    parent_map.insert(id, p.0);
-                    child_map.entry(p.0).or_default().push(id);
+            if self.entity_outline_group_id(e) == Some(kind_id) {
+                return self.entity_summary(id);
+            }
+        }
+        None
+    }
+
+    /// Recompute `Children` links and propagate `Transform` -> `GlobalTransform` and `Active` -> `EffectiveActive` top-down (cycle-safe, zero-allocation steady state).
+    pub fn rebuild_children_and_transforms(&mut self) {
+        let mut eff_active_changed = false;
+        let mut topology_rebuilt_from_ecs = false;
+
+        let mut need_topology_rebuild =
+            !self.hierarchy.topology_valid || self.hierarchy.dense_ids.len() != self.order.len();
+
+        // Fast path: when topology is valid, gather local transforms/active flags directly from
+        // cached `hecs::Entity` handles while verifying no direct `world.ecs` `Parent` edits occurred.
+        if !need_topology_rebuild {
+            let h = &mut self.hierarchy;
+            let n = h.entities.len();
+            h.locals.resize(n, Mat4::IDENTITY);
+            h.self_active.resize(n, true);
+            for i in 0..n {
+                let e = h.entities[i];
+                let cur_parent = self.ecs.get::<&Parent>(e).ok().map(|p| p.0);
+                if cur_parent != h.cached_parents[i] {
+                    need_topology_rebuild = true;
+                    topology_rebuilt_from_ecs = true;
+                    break;
                 }
+                h.locals[i] = self
+                    .ecs
+                    .get::<&Transform>(e)
+                    .map(|t| t.to_mat4())
+                    .unwrap_or(Mat4::IDENTITY);
+                h.self_active[i] = self.ecs.get::<&Active>(e).map(|a| a.0).unwrap_or(true);
             }
         }
 
-        let mut global_map: HashMap<EntityId, Mat4> = HashMap::with_capacity(self.order.len());
-        let mut eff_active_map: HashMap<EntityId, bool> = HashMap::with_capacity(self.order.len());
+        if need_topology_rebuild {
+            let h = &mut self.hierarchy;
+            h.dense_ids.clear();
+            h.entities.clear();
+            h.id_to_dense.clear();
+            h.cached_parents.clear();
+            h.locals.clear();
+            h.self_active.clear();
 
-        fn resolve_node(
-            id: EntityId,
-            parent_map: &HashMap<EntityId, EntityId>,
-            local_map: &HashMap<EntityId, Mat4>,
-            active_map: &HashMap<EntityId, bool>,
-            global_map: &mut HashMap<EntityId, Mat4>,
-            eff_active_map: &mut HashMap<EntityId, bool>,
-            depth: usize,
-        ) -> (Mat4, bool) {
-            if let (Some(&g), Some(&ea)) = (global_map.get(&id), eff_active_map.get(&id)) {
-                return (g, ea);
+            for &id in &self.order {
+                let Some(&e) = self.id_to_entity.get(&id) else {
+                    continue;
+                };
+                let idx = h.dense_ids.len();
+                h.dense_ids.push(id);
+                h.entities.push(e);
+                h.id_to_dense.insert(id, idx);
+                let tr = self
+                    .ecs
+                    .get::<&Transform>(e)
+                    .map(|t| t.to_mat4())
+                    .unwrap_or(Mat4::IDENTITY);
+                h.locals.push(tr);
+                let act = self.ecs.get::<&Active>(e).map(|a| a.0).unwrap_or(true);
+                h.self_active.push(act);
+                let p_opt = self.ecs.get::<&Parent>(e).ok().map(|p| p.0);
+                h.cached_parents.push(p_opt);
             }
-            let local = local_map.get(&id).copied().unwrap_or(Mat4::IDENTITY);
-            let self_act = active_map.get(&id).copied().unwrap_or(true);
-            if depth >= 64 {
-                global_map.insert(id, local);
-                eff_active_map.insert(id, self_act);
-                return (local, self_act);
-            }
-            let (g, ea) = if let Some(&pid) = parent_map.get(&id) {
-                let (pg, pea) = resolve_node(
-                    pid,
-                    parent_map,
-                    local_map,
-                    active_map,
-                    global_map,
-                    eff_active_map,
-                    depth + 1,
-                );
-                (pg * local, pea && self_act)
-            } else {
-                (local, self_act)
-            };
-            global_map.insert(id, g);
-            eff_active_map.insert(id, ea);
-            (g, ea)
-        }
 
-        for &id in &self.order {
-            let (g, ea) = resolve_node(
-                id,
-                &parent_map,
-                &local_map,
-                &active_map,
-                &mut global_map,
-                &mut eff_active_map,
-                0,
-            );
-            if let Some(&e) = self.id_to_entity.get(&id) {
-                if let Ok(mut gt) = self.ecs.get::<&mut GlobalTransform>(e) {
-                    gt.0 = g;
+            let n = h.dense_ids.len();
+            h.parent_idx.clear();
+            h.parent_idx.resize(n, usize::MAX);
+            h.child_counts.clear();
+            h.child_counts.resize(n, 0);
+
+            for i in 0..n {
+                if let Some(pid) = h.cached_parents[i] {
+                    if pid != h.dense_ids[i] {
+                        if let Some(&pi) = h.id_to_dense.get(&pid) {
+                            h.parent_idx[i] = pi;
+                            h.child_counts[pi] += 1;
+                        }
+                    }
                 }
-                if let Ok(mut eac) = self.ecs.get::<&mut EffectiveActive>(e) {
-                    eac.0 = ea;
+            }
+
+            // Build flat CSR child lists preserving exact `self.order` ordering with zero per-parent Vec allocs.
+            h.child_offsets.clear();
+            h.child_offsets.reserve(n + 1);
+            let mut acc = 0usize;
+            for &cnt in &h.child_counts {
+                h.child_offsets.push(acc);
+                acc += cnt;
+            }
+            h.child_offsets.push(acc);
+
+            h.child_cursor.clear();
+            h.child_cursor.extend_from_slice(&h.child_offsets[..n]);
+            h.children_flat.clear();
+            h.children_flat.resize(acc, 0);
+            for i in 0..n {
+                let pi = h.parent_idx[i];
+                if pi != usize::MAX {
+                    let pos = h.child_cursor[pi];
+                    h.children_flat[pos] = i;
+                    h.child_cursor[pi] = pos + 1;
                 }
+            }
+
+            // Compute dense topological order (parents strictly before children), breaking any cycles safely.
+            h.eval_parent_idx.clear();
+            h.eval_parent_idx.extend_from_slice(&h.parent_idx);
+            h.topo_order.clear();
+            h.topo_order.reserve(n);
+            h.visit_state.clear();
+            h.visit_state.resize(n, 0);
+
+            for i in 0..n {
+                if h.parent_idx[i] == usize::MAX {
+                    h.visit_state[i] = 2;
+                    h.topo_order.push(i);
+                }
+            }
+            let mut head = 0usize;
+            while head < h.topo_order.len() {
+                let p = h.topo_order[head];
+                head += 1;
+                let start = h.child_offsets[p];
+                let end = h.child_offsets[p + 1];
+                for &c in &h.children_flat[start..end] {
+                    if h.visit_state[c] == 0 {
+                        h.visit_state[c] = 2;
+                        h.topo_order.push(c);
+                    }
+                }
+            }
+
+            if h.topo_order.len() < n {
+                for start_node in 0..n {
+                    if h.visit_state[start_node] != 0 {
+                        continue;
+                    }
+                    h.dfs_stack.clear();
+                    let mut cur = start_node;
+                    loop {
+                        h.visit_state[cur] = 1;
+                        h.dfs_stack.push(cur);
+                        let p = h.parent_idx[cur];
+                        if p == usize::MAX || h.visit_state[p] == 2 {
+                            break;
+                        }
+                        if h.visit_state[p] == 1 {
+                            h.eval_parent_idx[cur] = usize::MAX;
+                            break;
+                        }
+                        cur = p;
+                    }
+                    while let Some(u) = h.dfs_stack.pop() {
+                        h.visit_state[u] = 2;
+                        h.topo_order.push(u);
+                    }
+                }
+            }
+
+            // Populate `Children` components in place (reusing existing Vec allocations).
+            for i in 0..n {
+                let e = h.entities[i];
                 if let Ok(mut ch) = self.ecs.get::<&mut Children>(e) {
-                    ch.0 = child_map.remove(&id).unwrap_or_default();
+                    ch.0.clear();
+                    let start = h.child_offsets[i];
+                    let end = h.child_offsets[i + 1];
+                    if start < end {
+                        ch.0.reserve(end - start);
+                        for &ci in &h.children_flat[start..end] {
+                            ch.0.push(h.dense_ids[ci]);
+                        }
+                    }
                 }
             }
+
+            h.topology_valid = h.dense_ids.len() == self.order.len();
+        }
+
+        // Single flat O(N) top-down propagation pass over `topo_order` (zero HashMap lookups, zero allocs).
+        let h = &mut self.hierarchy;
+        let n = h.dense_ids.len();
+        h.globals.resize(n, Mat4::IDENTITY);
+        h.eff_active.resize(n, true);
+        for &i in &h.topo_order {
+            let pi = h.eval_parent_idx[i];
+            if pi == usize::MAX {
+                h.globals[i] = h.locals[i];
+                h.eff_active[i] = h.self_active[i];
+            } else {
+                let pg = h.globals[pi];
+                let pea = h.eff_active[pi];
+                h.globals[i] = pg * h.locals[i];
+                h.eff_active[i] = pea && h.self_active[i];
+            }
+        }
+
+        for i in 0..n {
+            let e = h.entities[i];
+            if let Ok(mut gt) = self.ecs.get::<&mut GlobalTransform>(e) {
+                gt.0 = h.globals[i];
+            }
+            if let Ok(mut eac) = self.ecs.get::<&mut EffectiveActive>(e) {
+                if eac.0 != h.eff_active[i] {
+                    eac.0 = h.eff_active[i];
+                    eff_active_changed = true;
+                }
+            }
+        }
+
+        if topology_rebuilt_from_ecs || eff_active_changed {
+            self.bump_metadata_version();
         }
     }
 }
@@ -1519,5 +1774,111 @@ mod tests {
             assert_eq!(r_back.volume, rs.volume);
             assert_eq!(r_back.painterly, rs.painterly);
         }
+    }
+
+    #[test]
+    fn metadata_version_cached_hierarchy_and_zero_json_outline_group_id() {
+        #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+        struct MockMatComp {
+            pub outline_group_id: u16,
+        }
+
+        let mut reg = ComponentRegistry::with_core_components();
+        reg.register(
+            TypedComponent::<MockMatComp>::new("material", "MockMat", "Rendering", "🎨")
+                .with_outline_group_id(|m| m.outline_group_id),
+        );
+        let mut world = GameWorld::with_registry(SceneMeta::default(), Arc::new(reg));
+        let v0 = world.metadata_version();
+
+        let root = world.spawn_blueprint(EntityBlueprint {
+            name: "Root".into(),
+            transform: Transform {
+                pos: [1.0, 2.0, 3.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let v1 = world.metadata_version();
+        assert!(v1 > v0, "spawn must bump metadata_version");
+
+        let child_a = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ChildA".into(),
+                parent: Some(root),
+                transform: Transform {
+                    pos: [2.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp("material", &MockMatComp { outline_group_id: 77 }),
+        );
+        let child_b = world.spawn_blueprint(EntityBlueprint {
+            name: "ChildB".into(),
+            parent: Some(root),
+            ..Default::default()
+        });
+        assert_eq!(world.children_of(root), vec![child_a, child_b]);
+
+        // Zero-JSON outline_group_id fast-path & is_entity_effective_active
+        let sum_a = world.entity_summary(child_a).unwrap();
+        assert_eq!(sum_a.kind_id, Some(77));
+        assert!(sum_a.active_in_hierarchy);
+        let hecs_a = world.hecs_entity(child_a).unwrap();
+        assert!(world.is_entity_effective_active(hecs_a));
+        assert_eq!(world.find_by_kind_id(77).map(|s| s.id), Some(child_a));
+
+        // Pure transform patch & steady-state rebuild must NOT bump metadata_version
+        let v_before_move = world.metadata_version();
+        world
+            .patch_entity(
+                root,
+                EntityPatch {
+                    transform: Some(Transform {
+                        pos: [10.0, 2.0, 3.0],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(world.metadata_version(), v_before_move);
+        world.rebuild_children_and_transforms();
+        assert_eq!(world.metadata_version(), v_before_move);
+
+        let child_pos = world
+            .get_comp::<GlobalTransform>(child_a)
+            .unwrap()
+            .0
+            .w_axis
+            .truncate();
+        assert!((child_pos - glam::Vec3::new(12.0, 2.0, 3.0)).length() < 1e-4);
+
+        // Name / Active / Parent / Despawn edits MUST bump metadata_version
+        world
+            .patch_entity(
+                child_b,
+                EntityPatch {
+                    name: Some("ChildB_Renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let v_renamed = world.metadata_version();
+        assert!(v_renamed > v_before_move);
+
+        // Direct ECS reparenting must still be detected on rebuild_children_and_transforms()
+        let hecs_b = world.hecs_entity(child_b).unwrap();
+        let _ = world.ecs.insert_one(hecs_b, Parent(child_a));
+        world.rebuild_children_and_transforms();
+        assert!(world.metadata_version() > v_renamed);
+        assert_eq!(world.children_of(root), vec![child_a]);
+        assert_eq!(world.children_of(child_a), vec![child_b]);
+
+        let v_before_despawn = world.metadata_version();
+        world.despawn(child_b);
+        assert!(world.metadata_version() > v_before_despawn);
+        assert!(world.children_of(child_a).is_empty());
     }
 }

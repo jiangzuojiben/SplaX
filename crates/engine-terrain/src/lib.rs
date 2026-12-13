@@ -25,6 +25,39 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
+
+#[inline]
+fn default_biomes_static() -> &'static [BiomeLayer] {
+    static DEFAULT_BIOMES: OnceLock<Vec<BiomeLayer>> = OnceLock::new();
+    DEFAULT_BIOMES.get_or_init(default_biomes).as_slice()
+}
+
+/// Fast, deterministic 64-bit mixer for in-memory `grid_fingerprint()` checks (~5-10x faster than SipHash).
+#[inline]
+fn fp_mix(state: &mut u64, val: u64) {
+    let mut x = state.wrapping_add(val).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    *state = x ^ (x >> 31);
+}
+
+#[inline]
+fn fp_mix_bytes(state: &mut u64, bytes: &[u8]) {
+    fp_mix(state, bytes.len() as u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(c);
+        fp_mix(state, u64::from_le_bytes(arr));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut arr = [0u8; 8];
+        arr[..rem.len()].copy_from_slice(rem);
+        fp_mix(state, u64::from_le_bytes(arr));
+    }
+}
 
 /// First-class ECS Terrain component combining Ink Studio-inspired procedural heightfields,
 /// spline roads/rivers, per-cell biomes, pixel contour ribbons, foliage scatter, sparse brush deltas,
@@ -139,74 +172,77 @@ impl TerrainComp {
         self.dirty_chunks.clear();
     }
 
-    fn effective_biomes(&self) -> Vec<BiomeLayer> {
+    /// Zero-allocation slice of effective biome layers (falls back to static default biomes when empty).
+    pub fn effective_biomes_slice(&self) -> &[BiomeLayer] {
         if self.biomes.is_empty() {
-            default_biomes()
+            default_biomes_static()
         } else {
-            self.biomes.clone()
+            &self.biomes
         }
     }
 
     /// Structural fingerprint covering every parameter that affects the materialized `HeightfieldGrid`,
     /// guaranteeing edits to `config`, `splines`, `biomes`, or sparse deltas never read a stale cache.
     fn grid_fingerprint(&self) -> u64 {
-        let mut h = DefaultHasher::new();
+        let mut h = 0x243F_6A88_85A3_08D3u64;
         let c = self.config.sanitized();
-        c.seed.hash(&mut h);
-        c.grid_x.hash(&mut h);
-        c.grid_z.hash(&mut h);
-        c.cell_size.to_bits().hash(&mut h);
-        c.chunk_size.hash(&mut h);
-        c.amplitude.to_bits().hash(&mut h);
-        c.frequency.to_bits().hash(&mut h);
-        c.octaves.hash(&mut h);
-        c.ridge_weight.to_bits().hash(&mut h);
-        c.terrace_steps.hash(&mut h);
-        c.island_falloff.to_bits().hash(&mut h);
-        c.erosion_iterations.hash(&mut h);
-        c.water_level.map(|w| w.to_bits()).hash(&mut h);
-        self.biomes.len().hash(&mut h);
+        fp_mix(&mut h, c.seed as u64);
+        fp_mix(&mut h, ((c.grid_x as u64) << 32) | (c.grid_z as u64));
+        fp_mix(&mut h, ((c.cell_size.to_bits() as u64) << 32) | (c.chunk_size as u64));
+        fp_mix(&mut h, ((c.amplitude.to_bits() as u64) << 32) | (c.frequency.to_bits() as u64));
+        fp_mix(&mut h, ((c.octaves as u64) << 32) | (c.ridge_weight.to_bits() as u64));
+        fp_mix(
+            &mut h,
+            match c.terrace_steps {
+                Some(v) => (1u64 << 32) | (v as u64),
+                None => 0,
+            },
+        );
+        fp_mix(
+            &mut h,
+            ((c.island_falloff.to_bits() as u64) << 32) | (c.erosion_iterations as u64),
+        );
+        fp_mix(
+            &mut h,
+            match c.water_level {
+                Some(w) => (1u64 << 32) | (w.to_bits() as u64),
+                None => 0,
+            },
+        );
+        fp_mix(&mut h, self.biomes.len() as u64);
         for b in &self.biomes {
-            b.name.hash(&mut h);
-            b.min_height.to_bits().hash(&mut h);
-            b.max_height.to_bits().hash(&mut h);
-            b.max_slope_deg.to_bits().hash(&mut h);
+            fp_mix_bytes(&mut h, b.name.as_bytes());
+            fp_mix(&mut h, ((b.min_height.to_bits() as u64) << 32) | (b.max_height.to_bits() as u64));
+            fp_mix(&mut h, b.max_slope_deg.to_bits() as u64);
         }
-        self.splines.len().hash(&mut h);
+        fp_mix(&mut h, self.splines.len() as u64);
         for sp in &self.splines {
-            sp.name.hash(&mut h);
-            (sp.kind as u8).hash(&mut h);
-            sp.width.to_bits().hash(&mut h);
-            sp.falloff.to_bits().hash(&mut h);
-            sp.depth.to_bits().hash(&mut h);
-            sp.biome_id.hash(&mut h);
-            sp.flow_speed.to_bits().hash(&mut h);
-            sp.points_xz.len().hash(&mut h);
+            fp_mix_bytes(&mut h, sp.name.as_bytes());
+            fp_mix(&mut h, ((sp.kind as u64) << 32) | (sp.width.to_bits() as u64));
+            fp_mix(&mut h, ((sp.falloff.to_bits() as u64) << 32) | (sp.depth.to_bits() as u64));
+            fp_mix(&mut h, ((sp.biome_id as u64) << 32) | (sp.flow_speed.to_bits() as u64));
+            fp_mix(&mut h, sp.points_xz.len() as u64);
             for p in &sp.points_xz {
-                p[0].to_bits().hash(&mut h);
-                p[1].to_bits().hash(&mut h);
+                fp_mix(&mut h, ((p[0].to_bits() as u64) << 32) | (p[1].to_bits() as u64));
             }
             if let Some(ref s3) = sp.spline3d {
-                s3.content_hash().hash(&mut h);
+                fp_mix(&mut h, s3.content_hash());
             }
         }
-        self.height_deltas.len().hash(&mut h);
+        fp_mix(&mut h, self.height_deltas.len() as u64);
         for (&k, &v) in &self.height_deltas {
-            k.hash(&mut h);
-            v.to_bits().hash(&mut h);
+            fp_mix(&mut h, ((k as u64) << 32) | (v.to_bits() as u64));
         }
-        self.biome_overrides.len().hash(&mut h);
+        fp_mix(&mut h, self.biome_overrides.len() as u64);
         for (&k, &v) in &self.biome_overrides {
-            k.hash(&mut h);
-            v.hash(&mut h);
+            fp_mix(&mut h, ((k as u64) << 8) | (v as u64));
         }
-        self.flow_overrides.len().hash(&mut h);
+        fp_mix(&mut h, self.flow_overrides.len() as u64);
         for (&k, &v) in &self.flow_overrides {
-            k.hash(&mut h);
-            v[0].to_bits().hash(&mut h);
-            v[1].to_bits().hash(&mut h);
+            fp_mix(&mut h, k as u64);
+            fp_mix(&mut h, ((v[0].to_bits() as u64) << 32) | (v[1].to_bits() as u64));
         }
-        h.finish().max(1)
+        h.max(1)
     }
 
     /// Clear all manual sparse deltas/overrides and rebuild the procedural + spline baseline.
@@ -224,9 +260,13 @@ impl TerrainComp {
     pub fn reclassify_biomes(&mut self) {
         self.biome_overrides.clear();
         self.ensure_grid();
-        let biomes = self.effective_biomes();
+        let biomes: &[BiomeLayer] = if self.biomes.is_empty() {
+            default_biomes_static()
+        } else {
+            &self.biomes
+        };
         if let Some(ref mut grid) = self.cached_grid {
-            classify_biomes(grid, &biomes);
+            classify_biomes(grid, biomes);
             if let Some(ref base_b) = self.base_biomes {
                 for (i, (&cur, &base)) in grid.biomes.iter().zip(base_b.iter()).enumerate() {
                     if cur != base {
@@ -275,9 +315,9 @@ impl TerrainComp {
     fn build_base_and_apply_deltas(
         &self,
     ) -> (HeightfieldGrid, Vec<f32>, Vec<u8>, Vec<[f32; 2]>) {
-        let biomes = self.effective_biomes();
+        let biomes = self.effective_biomes_slice();
         let max_b = biomes.len().saturating_sub(1) as u8;
-        let mut grid = generate_heightfield(&self.config, &biomes);
+        let mut grid = generate_heightfield(&self.config, biomes);
         for sp in &self.splines {
             apply_spline(&mut grid, sp, max_b);
         }
@@ -317,7 +357,7 @@ impl TerrainComp {
         c.scatter_density.to_bits().hash(&mut h);
         c.splat_scale.to_bits().hash(&mut h);
         c.outline_group_id.hash(&mut h);
-        for b in &self.effective_biomes() {
+        for b in self.effective_biomes_slice() {
             b.name.hash(&mut h);
             b.color.hash(&mut h);
             b.ramp_id.hash(&mut h);
@@ -342,15 +382,15 @@ impl TerrainComp {
 
     /// Bake a single `(cx, cz)` chunk using the materialized `HeightfieldGrid`.
     pub fn bake_chunk(&self, grid: &HeightfieldGrid, cx: u32, cz: u32) -> TerrainChunkBake {
-        let biomes = self.effective_biomes();
-        bake_terrain_chunk(grid, cx, cz, &self.config, &biomes, &self.scatter_rules)
+        let biomes = self.effective_biomes_slice();
+        bake_terrain_chunk(grid, cx, cz, &self.config, biomes, &self.scatter_rules)
     }
 
     /// Apply a brush stroke in terrain-local XZ coordinates, updating both the cached grid
     /// AND the exact sparse deltas (`height_deltas` / `biome_overrides` / `flow_overrides`).
     pub fn apply_brush_local(&mut self, op: &TerrainBrushOp) -> BrushStrokeResult {
         self.ensure_grid();
-        let max_b = self.effective_biomes().len().saturating_sub(1) as u8;
+        let max_b = self.effective_biomes_slice().len().saturating_sub(1) as u8;
         let res = {
             let grid = self.cached_grid.as_mut().expect("cached grid");
             apply_brush_to_grid(grid, op, max_b)
@@ -400,7 +440,7 @@ impl TerrainComp {
         radius: f32,
         depth: f32,
     ) -> BrushStrokeResult {
-        let biomes = self.effective_biomes();
+        let biomes = self.effective_biomes_slice();
         let dirt_biome = biomes
             .iter()
             .position(|b| b.name.eq_ignore_ascii_case("dirtpath") || b.name.eq_ignore_ascii_case("rockcliff"))
@@ -415,34 +455,33 @@ impl TerrainComp {
         })
     }
 
-    /// Sample world-space height, normal, slope, biome, water depth, and flow at world `(wx, wz)`.
-    pub fn sample_world(&self, terrain_global: Mat4, world_x: f32, world_z: f32) -> TerrainSample {
-        let grid = self.grid_cow();
-        let biomes = self.effective_biomes();
+    #[inline]
+    fn sample_world_core(
+        grid: &HeightfieldGrid,
+        m: Mat4,
+        inv: Mat4,
+        inv_t: Mat4,
+        world_x: f32,
+        world_z: f32,
+    ) -> (Vec3, Vec3, Vec3, u8, [f32; 2]) {
         let wx = if world_x.is_finite() { world_x } else { 0.0 };
         let wz = if world_z.is_finite() { world_z } else { 0.0 };
-        let (m, inv) = if terrain_global.is_finite() && terrain_global.determinant().abs() > 1e-8 {
-            (terrain_global, terrain_global.inverse())
-        } else {
-            (Mat4::IDENTITY, Mat4::IDENTITY)
-        };
 
         // If terrain is tilted (rotated around X or Z), intersect the world vertical line `(wx, *, wz)`!
         let is_tilted = m.y_axis.x.abs() > 1e-4 || m.y_axis.z.abs() > 1e-4;
-        let (lp, lh, ln, biome_id, wp, wn) = if is_tilted {
-            if let Some(hit) =
-                Self::raycast_with_grid(&grid, m, Vec3::new(wx, 500.0, wz), Vec3::NEG_Y, 1000.0)
-            {
+        let (lp, biome_id, wp, wn) = if is_tilted {
+            if let Some(hit) = Self::raycast_with_grid_inv(
+                grid,
+                m,
+                inv,
+                inv_t,
+                Vec3::new(wx, 500.0, wz),
+                Vec3::NEG_Y,
+                1000.0,
+            ) {
                 let hp = Vec3::from(hit.position);
                 let loc = inv.transform_point3(hp);
-                (
-                    loc,
-                    loc.y,
-                    grid.sample_normal(loc.x, loc.z),
-                    hit.biome_id,
-                    hp,
-                    Vec3::from(hit.normal),
-                )
+                (loc, hit.biome_id, hp, Vec3::from(hit.normal))
             } else {
                 let loc = inv.transform_point3(Vec3::new(wx, 0.0, wz));
                 let cx = loc.x.clamp(grid.origin_x(), grid.origin_x() + grid.world_size_x());
@@ -451,9 +490,9 @@ impl TerrainComp {
                 let n = grid.sample_normal(cx, cz);
                 let b = grid.sample_biome(cx, cz);
                 let p = m.transform_point3(Vec3::new(cx, h, cz));
-                let wn0 = inv.transpose().transform_vector3(n).normalize_or_zero();
+                let wn0 = inv_t.transform_vector3(n).normalize_or_zero();
                 let wn = if wn0.is_finite() && wn0.length_squared() > 0.25 { wn0 } else { Vec3::Y };
-                (Vec3::new(cx, h, cz), h, n, b, p, wn)
+                (Vec3::new(cx, h, cz), b, p, wn)
             }
         } else {
             let loc = inv.transform_point3(Vec3::new(wx, 0.0, wz));
@@ -463,21 +502,56 @@ impl TerrainComp {
             let n = grid.sample_normal(cx, cz);
             let b = grid.sample_biome(cx, cz);
             let p = m.transform_point3(Vec3::new(cx, h, cz));
-            let wn0 = inv.transpose().transform_vector3(n).normalize_or_zero();
+            let wn0 = inv_t.transform_vector3(n).normalize_or_zero();
             let wn = if wn0.is_finite() && wn0.length_squared() > 0.25 { wn0 } else { Vec3::Y };
-            (Vec3::new(cx, h, cz), h, n, b, p, wn)
+            (Vec3::new(cx, h, cz), b, p, wn)
         };
-        let _ = (lh, ln);
+
+        let flow_l = grid.sample_flow(lp.x, lp.z);
+        let wf = m.transform_vector3(Vec3::new(flow_l[0], 0.0, flow_l[1]));
+        let flow = [
+            if wf.x.is_finite() { wf.x } else { 0.0 },
+            if wf.z.is_finite() { wf.z } else { 0.0 },
+        ];
+        (lp, wp, wn, biome_id, flow)
+    }
+
+    /// Batch-friendly world-space surface query returning `(world_height, world_normal, world_flow)`
+    /// with ZERO `grid_fingerprint`, ZERO `Mat4::inverse`, and ZERO `String` allocations per point.
+    pub fn sample_world_surface_with_grid(
+        grid: &HeightfieldGrid,
+        terrain_global: Mat4,
+        inv_global: Mat4,
+        world_x: f32,
+        world_z: f32,
+    ) -> (f32, [f32; 3], [f32; 2]) {
+        let inv_t = inv_global.transpose();
+        let (_, wp, wn, _, flow) =
+            Self::sample_world_core(grid, terrain_global, inv_global, inv_t, world_x, world_z);
+        (wp.y, wn.to_array(), flow)
+    }
+
+    /// Batch-friendly world-space terrain sample reusing a pre-fetched `HeightfieldGrid`, biome slice,
+    /// and precomputed `(terrain_global, inv_global)` transform pair (zero fingerprint or inverse per call).
+    pub fn sample_world_with_grid(
+        grid: &HeightfieldGrid,
+        biomes: &[BiomeLayer],
+        terrain_global: Mat4,
+        inv_global: Mat4,
+        world_x: f32,
+        world_z: f32,
+    ) -> TerrainSample {
+        let inv_t = inv_global.transpose();
+        let (lp, wp, wn, biome_id, flow) =
+            Self::sample_world_core(grid, terrain_global, inv_global, inv_t, world_x, world_z);
 
         let biome_name = biomes
             .get(biome_id as usize)
             .map(|b| b.name.clone())
             .unwrap_or_else(|| format!("Biome_{biome_id}"));
-        let flow_l = grid.sample_flow(lp.x, lp.z);
-        let wf = m.transform_vector3(Vec3::new(flow_l[0], 0.0, flow_l[1]));
         let water_depth = match grid.water_level {
             Some(wl) => {
-                let wy = m.transform_point3(Vec3::new(lp.x, wl, lp.z)).y;
+                let wy = terrain_global.transform_point3(Vec3::new(lp.x, wl, lp.z)).y;
                 (wy - wp.y).max(0.0)
             }
             None => 0.0,
@@ -492,25 +566,35 @@ impl TerrainComp {
             biome_name,
             water_depth,
             is_underwater: water_depth > 1e-3,
-            flow: [
-                if wf.x.is_finite() { wf.x } else { 0.0 },
-                if wf.z.is_finite() { wf.z } else { 0.0 },
-            ],
+            flow,
         }
     }
 
-    /// World-space raycast against an already-materialized `HeightfieldGrid` (zero extra rebuilds).
-    pub fn raycast_with_grid(
+    /// Sample world-space height, normal, slope, biome, water depth, and flow at world `(wx, wz)`.
+    pub fn sample_world(&self, terrain_global: Mat4, world_x: f32, world_z: f32) -> TerrainSample {
+        let grid = self.grid_cow();
+        let biomes = self.effective_biomes_slice();
+        let (m, inv) = if terrain_global.is_finite() && terrain_global.determinant().abs() > 1e-8 {
+            (terrain_global, terrain_global.inverse())
+        } else {
+            (Mat4::IDENTITY, Mat4::IDENTITY)
+        };
+        Self::sample_world_with_grid(&grid, biomes, m, inv, world_x, world_z)
+    }
+
+    #[inline]
+    fn raycast_with_grid_inv(
         grid: &HeightfieldGrid,
         terrain_global: Mat4,
+        inv: Mat4,
+        inv_t: Mat4,
         origin: Vec3,
         dir: Vec3,
         max_dist: f32,
     ) -> Option<TerrainRaycastHit> {
-        if terrain_global.determinant().abs() <= 1e-8 || !origin.is_finite() || !dir.is_finite() {
+        if !origin.is_finite() || !dir.is_finite() {
             return None;
         }
-        let inv = terrain_global.inverse();
         let dir_w = dir.normalize_or_zero();
         if dir_w.length_squared() < 0.5 {
             return None;
@@ -524,8 +608,7 @@ impl TerrainComp {
         let ld = ld_unnorm / scale_factor;
         let hit = grid.raycast_local(lo, ld, max_dist * scale_factor)?;
         let wp = terrain_global.transform_point3(Vec3::from(hit.position));
-        let wn = inv
-            .transpose()
+        let wn = inv_t
             .transform_vector3(Vec3::from(hit.normal))
             .normalize_or_zero();
         let dist = wp.distance(origin);
@@ -542,6 +625,22 @@ impl TerrainComp {
             },
             biome_id: hit.biome_id,
         })
+    }
+
+    /// World-space raycast against an already-materialized `HeightfieldGrid` (zero extra rebuilds).
+    pub fn raycast_with_grid(
+        grid: &HeightfieldGrid,
+        terrain_global: Mat4,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+    ) -> Option<TerrainRaycastHit> {
+        if terrain_global.determinant().abs() <= 1e-8 || !origin.is_finite() || !dir.is_finite() {
+            return None;
+        }
+        let inv = terrain_global.inverse();
+        let inv_t = inv.transpose();
+        Self::raycast_with_grid_inv(grid, terrain_global, inv, inv_t, origin, dir, max_dist)
     }
 
     /// World-space raycast against this terrain entity.

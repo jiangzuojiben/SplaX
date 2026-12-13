@@ -175,6 +175,9 @@ pub struct MpmSolver {
     sync_pipe: wgpu::ComputePipeline,
     sync_bg: Option<wgpu::BindGroup>,
     bound_pool_gen: u64,
+    grid_needs_clear: bool,
+    splats_synced: bool,
+    last_sync_debug_mode: u32,
 }
 
 impl MpmSolver {
@@ -410,6 +413,9 @@ impl MpmSolver {
             sync_pipe,
             sync_bg: None,
             bound_pool_gen: 0,
+            grid_needs_clear: true,
+            splats_synced: false,
+            last_sync_debug_mode: u32::MAX,
         }
     }
 
@@ -513,6 +519,14 @@ impl MpmSolver {
         self.terrain_dims_params[3] = 0.0;
         self.terrain_water_flow = [0.0; 4];
         self.rest_data = None;
+        self.grid_needs_clear = true;
+        self.splats_synced = false;
+    }
+
+    /// Force `cs_sync_splats` to run on the next `encode_step` even when `ticks == 0`
+    /// (call after an external `pool.copy_rest_to_live()` on an unchanged pool generation).
+    pub fn invalidate_splat_sync(&mut self) {
+        self.splats_synced = false;
     }
 
     pub fn queue_impulse(&mut self, pos: [f32; 3], impulse: [f32; 3], radius: f32) {
@@ -594,12 +608,16 @@ impl MpmSolver {
         self.upload_terrain_field(device, queue, built.terrain_field.as_ref());
         self.rebuild_bind_groups(device, pool);
         self.rest_data = Some(built);
+        self.grid_needs_clear = true;
+        self.splats_synced = false;
     }
 
     /// Instantly restore all GPU MPM particles, rigid bodies, cloth tear masks, and terrain height/flow
     /// textures to rest state.
     /// Does NOT wipe active kinematic colliders (managed explicitly by `enter_play`/`stop_play`/AnimationStage).
     pub fn reset_to_rest(&mut self, queue: &wgpu::Queue) {
+        self.grid_needs_clear = true;
+        self.splats_synced = false;
         let Some(ref rest) = self.rest_data else {
             return;
         };
@@ -806,6 +824,7 @@ impl MpmSolver {
         }
         if self.bound_pool_gen != pool.generation || self.sync_bg.is_none() {
             self.rebuild_sync_bg(device, pool);
+            self.splats_synced = false;
         }
 
         let substeps = self.substeps_per_tick.clamp(4, 32);
@@ -814,71 +833,65 @@ impl MpmSolver {
         let inv_dx = 1.0 / dx;
         let total_substeps = ticks * substeps;
 
-        let (imp_pos, imp_vec, imp_rad) = if total_substeps > 0 {
-            let (p, v, r) = self
-                .pending_impulse
-                .take()
-                .unwrap_or(([0.0; 3], [0.0; 3], 0.0));
-            let s = 1.0 / (total_substeps as f32);
-            (p, [v[0] * s, v[1] * s, v[2] * s], r)
-        } else {
-            ([0.0; 3], [0.0; 3], 0.0)
-        };
-
-        let mpm_u = MpmUniform {
-            domain_min_dx: [self.domain_min[0], self.domain_min[1], self.domain_min[2], dx],
-            step_params: [inv_dx, sub_dt, sim_time, self.damping],
-            gravity_floor: [self.gravity[0], self.gravity[1], self.gravity[2], self.floor_y],
-            impulse_pos_rad: [imp_pos[0], imp_pos[1], imp_pos[2], imp_rad],
-            impulse_vec_debug: [imp_vec[0], imp_vec[1], imp_vec[2], debug_mode as f32],
-            counts: [
-                self.num_particles,
-                self.num_rigid_bodies,
-                self.num_cloth_sheets,
-                self.num_force_fields,
-            ],
-            counts2: [self.num_colliders, substeps, 0, 0],
-            terrain_bounds: self.terrain_bounds,
-            terrain_dims_params: self.terrain_dims_params,
-            terrain_water_flow: self.terrain_water_flow,
-            wind_origin_voxel: self.wind_origin_voxel,
-            wind_dims_drag: self.wind_dims_drag,
-            wind_global_dir_spd: self.wind_global_dir_spd,
-            fields: self.force_fields,
-            colliders: self.colliders,
-        };
-        queue.write_buffer(&self.mpm_uniform_buf, 0, bytemuck::bytes_of(&mpm_u));
-
-        let rigid_u = RigidUniform {
-            dt: sub_dt,
-            sim_time,
-            num_particles: self.num_particles,
-            num_bodies: self.num_rigid_bodies,
-        };
-        queue.write_buffer(&self.rigid_uniform_buf, 0, bytemuck::bytes_of(&rigid_u));
-
-        let cloth_u = ClothUniform {
-            dt: sub_dt,
-            num_sheets: self.num_cloth_sheets,
-            total_cloth_verts: self.total_cloth_verts,
-            pad: 0,
-        };
-        queue.write_buffer(&self.cloth_uniform_buf, 0, bytemuck::bytes_of(&cloth_u));
-
-        let sync_u = SyncUniform {
-            num_particles: self.num_particles,
-            num_cloth_sheets: self.num_cloth_sheets,
-            debug_mode,
-            pad: 0,
-        };
-        queue.write_buffer(&self.sync_uniform_buf, 0, bytemuck::bytes_of(&sync_u));
-
         let grid_wgs = GRID_TOTAL.div_ceil(64);
         let part_wgs = self.num_particles.div_ceil(64);
         let body_wgs = self.num_rigid_bodies.max(1).div_ceil(64);
         let cloth_wgs = self.total_cloth_verts.max(1).div_ceil(64);
 
         if total_substeps > 0 {
+            let (imp_pos, imp_vec, imp_rad) = {
+                let (p, v, r) = self
+                    .pending_impulse
+                    .take()
+                    .unwrap_or(([0.0; 3], [0.0; 3], 0.0));
+                let s = 1.0 / (total_substeps as f32);
+                (p, [v[0] * s, v[1] * s, v[2] * s], r)
+            };
+
+            let mpm_u = MpmUniform {
+                domain_min_dx: [self.domain_min[0], self.domain_min[1], self.domain_min[2], dx],
+                step_params: [inv_dx, sub_dt, sim_time, self.damping],
+                gravity_floor: [self.gravity[0], self.gravity[1], self.gravity[2], self.floor_y],
+                impulse_pos_rad: [imp_pos[0], imp_pos[1], imp_pos[2], imp_rad],
+                impulse_vec_debug: [imp_vec[0], imp_vec[1], imp_vec[2], debug_mode as f32],
+                counts: [
+                    self.num_particles,
+                    self.num_rigid_bodies,
+                    self.num_cloth_sheets,
+                    self.num_force_fields,
+                ],
+                counts2: [self.num_colliders, substeps, 0, 0],
+                terrain_bounds: self.terrain_bounds,
+                terrain_dims_params: self.terrain_dims_params,
+                terrain_water_flow: self.terrain_water_flow,
+                wind_origin_voxel: self.wind_origin_voxel,
+                wind_dims_drag: self.wind_dims_drag,
+                wind_global_dir_spd: self.wind_global_dir_spd,
+                fields: self.force_fields,
+                colliders: self.colliders,
+            };
+            queue.write_buffer(&self.mpm_uniform_buf, 0, bytemuck::bytes_of(&mpm_u));
+
+            if self.num_rigid_bodies > 0 {
+                let rigid_u = RigidUniform {
+                    dt: sub_dt,
+                    sim_time,
+                    num_particles: self.num_particles,
+                    num_bodies: self.num_rigid_bodies,
+                };
+                queue.write_buffer(&self.rigid_uniform_buf, 0, bytemuck::bytes_of(&rigid_u));
+            }
+
+            if self.total_cloth_verts > 0 {
+                let cloth_u = ClothUniform {
+                    dt: sub_dt,
+                    num_sheets: self.num_cloth_sheets,
+                    total_cloth_verts: self.total_cloth_verts,
+                    pad: 0,
+                };
+                queue.write_buffer(&self.cloth_uniform_buf, 0, bytemuck::bytes_of(&cloth_u));
+            }
+
             let (Some(sim_bg), Some(rigid_bg), Some(cloth_bg)) =
                 (&self.sim_bg, &self.rigid_bg, &self.cloth_bg)
             else {
@@ -890,11 +903,15 @@ impl MpmSolver {
                 timestamp_writes: None,
             });
             for _ in 0..total_substeps {
-                // 1. Clear Grid -> 2. P2G -> 3. Grid Update -> 4. G2P
+                // 1. Clear Grid (initial/reset only; `cs_grid_update` self-clears consumed atomic nodes!)
                 cpass.set_bind_group(0, sim_bg, &[]);
-                cpass.set_pipeline(&self.clear_pipe);
-                cpass.dispatch_workgroups(grid_wgs, 1, 1);
+                if self.grid_needs_clear {
+                    cpass.set_pipeline(&self.clear_pipe);
+                    cpass.dispatch_workgroups(grid_wgs, 1, 1);
+                    self.grid_needs_clear = false;
+                }
 
+                // 2. P2G -> 3. Grid Update (self-clearing grid_atomic) -> 4. G2P
                 cpass.set_pipeline(&self.p2g_pipe);
                 cpass.dispatch_workgroups(part_wgs, 1, 1);
 
@@ -939,15 +956,29 @@ impl MpmSolver {
             }
         }
 
-        // 7. Always sync live_splats_buf (also updates MpmVelocity/MpmStress debug mode when paused!)
-        if let Some(ref sync_bg) = self.sync_bg {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("mpm_sync_splats_pass"),
-                timestamp_writes: None,
-            });
-            cpass.set_bind_group(0, sync_bg, &[]);
-            cpass.set_pipeline(&self.sync_pipe);
-            cpass.dispatch_workgroups(part_wgs, 1, 1);
+        // 7. Sync live_splats_buf only when physics stepped, state changed, or debug_mode changed
+        let needs_sync = total_substeps > 0
+            || !self.splats_synced
+            || debug_mode != self.last_sync_debug_mode;
+        if needs_sync {
+            if let Some(ref sync_bg) = self.sync_bg {
+                let sync_u = SyncUniform {
+                    num_particles: self.num_particles,
+                    num_cloth_sheets: self.num_cloth_sheets,
+                    debug_mode,
+                    pad: 0,
+                };
+                queue.write_buffer(&self.sync_uniform_buf, 0, bytemuck::bytes_of(&sync_u));
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("mpm_sync_splats_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_bind_group(0, sync_bg, &[]);
+                cpass.set_pipeline(&self.sync_pipe);
+                cpass.dispatch_workgroups(part_wgs, 1, 1);
+                self.splats_synced = true;
+                self.last_sync_debug_mode = debug_mode;
+            }
         }
     }
 

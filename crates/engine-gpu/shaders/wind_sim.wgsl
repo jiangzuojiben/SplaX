@@ -378,7 +378,6 @@ fn cs_wind_divergence(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let p = vec3<i32>(gid);
-    let cur_v = textureLoad(vel_in, p, 0);
     let cur_a = textureLoad(aux_in, p, 0);
 
     let vx_p = textureLoad(vel_in, clamp_coord(p + vec3<i32>(1, 0, 0)), 0).x;
@@ -389,7 +388,6 @@ fn cs_wind_divergence(@builtin(global_invocation_id) gid: vec3<u32>) {
     let vz_m = textureLoad(vel_in, clamp_coord(p - vec3<i32>(0, 0, 1)), 0).z;
 
     let div = 0.5 * ((vx_p - vx_m) + (vy_p - vy_m) + (vz_p - vz_m));
-    textureStore(vel_out, p, cur_v);
     textureStore(aux_out, p, vec4<f32>(clamp(w_sanitize_f32(div), -40.0, 40.0), 0.0, cur_a.z, 0.0));
 }
 
@@ -399,7 +397,6 @@ fn cs_wind_jacobi(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let p = vec3<i32>(gid);
-    let cur_v = textureLoad(vel_in, p, 0);
     let cur_a = textureLoad(aux_in, p, 0);
 
     let p_c = cur_a.y;
@@ -419,7 +416,6 @@ fn cs_wind_jacobi(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pz_m = select(am_z.y, p_c, am_z.z > 0.5);
 
     let p_new = (px_p + px_m + py_p + py_m + pz_p + pz_m - cur_a.x) * (1.0 / 6.0);
-    textureStore(vel_out, p, cur_v);
     textureStore(aux_out, p, vec4<f32>(cur_a.x, clamp(w_sanitize_f32(p_new), -40.0, 40.0), cur_a.z, 0.0));
 }
 
@@ -493,5 +489,4 @@ fn cs_wind_project_advect(@builtin(global_invocation_id) gid: vec3<u32>) {
     let final_turb = clamp(max(w_sanitize_f32(sampled.w) * dissip, curl_mag * 0.35), 0.0, 20.0);
 
     textureStore(vel_out, p, vec4<f32>(clamp(final_v, vec3<f32>(-45.0), vec3<f32>(45.0)), final_turb));
-    textureStore(aux_out, p, cur_a);
 }

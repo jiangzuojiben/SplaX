@@ -1,20 +1,39 @@
 use crate::field::{EnvironmentFieldGrid, sanitize_f32};
 
-/// Pack the persistent environment field into a dense row-major `Rgba32Float`-compatible buffer
-/// (`[burn, char_ash, frost, charge]`, length = `grid_x * grid_z`) for zero-storage-buffer GPU
-/// sampling in `chemistry_surface.wgsl`.
-pub fn pack_chemistry_rgba32f(grid: &EnvironmentFieldGrid) -> Vec<[f32; 4]> {
+/// Pack the persistent environment field into a caller-owned `Rgba32Float`-compatible buffer
+/// (`[burn, char_ash, frost, charge]`, length = `grid_x * grid_z`) with zero per-tick allocation.
+/// Returns `true` if any texel changed relative to `out`'s previous contents (or if `out` resized).
+pub fn pack_chemistry_rgba32f_into(
+    grid: &EnvironmentFieldGrid,
+    out: &mut Vec<[f32; 4]>,
+) -> bool {
     let expected = grid.cell_count();
-    let mut out = Vec::with_capacity(expected);
+    let mut changed = out.len() != expected;
+    if out.len() != expected {
+        out.resize(expected, [0.0; 4]);
+    }
     for i in 0..expected {
         let c = grid.cells.get(i).copied().unwrap_or_default().sanitized();
-        out.push([
+        let px = [
             c.burn.clamp(0.0, 1.0),
             c.char_ash.clamp(0.0, 1.0),
             c.frost.clamp(0.0, 1.0),
             c.charge.clamp(0.0, 1.0),
-        ]);
+        ];
+        if out[i] != px {
+            out[i] = px;
+            changed = true;
+        }
     }
+    changed
+}
+
+/// Pack the persistent environment field into a dense row-major `Rgba32Float`-compatible buffer
+/// (`[burn, char_ash, frost, charge]`, length = `grid_x * grid_z`) for zero-storage-buffer GPU
+/// sampling in `chemistry_surface.wgsl`.
+pub fn pack_chemistry_rgba32f(grid: &EnvironmentFieldGrid) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity(grid.cell_count());
+    let _ = pack_chemistry_rgba32f_into(grid, &mut out);
     out
 }
 

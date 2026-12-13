@@ -44,6 +44,15 @@ struct RigidAccumAtomic {
 @group(0) @binding(6) var<storage, read_write> bodies: array<RigidBodyGpu>;
 @group(0) @binding(7) var<storage, read_write> accum: array<RigidAccumAtomic>;
 
+const INVALID_BID: u32 = 0xFFFFFFFFu;
+// Shared-memory reduction buffers (~3.3 KB < 16 KB WebGPU Core limit) cutting global atomic contention up to 64x.
+var<workgroup> wg_bid: array<u32, 64>;
+var<workgroup> wg_v0: array<vec3<i32>, 64>;
+var<workgroup> wg_v1: array<vec3<i32>, 64>;
+var<workgroup> wg_v2: array<vec3<i32>, 64>;
+var<workgroup> wg_common_bid: u32;
+var<workgroup> wg_is_uniform: u32;
+
 fn quat_to_mat3(q: vec4<f32>) -> mat3x3<f32> {
     let x = q.x; let y = q.y; let z = q.z; let w = q.w;
     let x2 = x + x; let y2 = y + y; let z2 = z + z;
@@ -97,23 +106,84 @@ fn cs_rigid_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn cs_rigid_accum_com(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_rigid_accum_com(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let p = gid.x;
-    if (p >= ru.num_particles) { return; }
-    let bid = bitcast<u32>(rigid_rest_offset[p].w);
-    if (bid >= ru.num_bodies) { return; }
-    if (bodies[bid].range.z != 0u) { return; } // Kinematic body uses analytic motion
+    let lane = lid.x;
+    var bid = INVALID_BID;
+    var imx = vec3<i32>(0);
+    var imv = vec3<i32>(0);
 
-    let pm = pos_mass[p];
-    let v = vel_jp[p].xyz;
-    let mx = clamp(pm.xyz * pm.w * RIGID_SCALE, vec3<f32>(-1e9), vec3<f32>(1e9));
-    let mv = clamp(v * pm.w * RIGID_SCALE, vec3<f32>(-1e9), vec3<f32>(1e9));
-    atomicAdd(&accum[bid].sum_mx, i32(round(mx.x)));
-    atomicAdd(&accum[bid].sum_my, i32(round(mx.y)));
-    atomicAdd(&accum[bid].sum_mz, i32(round(mx.z)));
-    atomicAdd(&accum[bid].sum_mvx, i32(round(mv.x)));
-    atomicAdd(&accum[bid].sum_mvy, i32(round(mv.y)));
-    atomicAdd(&accum[bid].sum_mvz, i32(round(mv.z)));
+    if (p < ru.num_particles) {
+        let raw_bid = bitcast<u32>(rigid_rest_offset[p].w);
+        if (raw_bid < ru.num_bodies && bodies[raw_bid].range.z == 0u) {
+            bid = raw_bid;
+            let pm = pos_mass[p];
+            let v = vel_jp[p].xyz;
+            let mx = clamp(pm.xyz * pm.w * RIGID_SCALE, vec3<f32>(-1e9), vec3<f32>(1e9));
+            let mv = clamp(v * pm.w * RIGID_SCALE, vec3<f32>(-1e9), vec3<f32>(1e9));
+            imx = vec3<i32>(i32(round(mx.x)), i32(round(mx.y)), i32(round(mx.z)));
+            imv = vec3<i32>(i32(round(mv.x)), i32(round(mv.y)), i32(round(mv.z)));
+        }
+    }
+
+    wg_bid[lane] = bid;
+    wg_v0[lane] = imx;
+    wg_v1[lane] = imv;
+    workgroupBarrier();
+
+    if (lane == 0u) {
+        var first_bid = INVALID_BID;
+        var uniform_flag = 1u;
+        for (var i = 0u; i < 64u; i = i + 1u) {
+            let b = wg_bid[i];
+            if (b != INVALID_BID) {
+                if (first_bid == INVALID_BID) {
+                    first_bid = b;
+                } else if (b != first_bid) {
+                    uniform_flag = 0u;
+                    break;
+                }
+            }
+        }
+        wg_common_bid = first_bid;
+        wg_is_uniform = uniform_flag;
+    }
+    workgroupBarrier();
+
+    let common_bid = wg_common_bid;
+    let do_reduce = (wg_is_uniform == 1u) && (common_bid != INVALID_BID);
+
+    // Strictly uniform loop & barrier control flow for Naga 24 / WebGPU Core compliance
+    for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+        if (do_reduce && lane < stride) {
+            wg_v0[lane] = wg_v0[lane] + wg_v0[lane + stride];
+            wg_v1[lane] = wg_v1[lane] + wg_v1[lane + stride];
+        }
+        workgroupBarrier();
+    }
+
+    if (do_reduce) {
+        if (lane == 0u) {
+            let s0 = wg_v0[0];
+            let s1 = wg_v1[0];
+            atomicAdd(&accum[common_bid].sum_mx, s0.x);
+            atomicAdd(&accum[common_bid].sum_my, s0.y);
+            atomicAdd(&accum[common_bid].sum_mz, s0.z);
+            atomicAdd(&accum[common_bid].sum_mvx, s1.x);
+            atomicAdd(&accum[common_bid].sum_mvy, s1.y);
+            atomicAdd(&accum[common_bid].sum_mvz, s1.z);
+        }
+    } else if (bid != INVALID_BID) {
+        atomicAdd(&accum[bid].sum_mx, imx.x);
+        atomicAdd(&accum[bid].sum_my, imx.y);
+        atomicAdd(&accum[bid].sum_mz, imx.z);
+        atomicAdd(&accum[bid].sum_mvx, imv.x);
+        atomicAdd(&accum[bid].sum_mvy, imv.y);
+        atomicAdd(&accum[bid].sum_mvz, imv.z);
+    }
 }
 
 @compute @workgroup_size(64)
@@ -148,31 +218,101 @@ fn cs_rigid_update_com(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn cs_rigid_accum_cov(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_rigid_accum_cov(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let p = gid.x;
-    if (p >= ru.num_particles) { return; }
-    let ro = rigid_rest_offset[p];
-    let bid = bitcast<u32>(ro.w);
-    if (bid >= ru.num_bodies || bodies[bid].range.z != 0u) { return; }
+    let lane = lid.x;
+    var bid = INVALID_BID;
+    var ic0 = vec3<i32>(0);
+    var ic1 = vec3<i32>(0);
+    var ic2 = vec3<i32>(0);
 
-    let pm = pos_mass[p];
-    let q_rel = pm.xyz - bodies[bid].com_mass.xyz;
-    let r = ro.xyz;
-    let m_s = pm.w * RIGID_SCALE;
+    if (p < ru.num_particles) {
+        let ro = rigid_rest_offset[p];
+        let raw_bid = bitcast<u32>(ro.w);
+        if (raw_bid < ru.num_bodies && bodies[raw_bid].range.z == 0u) {
+            bid = raw_bid;
+            let pm = pos_mass[p];
+            let q_rel = pm.xyz - bodies[raw_bid].com_mass.xyz;
+            let r = ro.xyz;
+            let m_s = pm.w * RIGID_SCALE;
 
-    let c0 = clamp(q_rel * (r.x * m_s), vec3<f32>(-1e9), vec3<f32>(1e9));
-    let c1 = clamp(q_rel * (r.y * m_s), vec3<f32>(-1e9), vec3<f32>(1e9));
-    let c2 = clamp(q_rel * (r.z * m_s), vec3<f32>(-1e9), vec3<f32>(1e9));
+            let c0 = clamp(q_rel * (r.x * m_s), vec3<f32>(-1e9), vec3<f32>(1e9));
+            let c1 = clamp(q_rel * (r.y * m_s), vec3<f32>(-1e9), vec3<f32>(1e9));
+            let c2 = clamp(q_rel * (r.z * m_s), vec3<f32>(-1e9), vec3<f32>(1e9));
 
-    atomicAdd(&accum[bid].a00, i32(round(c0.x)));
-    atomicAdd(&accum[bid].a10, i32(round(c0.y)));
-    atomicAdd(&accum[bid].a20, i32(round(c0.z)));
-    atomicAdd(&accum[bid].a01, i32(round(c1.x)));
-    atomicAdd(&accum[bid].a11, i32(round(c1.y)));
-    atomicAdd(&accum[bid].a21, i32(round(c1.z)));
-    atomicAdd(&accum[bid].a02, i32(round(c2.x)));
-    atomicAdd(&accum[bid].a12, i32(round(c2.y)));
-    atomicAdd(&accum[bid].a22, i32(round(c2.z)));
+            ic0 = vec3<i32>(i32(round(c0.x)), i32(round(c0.y)), i32(round(c0.z)));
+            ic1 = vec3<i32>(i32(round(c1.x)), i32(round(c1.y)), i32(round(c1.z)));
+            ic2 = vec3<i32>(i32(round(c2.x)), i32(round(c2.y)), i32(round(c2.z)));
+        }
+    }
+
+    wg_bid[lane] = bid;
+    wg_v0[lane] = ic0;
+    wg_v1[lane] = ic1;
+    wg_v2[lane] = ic2;
+    workgroupBarrier();
+
+    if (lane == 0u) {
+        var first_bid = INVALID_BID;
+        var uniform_flag = 1u;
+        for (var i = 0u; i < 64u; i = i + 1u) {
+            let b = wg_bid[i];
+            if (b != INVALID_BID) {
+                if (first_bid == INVALID_BID) {
+                    first_bid = b;
+                } else if (b != first_bid) {
+                    uniform_flag = 0u;
+                    break;
+                }
+            }
+        }
+        wg_common_bid = first_bid;
+        wg_is_uniform = uniform_flag;
+    }
+    workgroupBarrier();
+
+    let common_bid = wg_common_bid;
+    let do_reduce = (wg_is_uniform == 1u) && (common_bid != INVALID_BID);
+
+    // Strictly uniform loop & barrier control flow for Naga 24 / WebGPU Core compliance
+    for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+        if (do_reduce && lane < stride) {
+            wg_v0[lane] = wg_v0[lane] + wg_v0[lane + stride];
+            wg_v1[lane] = wg_v1[lane] + wg_v1[lane + stride];
+            wg_v2[lane] = wg_v2[lane] + wg_v2[lane + stride];
+        }
+        workgroupBarrier();
+    }
+
+    if (do_reduce) {
+        if (lane == 0u) {
+            let s0 = wg_v0[0];
+            let s1 = wg_v1[0];
+            let s2 = wg_v2[0];
+            atomicAdd(&accum[common_bid].a00, s0.x);
+            atomicAdd(&accum[common_bid].a10, s0.y);
+            atomicAdd(&accum[common_bid].a20, s0.z);
+            atomicAdd(&accum[common_bid].a01, s1.x);
+            atomicAdd(&accum[common_bid].a11, s1.y);
+            atomicAdd(&accum[common_bid].a21, s1.z);
+            atomicAdd(&accum[common_bid].a02, s2.x);
+            atomicAdd(&accum[common_bid].a12, s2.y);
+            atomicAdd(&accum[common_bid].a22, s2.z);
+        }
+    } else if (bid != INVALID_BID) {
+        atomicAdd(&accum[bid].a00, ic0.x);
+        atomicAdd(&accum[bid].a10, ic0.y);
+        atomicAdd(&accum[bid].a20, ic0.z);
+        atomicAdd(&accum[bid].a01, ic1.x);
+        atomicAdd(&accum[bid].a11, ic1.y);
+        atomicAdd(&accum[bid].a21, ic1.z);
+        atomicAdd(&accum[bid].a02, ic2.x);
+        atomicAdd(&accum[bid].a12, ic2.y);
+        atomicAdd(&accum[bid].a22, ic2.z);
+    }
 }
 
 @compute @workgroup_size(64)

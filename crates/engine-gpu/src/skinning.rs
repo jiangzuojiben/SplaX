@@ -92,6 +92,18 @@ pub struct GpuSplatSkinner {
     dispatch_count: u64,
 }
 
+#[inline]
+fn mat4_cols_differ(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> bool {
+    for c in 0..4 {
+        for r in 0..4 {
+            if (a[c][r] - b[c][r]).abs() > 1e-6 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl GpuSplatSkinner {
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -269,12 +281,15 @@ impl GpuSplatSkinner {
 
     /// Update the local-space GPU skinning matrix palette for a single skinned entity.
     /// Non-finite matrices are safely replaced with `Mat4::IDENTITY`.
+    /// Diffs against `bone_matrices_cpu` (epsilon `1e-6`) so static/paused rigs do not
+    /// trigger redundant uploads, skin compute dispatches, or dynamic shadow invalidations.
     pub fn update_entity_bones(&mut self, entity_id: u64, skin_matrices: &[Mat4]) -> bool {
         let Some(slice) = self.slices.iter().find(|s| s.entity_id == entity_id).copied() else {
             return false;
         };
         let base = slice.bone_offset as usize;
         let count = slice.bone_count as usize;
+        let mut any_changed = false;
         for i in 0..count {
             let dst = base + i;
             if dst >= self.bone_matrices_cpu.len() {
@@ -284,20 +299,37 @@ impl GpuSplatSkinner {
                 .get(i)
                 .copied()
                 .filter(|m| m.is_finite())
-                .unwrap_or(Mat4::IDENTITY);
-            self.bone_matrices_cpu[dst] = m.to_cols_array_2d();
+                .unwrap_or(Mat4::IDENTITY)
+                .to_cols_array_2d();
+            if mat4_cols_differ(&self.bone_matrices_cpu[dst], &m) {
+                self.bone_matrices_cpu[dst] = m;
+                any_changed = true;
+            }
         }
-        self.bones_dirty = true;
+        if any_changed {
+            self.bones_dirty = true;
+        }
         true
     }
 
     /// Reset all registered bone palettes back to `Mat4::IDENTITY` (exact bind pose).
     pub fn reset_bones_to_identity(&mut self) {
         let id = Mat4::IDENTITY.to_cols_array_2d();
+        let mut any_changed = false;
         for m in &mut self.bone_matrices_cpu {
-            *m = id;
+            if mat4_cols_differ(m, &id) {
+                *m = id;
+                any_changed = true;
+            }
         }
-        self.bones_dirty = true;
+        if any_changed {
+            self.bones_dirty = true;
+        }
+    }
+
+    /// Whether any bone matrices are pending GPU upload & skinning dispatch.
+    pub fn is_dirty(&self) -> bool {
+        self.bones_dirty
     }
 
     fn rebuild_bind_group(&mut self, device: &wgpu::Device, pool: &GpuSplatPool) {

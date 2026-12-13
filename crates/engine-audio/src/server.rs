@@ -1,4 +1,4 @@
-use crate::bus::{AudioBusLayout, BusMixer, MASTER_BUS_NAME};
+use crate::bus::{AudioBusLayout, BusMeterAtomics, BusMixer, MASTER_BUS_NAME};
 use crate::codec::decode_audio_file;
 use crate::dsp::{AudioEffectInstance, BiquadFilterInstance, FilterMode, FreeverbInstance};
 use crate::synth::synthesize_preset;
@@ -389,6 +389,117 @@ impl AudioServerCore {
                 v.spatial.occlusion = occ;
                 v.spatial.room_reverb_wet = wet;
             }
+        }
+    }
+
+    /// Batched spatial update for multiple entities in a single lock acquisition, writing per-entity
+    /// `has_active_voice` flags into `active_out` (reusing its allocation).
+    /// Each tuple is `(entity_id, transform, obstruction, occlusion, room_reverb_wet)`.
+    pub fn update_entities_spatial_batch_into(
+        &mut self,
+        updates: &[(u64, AudioTransform3D, f32, f32, f32)],
+        active_out: &mut Vec<bool>,
+    ) {
+        active_out.clear();
+        active_out.resize(updates.len(), false);
+        if updates.is_empty() || self.voices.is_empty() {
+            return;
+        }
+        if updates.len() <= 16 {
+            for v in &mut self.voices {
+                let Some(eid) = v.entity_id else {
+                    continue;
+                };
+                if let Some((idx, &(_, tr, obs, occ, wet))) =
+                    updates.iter().enumerate().find(|(_, u)| u.0 == eid)
+                {
+                    v.spatial.transform = tr.sanitized();
+                    v.spatial.obstruction = safe_f32(obs, 0.0).clamp(0.0, 1.0);
+                    v.spatial.occlusion = safe_f32(occ, 0.0).clamp(0.0, 1.0);
+                    v.spatial.room_reverb_wet = safe_f32(wet, 0.0).clamp(0.0, 1.0);
+                    if v.fade_out_remaining.is_none() {
+                        active_out[idx] = true;
+                    }
+                }
+            }
+        } else {
+            let mut lookup: HashMap<u64, usize> = HashMap::with_capacity(updates.len());
+            for (idx, &(eid, ..)) in updates.iter().enumerate() {
+                lookup.insert(eid, idx);
+            }
+            for v in &mut self.voices {
+                let Some(eid) = v.entity_id else {
+                    continue;
+                };
+                if let Some(&idx) = lookup.get(&eid) {
+                    let (_, tr, obs, occ, wet) = updates[idx];
+                    v.spatial.transform = tr.sanitized();
+                    v.spatial.obstruction = safe_f32(obs, 0.0).clamp(0.0, 1.0);
+                    v.spatial.occlusion = safe_f32(occ, 0.0).clamp(0.0, 1.0);
+                    v.spatial.room_reverb_wet = safe_f32(wet, 0.0).clamp(0.0, 1.0);
+                    if v.fade_out_remaining.is_none() {
+                        active_out[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Batched spatial update returning per-entity `has_active_voice` flags in one mutex lock.
+    pub fn update_entities_spatial_batch(
+        &mut self,
+        updates: &[(u64, AudioTransform3D, f32, f32, f32)],
+    ) -> Vec<bool> {
+        let mut active = Vec::with_capacity(updates.len());
+        self.update_entities_spatial_batch_into(updates, &mut active);
+        active
+    }
+
+    /// Populate `out` with `lowercase_bus_name -> max(peak_db_l, peak_db_r)` using only atomic meter loads
+    /// (zero `AudioTelemetrySnapshot` / voice / event-log cloning).
+    pub fn bus_peaks_lowercase_into(&self, out: &mut HashMap<String, f32>) {
+        out.clear();
+        out.reserve(self.bus_mixer.buses.len());
+        for b in &self.bus_mixer.buses {
+            let (peak_l, peak_r, _) = b.meters.load_db();
+            out.insert(b.def.name.to_ascii_lowercase(), peak_l.max(peak_r));
+        }
+    }
+
+    /// Lightweight single-lock bus peak telemetry (`lowercase_bus_name -> peak_db`).
+    pub fn bus_peaks_lowercase(&self) -> HashMap<String, f32> {
+        let mut out = HashMap::with_capacity(self.bus_mixer.buses.len());
+        self.bus_peaks_lowercase_into(&mut out);
+        out
+    }
+
+    /// Clone lock-free `Arc<BusMeterAtomics>` handles for each bus so callers can read live VU peaks
+    /// across frames without locking `AudioServerCore` at all.
+    pub fn bus_meter_handles(&self) -> Vec<(String, Arc<BusMeterAtomics>)> {
+        self.bus_mixer
+            .buses
+            .iter()
+            .map(|b| (b.def.name.to_ascii_lowercase(), Arc::clone(&b.meters)))
+            .collect()
+    }
+
+    /// Combined per-tick synchronization helper: updates listener, optional room reverb params,
+    /// batched spatial voice transforms, active-voice flags, and optional bus peaks in ONE lock!
+    pub fn sync_tick_batch(
+        &mut self,
+        listener: AudioTransform3D,
+        room_reverb: Option<(f32, f32)>,
+        updates: &[(u64, AudioTransform3D, f32, f32, f32)],
+        active_out: &mut Vec<bool>,
+        peaks_out: Option<&mut HashMap<String, f32>>,
+    ) {
+        self.listener = listener.sanitized();
+        if let Some((room_size, damping)) = room_reverb {
+            self.set_room_reverb_params(room_size, damping);
+        }
+        self.update_entities_spatial_batch_into(updates, active_out);
+        if let Some(peaks) = peaks_out {
+            self.bus_peaks_lowercase_into(peaks);
         }
     }
 

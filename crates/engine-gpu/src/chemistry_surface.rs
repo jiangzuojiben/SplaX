@@ -230,17 +230,30 @@ impl GpuChemistrySurface {
 
     /// Update a bound entity's model matrix during O(1) transform sync.
     pub fn update_entity_model(&mut self, entity_id: u64, model: Mat4) {
+        let new_cols = if model.is_finite() {
+            model.to_cols_array_2d()
+        } else {
+            Mat4::IDENTITY.to_cols_array_2d()
+        };
         for i in 0..(self.slot_count as usize) {
             if self.slot_entity_ids[i] == entity_id {
-                self.models[i] = if model.is_finite() {
-                    model.to_cols_array_2d()
-                } else {
-                    Mat4::IDENTITY.to_cols_array_2d()
-                };
-                if self.active {
-                    self.dirty = true;
+                if self.models[i] != new_cols {
+                    self.models[i] = new_cols;
+                    if self.active {
+                        self.dirty = true;
+                    }
                 }
                 break;
+            }
+        }
+    }
+
+    /// Advance animation clock for active fire/charge/frost flicker without re-uploading an unchanged texture.
+    pub fn set_sim_time(&mut self, sim_time: f32) {
+        if sim_time.is_finite() && (sim_time - self.sim_time).abs() > 1e-6 {
+            self.sim_time = sim_time;
+            if self.active {
+                self.dirty = true;
             }
         }
     }

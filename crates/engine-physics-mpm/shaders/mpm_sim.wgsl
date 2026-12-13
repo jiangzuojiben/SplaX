@@ -306,14 +306,16 @@ fn cs_p2g(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let mv = w * (mv_base + affine * dpos);
                 let dm = w * mass;
 
+                let c_m = clamp(dm * MASS_SCALE, 0.0, 2.0e9);
+                let m_q = u32(round(c_m));
+                if (m_q == 0u) { continue; }
                 let idx = grid_idx(vec3<u32>(u32(nx), u32(ny), u32(nz)));
                 let c_mv = clamp(mv * MOM_SCALE, vec3<f32>(-1.0e9), vec3<f32>(1.0e9));
-                let c_m = clamp(dm * MASS_SCALE, 0.0, 2.0e9);
 
                 atomicAdd(&grid_atomic[idx].mv_x, i32(round(c_mv.x)));
                 atomicAdd(&grid_atomic[idx].mv_y, i32(round(c_mv.y)));
                 atomicAdd(&grid_atomic[idx].mv_z, i32(round(c_mv.z)));
-                atomicAdd(&grid_atomic[idx].m, u32(round(c_m)));
+                atomicAdd(&grid_atomic[idx].m, m_q);
             }
         }
     }
@@ -367,17 +369,23 @@ fn cs_grid_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let mass = f32(m_u) / MASS_SCALE;
-    if (mass <= 1e-7) {
-        grid_vel[idx] = vec4<f32>(0.0);
-        return;
-    }
-
     let mv = vec3<f32>(
         f32(atomicLoad(&grid_atomic[idx].mv_x)),
         f32(atomicLoad(&grid_atomic[idx].mv_y)),
         f32(atomicLoad(&grid_atomic[idx].mv_z))
     ) / MOM_SCALE;
+
+    // Self-clear consumed grid_atomic node so subsequent substeps can skip cs_clear_grid!
+    atomicStore(&grid_atomic[idx].mv_x, 0);
+    atomicStore(&grid_atomic[idx].mv_y, 0);
+    atomicStore(&grid_atomic[idx].mv_z, 0);
+    atomicStore(&grid_atomic[idx].m, 0u);
+
+    let mass = f32(m_u) / MASS_SCALE;
+    if (mass <= 1e-7) {
+        grid_vel[idx] = vec4<f32>(0.0);
+        return;
+    }
 
     let dt = u.step_params.y;
     let damp = exp(-u.step_params.w * dt);

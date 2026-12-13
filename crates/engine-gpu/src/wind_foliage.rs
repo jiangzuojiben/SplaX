@@ -283,6 +283,26 @@ impl GpuWindFoliage {
     }
 
     pub fn upload_bindings(&mut self, device: &wgpu::Device, bindings: &[WindFoliageEntityBinding]) {
+        self.upload_bindings_inner(device, bindings, None);
+    }
+
+    /// Optimized binding upload that skips static trunk/base splats (`flex <= 1e-4` with no legacy
+    /// sine animation mode) from `splat_meta`, avoiding wasted GPU invocations on rigid bases.
+    pub fn upload_bindings_filtered(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: &[WindFoliageEntityBinding],
+        rest_splats: &[engine_splat::types::SplatGpu],
+    ) {
+        self.upload_bindings_inner(device, bindings, Some(rest_splats));
+    }
+
+    fn upload_bindings_inner(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: &[WindFoliageEntityBinding],
+        rest_splats: Option<&[engine_splat::types::SplatGpu]>,
+    ) {
         self.entities_cpu.clear();
         self.entity_ids.clear();
         if bindings.is_empty() {
@@ -291,25 +311,28 @@ impl GpuWindFoliage {
             return;
         }
 
-        let mut meta = Vec::new();
+        let total_cap: usize = bindings.iter().map(|b| b.splat_count as usize).sum();
+        let mut meta = Vec::with_capacity(total_cap);
         let mut sways = Vec::with_capacity(bindings.len());
 
         for (slot, b) in bindings.iter().enumerate() {
             let inv = b.model.inverse();
             let flags = if b.preserve_length { 1u32 } else { 0u32 };
+            let height_extent = b.height_extent.max(0.15);
+            let height_exp = b.height_exp.clamp(0.5, 5.0);
             self.entities_cpu.push(WindFoliageEntityGpu {
                 model: b.model.to_cols_array_2d(),
                 inv_model: inv.to_cols_array_2d(),
                 spring_params: [
                     b.pivot_y_local,
-                    b.height_extent.max(0.15),
+                    height_extent,
                     b.stiffness.clamp(1.0, 120.0),
                     b.damping.clamp(0.2, 30.0),
                 ],
                 bend_params: [
                     b.bend_scale.clamp(0.0, 3.0),
                     b.flutter_scale.clamp(0.0, 1.5),
-                    b.height_exp.clamp(0.5, 5.0),
+                    height_exp,
                     f32::from_bits(flags),
                 ],
             });
@@ -322,8 +345,20 @@ impl GpuWindFoliage {
             });
 
             for offset in 0..b.splat_count {
+                let splat_idx = b.splat_start + offset;
+                if let Some(rest) = rest_splats {
+                    if let Some(sp) = rest.get(splat_idx as usize) {
+                        let h_above = (sp.pos_density[1] - b.pivot_y_local).max(0.0);
+                        let h_norm = (h_above / height_extent).clamp(0.0, 1.25);
+                        let flex = h_norm.powf(height_exp);
+                        let legacy_anim_mode = sp.anim_extra[3].to_bits() & 0xFF00_0000;
+                        if flex <= 1e-4 && legacy_anim_mode == 0 {
+                            continue;
+                        }
+                    }
+                }
                 meta.push(WindFoliageSplatMetaGpu {
-                    splat_idx: b.splat_start + offset,
+                    splat_idx,
                     entity_slot: slot as u32,
                     flags,
                     pad: 0,
@@ -355,9 +390,10 @@ impl GpuWindFoliage {
     }
 
     pub fn update_entity_model(&mut self, entity_id: u64, model: Mat4) {
+        let model_cols = model.to_cols_array_2d();
         for (i, &id) in self.entity_ids.iter().enumerate() {
-            if id == entity_id {
-                self.entities_cpu[i].model = model.to_cols_array_2d();
+            if id == entity_id && self.entities_cpu[i].model != model_cols {
+                self.entities_cpu[i].model = model_cols;
                 self.entities_cpu[i].inv_model = model.inverse().to_cols_array_2d();
                 self.entities_dirty = true;
             }

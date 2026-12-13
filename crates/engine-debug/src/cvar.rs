@@ -19,11 +19,24 @@ impl CVarValue {
             Self::Bool(b) => Some(*b),
             Self::Int(i) => Some(*i != 0),
             Self::Float(f) => Some(f.abs() > 1e-6),
-            Self::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "on" | "yes" => Some(true),
-                "0" | "false" | "off" | "no" => Some(false),
-                _ => None,
-            },
+            Self::String(s) => {
+                let t = s.trim();
+                if t == "1"
+                    || t.eq_ignore_ascii_case("true")
+                    || t.eq_ignore_ascii_case("on")
+                    || t.eq_ignore_ascii_case("yes")
+                {
+                    Some(true)
+                } else if t == "0"
+                    || t.eq_ignore_ascii_case("false")
+                    || t.eq_ignore_ascii_case("off")
+                    || t.eq_ignore_ascii_case("no")
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -215,7 +228,14 @@ impl CVarRegistry {
     }
 
     pub fn get(&self, name: &str) -> Option<&CVarEntry> {
-        self.entries.get(&name.trim().to_ascii_lowercase())
+        if !name
+            .bytes()
+            .any(|b| !b.is_ascii() || b.is_ascii_uppercase() || b.is_ascii_whitespace())
+        {
+            self.entries.get(name)
+        } else {
+            self.entries.get(&name.trim().to_ascii_lowercase())
+        }
     }
 
     pub fn get_bool(&self, name: &str, fallback: bool) -> bool {

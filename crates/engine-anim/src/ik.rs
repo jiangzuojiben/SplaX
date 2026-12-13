@@ -88,6 +88,20 @@ pub fn solve_two_bone_ik(
     root_world: Mat4,
     ik: &TwoBoneIkTarget,
 ) {
+    let order = rig.topological_order();
+    let mut scratch = Vec::with_capacity(rig.bones.len());
+    solve_two_bone_ik_with_scratch(rig, local_poses, root_world, ik, &order, &mut scratch);
+}
+
+/// Zero-allocation variant of `solve_two_bone_ik` reusing precomputed `order` and `model_scratch`.
+pub fn solve_two_bone_ik_with_scratch(
+    rig: &SkeletonRig,
+    local_poses: &mut [BonePose],
+    root_world: Mat4,
+    ik: &TwoBoneIkTarget,
+    order: &[usize],
+    model_scratch: &mut Vec<Mat4>,
+) {
     if !ik.enabled || !ik.weight.is_finite() || ik.weight <= 1e-4 {
         return;
     }
@@ -110,12 +124,11 @@ pub fn solve_two_bone_ik(
         return;
     }
 
-    let model = rig.compute_model_matrices(local_poses);
-    let world = |idx: usize| -> Mat4 { root_world * model[idx] };
-
-    let p_root = world(i_root).transform_point3(Vec3::ZERO);
-    let p_mid = world(i_mid).transform_point3(Vec3::ZERO);
-    let p_end = world(i_end).transform_point3(Vec3::ZERO);
+    rig.compute_model_matrices_with_order_into(local_poses, order, model_scratch);
+    let w_root_init = root_world * model_scratch[i_root];
+    let p_root = w_root_init.transform_point3(Vec3::ZERO);
+    let p_mid = (root_world * model_scratch[i_mid]).transform_point3(Vec3::ZERO);
+    let p_end = (root_world * model_scratch[i_end]).transform_point3(Vec3::ZERO);
 
     let v_upper = p_mid - p_root;
     let v_lower = p_end - p_mid;
@@ -169,14 +182,14 @@ pub fn solve_two_bone_ik(
     let orig_root_rot = local_poses[i_root].rot;
     let orig_mid_rot = local_poses[i_mid].rot;
 
-    let root_world_q = extract_world_quat(world(i_root));
+    let root_world_q = extract_world_quat(w_root_init);
     let root_local_delta = sanitize_quat(root_world_q.inverse() * delta_root_w * root_world_q);
     let solved_root_rot = sanitize_quat(orig_root_rot * root_local_delta);
     local_poses[i_root].rot = solved_root_rot;
 
-    let model2 = rig.compute_model_matrices(local_poses);
-    let w_mid = root_world * model2[i_mid];
-    let w_end = root_world * model2[i_end];
+    rig.compute_model_matrices_with_order_into(local_poses, order, model_scratch);
+    let w_mid = root_world * model_scratch[i_mid];
+    let w_end = root_world * model_scratch[i_end];
     let p_mid2 = w_mid.transform_point3(Vec3::ZERO);
     let p_end2 = w_end.transform_point3(Vec3::ZERO);
 
@@ -202,6 +215,20 @@ pub fn solve_aim_constraint(
     root_world: Mat4,
     aim: &AimConstraint,
 ) {
+    let order = rig.topological_order();
+    let mut scratch = Vec::with_capacity(rig.bones.len());
+    solve_aim_constraint_with_scratch(rig, local_poses, root_world, aim, &order, &mut scratch);
+}
+
+/// Zero-allocation variant of `solve_aim_constraint` reusing precomputed `order` and `model_scratch`.
+pub fn solve_aim_constraint_with_scratch(
+    rig: &SkeletonRig,
+    local_poses: &mut [BonePose],
+    root_world: Mat4,
+    aim: &AimConstraint,
+    order: &[usize],
+    model_scratch: &mut Vec<Mat4>,
+) {
     if !aim.enabled || !aim.weight.is_finite() || aim.weight <= 1e-4 {
         return;
     }
@@ -216,8 +243,8 @@ pub fn solve_aim_constraint(
         return;
     }
     let w = aim.weight.clamp(0.0, 1.0);
-    let model = rig.compute_model_matrices(local_poses);
-    let bw = root_world * model[b_idx];
+    rig.compute_model_matrices_with_order_into(local_poses, order, model_scratch);
+    let bw = root_world * model_scratch[b_idx];
     let origin = bw.transform_point3(Vec3::ZERO);
     let des_dir = (target - origin).normalize_or_zero();
     if des_dir.length_squared() < 1e-6 {

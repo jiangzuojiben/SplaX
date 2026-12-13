@@ -1,7 +1,7 @@
 use crate::palette::{EMPTY_MATERIAL_ID, VoxelMaterialId, VoxelPalette};
 use crate::voxel::{
-    AnchorPolicy, BRICK_SIZE, BrickCoord, DestructibleVoxelComp, NEIGHBORS_6, VoxelMaterialKind,
-    VoxelVolume,
+    AnchorPolicy, BRICK_SIZE, BrickCoord, DestructibleVoxelComp, NEIGHBORS_6, SparseVoxelBrick,
+    VoxelMaterialKind, VoxelVolume,
 };
 use glam::Vec3;
 use schemars::JsonSchema;
@@ -459,164 +459,324 @@ pub fn extract_disconnected_islands_ex(
     let dy = vol.dims[1];
     let dz = vol.dims[2];
 
-    let mut detached_components: Vec<Vec<[u32; 3]>> = Vec::new();
-    let mut queue: VecDeque<[u32; 3]> = VecDeque::new();
+    const NO_BRICK: u32 = u32::MAX;
 
-    match vol.anchor_policy.clone() {
-        AnchorPolicy::BottomLayer | AnchorPolicy::ExplicitCoords { .. } => {
-            let mut anchored = vec![false; total];
-            match &vol.anchor_policy {
-                AnchorPolicy::BottomLayer => {
-                    for z in 0..dz {
-                        for x in 0..dx {
-                            if vol.get(x, 0, z).is_solid()
-                                && let Some(idx) = vol.linear_index(x, 0, z)
-                                && !anchored[idx]
-                            {
-                                anchored[idx] = true;
-                                queue.push_back([x, 0, z]);
-                            }
-                        }
-                    }
-                }
-                AnchorPolicy::ExplicitCoords { coords } => {
-                    for &[x, y, z] in coords {
-                        if vol.get(x, y, z).is_solid()
-                            && let Some(idx) = vol.linear_index(x, y, z)
-                            && !anchored[idx]
-                        {
-                            anchored[idx] = true;
-                            queue.push_back([x, y, z]);
-                        }
-                    }
-                }
-                AnchorPolicy::NoneFreeFloating => unreachable!(),
+    let mut detached_components: Vec<Vec<([u32; 3], VoxelMaterialId, bool)>> = Vec::new();
+
+    {
+        // Collect ONLY populated in-bounds bricks in deterministic `(bz, by, bx)` order!
+        let mut pop_bricks: Vec<((u8, u8, u8), &SparseVoxelBrick)> = vol
+            .bricks
+            .iter()
+            .filter(|&(&(bx, by, bz), b)| {
+                b.solid_count > 0
+                    && b.data.len() >= SparseVoxelBrick::LEN
+                    && (bx as u32) * BRICK_SIZE < dx
+                    && (by as u32) * BRICK_SIZE < dy
+                    && (bz as u32) * BRICK_SIZE < dz
+            })
+            .map(|(&k, b)| (k, b))
+            .collect();
+        if pop_bricks.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        pop_bricks.sort_unstable_by_key(|&((bx, by, bz), _)| (bz, by, bx));
+
+        let num_bricks = pop_bricks.len();
+        let use_dense_lookup = dx <= 128 && dy <= 128 && dz <= 128;
+        let mut dense_lookup = [NO_BRICK; 4096];
+        let mut sparse_lookup: BTreeMap<(u8, u8, u8), u32> = BTreeMap::new();
+        let mut max_l: Vec<[u8; 3]> = Vec::with_capacity(num_bricks);
+
+        for (bi, &((bx, by, bz), _)) in pop_bricks.iter().enumerate() {
+            if use_dense_lookup {
+                let slot = (bx as usize) | ((by as usize) << 4) | ((bz as usize) << 8);
+                dense_lookup[slot] = bi as u32;
+            } else {
+                sparse_lookup.insert((bx, by, bz), bi as u32);
             }
+            max_l.push([
+                (dx - (bx as u32) * BRICK_SIZE).min(BRICK_SIZE) as u8,
+                (dy - (by as u32) * BRICK_SIZE).min(BRICK_SIZE) as u8,
+                (dz - (bz as u32) * BRICK_SIZE).min(BRICK_SIZE) as u8,
+            ]);
+        }
 
-            // Iterative 6-neighbor BFS marking every solid voxel connected to anchors.
-            while let Some([cx, cy, cz]) = queue.pop_front() {
-                for [ox, oy, oz] in NEIGHBORS_6 {
-                    let nx = cx as i32 + ox;
-                    let ny = cy as i32 + oy;
-                    let nz = cz as i32 + oz;
-                    if nx < 0 || ny < 0 || nz < 0 {
-                        continue;
-                    }
-                    let (ux, uy, uz) = (nx as u32, ny as u32, nz as u32);
-                    if !vol.in_bounds(ux, uy, uz) {
-                        continue;
-                    }
-                    if let Some(nidx) = vol.linear_index(ux, uy, uz)
-                        && !anchored[nidx]
-                        && vol.get(ux, uy, uz).is_solid()
-                    {
-                        anchored[nidx] = true;
-                        queue.push_back([ux, uy, uz]);
-                    }
+        let lookup_brick = |key: (u8, u8, u8)| -> u32 {
+            if use_dense_lookup {
+                if key.0 < 16 && key.1 < 16 && key.2 < 16 {
+                    dense_lookup[(key.0 as usize) | ((key.1 as usize) << 4) | ((key.2 as usize) << 8)]
+                } else {
+                    NO_BRICK
                 }
+            } else {
+                sparse_lookup.get(&key).copied().unwrap_or(NO_BRICK)
             }
+        };
 
-            // Collect each unanchored connected component via iterative 6-neighbor BFS.
-            let mut visited = anchored;
-            for z in 0..dz {
-                for y in 0..dy {
-                    for x in 0..dx {
-                        let Some(start_idx) = vol.linear_index(x, y, z) else {
-                            continue;
-                        };
-                        if visited[start_idx] || !vol.get(x, y, z).is_solid() {
-                            continue;
-                        }
-                        visited[start_idx] = true;
-                        queue.push_back([x, y, z]);
-                        let mut comp = Vec::new();
-                        while let Some([cx, cy, cz]) = queue.pop_front() {
-                            comp.push([cx, cy, cz]);
-                            for [ox, oy, oz] in NEIGHBORS_6 {
-                                let nx = cx as i32 + ox;
-                                let ny = cy as i32 + oy;
-                                let nz = cz as i32 + oz;
-                                if nx < 0 || ny < 0 || nz < 0 {
-                                    continue;
-                                }
-                                let (ux, uy, uz) = (nx as u32, ny as u32, nz as u32);
-                                if !vol.in_bounds(ux, uy, uz) {
-                                    continue;
-                                }
-                                if let Some(nidx) = vol.linear_index(ux, uy, uz)
-                                    && !visited[nidx]
-                                    && vol.get(ux, uy, uz).is_solid()
-                                {
-                                    visited[nidx] = true;
-                                    queue.push_back([ux, uy, uz]);
-                                }
-                            }
-                        }
-                        if !comp.is_empty() {
-                            detached_components.push(comp);
-                        }
-                    }
-                }
+        // Precompute 6-neighbor brick indices (`[-x, +x, -y, +y, -z, +z]`) for O(1) cross-brick BFS!
+        let mut nbrs: Vec<[u32; 6]> = Vec::with_capacity(num_bricks);
+        for &((bx, by, bz), _) in &pop_bricks {
+            nbrs.push([
+                if bx > 0 { lookup_brick((bx - 1, by, bz)) } else { NO_BRICK },
+                if bx < u8::MAX { lookup_brick((bx + 1, by, bz)) } else { NO_BRICK },
+                if by > 0 { lookup_brick((bx, by - 1, bz)) } else { NO_BRICK },
+                if by < u8::MAX { lookup_brick((bx, by + 1, bz)) } else { NO_BRICK },
+                if bz > 0 { lookup_brick((bx, by, bz - 1)) } else { NO_BRICK },
+                if bz < u8::MAX { lookup_brick((bx, by, bz + 1)) } else { NO_BRICK },
+            ]);
+        }
+
+        // Per-brick 512-bit visited bitset (64B per populated brick instead of 2MB dense bool Vec!).
+        let mut visited: Vec<[u64; 8]> = vec![[0u64; 8]; num_bricks];
+        // Compact packed queue entry: `(brick_idx << 9) | local_idx`.
+        let mut queue: VecDeque<u32> = VecDeque::new();
+
+        #[inline]
+        fn push_nbr(
+            nbi: u32,
+            nli: usize,
+            pop_bricks: &[((u8, u8, u8), &SparseVoxelBrick)],
+            visited: &mut [[u64; 8]],
+            queue: &mut VecDeque<u32>,
+        ) {
+            if nbi == NO_BRICK {
+                return;
+            }
+            let nbi_u = nbi as usize;
+            let word = nli >> 6;
+            let bit = 1u64 << (nli & 63);
+            if (visited[nbi_u][word] & bit) == 0
+                && pop_bricks[nbi_u].1.data[nli] != EMPTY_MATERIAL_ID
+            {
+                visited[nbi_u][word] |= bit;
+                queue.push_back((nbi << 9) | (nli as u32));
             }
         }
-        AnchorPolicy::NoneFreeFloating => {
-            let mut visited = vec![false; total];
-            let mut all_components: Vec<Vec<[u32; 3]>> = Vec::new();
-            for z in 0..dz {
-                for y in 0..dy {
-                    for x in 0..dx {
-                        let Some(start_idx) = vol.linear_index(x, y, z) else {
-                            continue;
-                        };
-                        if visited[start_idx] || !vol.get(x, y, z).is_solid() {
-                            continue;
-                        }
-                        visited[start_idx] = true;
-                        queue.push_back([x, y, z]);
-                        let mut comp = Vec::new();
-                        while let Some([cx, cy, cz]) = queue.pop_front() {
-                            comp.push([cx, cy, cz]);
-                            for [ox, oy, oz] in NEIGHBORS_6 {
-                                let nx = cx as i32 + ox;
-                                let ny = cy as i32 + oy;
-                                let nz = cz as i32 + oz;
-                                if nx < 0 || ny < 0 || nz < 0 {
-                                    continue;
-                                }
-                                let (ux, uy, uz) = (nx as u32, ny as u32, nz as u32);
-                                if !vol.in_bounds(ux, uy, uz) {
-                                    continue;
-                                }
-                                if let Some(nidx) = vol.linear_index(ux, uy, uz)
-                                    && !visited[nidx]
-                                    && vol.get(ux, uy, uz).is_solid()
-                                {
-                                    visited[nidx] = true;
-                                    queue.push_back([ux, uy, uz]);
-                                }
+
+        #[inline]
+        fn expand_neighbors(
+            bi: usize,
+            li: usize,
+            pop_bricks: &[((u8, u8, u8), &SparseVoxelBrick)],
+            max_l: &[[u8; 3]],
+            nbrs: &[[u32; 6]],
+            visited: &mut [[u64; 8]],
+            queue: &mut VecDeque<u32>,
+        ) {
+            let lx = li & 7;
+            let ly = (li >> 3) & 7;
+            let lz = (li >> 6) & 7;
+            let ml = max_l[bi];
+            let nb = nbrs[bi];
+            let bi_u32 = bi as u32;
+
+            // -X
+            if lx > 0 {
+                push_nbr(bi_u32, li - 1, pop_bricks, visited, queue);
+            } else {
+                push_nbr(nb[0], li + 7, pop_bricks, visited, queue);
+            }
+            // +X
+            if lx + 1 < ml[0] as usize {
+                push_nbr(bi_u32, li + 1, pop_bricks, visited, queue);
+            } else if lx == 7 {
+                push_nbr(nb[1], li - 7, pop_bricks, visited, queue);
+            }
+            // -Y
+            if ly > 0 {
+                push_nbr(bi_u32, li - 8, pop_bricks, visited, queue);
+            } else {
+                push_nbr(nb[2], li + 56, pop_bricks, visited, queue);
+            }
+            // +Y
+            if ly + 1 < ml[1] as usize {
+                push_nbr(bi_u32, li + 8, pop_bricks, visited, queue);
+            } else if ly == 7 {
+                push_nbr(nb[3], li - 56, pop_bricks, visited, queue);
+            }
+            // -Z
+            if lz > 0 {
+                push_nbr(bi_u32, li - 64, pop_bricks, visited, queue);
+            } else {
+                push_nbr(nb[4], li + 448, pop_bricks, visited, queue);
+            }
+            // +Z
+            if lz + 1 < ml[2] as usize {
+                push_nbr(bi_u32, li + 64, pop_bricks, visited, queue);
+            } else if lz == 7 {
+                push_nbr(nb[5], li - 448, pop_bricks, visited, queue);
+            }
+        }
+
+        let collect_remaining = |pop_bricks: &[((u8, u8, u8), &SparseVoxelBrick)],
+                                 max_l: &[[u8; 3]],
+                                 nbrs: &[[u32; 6]],
+                                 visited: &mut [[u64; 8]],
+                                 queue: &mut VecDeque<u32>,
+                                 out: &mut Vec<Vec<([u32; 3], VoxelMaterialId, bool)>>| {
+            for (start_bi, &(_, start_brick)) in pop_bricks.iter().enumerate() {
+                let ml = max_l[start_bi];
+                for lz in 0..(ml[2] as usize) {
+                    let z_base = lz << 6;
+                    for ly in 0..(ml[1] as usize) {
+                        let yz_base = z_base + (ly << 3);
+                        for lx in 0..(ml[0] as usize) {
+                            let li = yz_base + lx;
+                            let word = li >> 6;
+                            let bit = 1u64 << (li & 63);
+                            if (visited[start_bi][word] & bit) != 0
+                                || start_brick.data[li] == EMPTY_MATERIAL_ID
+                            {
+                                continue;
                             }
-                        }
-                        if !comp.is_empty() {
-                            all_components.push(comp);
+                            visited[start_bi][word] |= bit;
+                            queue.push_back(((start_bi as u32) << 9) | (li as u32));
+                            let mut comp = Vec::new();
+                            while let Some(packed) = queue.pop_front() {
+                                let bi = (packed >> 9) as usize;
+                                let cur_li = (packed & 511) as usize;
+                                let (cbx, cby, cbz) = pop_bricks[bi].0;
+                                let brick = pop_bricks[bi].1;
+                                comp.push((
+                                    [
+                                        (cbx as u32) * BRICK_SIZE + (cur_li & 7) as u32,
+                                        (cby as u32) * BRICK_SIZE + ((cur_li >> 3) & 7) as u32,
+                                        (cbz as u32) * BRICK_SIZE + ((cur_li >> 6) & 7) as u32,
+                                    ],
+                                    brick.data[cur_li],
+                                    brick.is_damaged(cur_li),
+                                ));
+                                expand_neighbors(
+                                    bi,
+                                    cur_li,
+                                    pop_bricks,
+                                    max_l,
+                                    nbrs,
+                                    visited,
+                                    queue,
+                                );
+                            }
+                            if !comp.is_empty() {
+                                out.push(comp);
+                            }
                         }
                     }
                 }
             }
+        };
 
-            if all_components.len() <= 1 {
-                return (Vec::new(), Vec::new());
-            }
-
-            // Keep the largest component on the parent (tie-broken deterministically by first encounter).
-            let mut primary_idx = 0usize;
-            for (i, c) in all_components.iter().enumerate().skip(1) {
-                if c.len() > all_components[primary_idx].len() {
-                    primary_idx = i;
+        match &vol.anchor_policy {
+            AnchorPolicy::BottomLayer => {
+                for (bi, &((_, by, _), brick)) in pop_bricks.iter().enumerate() {
+                    if by != 0 {
+                        continue;
+                    }
+                    let ml = max_l[bi];
+                    for lz in 0..(ml[2] as usize) {
+                        let z_base = lz << 6;
+                        for lx in 0..(ml[0] as usize) {
+                            let li = z_base + lx; // ly == 0
+                            if brick.data[li] != EMPTY_MATERIAL_ID {
+                                let word = li >> 6;
+                                let bit = 1u64 << (li & 63);
+                                if (visited[bi][word] & bit) == 0 {
+                                    visited[bi][word] |= bit;
+                                    queue.push_back(((bi as u32) << 9) | (li as u32));
+                                }
+                            }
+                        }
+                    }
                 }
+                while let Some(packed) = queue.pop_front() {
+                    expand_neighbors(
+                        (packed >> 9) as usize,
+                        (packed & 511) as usize,
+                        &pop_bricks,
+                        &max_l,
+                        &nbrs,
+                        &mut visited,
+                        &mut queue,
+                    );
+                }
+                collect_remaining(
+                    &pop_bricks,
+                    &max_l,
+                    &nbrs,
+                    &mut visited,
+                    &mut queue,
+                    &mut detached_components,
+                );
             }
-            for (i, c) in all_components.into_iter().enumerate() {
-                if i != primary_idx {
-                    detached_components.push(c);
+            AnchorPolicy::ExplicitCoords { coords } => {
+                for &[x, y, z] in coords {
+                    if !vol.in_bounds(x, y, z) {
+                        continue;
+                    }
+                    let key = (
+                        (x / BRICK_SIZE) as u8,
+                        (y / BRICK_SIZE) as u8,
+                        (z / BRICK_SIZE) as u8,
+                    );
+                    let bi_u32 = lookup_brick(key);
+                    if bi_u32 == NO_BRICK {
+                        continue;
+                    }
+                    let bi = bi_u32 as usize;
+                    let li = SparseVoxelBrick::local_idx(x, y, z);
+                    if pop_bricks[bi].1.data[li] != EMPTY_MATERIAL_ID {
+                        let word = li >> 6;
+                        let bit = 1u64 << (li & 63);
+                        if (visited[bi][word] & bit) == 0 {
+                            visited[bi][word] |= bit;
+                            queue.push_back((bi_u32 << 9) | (li as u32));
+                        }
+                    }
+                }
+                while let Some(packed) = queue.pop_front() {
+                    expand_neighbors(
+                        (packed >> 9) as usize,
+                        (packed & 511) as usize,
+                        &pop_bricks,
+                        &max_l,
+                        &nbrs,
+                        &mut visited,
+                        &mut queue,
+                    );
+                }
+                collect_remaining(
+                    &pop_bricks,
+                    &max_l,
+                    &nbrs,
+                    &mut visited,
+                    &mut queue,
+                    &mut detached_components,
+                );
+            }
+            AnchorPolicy::NoneFreeFloating => {
+                let mut all_components: Vec<Vec<([u32; 3], VoxelMaterialId, bool)>> = Vec::new();
+                collect_remaining(
+                    &pop_bricks,
+                    &max_l,
+                    &nbrs,
+                    &mut visited,
+                    &mut queue,
+                    &mut all_components,
+                );
+                if all_components.len() <= 1 {
+                    return (Vec::new(), Vec::new());
+                }
+                // Keep the largest component on the parent (tie-broken deterministically by first encounter).
+                let mut primary_idx = 0usize;
+                for (i, c) in all_components.iter().enumerate().skip(1) {
+                    if c.len() > all_components[primary_idx].len() {
+                        primary_idx = i;
+                    }
+                }
+                for (i, c) in all_components.into_iter().enumerate() {
+                    if i != primary_idx {
+                        detached_components.push(c);
+                    }
                 }
             }
         }
@@ -633,17 +793,7 @@ pub fn extract_disconnected_islands_ex(
     let mut micro_debris = Vec::new();
     let vs = vol.voxel_size;
 
-    for comp in detached_components {
-        // Snapshot 8-bit material slot IDs and damage flags before clearing from parent.
-        let mut cells_meta: Vec<([u32; 3], VoxelMaterialId, bool)> =
-            Vec::with_capacity(comp.len());
-        for &[x, y, z] in &comp {
-            let mat_id = vol.get_id(x, y, z);
-            if mat_id != EMPTY_MATERIAL_ID {
-                let damaged = vol.is_exposed_damage(x, y, z);
-                cells_meta.push(([x, y, z], mat_id, damaged));
-            }
-        }
+    for cells_meta in detached_components {
         if cells_meta.is_empty() {
             continue;
         }
@@ -904,7 +1054,9 @@ impl DestructibleVoxelComp {
             (Vec::new(), Vec::new())
         };
 
-        self.cached_fingerprint = self.compute_fingerprint();
+        if removed_count > 0 {
+            self.cached_fingerprint = self.compute_fingerprint();
+        }
 
         BlastResult {
             removed_count,
@@ -1045,7 +1197,9 @@ impl DestructibleVoxelComp {
             (Vec::new(), Vec::new())
         };
 
-        self.cached_fingerprint = self.compute_fingerprint();
+        if removed_count > 0 {
+            self.cached_fingerprint = self.compute_fingerprint();
+        }
 
         BlastResult {
             removed_count,
@@ -1092,6 +1246,7 @@ impl DestructibleVoxelComp {
         let mut mat_counts = [0usize; 256];
 
         if let Some((min_v, max_v)) = sphere_voxel_aabb(vol, local_center, radius) {
+            let r2 = radius * radius;
             for z in min_v[2]..=max_v[2] {
                 for y in min_v[1]..=max_v[1] {
                     for x in min_v[0]..=max_v[0] {
@@ -1099,12 +1254,12 @@ impl DestructibleVoxelComp {
                         if mat_id == EMPTY_MATERIAL_ID {
                             continue;
                         }
-                        let def = vol.palette.resolve(mat_id);
-                        if def.flammability <= 0.3 || intensity * def.flammability < 0.25 {
+                        let p = vol.voxel_center_local(x, y, z);
+                        if p.distance_squared(local_center) > r2 {
                             continue;
                         }
-                        let p = vol.voxel_center_local(x, y, z);
-                        if p.distance(local_center) > radius {
+                        let def = vol.palette.resolve(mat_id);
+                        if def.flammability <= 0.3 || intensity * def.flammability < 0.25 {
                             continue;
                         }
                         if let Some(removed_id) = remove_voxel_and_mark(
@@ -1170,7 +1325,9 @@ impl DestructibleVoxelComp {
             (Vec::new(), Vec::new())
         };
 
-        self.cached_fingerprint = self.compute_fingerprint();
+        if removed_count > 0 {
+            self.cached_fingerprint = self.compute_fingerprint();
+        }
 
         BlastResult {
             removed_count,
@@ -1202,6 +1359,7 @@ impl DestructibleVoxelComp {
         let mut mat_counts = [0usize; 256];
 
         if let Some((min_v, max_v)) = sphere_voxel_aabb(vol, local_center, radius) {
+            let r2 = radius * radius;
             for z in min_v[2]..=max_v[2] {
                 for y in min_v[1]..=max_v[1] {
                     for x in min_v[0]..=max_v[0] {
@@ -1210,7 +1368,7 @@ impl DestructibleVoxelComp {
                             continue;
                         }
                         let p = vol.voxel_center_local(x, y, z);
-                        if p.distance(local_center) > radius {
+                        if p.distance_squared(local_center) > r2 {
                             continue;
                         }
                         if let Some(removed_id) = remove_voxel_and_mark(
@@ -1245,7 +1403,9 @@ impl DestructibleVoxelComp {
             (Vec::new(), Vec::new())
         };
 
-        self.cached_fingerprint = self.compute_fingerprint();
+        if removed_count > 0 {
+            self.cached_fingerprint = self.compute_fingerprint();
+        }
 
         BlastResult {
             removed_count,
@@ -1254,6 +1414,181 @@ impl DestructibleVoxelComp {
             micro_debris,
             detached_islands,
             blast_debris: Vec::new(),
+            primary_material,
+            primary_material_id,
+        }
+    }
+
+    /// Batch-burn flammable spheres and optionally melt meltable (ice/wax) spheres in one pass,
+    /// running explosive chains, connected-component splitting (`extract_disconnected_islands`),
+    /// and `compute_fingerprint()` ONCE instead of once per sphere!
+    ///
+    /// Each entry in `spheres` is `(local_center, radius, burn_intensity, allow_melt)`.
+    pub fn burn_and_melt_batch(&mut self, spheres: &[(Vec3, f32, f32, bool)]) -> BlastResult {
+        if spheres.is_empty() {
+            return BlastResult::default();
+        }
+        let micro_thresh = self.micro_debris_threshold;
+        let max_islands = self.max_spawned_islands;
+
+        self.ensure_volume();
+        let vol = self.cached_volume.as_mut().unwrap();
+
+        let any_melt_req = spheres.iter().any(|s| s.3);
+        let has_flam = vol.has_flammable();
+        let has_melt = any_melt_req && vol.has_meltable();
+        if !has_flam && !has_melt {
+            return BlastResult::default();
+        }
+
+        // Precompute per-slot traits once for O(1) inner-loop checks.
+        let mut slot_flam = [0.0f32; 256];
+        let mut slot_melt = [false; 256];
+        let mut slot_expl = [(0.0f32, 0.0f32); 256];
+        let used = vol.used_material_ids();
+        for id in 1u8..=u8::MAX {
+            if used[id as usize] {
+                let def = vol.palette.resolve(id);
+                slot_flam[id as usize] = def.flammability;
+                slot_melt[id as usize] = def.meltable;
+                slot_expl[id as usize] = (def.explosive_radius, def.explosive_power);
+            }
+        }
+
+        let mut dirty = BTreeSet::new();
+        let mut removed_count = 0usize;
+        let mut explosive_triggers: Vec<(Vec3, f32, f32)> = Vec::new();
+        let mut secondary_explosions = Vec::new();
+        let mut removed_samples: Vec<([u32; 3], Vec3, VoxelMaterialId)> = Vec::new();
+        let mut mat_counts = [0usize; 256];
+        let mut removed_centroid_sum = Vec3::ZERO;
+        let mut any_burned = false;
+
+        for &(local_center, raw_radius, raw_intensity, allow_melt) in spheres {
+            if !local_center.is_finite() || !raw_radius.is_finite() || raw_radius <= 0.0 {
+                continue;
+            }
+            let radius = raw_radius.min(64.0);
+            let intensity = if raw_intensity.is_finite() && raw_intensity > 0.0 {
+                raw_intensity.min(100.0)
+            } else {
+                0.0
+            };
+            let do_burn = has_flam && intensity > 0.0;
+            let do_melt = has_melt && allow_melt;
+            if !do_burn && !do_melt {
+                continue;
+            }
+            let Some((min_v, max_v)) = sphere_voxel_aabb(vol, local_center, radius) else {
+                continue;
+            };
+            let r2 = radius * radius;
+            for z in min_v[2]..=max_v[2] {
+                for y in min_v[1]..=max_v[1] {
+                    for x in min_v[0]..=max_v[0] {
+                        let mat_id = vol.get_id(x, y, z);
+                        if mat_id == EMPTY_MATERIAL_ID {
+                            continue;
+                        }
+                        let flam = slot_flam[mat_id as usize];
+                        let burns = do_burn && flam > 0.3 && intensity * flam >= 0.25;
+                        let melts = do_melt && slot_melt[mat_id as usize];
+                        if !burns && !melts {
+                            continue;
+                        }
+                        let p = vol.voxel_center_local(x, y, z);
+                        if p.distance_squared(local_center) > r2 {
+                            continue;
+                        }
+                        if let Some(removed_id) = remove_voxel_and_mark(
+                            vol,
+                            &mut self.sparse_overrides,
+                            &mut dirty,
+                            x,
+                            y,
+                            z,
+                        ) {
+                            removed_count += 1;
+                            removed_centroid_sum += p;
+                            mat_counts[removed_id as usize] += 1;
+                            if burns {
+                                any_burned = true;
+                                if removed_samples.len() < 1024 {
+                                    removed_samples.push(([x, y, z], p, removed_id));
+                                }
+                                let (er, ep) = slot_expl[removed_id as usize];
+                                if er > 0.0 {
+                                    explosive_triggers.push((p, er, ep));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if removed_count == 0 {
+            return BlastResult::default();
+        }
+
+        let blast_origin = removed_centroid_sum / (removed_count as f32);
+
+        propagate_explosive_chain(
+            vol,
+            &mut self.sparse_overrides,
+            &mut dirty,
+            explosive_triggers,
+            &mut removed_count,
+            &mut secondary_explosions,
+            &mut removed_samples,
+            &mut mat_counts,
+        );
+
+        let collapse_impulse = if !secondary_explosions.is_empty() {
+            6.5
+        } else if any_burned {
+            1.2
+        } else {
+            0.9
+        };
+
+        let blast_debris = if any_burned || !secondary_explosions.is_empty() {
+            build_removed_micro_debris(
+                &removed_samples,
+                &vol.palette,
+                blast_origin,
+                collapse_impulse,
+                vol.voxel_size,
+                if secondary_explosions.is_empty() {
+                    16
+                } else {
+                    MAX_BLAST_MICRO_DEBRIS
+                },
+            )
+        } else {
+            Vec::new()
+        };
+        let (primary_material_id, primary_material) = dominant_material(&mat_counts, &vol.palette);
+
+        let (detached_islands, micro_debris) = extract_disconnected_islands(
+            vol,
+            &mut self.sparse_overrides,
+            blast_origin,
+            collapse_impulse,
+            micro_thresh,
+            max_islands,
+            &mut dirty,
+        );
+
+        self.cached_fingerprint = self.compute_fingerprint();
+
+        BlastResult {
+            removed_count,
+            secondary_explosions,
+            dirty_bricks: dirty.into_iter().collect(),
+            micro_debris,
+            detached_islands,
+            blast_debris,
             primary_material,
             primary_material_id,
         }

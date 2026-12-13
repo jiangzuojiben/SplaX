@@ -1059,6 +1059,105 @@ pub struct NavPeer {
     pub radius: f32,
 }
 
+#[inline]
+fn pack_peer_cell(cx: i32, cz: i32) -> i64 {
+    ((cx as i64) << 32) | (cz as u32 as i64)
+}
+
+/// Cache-friendly flat-sorted XZ spatial grid for sub-linear RVO crowd avoidance when `peers.len() > 16`.
+#[derive(Clone, Debug, Default)]
+pub struct NavPeerSpatialGrid {
+    inv_cell_size: f32,
+    max_peer_radius: f32,
+    /// Sorted `(packed_cell_key, peer_index)` pairs (zero per-bucket `Vec` allocations).
+    entries: Vec<(i64, usize)>,
+}
+
+impl NavPeerSpatialGrid {
+    pub const BROADPHASE_THRESHOLD: usize = 16;
+
+    /// Build a reusable broadphase grid for `peers` once per tick before stepping all `NavAgentComp`s.
+    pub fn build(peers: &[NavPeer], cell_size: f32) -> Self {
+        if peers.len() <= Self::BROADPHASE_THRESHOLD {
+            return Self::default();
+        }
+        let cs = safe_f32(cell_size, 2.0).clamp(0.5, 16.0);
+        let inv = 1.0 / cs;
+        let mut max_r = 0.0f32;
+        let mut entries = Vec::with_capacity(peers.len());
+        for (idx, p) in peers.iter().enumerate() {
+            if !p.pos.iter().all(|v| v.is_finite())
+                || !p.vel_xz.iter().all(|v| v.is_finite())
+                || !p.radius.is_finite()
+            {
+                continue;
+            }
+            let r = p.radius.clamp(0.0, 6.0);
+            if r > max_r {
+                max_r = r;
+            }
+            let cx = (p.pos[0] * inv).floor() as i32;
+            let cz = (p.pos[2] * inv).floor() as i32;
+            entries.push((pack_peer_cell(cx, cz), idx));
+        }
+        entries.sort_unstable_by_key(|&(k, _)| k);
+        Self {
+            inv_cell_size: inv,
+            max_peer_radius: max_r,
+            entries,
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        !self.entries.is_empty() && self.inv_cell_size > 0.0
+    }
+
+    /// Visit all candidate peers whose grid cell lies within `agent_radius + max_peer_radius` of `(x, z)`.
+    pub fn for_each_nearby(
+        &self,
+        peers: &[NavPeer],
+        x: f32,
+        z: f32,
+        agent_radius: f32,
+        mut f: impl FnMut(&NavPeer),
+    ) {
+        if !self.is_active() || peers.len() <= Self::BROADPHASE_THRESHOLD {
+            for p in peers {
+                f(p);
+            }
+            return;
+        }
+        let search_r = (agent_radius + self.max_peer_radius).max(0.25);
+        let inv = self.inv_cell_size;
+        let cx0 = ((x - search_r) * inv).floor() as i32;
+        let cx1 = ((x + search_r) * inv).floor() as i32;
+        let cz0 = ((z - search_r) * inv).floor() as i32;
+        let cz1 = ((z + search_r) * inv).floor() as i32;
+        // Guard against extreme radius spans by falling back to direct scan
+        let span = (cx1 as i64 - cx0 as i64 + 1) * (cz1 as i64 - cz0 as i64 + 1);
+        if span > 64 {
+            for p in peers {
+                f(p);
+            }
+            return;
+        }
+        for cx in cx0..=cx1 {
+            for cz in cz0..=cz1 {
+                let key = pack_peer_cell(cx, cz);
+                let mut i = self.entries.partition_point(|&(k, _)| k < key);
+                while i < self.entries.len() && self.entries[i].0 == key {
+                    let idx = self.entries[i].1;
+                    if let Some(peer) = peers.get(idx) {
+                        f(peer);
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NavAgentStepOutput {
     /// Normalized wish move direction `[-1, 1]^2` for feeding directly into `CharacterControllerComp`.
@@ -1067,6 +1166,33 @@ pub struct NavAgentStepOutput {
     pub desired_velocity_xz: [f32; 2],
     pub status: NavPathStatus,
     pub repathed: bool,
+}
+
+/// Advance one `NavAgentComp` by `dt` seconds against a baked `NavGridComp`, using an optional
+/// prebuilt `NavPeerSpatialGrid` for O(1) expected-time RVO peer queries in large crowds (`peers.len() > 16`).
+#[allow(clippy::too_many_arguments)]
+pub fn step_nav_agent_with_peer_grid(
+    agent_id: u64,
+    comp: &mut NavAgentComp,
+    agent_pos: [f32; 3],
+    grid: &NavGridComp,
+    world: &GameplayCollisionWorld,
+    follow_target_pos: Option<[f32; 3]>,
+    peers: &[NavPeer],
+    peer_grid: Option<&NavPeerSpatialGrid>,
+    dt: f32,
+) -> NavAgentStepOutput {
+    step_nav_agent_inner(
+        agent_id,
+        comp,
+        agent_pos,
+        grid,
+        world,
+        follow_target_pos,
+        peers,
+        peer_grid,
+        dt,
+    )
 }
 
 /// Advance one `NavAgentComp` by `dt` seconds against a baked `NavGridComp`, updating its path,
@@ -1080,6 +1206,31 @@ pub fn step_nav_agent(
     world: &GameplayCollisionWorld,
     follow_target_pos: Option<[f32; 3]>,
     peers: &[NavPeer],
+    dt: f32,
+) -> NavAgentStepOutput {
+    step_nav_agent_inner(
+        agent_id,
+        comp,
+        agent_pos,
+        grid,
+        world,
+        follow_target_pos,
+        peers,
+        None,
+        dt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_nav_agent_inner(
+    agent_id: u64,
+    comp: &mut NavAgentComp,
+    agent_pos: [f32; 3],
+    grid: &NavGridComp,
+    world: &GameplayCollisionWorld,
+    follow_target_pos: Option<[f32; 3]>,
+    peers: &[NavPeer],
+    peer_grid: Option<&NavPeerSpatialGrid>,
     dt: f32,
 ) -> NavAgentStepOutput {
     comp.sanitize();
@@ -1290,43 +1441,63 @@ pub fn step_nav_agent(
     let mut desired_vel = dir * (comp.speed * speed_factor);
 
     // Lightweight RVO-inspired local crowd separation + lateral sidestep
+    // Uses squared-distance fast rejection + optional `NavPeerSpatialGrid` broadphase when `peers.len() > 16`.
     if comp.avoidance_radius > 0.05 && comp.avoidance_strength > 0.01 && !peers.is_empty() {
         let mut avoid = Vec2::ZERO;
-        for peer in peers {
+        let avoid_strength_speed = comp.avoidance_strength * comp.speed;
+        let mut accumulate_peer = |peer: &NavPeer| {
             if peer.entity_id == agent_id {
-                continue;
+                return;
             }
             if !peer.pos.iter().all(|v| v.is_finite())
                 || !peer.vel_xz.iter().all(|v| v.is_finite())
                 || !peer.radius.is_finite()
             {
-                continue;
+                return;
             }
             if (peer.pos[1] - pos.y).abs() > 1.8 {
-                continue;
+                return;
             }
             let peer_r = peer.radius.clamp(0.0, 6.0);
-            let diff = Vec2::new(pos.x - peer.pos[0], pos.z - peer.pos[2]);
-            let d = diff.length();
             let combined_r = (comp.avoidance_radius + peer_r).max(0.25);
-            if d < combined_r {
-                let weight = ((combined_r - d) / combined_r).clamp(0.0, 1.0);
-                let push = if d > 1e-4 {
-                    diff / d
-                } else {
-                    // Deterministic separation vector when two agents spawn at identical XZ!
-                    let angle = ((agent_id.wrapping_mul(2654435761) ^ peer.entity_id) & 1023) as f32
-                        / 1024.0
-                        * std::f32::consts::TAU;
-                    let sign = if agent_id < peer.entity_id { 1.0 } else { -1.0 };
-                    Vec2::new(angle.cos() * sign, angle.sin() * sign)
-                };
-                // Add slight right-hand lateral bias to break head-on symmetry cleanly
-                let right = Vec2::new(-push.y, push.x);
-                let rel_v = desired_vel - Vec2::from(peer.vel_xz);
-                let approaching = rel_v.dot(-push) > 0.0;
-                let lateral = if approaching { right * 0.45 } else { Vec2::ZERO };
-                avoid += (push + lateral) * (weight * comp.avoidance_strength * comp.speed);
+            let dx = pos.x - peer.pos[0];
+            if dx.abs() >= combined_r {
+                return;
+            }
+            let dz = pos.z - peer.pos[2];
+            if dz.abs() >= combined_r {
+                return;
+            }
+            let d2 = dx * dx + dz * dz;
+            if d2 >= combined_r * combined_r {
+                return;
+            }
+            let d = d2.sqrt();
+            let diff = Vec2::new(dx, dz);
+            let weight = ((combined_r - d) / combined_r).clamp(0.0, 1.0);
+            let push = if d > 1e-4 {
+                diff / d
+            } else {
+                // Deterministic separation vector when two agents spawn at identical XZ!
+                let angle = ((agent_id.wrapping_mul(2654435761) ^ peer.entity_id) & 1023) as f32
+                    / 1024.0
+                    * std::f32::consts::TAU;
+                let sign = if agent_id < peer.entity_id { 1.0 } else { -1.0 };
+                Vec2::new(angle.cos() * sign, angle.sin() * sign)
+            };
+            // Add slight right-hand lateral bias to break head-on symmetry cleanly
+            let right = Vec2::new(-push.y, push.x);
+            let rel_v = desired_vel - Vec2::from(peer.vel_xz);
+            let approaching = rel_v.dot(-push) > 0.0;
+            let lateral = if approaching { right * 0.45 } else { Vec2::ZERO };
+            avoid += (push + lateral) * (weight * avoid_strength_speed);
+        };
+
+        if let Some(pg) = peer_grid {
+            pg.for_each_nearby(peers, pos.x, pos.z, comp.avoidance_radius, accumulate_peer);
+        } else {
+            for peer in peers {
+                accumulate_peer(peer);
             }
         }
         if avoid.length_squared() > 1e-6 {

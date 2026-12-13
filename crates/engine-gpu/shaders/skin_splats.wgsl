@@ -63,9 +63,6 @@ fn cs_skin_splats(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sw = skin_weights[i];
     let max_b = min(params.total_bones, bone_len) - 1u;
     let b0 = min(sw.bone_indices_packed.x & 0xFFFFu, max_b);
-    let b1 = min((sw.bone_indices_packed.x >> 16u) & 0xFFFFu, max_b);
-    let b2 = min(sw.bone_indices_packed.y & 0xFFFFu, max_b);
-    let b3 = min((sw.bone_indices_packed.y >> 16u) & 0xFFFFu, max_b);
 
     var w0 = f32(sw.weights_packed.x & 0xFFFFu) / 65535.0;
     var w1 = f32((sw.weights_packed.x >> 16u) & 0xFFFFu) / 65535.0;
@@ -86,17 +83,38 @@ fn cs_skin_splats(@builtin(global_invocation_id) gid: vec3<u32>) {
         w3 = 0.0;
     }
 
-    // Linear Blend Skinning 4x4 affine matrix (skeleton-local space)
+    // Linear Blend Skinning 4x4 affine matrix (skeleton-local space).
+    // Branch-skip fetching bone_matrices[b1..b3] when w1/w2/w3 == 0.0.
     let m0 = bone_matrices[b0];
-    let m1 = bone_matrices[b1];
-    let m2 = bone_matrices[b2];
-    let m3 = bone_matrices[b3];
-    let skin_m = mat4x4<f32>(
-        m0[0] * w0 + m1[0] * w1 + m2[0] * w2 + m3[0] * w3,
-        m0[1] * w0 + m1[1] * w1 + m2[1] * w2 + m3[1] * w3,
-        m0[2] * w0 + m1[2] * w1 + m2[2] * w2 + m3[2] * w3,
-        m0[3] * w0 + m1[3] * w1 + m2[3] * w2 + m3[3] * w3,
-    );
+    var c0 = m0[0] * w0;
+    var c1 = m0[1] * w0;
+    var c2 = m0[2] * w0;
+    var c3 = m0[3] * w0;
+    if (w1 > 0.0) {
+        let b1 = min((sw.bone_indices_packed.x >> 16u) & 0xFFFFu, max_b);
+        let m1 = bone_matrices[b1];
+        c0 += m1[0] * w1;
+        c1 += m1[1] * w1;
+        c2 += m1[2] * w1;
+        c3 += m1[3] * w1;
+    }
+    if (w2 > 0.0) {
+        let b2 = min(sw.bone_indices_packed.y & 0xFFFFu, max_b);
+        let m2 = bone_matrices[b2];
+        c0 += m2[0] * w2;
+        c1 += m2[1] * w2;
+        c2 += m2[2] * w2;
+        c3 += m2[3] * w2;
+    }
+    if (w3 > 0.0) {
+        let b3 = min((sw.bone_indices_packed.y >> 16u) & 0xFFFFu, max_b);
+        let m3 = bone_matrices[b3];
+        c0 += m3[0] * w3;
+        c1 += m3[1] * w3;
+        c2 += m3[2] * w3;
+        c3 += m3[3] * w3;
+    }
+    let skin_m = mat4x4<f32>(c0, c1, c2, c3);
 
     let s = rest_splats[dst_idx];
     let new_pos = (skin_m * vec4<f32>(s.pos_density.xyz, 1.0)).xyz;

@@ -131,6 +131,7 @@ pub struct GpuVfxSim {
     active: bool,
     dispatch_count: u64,
     structure_sig: u64,
+    cached_emitters_bytes: Vec<u8>,
 }
 
 impl GpuVfxSim {
@@ -242,6 +243,7 @@ impl GpuVfxSim {
             active: false,
             dispatch_count: 0,
             structure_sig: 0,
+            cached_emitters_bytes: Vec::new(),
         }
     }
 
@@ -264,6 +266,7 @@ impl GpuVfxSim {
         self.pending_init = false;
         self.pending_prewarm_steps = 0;
         self.structure_sig = 0;
+        self.cached_emitters_bytes.clear();
     }
 
     fn build_emitter_gpu(b: &GpuVfxEmitterBinding, p_start: u32) -> VfxGpuEmitter {
@@ -345,7 +348,12 @@ impl GpuVfxSim {
                 p_start += b.particle_count;
             }
             if !em_gpu.is_empty() {
-                queue.write_buffer(&self.emitters_buf, 0, bytemuck::cast_slice(&em_gpu));
+                let bytes: &[u8] = bytemuck::cast_slice(&em_gpu);
+                if self.cached_emitters_bytes.as_slice() != bytes {
+                    self.cached_emitters_bytes.clear();
+                    self.cached_emitters_bytes.extend_from_slice(bytes);
+                    queue.write_buffer(&self.emitters_buf, 0, bytes);
+                }
                 return;
             }
         }
@@ -362,54 +370,23 @@ impl GpuVfxSim {
         let mut p_init: Vec<GpuVfxParticle> = Vec::new();
         let mut max_prewarm = 0u32;
 
-        for (ei, b) in bindings.iter().enumerate() {
+        for b in bindings {
             if b.particle_count == 0 {
                 continue;
             }
+            let em_idx = em_gpu.len() as u32;
             let p_start = p_init.len() as u32;
-            let packed_meta = pack_kind_footprint_mat(
-                b.outline_group_id & 0x7FFF,
-                b.footprint,
-                (b.seed_base & 3) as u8,
-                b.material_slot,
-            )
-            .to_bits();
-            let packed_trail = (b.trail_color[0] as u32)
-                | ((b.trail_color[1] as u32) << 8)
-                | ((b.trail_color[2] as u32) << 16)
-                | (1u32 << 24);
-            let flags = if b.box_wrap { 1u32 } else { 0u32 };
-
-            em_gpu.push(VfxGpuEmitter {
-                origin_scale: [b.origin[0], b.origin[1], b.origin[2], b.scale.max(0.05)],
-                box_fade: [
-                    b.half_extents[0].max(0.1),
-                    b.half_extents[1].max(0.1),
-                    b.half_extents[2].max(0.1),
-                    b.edge_fade_frac.clamp(0.02, 0.48),
-                ],
-                life_speed: [
-                    b.lifetime_range[0].max(0.1),
-                    b.lifetime_range[1].max(b.lifetime_range[0].max(0.1)),
-                    b.speed_range[0].max(0.0),
-                    b.speed_range[1].max(b.speed_range[0].max(0.0)),
-                ],
-                forces_a: [b.gravity_scale, b.drag, b.wind_coupling, b.curl_strength],
-                forces_b: [b.curl_freq, b.twinkle_min, b.twinkle_hz, b.base_size.max(0.004)],
-                color_minr: [
-                    b.color_rgb[0],
-                    b.color_rgb[1],
-                    b.color_rgb[2],
-                    b.min_world_radius.max(0.004),
-                ],
-                layout_info: [b.splat_offset, p_start, b.particle_count, packed_meta],
-                render_info: [packed_trail, flags, 0, b.seed_base],
-            });
+            em_gpu.push(Self::build_emitter_gpu(b, p_start));
             for k in 0..b.particle_count {
                 p_init.push(GpuVfxParticle {
                     pos_age: [0.0; 4],
                     vel_life: [0.0; 4],
-                    state_bits: [ei as u32, k.wrapping_mul(1664525).wrapping_add(1013904223), (k & 0xFF), 0],
+                    state_bits: [
+                        em_idx,
+                        k.wrapping_mul(1664525).wrapping_add(1013904223),
+                        k & 0xFF,
+                        0,
+                    ],
                     params: [b.base_size, 0.0, 0.0, 0.0],
                 });
             }
@@ -420,9 +397,12 @@ impl GpuVfxSim {
             self.clear();
             return;
         }
+        let em_bytes: &[u8] = bytemuck::cast_slice(&em_gpu);
+        self.cached_emitters_bytes.clear();
+        self.cached_emitters_bytes.extend_from_slice(em_bytes);
         self.emitters_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("vfx_sim_emitters"),
-            contents: bytemuck::cast_slice(&em_gpu),
+            contents: em_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         self.particles_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -503,12 +483,16 @@ impl GpuVfxSim {
         self.ensure_bind_group(device, pool, wind);
         let wg = self.total_particles.div_ceil(64).max(1);
 
-        // Run optional deterministic GPU prewarm sub-steps on first frame so floating motes start in motion!
+        // Encode all deterministic prewarm sub-steps + current frame step into the single caller
+        // `encoder` via staged `copy_buffer_to_buffer` (0 extra CommandEncoders / 0 extra queue.submits!).
         if self.pending_init && self.pending_prewarm_steps > 0 {
             let steps = self.pending_prewarm_steps;
             self.pending_prewarm_steps = 0;
+            self.pending_init = false;
+
+            let mut staged: Vec<VfxGpuUniform> = Vec::with_capacity(steps as usize + 1);
             for step in 0..steps {
-                let u = VfxGpuUniform {
+                staged.push(VfxGpuUniform {
                     counts: [
                         self.total_particles,
                         self.emitter_count,
@@ -539,23 +523,65 @@ impl GpuVfxSim {
                         params.gust_frequency,
                         params.gust_wavelength,
                     ],
-                };
-                queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
-                let mut pre_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("vfx_sim_prewarm_step"),
                 });
-                {
-                    let mut pass = pre_enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("vfx_sim_prewarm_pass"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, self.bg.as_ref().unwrap(), &[]);
-                    pass.dispatch_workgroups(wg, 1, 1);
-                }
-                queue.submit(Some(pre_enc.finish()));
             }
-            self.pending_init = false;
+            staged.push(VfxGpuUniform {
+                counts: [self.total_particles, self.emitter_count, 0, 1],
+                wind_origin_voxel: [
+                    params.origin_min[0],
+                    params.origin_min[1],
+                    params.origin_min[2],
+                    params.voxel_size,
+                ],
+                wind_dims_dt: [
+                    params.grid_dims[0] as f32,
+                    params.grid_dims[1] as f32,
+                    params.grid_dims[2] as f32,
+                    params.dt.clamp(1e-4, 0.1),
+                ],
+                global_dir_speed: [
+                    params.global_direction[0],
+                    params.global_direction[1],
+                    params.global_direction[2],
+                    params.global_speed,
+                ],
+                time_gust: [
+                    params.sim_time,
+                    params.gust_strength,
+                    params.gust_frequency,
+                    params.gust_wavelength,
+                ],
+            });
+
+            let u_size = std::mem::size_of::<VfxGpuUniform>() as u64;
+            let stage_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("vfx_sim_prewarm_uniform_stage"),
+                contents: bytemuck::cast_slice(&staged),
+                usage: wgpu::BufferUsages::COPY_SRC,
+            });
+            let bg = self.bg.as_ref().unwrap();
+            for step in 0..=steps {
+                encoder.copy_buffer_to_buffer(
+                    &stage_buf,
+                    (step as u64) * u_size,
+                    &self.uniform_buf,
+                    0,
+                    u_size,
+                );
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(if step < steps {
+                        "vfx_sim_prewarm_pass"
+                    } else {
+                        "vfx_sim_pass"
+                    }),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(wg, 1, 1);
+            }
+            self.dispatch_count = self.dispatch_count.saturating_add(1);
+            return;
         }
 
         let u = VfxGpuUniform {

@@ -94,11 +94,18 @@ impl MpmSimPayload {
 /// Supports arbitrary translation, scale, AND rotation (resampling over the rotated world XZ AABB
 /// whenever `rot` is non-identity or XZ axes are reflected).
 pub fn extract_mpm_terrain_field(tc: &TerrainComp, global: Mat4) -> MpmTerrainField {
-    let grid = tc.materialize_grid();
-    let (scale, rot, pos) = if global.is_finite() && global.determinant().abs() > 1e-6 {
-        global.to_scale_rotation_translation()
+    let grid = tc.grid_cow();
+    let (m, inv, scale, rot, pos) = if global.is_finite() && global.determinant().abs() > 1e-6 {
+        let (s, r, p) = global.to_scale_rotation_translation();
+        (global, global.inverse(), s, r, p)
     } else {
-        (Vec3::ONE, glam::Quat::IDENTITY, Vec3::ZERO)
+        (
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+            Vec3::ONE,
+            glam::Quat::IDENTITY,
+            Vec3::ZERO,
+        )
     };
     let is_rotated_or_flipped =
         rot.angle_between(glam::Quat::IDENTITY) > 1e-4 || scale.x < 0.0 || scale.z < 0.0;
@@ -109,10 +116,10 @@ pub fn extract_mpm_terrain_field(tc: &TerrainComp, global: Mat4) -> MpmTerrainFi
         let wx_span = grid.world_size_x();
         let wz_span = grid.world_size_z();
         let corners = [
-            global.transform_point3(Vec3::new(ox, 0.0, oz)),
-            global.transform_point3(Vec3::new(ox + wx_span, 0.0, oz)),
-            global.transform_point3(Vec3::new(ox, 0.0, oz + wz_span)),
-            global.transform_point3(Vec3::new(ox + wx_span, 0.0, oz + wz_span)),
+            m.transform_point3(Vec3::new(ox, 0.0, oz)),
+            m.transform_point3(Vec3::new(ox + wx_span, 0.0, oz)),
+            m.transform_point3(Vec3::new(ox, 0.0, oz + wz_span)),
+            m.transform_point3(Vec3::new(ox + wx_span, 0.0, oz + wz_span)),
         ];
         let mut min_x = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -133,22 +140,25 @@ pub fn extract_mpm_terrain_field(tc: &TerrainComp, global: Mat4) -> MpmTerrainFi
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
 
+        let inv_gx = size_x / (gx - 1) as f32;
+        let inv_gz = size_z / (gz - 1) as f32;
         for iz in 0..gz {
-            let wz = min_z + (iz as f32 / (gz - 1) as f32) * size_z;
+            let wz = min_z + iz as f32 * inv_gz;
             for ix in 0..gx {
-                let wx = min_x + (ix as f32 / (gx - 1) as f32) * size_x;
-                let s = tc.sample_world(global, wx, wz);
-                let h = if s.height.is_finite() { s.height } else { pos.y };
+                let wx = min_x + ix as f32 * inv_gx;
+                let (h_raw, n_raw, flow) =
+                    TerrainComp::sample_world_surface_with_grid(&grid, m, inv, wx, wz);
+                let h = if h_raw.is_finite() { h_raw } else { pos.y };
                 min_y = min_y.min(h);
                 max_y = max_y.max(h);
-                let n = Vec3::from(s.normal).normalize_or_zero();
+                let n = Vec3::from(n_raw).normalize_or_zero();
                 let n = if n.is_finite() && n.length_squared() > 0.25 {
                     n
                 } else {
                     Vec3::Y
                 };
                 height_normal_rgba.push([h, n.x, n.y, n.z]);
-                flow_rgba.push([s.flow[0], s.flow[1], 0.0, 0.0]);
+                flow_rgba.push([flow[0], flow[1], 0.0, 0.0]);
             }
         }
         if !min_y.is_finite() || !max_y.is_finite() {

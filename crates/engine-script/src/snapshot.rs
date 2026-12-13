@@ -37,23 +37,21 @@ pub struct EnhancedInputSnapshot {
 
 impl EnhancedInputSnapshot {
     pub fn from_engine(eng: &engine_input::EnhancedInputEngine) -> Self {
-        let players = eng
-            .players
-            .iter()
-            .map(|p| {
-                let mut prompts = HashMap::new();
-                for act in eng.asset.actions.keys() {
-                    prompts.insert(act.clone(), p.binding_display(&eng.asset, act));
-                }
-                PlayerInputSnapshot {
-                    player_index: p.player_index,
-                    active_scheme: p.active_scheme.clone(),
-                    active_contexts: p.active_contexts.clone(),
-                    actions: p.actions.clone(),
-                    prompts,
-                }
-            })
-            .collect();
+        let mut players = Vec::with_capacity(eng.players.len());
+        let action_count = eng.asset.actions.len();
+        for p in &eng.players {
+            let mut prompts = HashMap::with_capacity(action_count);
+            for act in eng.asset.actions.keys() {
+                prompts.insert(act.clone(), p.binding_display(&eng.asset, act));
+            }
+            players.push(PlayerInputSnapshot {
+                player_index: p.player_index,
+                active_scheme: p.active_scheme.clone(),
+                active_contexts: p.active_contexts.clone(),
+                actions: p.actions.clone(),
+                prompts,
+            });
+        }
         Self {
             players,
             frame_events: eng.frame_events.clone(),

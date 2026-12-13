@@ -1,9 +1,9 @@
 use crate::blend::{BoneMask, LayerBlendMode, MotionLayer, blend_poses};
 use crate::clip::{AnimClip, AnimNotifyEvent};
-use crate::ik::{solve_aim_constraint, solve_two_bone_ik};
+use crate::ik::{solve_aim_constraint_with_scratch, solve_two_bone_ik_with_scratch};
 use crate::machine::{ActiveCrossfade, AnimParamValue, AnimStateMachine};
 use crate::skeleton::{SkeletonComp, SkeletonRig, sanitize_clamp};
-use crate::spring::{SquashStretchFx, step_spring_bones};
+use crate::spring::{SquashStretchFx, step_spring_bones_with_scratch};
 use glam::Mat4;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -382,6 +382,41 @@ impl AnimPlayerComp {
         Ok(())
     }
 
+    fn resolve_active_clip_meta_ref(&self) -> (Option<usize>, f32, bool) {
+        if let Some(ref sm) = self.state_machine {
+            if let Some(st) = sm.find_state(&self.current_state) {
+                let idx = self
+                    .clips
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(&st.clip_name));
+                let looping = st
+                    .looping
+                    .unwrap_or_else(|| idx.map(|i| self.clips[i].looping).unwrap_or(true));
+                return (idx, st.speed, looping);
+            }
+        }
+        if let Some(idx) = self
+            .clips
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(&self.current_state))
+        {
+            return (Some(idx), 1.0, self.clips[idx].looping);
+        }
+        if let Some(ref dc) = self.default_clip {
+            if let Some(idx) = self
+                .clips
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(dc))
+            {
+                return (Some(idx), 1.0, self.clips[idx].looping);
+            }
+        }
+        if !self.clips.is_empty() {
+            return (Some(0), 1.0, self.clips[0].looping);
+        }
+        (None, 1.0, true)
+    }
+
     fn resolve_active_clip_meta(&self) -> (String, f32, bool) {
         if let Some(ref sm) = self.state_machine {
             if let Some(st) = sm.find_state(&self.current_state) {
@@ -428,19 +463,20 @@ impl AnimPlayerComp {
 
         // 1. Pre-step State Machine transition check (only while playing; triggers react on same frame!)
         if self.playing && eff_dt > 0.0 {
-            let (clip_name_pre, _, _) = self.resolve_active_clip_meta();
-            let dur_pre = self
-                .find_clip(&clip_name_pre)
-                .map(|c| sanitize_clamp(c.duration, 1e-5, 3600.0, 1.0))
+            let (clip_idx_pre, _, _) = self.resolve_active_clip_meta_ref();
+            let dur_pre = clip_idx_pre
+                .map(|i| sanitize_clamp(self.clips[i].duration, 1e-5, 3600.0, 1.0))
                 .unwrap_or(1.0);
             let norm_t = (self.state_time / dur_pre).clamp(0.0, 1.0);
             self.try_apply_state_transition(norm_t);
         }
 
         // 2. Advance primary state time, collect AnimNotifies, and run post-step ExitTime transition check
-        let (clip_name, state_speed, looping) = self.resolve_active_clip_meta();
+        //    (Zero AnimClip cloning: borrow `self.clips[idx]` disjointly from scalar clock fields!)
+        let (clip_idx, state_speed, looping) = self.resolve_active_clip_meta_ref();
         let mut post_exit_norm: Option<f32> = None;
-        if let Some(clip) = self.find_clip(&clip_name).cloned() {
+        if let Some(idx) = clip_idx {
+            let clip = &self.clips[idx];
             let dur = sanitize_clamp(clip.duration, 1e-5, 3600.0, 1.0);
             let step = eff_dt * sanitize_clamp(state_speed, 0.0, 10.0, 1.0);
             self.state_prev_time = self.state_time;
@@ -637,19 +673,36 @@ impl AnimPlayerComp {
     }
 
     fn evaluate_pose_into_skeleton(&self, skel: &mut SkeletonComp, root_world: Mat4, dt: f32) {
-        let rig = &skel.rig;
-        let (clip_name, _, state_looping) = self.resolve_active_clip_meta();
-        let mut poses = if let Some(clip) = self.find_clip(&clip_name) {
-            clip.sample_pose_with_looping(
+        let SkeletonComp {
+            rig,
+            ik_targets,
+            aim_constraints,
+            inv_bind_poses,
+            spring_states,
+            local_poses,
+            world_bones,
+            skin_matrices,
+            cached_topo_order,
+            model_scratch,
+            ..
+        } = skel;
+        if cached_topo_order.len() != rig.bones.len() {
+            rig.topological_order_into(cached_topo_order);
+        }
+
+        let (clip_idx, _, state_looping) = self.resolve_active_clip_meta_ref();
+        if let Some(idx) = clip_idx {
+            self.clips[idx].sample_pose_with_looping_into(
                 rig,
                 self.state_time,
                 self.quantize_fps,
                 self.smooth_root_motion,
                 state_looping,
-            )
+                local_poses,
+            );
         } else {
-            rig.rest_poses()
-        };
+            rig.rest_poses_into(local_poses);
+        }
 
         // Crossfade blend from previous state
         if let Some(ref xf) = self.crossfade {
@@ -662,7 +715,7 @@ impl AnimPlayerComp {
                     xf.from_looping,
                 );
                 let alpha = xf.alpha();
-                for (dst, src) in poses.iter_mut().zip(from_poses.iter()) {
+                for (dst, src) in local_poses.iter_mut().zip(from_poses.iter()) {
                     *dst = src.lerp(*dst, alpha);
                 }
             }
@@ -684,35 +737,61 @@ impl AnimPlayerComp {
                 layer.looping,
             );
             let mask = layer.mask.resolve(rig);
-            poses = blend_poses(&poses, &ov, rig, &mask, layer.blend_mode, layer.weight);
+            *local_poses = blend_poses(local_poses, &ov, rig, &mask, layer.blend_mode, layer.weight);
         }
 
         // Apply volume-preserving Squash & Stretch on root bone
         if let Some(ref sq) = self.squash {
-            if let Some(root_pose) = poses.first_mut() {
+            if let Some(root_pose) = local_poses.first_mut() {
                 root_pose.scale *= sq.sample_scale();
             }
         }
 
-        // Solve Two-Bone IK & Aim constraints in world space
-        for ik in &skel.ik_targets {
-            solve_two_bone_ik(rig, &mut poses, root_world, ik);
+        // Solve Two-Bone IK & Aim constraints in world space (reusing cached topo order + model_scratch)
+        for ik in ik_targets.iter() {
+            solve_two_bone_ik_with_scratch(
+                rig,
+                local_poses,
+                root_world,
+                ik,
+                cached_topo_order,
+                model_scratch,
+            );
         }
-        for aim in &skel.aim_constraints {
-            solve_aim_constraint(rig, &mut poses, root_world, aim);
+        for aim in aim_constraints.iter() {
+            solve_aim_constraint_with_scratch(
+                rig,
+                local_poses,
+                root_world,
+                aim,
+                cached_topo_order,
+                model_scratch,
+            );
         }
 
-        // Step second-order SpringBones (capes, plumes, tails)
+        // Step second-order SpringBones (capes, plumes, tails) in O(N) reusing scratch buffers
         if dt > 0.0 {
-            step_spring_bones(rig, &mut poses, &mut skel.spring_states, root_world, dt);
+            step_spring_bones_with_scratch(
+                rig,
+                local_poses,
+                spring_states,
+                root_world,
+                dt,
+                cached_topo_order,
+                model_scratch,
+            );
         }
 
-        // Finalize world & GPU skinning matrices
-        let (world_bones, skin_matrices) =
-            rig.compute_world_and_skin_matrices(&poses, &skel.inv_bind_poses, root_world);
-        skel.local_poses = poses;
-        skel.world_bones = world_bones;
-        skel.skin_matrices = skin_matrices;
+        // Finalize world & GPU skinning matrices in-place (zero Vec reallocations!)
+        rig.compute_world_and_skin_matrices_with_order_into(
+            local_poses,
+            inv_bind_poses,
+            root_world,
+            cached_topo_order,
+            model_scratch,
+            world_bones,
+            skin_matrices,
+        );
     }
 
     pub fn inspect_snapshot(&self, skel: Option<&SkeletonComp>) -> AnimInspectSnapshot {

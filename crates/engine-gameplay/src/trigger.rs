@@ -228,24 +228,59 @@ impl TriggerVolumeComp {
         }
     }
 
-    /// Test if a world-space actor capsule (`foot_pos`, `actor_radius`, `actor_height`) overlaps this trigger.
-    /// Uses true world-space surface distance so thin/non-uniformly scaled triggers never inflate horizontally!
-    pub fn overlaps_actor(
+    /// Compute tight world-space AABB `(min, max)` enclosing this trigger shape under `trigger_global`.
+    pub fn world_aabb(&self, trigger_global: Mat4) -> Option<(Vec3, Vec3)> {
+        if !trigger_global.is_finite() || trigger_global.determinant().abs() <= 1e-8 {
+            return None;
+        }
+        let he = self.shape.local_half_extents();
+        let center = trigger_global.w_axis.truncate();
+        let world_he = Vec3::new(
+            trigger_global.x_axis.x.abs() * he.x
+                + trigger_global.y_axis.x.abs() * he.y
+                + trigger_global.z_axis.x.abs() * he.z,
+            trigger_global.x_axis.y.abs() * he.x
+                + trigger_global.y_axis.y.abs() * he.y
+                + trigger_global.z_axis.y.abs() * he.z,
+            trigger_global.x_axis.z.abs() * he.x
+                + trigger_global.y_axis.z.abs() * he.y
+                + trigger_global.z_axis.z.abs() * he.z,
+        );
+        if !center.is_finite() || !world_he.is_finite() {
+            return None;
+        }
+        Some((center - world_he, center + world_he))
+    }
+
+    /// Fast overlap check using precomputed `inv_global` and `world_aabb` so callers
+    /// never invert `Mat4` or evaluate local SDFs for out-of-range candidates.
+    pub fn overlaps_actor_with_inv(
         &self,
         trigger_global: Mat4,
+        inv_global: Mat4,
+        world_aabb: (Vec3, Vec3),
         foot_pos: Vec3,
         actor_radius: f32,
         actor_height: f32,
     ) -> bool {
-        if !trigger_global.is_finite()
-            || trigger_global.determinant().abs() <= 1e-8
-            || !foot_pos.is_finite()
+        if !foot_pos.is_finite() {
+            return false;
+        }
+        let r = safe_f32(actor_radius, 0.25).clamp(0.0, 4.0);
+        let h = safe_f32(actor_height, 0.0).clamp(0.0, 12.0);
+
+        // World-space AABB broadphase early rejection (6 float comparisons)
+        let (tmin, tmax) = world_aabb;
+        let pad = r + 1e-3;
+        if foot_pos.x + pad < tmin.x
+            || foot_pos.x - pad > tmax.x
+            || foot_pos.z + pad < tmin.z
+            || foot_pos.z - pad > tmax.z
+            || foot_pos.y + h + pad < tmin.y
+            || foot_pos.y - pad > tmax.y
         {
             return false;
         }
-        let inv = trigger_global.inverse();
-        let r = safe_f32(actor_radius, 0.25).clamp(0.0, 4.0);
-        let h = safe_f32(actor_height, 0.0).clamp(0.0, 12.0);
 
         let y0 = r.min(h * 0.5);
         let y1 = (h - r).max(y0);
@@ -263,7 +298,7 @@ impl TriggerVolumeComp {
                 i as f32 / (num_samples - 1) as f32
             };
             let wp = foot_pos + Vec3::Y * (y0 + span_y * t);
-            let lp = inv.transform_point3(wp);
+            let lp = inv_global.transform_point3(wp);
             if !lp.is_finite() {
                 continue;
             }
@@ -291,6 +326,22 @@ impl TriggerVolumeComp {
             }
         }
         false
+    }
+
+    /// Test if a world-space actor capsule (`foot_pos`, `actor_radius`, `actor_height`) overlaps this trigger.
+    /// Uses true world-space surface distance so thin/non-uniformly scaled triggers never inflate horizontally!
+    pub fn overlaps_actor(
+        &self,
+        trigger_global: Mat4,
+        foot_pos: Vec3,
+        actor_radius: f32,
+        actor_height: f32,
+    ) -> bool {
+        let Some(aabb) = self.world_aabb(trigger_global) else {
+            return false;
+        };
+        let inv = trigger_global.inverse();
+        self.overlaps_actor_with_inv(trigger_global, inv, aabb, foot_pos, actor_radius, actor_height)
     }
 }
 
@@ -356,25 +407,51 @@ pub fn step_trigger_volume(
     }
 
     let mut current_inside = BTreeSet::new();
-    for cand in candidates {
-        if cand.entity_id == trigger_id {
-            continue;
-        }
-        if !comp.filter_tags.is_empty() {
-            let matches = comp.filter_tags.iter().any(|ft| {
-                cand.tags
-                    .iter()
-                    .any(|ct| ct.eq_ignore_ascii_case(ft))
-            });
-            if !matches {
+    if let Some(world_aabb) = comp.world_aabb(trigger_global) {
+        let inv_global = trigger_global.inverse();
+        let (tmin, tmax) = world_aabb;
+        for cand in candidates {
+            if cand.entity_id == trigger_id {
                 continue;
             }
-        } else if !comp.detect_all_entities && !cand.is_dynamic_actor {
-            continue;
-        }
+            if comp.filter_tags.is_empty() && !comp.detect_all_entities && !cand.is_dynamic_actor {
+                continue;
+            }
+            // Fast world-AABB broadphase reject BEFORE tag string scan and local SDF sampling!
+            let r = safe_f32(cand.radius, 0.25).clamp(0.0, 4.0);
+            let h = safe_f32(cand.height, 0.0).clamp(0.0, 12.0);
+            let pad = r + 1e-3;
+            if !cand.pos.is_finite()
+                || cand.pos.x + pad < tmin.x
+                || cand.pos.x - pad > tmax.x
+                || cand.pos.z + pad < tmin.z
+                || cand.pos.z - pad > tmax.z
+                || cand.pos.y + h + pad < tmin.y
+                || cand.pos.y - pad > tmax.y
+            {
+                continue;
+            }
+            if !comp.filter_tags.is_empty() {
+                let matches = comp.filter_tags.iter().any(|ft| {
+                    cand.tags
+                        .iter()
+                        .any(|ct| ct.eq_ignore_ascii_case(ft))
+                });
+                if !matches {
+                    continue;
+                }
+            }
 
-        if comp.overlaps_actor(trigger_global, cand.pos, cand.radius, cand.height) {
-            current_inside.insert(cand.entity_id);
+            if comp.overlaps_actor_with_inv(
+                trigger_global,
+                inv_global,
+                world_aabb,
+                cand.pos,
+                cand.radius,
+                cand.height,
+            ) {
+                current_inside.insert(cand.entity_id);
+            }
         }
     }
 
