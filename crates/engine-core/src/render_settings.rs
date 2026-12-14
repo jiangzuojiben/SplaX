@@ -262,56 +262,6 @@ pub enum SortMode {
     GpuRadix,
 }
 
-/// Primary splat rasterization architecture.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SplatRasterMode {
-    /// Existing 2-pass Early-Z + Sorted Translucent (Pixel/HD-2D/Painterly default, 100% compatible).
-    #[default]
-    LegacyEarlyZ,
-    /// P1: 2DGS homogeneous ray-disk exact intersection + single-pass Visibility Buffer + zero-overdraw fullscreen G-Buffer Resolve.
-    VisBuffer2dgs,
-}
-
-impl SplatRasterMode {
-    pub const ALL: [SplatRasterMode; 2] = [
-        SplatRasterMode::LegacyEarlyZ,
-        SplatRasterMode::VisBuffer2dgs,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::LegacyEarlyZ => "Legacy Early-Z (2-Pass)",
-            Self::VisBuffer2dgs => "2DGS Visibility Buffer (P1)",
-        }
-    }
-}
-
-/// Normal-filtering strategy applied after splat G-Buffer rasterization.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum NormalFilterMode {
-    /// O(W×H) screen-space 5×5 joint-bilateral normal filter (same-instance, depth & crease aware).
-    #[default]
-    ScreenBilateral,
-    /// Legacy O(N) object-space additive EWA normal & tangent-plane depth accumulation.
-    ObjectEwa,
-}
-
-impl NormalFilterMode {
-    pub const ALL: [NormalFilterMode; 2] = [
-        NormalFilterMode::ScreenBilateral,
-        NormalFilterMode::ObjectEwa,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ScreenBilateral => "Screen Bilateral (5x5)",
-            Self::ObjectEwa => "Object EWA (Legacy)",
-        }
-    }
-}
-
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -2699,14 +2649,10 @@ pub struct RenderSettings {
     pub pixel_scale: u32,
     pub sort_mode: SortMode,
     #[serde(default)]
-    pub raster_mode: SplatRasterMode,
-    #[serde(default)]
     pub stochastic_alpha: bool,
     /// P2: Use 32-byte compact static splat storage (`SplatCompact32B`, 50% VRAM) during GPU projection when available.
     #[serde(default)]
     pub use_compact_32b_static: bool,
-    #[serde(default)]
-    pub normal_filter_mode: NormalFilterMode,
     pub splat_scale: f32,
     #[serde(default = "default_sh_max_degree")]
     pub sh_max_degree: u8,
@@ -2761,10 +2707,8 @@ impl Default for RenderSettings {
         Self {
             pixel_scale: 3,
             sort_mode: SortMode::GpuRadix,
-            raster_mode: SplatRasterMode::LegacyEarlyZ,
             stochastic_alpha: false,
             use_compact_32b_static: false,
-            normal_filter_mode: NormalFilterMode::ScreenBilateral,
             splat_scale: 1.0,
             sh_max_degree: default_sh_max_degree(),
             sh_strength: default_sh_strength(),
@@ -2882,12 +2826,7 @@ impl RenderSettings {
                 padded_splats,
                 self.debug_view as u32,
                 (if self.animate { 1u32 } else { 0u32 })
-                    | (if self.stochastic_alpha { 1u32 << 2 } else { 0u32 })
-                    | (if self.raster_mode == SplatRasterMode::VisBuffer2dgs {
-                        1u32 << 3
-                    } else {
-                        0u32
-                    }),
+                    | (if self.stochastic_alpha { 1u32 << 2 } else { 0u32 }),
             ],
             sun_color: [
                 srgb_f32_to_linear(self.sun_color_srgb[0]),
@@ -3280,5 +3219,35 @@ mod tests {
         let lighting: LightingSettings =
             ron::from_str("(gi_tier: full_vct_ssgi_ssr, ssgi_intensity: 1.05)").unwrap();
         assert_eq!(lighting.gi_tier, GiTier::WorldRcVctSsr);
+
+        let legacy_full_ron: RenderSettings = ron::from_str(
+            r#"(
+                pixel_scale: 1,
+                sort_mode: gpu_radix,
+                raster_mode: legacy_early_z,
+                normal_filter_mode: object_ewa,
+                splat_scale: 1.0,
+                footprint_override: None,
+                footprint_softness: 0.04,
+                bayer_alpha_dither: false,
+                use_color_ramps: false,
+                dither_mode: none,
+                dither_strength: 0.0,
+                outline_enabled: false,
+                outline_depth_thresh: 0.55,
+                outline_normal_thresh: -1.0,
+                outline_color_srgb: (0.08, 0.06, 0.12),
+                sun_azimuth_deg: 45.0,
+                sun_elevation_deg: 45.0,
+                relight_strength: 1.0,
+                ambient_strength: 0.25,
+                background_srgb: (0.1, 0.1, 0.1),
+                animate: true,
+                anim_speed: 1.0,
+                debug_view: final,
+            )"#,
+        )
+        .expect("legacy RON with removed raster_mode/normal_filter_mode fields must deserialize cleanly");
+        assert_eq!(legacy_full_ron.pixel_scale, 1);
     }
 }

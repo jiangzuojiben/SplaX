@@ -3,8 +3,8 @@ use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_core::dirty::DirtyFlags;
 use engine_core::render_settings::{
     ColorManagementSettings, DebugView, DitherMode, EdgeSupersampleMode, FootprintShape,
-    GlyphAsciiSettings, LightingSettings, NormalFilterMode, PainterlySettings, PostProcessSettings,
-    RenderSettings, SortMode, SplatRasterMode, StylizationPipelineMode,
+    GlyphAsciiSettings, LightingSettings, PainterlySettings, PostProcessSettings, RenderSettings,
+    SortMode, StylizationPipelineMode,
 };
 use engine_chemistry::ElementKind;
 use engine_ecs::components::EntityId;
@@ -106,13 +106,9 @@ pub struct RenderSettingsPatch {
     pub pixel_scale: Option<u32>,
     pub sort_mode: Option<SortMode>,
     #[serde(default)]
-    pub raster_mode: Option<SplatRasterMode>,
-    #[serde(default)]
     pub stochastic_alpha: Option<bool>,
     #[serde(default)]
     pub use_compact_32b_static: Option<bool>,
-    #[serde(default)]
-    pub normal_filter_mode: Option<NormalFilterMode>,
     pub splat_scale: Option<f32>,
     pub footprint_override: Option<Option<FootprintShape>>,
     pub footprint_softness: Option<f32>,
@@ -196,17 +192,11 @@ impl RenderSettingsPatch {
         if let Some(v) = self.sort_mode {
             s.sort_mode = v;
         }
-        if let Some(v) = self.raster_mode {
-            s.raster_mode = v;
-        }
         if let Some(v) = self.stochastic_alpha {
             s.stochastic_alpha = v;
         }
         if let Some(v) = self.use_compact_32b_static {
             s.use_compact_32b_static = v;
-        }
-        if let Some(v) = self.normal_filter_mode {
-            s.normal_filter_mode = v;
         }
         if let Some(v) = self.splat_scale {
             s.splat_scale = v.clamp(0.1, 5.0);
@@ -781,13 +771,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_settings_patch_applies_none_mode_normal_filter_and_edge_supersample() {
+    fn render_settings_patch_applies_none_mode_and_edge_supersample() {
         let mut s = RenderSettings::default();
         s.pixel_scale = 4;
 
         let dirty = RenderSettingsPatch {
             pipeline_mode: Some(StylizationPipelineMode::None),
-            normal_filter_mode: Some(NormalFilterMode::ObjectEwa),
+            stochastic_alpha: Some(true),
             edge_supersample: Some(EdgeSupersampleMode::EdgeCoverage2x2),
             ..Default::default()
         }
@@ -797,7 +787,7 @@ mod tests {
         assert_eq!(s.pipeline_mode, StylizationPipelineMode::None);
         assert_eq!(s.effective_pixel_scale(), 1);
         assert_eq!(s.pixel_scale, 4, "switching to None must preserve saved pixel_scale");
-        assert_eq!(s.normal_filter_mode, NormalFilterMode::ObjectEwa);
+        assert!(s.stochastic_alpha);
         assert_eq!(s.edge_supersample, EdgeSupersampleMode::EdgeCoverage2x2);
 
         let preset_dirty = RenderSettingsPatch {

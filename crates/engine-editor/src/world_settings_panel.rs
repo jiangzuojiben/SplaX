@@ -4,7 +4,7 @@
 //! and Rendering Pipeline / Ambient Animation / Still Frame Capture.
 
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_core::render_settings::{NormalFilterMode, SortMode};
+use engine_core::render_settings::SortMode;
 use engine_runtime::host::EngineHost;
 use std::path::PathBuf;
 
@@ -108,28 +108,6 @@ pub fn draw_world_settings_panel(
                             ));
                         }
                     });
-
-                    let mut nf_changed = false;
-                    egui::ComboBox::from_label("Normal Filter")
-                        .selected_text(s.normal_filter_mode.label())
-                        .show_ui(ui, |ui| {
-                            for mode in NormalFilterMode::ALL {
-                                nf_changed |= ui
-                                    .selectable_value(&mut s.normal_filter_mode, mode, mode.label())
-                                    .changed();
-                            }
-                        });
-                    if nf_changed {
-                        commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    normal_filter_mode: Some(s.normal_filter_mode),
-                                    ..Default::default()
-                                },
-                            },
-                            None,
-                        ));
-                    }
 
                     ui.separator();
                     if ui

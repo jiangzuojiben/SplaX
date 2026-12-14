@@ -73,6 +73,7 @@ struct VsOut {
     @location(5) @interpolate(flat) flags_bits: u32,
     @location(6) @interpolate(flat) splat_idx: u32,
     @location(7) @interpolate(flat) inst_idx: u32,
+    @location(8) @interpolate(flat) inv_axes: vec4<f32>,
 };
 
 struct FsVisOut {
@@ -132,6 +133,7 @@ fn vs_main(
     out.flags_bits = p.entity_meta.w;
     out.splat_idx = splat_idx;
     out.inst_idx = inst_idx;
+    out.inv_axes = p.inv_axes;
     return out;
 }
 
@@ -155,6 +157,7 @@ fn fs_main(in: VsOut) -> FsVisOut {
     var footprint_id = (in.meta_bits >> 16u) & 7u;
     let seed = (in.meta_bits >> 24u) & 0xFFu;
     let pixel_override = (in.flags_bits >> 18u) & 1u;
+    let analytic_cell = (in.flags_bits & PROJ_FLAG_ANALYTIC_CELL) != 0u;
     let override_fp = u32(style.splat_params.y);
     if (override_fp > 0u && pixel_override == 0u) {
         footprint_id = (override_fp - 1u) & 7u;
@@ -188,14 +191,28 @@ fn fs_main(in: VsOut) -> FsVisOut {
 
     var alpha = 0.0;
     if (footprint_id == 0u) {
-        let q_screen = max(conic.x * d.x * d.x + 2.0 * conic.y * d.x * d.y + conic.z * d.y * d.y, 0.0);
-        // 2DGS object-space + 0.6px screen-space low-pass filter (Huang et al., SIGGRAPH 2024)
-        let q_lp = dot(d, d) / 0.36;
-        let q_eff = select(q_screen, min(hit.mahalanobis_q, q_lp), hit.valid);
-        if (q_eff > 8.4) {
-            discard;
+        if (analytic_cell) {
+            let len1 = length(in.inv_axes.xy);
+            let len2 = length(in.inv_axes.zw);
+            let u1 = select(vec2<f32>(1.0, 0.0), in.inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
+            let u2 = select(vec2<f32>(0.0, 1.0), in.inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
+            let s1 = 1.0 / max(1.85 * len1, 1e-4);
+            let s2 = 1.0 / max(1.85 * len2, 1e-4);
+            let cov = eval_elongated_gaussian_cell_cov(d, u1, u2, s1, s2);
+            if (cov <= 1e-3) {
+                discard;
+            }
+            alpha = opacity * cov;
+        } else {
+            let q_screen = max(conic.x * d.x * d.x + 2.0 * conic.y * d.x * d.y + conic.z * d.y * d.y, 0.0);
+            // 2DGS object-space + 0.6px screen-space low-pass filter (Huang et al., SIGGRAPH 2024)
+            let q_lp = dot(d, d) / 0.36;
+            let q_eff = select(q_screen, min(hit.mahalanobis_q, q_lp), hit.valid);
+            if (q_eff > 8.4) {
+                discard;
+            }
+            alpha = opacity * exp(-0.5 * q_eff);
         }
-        alpha = opacity * exp(-0.5 * q_eff);
     } else {
         let u_local = in.local_uv;
         if (abs(u_local.x) > 1.2 || abs(u_local.y) > 1.2) {
@@ -243,7 +260,7 @@ fn fs_main(in: VsOut) -> FsVisOut {
         if (alpha < bayer4x4_vis(px)) {
             discard;
         }
-    } else if (alpha < 0.14) {
+    } else if (alpha < select(0.14, 0.10, analytic_cell)) {
         discard;
     }
 

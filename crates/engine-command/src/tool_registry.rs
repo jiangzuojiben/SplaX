@@ -188,7 +188,8 @@ pub fn check_render_settings_patch_allowed_in_grading_scope(
     if patch.pipeline_mode.is_some() { forbidden.push("pipeline_mode"); }
     if patch.pixel_scale.is_some() { forbidden.push("pixel_scale"); }
     if patch.sort_mode.is_some() { forbidden.push("sort_mode"); }
-    if patch.normal_filter_mode.is_some() { forbidden.push("normal_filter_mode"); }
+    if patch.stochastic_alpha.is_some() { forbidden.push("stochastic_alpha"); }
+    if patch.use_compact_32b_static.is_some() { forbidden.push("use_compact_32b_static"); }
     if patch.splat_scale.is_some() { forbidden.push("splat_scale"); }
     if patch.footprint_override.is_some() { forbidden.push("footprint_override"); }
     if patch.footprint_softness.is_some() { forbidden.push("footprint_softness"); }

@@ -10,7 +10,7 @@ use crate::theme;
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
 use engine_core::platform::RenderQualityTier;
 use engine_core::render_settings::{
-    GiTier, NormalFilterMode, SortMode, SplatRasterMode, StylizationPipelineMode, UpscalerMode,
+    GiTier, SortMode, StylizationPipelineMode, UpscalerMode,
 };
 use engine_runtime::host::EngineHost;
 
@@ -279,27 +279,18 @@ pub fn draw_graphics_settings_panel(
             egui::CollapsingHeader::new("Splat Rasterization & Geometry (P1 / P2)")
                 .default_open(true)
                 .show(ui, |ui| {
-                    let mut rm_changed = false;
-                    egui::ComboBox::from_label("Raster Mode")
-                        .selected_text(s.raster_mode.label())
-                        .show_ui(ui, |ui| {
-                            for mode in SplatRasterMode::ALL {
-                                rm_changed |= ui
-                                    .selectable_value(&mut s.raster_mode, mode, mode.label())
-                                    .changed();
-                            }
-                        });
-                    if rm_changed {
-                        commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    raster_mode: Some(s.raster_mode),
-                                    ..Default::default()
-                                },
-                            },
-                            None,
-                        ));
-                    }
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Rasterizer:")
+                                .size(11.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.label(
+                            egui::RichText::new("2DGS Visibility Buffer (4B/px) + Bilateral Normals")
+                                .size(11.5)
+                                .color(theme::PLAY_GREEN),
+                        );
+                    });
 
                     if ui
                         .checkbox(
@@ -353,28 +344,6 @@ pub fn draw_graphics_settings_panel(
                             ));
                         }
                     });
-
-                    let mut nf_changed = false;
-                    egui::ComboBox::from_label("Normal Filter")
-                        .selected_text(s.normal_filter_mode.label())
-                        .show_ui(ui, |ui| {
-                            for mode in NormalFilterMode::ALL {
-                                nf_changed |= ui
-                                    .selectable_value(&mut s.normal_filter_mode, mode, mode.label())
-                                    .changed();
-                            }
-                        });
-                    if nf_changed {
-                        commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    normal_filter_mode: Some(s.normal_filter_mode),
-                                    ..Default::default()
-                                },
-                            },
-                            None,
-                        ));
-                    }
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -513,7 +482,7 @@ pub fn draw_graphics_settings_panel(
 #[cfg(test)]
 mod tests {
     use engine_command::command::RenderSettingsPatch;
-    use engine_core::render_settings::{RenderSettings, SplatRasterMode, StylizationPipelineMode};
+    use engine_core::render_settings::{RenderSettings, StylizationPipelineMode};
 
     #[test]
     fn graphics_settings_patches_and_presets_roundtrip() {
@@ -525,13 +494,11 @@ mod tests {
         // Desktop Realistic preset enables RT Glossy within 0.35..=0.42
         let p_desk = RenderSettingsPatch {
             style_preset: Some("desktop_realistic".into()),
-            raster_mode: Some(SplatRasterMode::VisBuffer2dgs),
             stochastic_alpha: Some(true),
             ..Default::default()
         };
         p_desk.apply_to(&mut s);
         assert_eq!(s.pipeline_mode, StylizationPipelineMode::None);
-        assert_eq!(s.raster_mode, SplatRasterMode::VisBuffer2dgs);
         assert!(s.stochastic_alpha);
         assert!(s.lighting.rt_glossy_reflections);
         assert!((0.35..=0.42).contains(&s.lighting.rt_glossy_max_roughness));
