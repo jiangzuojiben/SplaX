@@ -309,6 +309,11 @@ pub struct EngineHost {
     pub(crate) pending_sim_dt: f32,
     pub(crate) play_world_visuals_dirty: bool,
     play_world_structure_dirty: bool,
+    /// Baseline `PixelMaterialComp` snapshot for Play-mode entities whose splats have been baked
+    /// into `self.pool` (including runtime-spawned `DebrisIsland`s and transitioned Play scenes),
+    /// so `play_material_override` only flags genuine runtime color/opacity edits instead of
+    /// flat-overriding runtime-spawned entities with their material color.
+    play_baked_materials: HashMap<EntityId, PixelMaterialComp>,
     pub(crate) edit_anim_preview_active: bool,
     /// Transient world-space bone matrices cached during Edit-mode Timeline scrub preview so
     /// Viewport 3D bone & socket gizmos track the scrubbed pose without mutating `state.world`.
@@ -792,6 +797,7 @@ impl EngineHost {
             pending_sim_dt: 1.0 / 60.0,
             play_world_visuals_dirty: false,
             play_world_structure_dirty: false,
+            play_baked_materials: HashMap::new(),
             edit_anim_preview_active: false,
             edit_anim_preview_bones: HashMap::new(),
             prev_kinematic_collider_pos: HashMap::new(),
@@ -3010,6 +3016,12 @@ impl EngineHost {
         sync_audio_bank_for_play(&mut pw, &mut self.audio);
         self.enhanced_input.reset_play_state();
         self.sync_player_input_components_for_play(&pw);
+        sync_play_baked_materials_baseline_fields(
+            &mut self.play_baked_materials,
+            &self.entity_to_instance,
+            &pw,
+            true,
+        );
         self.play_world = Some(pw);
         self.start_auto_play_sequencers();
         self.scripts.reset_for_play();
@@ -3128,6 +3140,7 @@ impl EngineHost {
         }
         self.play_world_visuals_dirty = false;
         self.play_world_structure_dirty = false;
+        self.play_baked_materials.clear();
         self.edit_anim_preview_active = false;
         self.edit_anim_preview_bones.clear();
         self.prev_kinematic_collider_pos.clear();
@@ -5166,6 +5179,7 @@ impl EngineHost {
         let mut new_pw = clone_play_world_initialized(&new_edit_world);
         self.current_scene_uri = uri.to_string();
         sync_audio_bank_for_play(&mut new_pw, &mut self.audio);
+        self.play_baked_materials.clear();
         self.rebuild_play_gpu_world(device, queue, &mut new_pw);
         self.play_world_structure_dirty = true;
         self.pending_anim_init_pose = true;
@@ -5455,11 +5469,16 @@ impl EngineHost {
                 if let Some(cur) = self.pool.instances_cpu.get(inst_idx as usize) {
                     new_inst.entity_id_flags[3] = cur.entity_id_flags[3];
                     new_inst.entity_id_flags[2] |=
-                        cur.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT;
+                        cur.entity_id_flags[2] & PLAY_SYNC_PRESERVED_INSTANCE_FLAGS;
                 }
 
-                if let Some(m) = play_material_override(&self.state.world, pw, eid) {
-                    new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, true);
+                if let Some(m) = play_material_override(
+                    &self.state.world,
+                    &self.play_baked_materials,
+                    pw,
+                    eid,
+                ) {
+                    new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, m.tint_override);
                 }
 
                 let changed = self
@@ -5505,6 +5524,12 @@ impl EngineHost {
                 pw,
                 &mut self.state.assets,
                 Some(self.state.bake_resolution),
+            );
+            sync_play_baked_materials_baseline_fields(
+                &mut self.play_baked_materials,
+                &assembled.entity_to_instance,
+                pw,
+                false,
             );
             let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
                 .ecs
@@ -5613,8 +5638,14 @@ impl EngineHost {
                         .map(|e| pw.ecs.get::<&SplatAssetRefComp>(e).is_ok())
                         .unwrap_or(false);
                     if !is_external {
-                        if let Some(m) = play_material_override(&self.state.world, pw, eid) {
-                            new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, true);
+                        if let Some(m) = play_material_override(
+                            &self.state.world,
+                            &self.play_baked_materials,
+                            pw,
+                            eid,
+                        ) {
+                            new_inst =
+                                new_inst.with_tint_override(m.color, m.opacity_mult, m.tint_override);
                         }
                     }
                     let changed = self
@@ -6452,6 +6483,12 @@ impl EngineHost {
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.cached_world_bounds = None;
             self.entity_to_instance = assembled.entity_to_instance;
+            sync_play_baked_materials_baseline_fields(
+                &mut self.play_baked_materials,
+                &self.entity_to_instance,
+                &pw,
+                false,
+            );
             self.sync_semantic_motion_bindings(device);
             self.entity_to_material = assembled.entity_to_material;
             self.dynamic_splat_ranges = assembled
@@ -6954,14 +6991,7 @@ impl EngineHost {
         let mut total_removed = 0usize;
         let mut total_secondary = 0usize;
         let mut any_mpm_voxel_modified = false;
-        let mut pending_islands: Vec<(
-            String,
-            Mat4,
-            f32,
-            u16,
-            u32,
-            engine_destruct::DebrisIsland,
-        )> = Vec::new();
+        let mut pending_islands: Vec<PendingDebrisIslandSpawn> = Vec::new();
         let mut fire_ignitions: Vec<([f32; 2], f32)> = Vec::new();
         let mut fx_batch = crate::living_fx_bridge::DestructFxBatch::default();
 
@@ -7007,6 +7037,11 @@ impl EngineHost {
                     .get::<&Name>(e)
                     .map(|n| n.0.clone())
                     .unwrap_or_else(|_| format!("Voxel_{}", eid.0));
+                let parent_material = pw
+                    .ecs
+                    .get::<&PixelMaterialComp>(e)
+                    .ok()
+                    .map(|m| (*m).clone());
                 let is_mpm_ent = self
                     .mpm_meta
                     .as_ref()
@@ -7073,14 +7108,15 @@ impl EngineHost {
                     fx_batch
                         .falling_islands
                         .push((wpos, wvel, island.voxel_count, island_color));
-                    pending_islands.push((
-                        parent_name.clone(),
-                        global,
+                    pending_islands.push(PendingDebrisIslandSpawn {
+                        parent_name: parent_name.clone(),
+                        parent_global: global,
                         splat_scale,
                         outline_group,
-                        generation,
+                        parent_gen: generation,
+                        parent_material: parent_material.clone(),
                         island,
-                    ));
+                    });
                 }
             }
         }
@@ -7265,22 +7301,22 @@ impl EngineHost {
 
     fn spawn_detached_islands_in_play_world(
         pw: &mut GameWorld,
-        islands: Vec<(
-            String,
-            Mat4,
-            f32,
-            u16,
-            u32,
-            engine_destruct::DebrisIsland,
-        )>,
+        islands: Vec<PendingDebrisIslandSpawn>,
     ) -> usize {
         if islands.is_empty() {
             return 0;
         }
         let mut spawned = 0usize;
-        for (idx, (parent_name, parent_global, splat_scale, outline_group, parent_gen, island)) in
-            islands.into_iter().enumerate()
-        {
+        for (idx, item) in islands.into_iter().enumerate() {
+            let PendingDebrisIslandSpawn {
+                parent_name,
+                parent_global,
+                splat_scale,
+                outline_group,
+                parent_gen,
+                parent_material,
+                island,
+            } = item;
             if island.voxel_count == 0 {
                 continue;
             }
@@ -7309,20 +7345,22 @@ impl EngineHost {
                 initial_angular_velocity: world_ang_vel.to_array(),
                 ..MpmBodyComp::default()
             };
+            let mut debris_mat = parent_material.unwrap_or_else(|| PixelMaterialComp {
+                color: [220, 214, 204],
+                ramp_id: 2,
+                outline_group_id: outline_group,
+                ..PixelMaterialComp::default()
+            });
+            debris_mat.outline_group_id = outline_group;
+            // Detached DebrisIsland splats carry per-voxel VoxelPalette RGB & inner fracture colors;
+            // never let a flat tint_override mask the palette!
+            debris_mat.tint_override = false;
             let bp = EntityBlueprint {
                 name: format!("{parent_name}_Debris_{}", idx + 1),
                 transform: tr,
                 ..EntityBlueprint::default()
             }
-            .with_comp(
-                "material",
-                &PixelMaterialComp {
-                    color: [220, 214, 204],
-                    ramp_id: 2,
-                    outline_group_id: outline_group,
-                    ..PixelMaterialComp::default()
-                },
-            )
+            .with_comp("material", &debris_mat)
             .with_comp("mpm_body", &mpm_body)
             .with_comp("destructible_voxel", &dv);
             pw.spawn_blueprint(bp);
@@ -7483,6 +7521,12 @@ impl EngineHost {
                 .collect();
             self.dynamic_splat_active_counts.clear();
         }
+        sync_play_baked_materials_baseline_fields(
+            &mut self.play_baked_materials,
+            &self.entity_to_instance,
+            pw,
+            false,
+        );
         self.pool.set_use_live(true);
         self.pending_rest_to_live_copy = true;
         self.pending_mpm_reset = false;
@@ -7866,14 +7910,7 @@ impl EngineHost {
             let mut any_voxel_changed = false;
             let mut any_mpm_voxel_modified = false;
             let mut mutated_vids: Vec<EntityId> = Vec::new();
-            let mut spawned_islands: Vec<(
-                String,
-                Mat4,
-                f32,
-                u16,
-                u32,
-                engine_destruct::DebrisIsland,
-            )> = Vec::new();
+            let mut spawned_islands: Vec<PendingDebrisIslandSpawn> = Vec::new();
             let mut secondary_blasts: Vec<Vec3> = Vec::new();
 
             for (vid, hot_spots) in burn_tasks {
@@ -7904,6 +7941,11 @@ impl EngineHost {
                     .get::<&Name>(ve)
                     .map(|n| n.0.clone())
                     .unwrap_or_else(|_| format!("Voxel_{}", vid.0));
+                let parent_material = pw
+                    .ecs
+                    .get::<&PixelMaterialComp>(ve)
+                    .ok()
+                    .map(|m| (*m).clone());
 
                 let Ok(mut dv) = pw.ecs.get::<&mut DestructibleVoxelComp>(ve) else {
                     continue;
@@ -7948,14 +7990,15 @@ impl EngineHost {
                         secondary_blasts.push(global.transform_point3(Vec3::from(sec)));
                     }
                     for island in res.detached_islands {
-                        spawned_islands.push((
-                            parent_name.clone(),
-                            global,
+                        spawned_islands.push(PendingDebrisIslandSpawn {
+                            parent_name: parent_name.clone(),
+                            parent_global: global,
                             splat_scale,
                             outline_group,
-                            generation,
+                            parent_gen: generation,
+                            parent_material: parent_material.clone(),
                             island,
-                        ));
+                        });
                     }
                 }
             }
@@ -8284,6 +8327,7 @@ impl EngineHost {
             Self::sync_single_play_world_instance_fields(
                 queue,
                 &self.state.world,
+                &self.play_baked_materials,
                 pw,
                 self.mpm_meta.as_ref(),
                 &self.entity_to_material,
@@ -8315,6 +8359,7 @@ impl EngineHost {
             Self::sync_single_play_world_instance_fields(
                 queue,
                 &self.state.world,
+                &self.play_baked_materials,
                 pw,
                 self.mpm_meta.as_ref(),
                 &self.entity_to_material,
@@ -8330,6 +8375,7 @@ impl EngineHost {
     fn sync_single_play_world_instance_fields(
         queue: &wgpu::Queue,
         edit_world: &GameWorld,
+        play_baked_materials: &HashMap<EntityId, PixelMaterialComp>,
         pw: &GameWorld,
         mpm_meta: Option<&MpmSceneMeta>,
         entity_to_material: &HashMap<EntityId, u32>,
@@ -8369,10 +8415,10 @@ impl EngineHost {
             if let Some(cur) = pool.instances_cpu.get(inst_idx as usize) {
                 new_inst.entity_id_flags[3] = cur.entity_id_flags[3];
                 new_inst.entity_id_flags[2] |=
-                    cur.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT;
+                    cur.entity_id_flags[2] & PLAY_SYNC_PRESERVED_INSTANCE_FLAGS;
             }
-            if let Some(m) = play_material_override(edit_world, pw, eid) {
-                new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, true);
+            if let Some(m) = play_material_override(edit_world, play_baked_materials, pw, eid) {
+                new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, m.tint_override);
             }
             let changed = pool
                 .instances_cpu
@@ -8403,8 +8449,11 @@ impl EngineHost {
                     .map(|e| pw.ecs.get::<&SplatAssetRefComp>(e).is_ok())
                     .unwrap_or(false);
                 if !is_external {
-                    if let Some(m) = play_material_override(edit_world, pw, eid) {
-                        new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, true);
+                    if let Some(m) =
+                        play_material_override(edit_world, play_baked_materials, pw, eid)
+                    {
+                        new_inst =
+                            new_inst.with_tint_override(m.color, m.opacity_mult, m.tint_override);
                     }
                 }
                 let changed = pool
@@ -18102,6 +18151,408 @@ transform: Transform {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn play_material_override_preserves_runtime_debris_and_supports_explicit_flash() {
+        engine_scene::plugins::ensure_builtin_components_registered();
+        let mut edit_world = GameWorld::new(engine_ecs::world::SceneMeta::default());
+        let edit_id = edit_world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Castle".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "material",
+                &PixelMaterialComp {
+                    color: [188, 167, 140],
+                    opacity: 1.0,
+                    ..PixelMaterialComp::default()
+                },
+            ),
+        );
+
+        let mut play_world = edit_world.clone_snapshot();
+        // Runtime-spawned DebrisIsland exists ONLY in play_world, NOT in edit_world!
+        let debris_id = play_world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Castle_Debris_1".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "material",
+                &PixelMaterialComp {
+                    color: [220, 214, 204],
+                    ramp_id: 2,
+                    tint_override: false,
+                    ..PixelMaterialComp::default()
+                },
+            ),
+        );
+
+        // 1. Even before baseline recording, runtime-spawned entity without tint_override must NOT override RGB.
+        let empty_baked: HashMap<EntityId, PixelMaterialComp> = HashMap::new();
+        assert!(
+            play_material_override(&edit_world, &empty_baked, &play_world, debris_id).is_none(),
+            "Runtime-spawned DebrisIsland absent from edit_world must never trigger flat tint override"
+        );
+
+        // 2. Once recorded in play_baked_materials, unchanged DebrisIsland returns None.
+        let mut baked = HashMap::new();
+        let mut inst_map = HashMap::new();
+        inst_map.insert(edit_id, 0);
+        inst_map.insert(debris_id, 1);
+        sync_play_baked_materials_baseline_fields(&mut baked, &inst_map, &play_world, false);
+        assert!(
+            play_material_override(&edit_world, &baked, &play_world, debris_id).is_none(),
+            "Unmodified runtime DebrisIsland must return None from play_material_override"
+        );
+
+        // 3. Explicit runtime hit-flash (mutating color on DebrisIsland) enables tint_override,
+        //    and restoring its color clears the override cleanly.
+        {
+            let pe = play_world.hecs_entity(debris_id).unwrap();
+            play_world
+                .ecs
+                .get::<&mut PixelMaterialComp>(pe)
+                .unwrap()
+                .color = [255, 255, 255];
+        }
+        let flash = play_material_override(&edit_world, &baked, &play_world, debris_id)
+            .expect("Explicit hit-flash on runtime-spawned entity must produce PlayMaterialOverride");
+        assert!(flash.tint_override);
+        assert_eq!(flash.color, [255, 255, 255]);
+
+        {
+            let pe = play_world.hecs_entity(debris_id).unwrap();
+            play_world
+                .ecs
+                .get::<&mut PixelMaterialComp>(pe)
+                .unwrap()
+                .color = [220, 214, 204];
+        }
+        assert!(
+            play_material_override(&edit_world, &baked, &play_world, debris_id).is_none(),
+            "Restoring hit-flash color on runtime entity must clear tint override"
+        );
+
+        // 4. Opacity-only runtime change on an Edit entity must preserve per-splat RGB (tint_override == false).
+        {
+            let pe = play_world.hecs_entity(edit_id).unwrap();
+            play_world
+                .ecs
+                .get::<&mut PixelMaterialComp>(pe)
+                .unwrap()
+                .opacity = 0.5;
+        }
+        let fade = play_material_override(&edit_world, &baked, &play_world, edit_id)
+            .expect("Opacity-only edit must produce PlayMaterialOverride");
+        assert!(
+            !fade.tint_override,
+            "Opacity-only change must NOT enable INSTANCE_FLAG_TINT_OVERRIDE"
+        );
+        assert!((fade.opacity_mult - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn debris_island_preserves_voxel_palette_across_play_ecs_sync() {
+        use engine_destruct::{
+            AnchorPolicy, DestructibleVoxelComp, VoxelMaterialDef, VoxelMaterialKind,
+            VoxelPalette, VoxelRecipe, VoxelVolume,
+        };
+        use engine_ecs::components::PointLightComp;
+        use engine_gpu::splat_pool::INSTANCE_FLAG_TINT_OVERRIDE;
+        use engine_splat::types::MAT_FLAG_TINT_OVERRIDE;
+
+        let Ok(gpu) = engine_gpu::context::GpuContext::new_headless() else {
+            return;
+        };
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            480,
+            320,
+            None,
+        );
+
+        // Build a 5-slot custom VoxelPalette tower matching the reported sandstone/cyan-green/orange/brown/gray colors.
+        let mut pal = VoxelPalette::default();
+        pal.set(
+            8,
+            VoxelMaterialDef::from_rgb_and_kind("Sandstone", [188, 167, 140], VoxelMaterialKind::Stone),
+        );
+        pal.set(
+            9,
+            VoxelMaterialDef::from_rgb_and_kind("CyanDome", [158, 164, 110], VoxelMaterialKind::Stone),
+        );
+        pal.set(
+            10,
+            VoxelMaterialDef::from_rgb_and_kind("OrangeMechanism", [255, 148, 0], VoxelMaterialKind::Stone),
+        );
+        pal.set(
+            11,
+            VoxelMaterialDef::from_rgb_and_kind("DarkRelief", [118, 100, 86], VoxelMaterialKind::Stone),
+        );
+        pal.set(
+            12,
+            VoxelMaterialDef::from_rgb_and_kind("DarkGray", [75, 75, 75], VoxelMaterialKind::Stone),
+        );
+
+        // Lower anchored pillar (y=0..4) supporting a heavy 5-color upper crown (y=4..10) so blasting y=2 detaches a large DebrisIsland!
+        let mut vol = VoxelVolume::new_empty([8, 10, 8], 0.25, AnchorPolicy::BottomLayer);
+        vol.palette = pal.clone();
+        for y in 0..4 {
+            for z in 3..5 {
+                for x in 3..5 {
+                    vol.set_id(x, y, z, 8);
+                }
+            }
+        }
+        for y in 4..10 {
+            for z in 1..7 {
+                for x in 1..7 {
+                    let slot = match (x + y) % 5 {
+                        0 => 8,
+                        1 => 9,
+                        2 => 10,
+                        3 => 11,
+                        _ => 12,
+                    };
+                    vol.set_id(x, y, z, slot);
+                }
+            }
+        }
+        let dv = DestructibleVoxelComp::new(VoxelRecipe::from_volume_compressed(&vol), 0.25)
+            .with_palette(pal);
+
+        let mut world = GameWorld::new(engine_ecs::world::SceneMeta::default());
+        let castle_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "MultiColorCastle".into(),
+                transform: Transform {
+                    pos: [0.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "material",
+                &PixelMaterialComp {
+                    color: [188, 167, 140],
+                    roughness: 0.72,
+                    ramp_id: 1,
+                    tint_override: false,
+                    ..PixelMaterialComp::default()
+                },
+            )
+            .with_comp("destructible_voxel", &dv),
+        );
+        let light_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "PrePlacedBlastLight".into(),
+                transform: Transform {
+                    pos: [0.0, 3.0, 2.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "point_light",
+                &PointLightComp {
+                    enabled: true,
+                    color: [1.0, 0.8, 0.5],
+                    intensity: 4.0,
+                    radius: 8.0,
+                    ..Default::default()
+                },
+            ),
+        );
+
+        let tmp = std::env::temp_dir().join("splax_debris_palette_ecs_sync_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("scripts")).unwrap();
+        let script_src = format!(
+            r#"
+local M = {{}}
+local tick_n = 0
+function M.on_physics_tick(ctx, self, dt)
+    tick_n = tick_n + 1
+    if tick_n == 1 then
+        -- Blast ONLY the narrow base pillar (y=0.5, r=0.52) to cleanly detach the 216-voxel 5-color upper crown as a DebrisIsland
+        ctx.destruct.blast({{0.0, 0.5, 0.0}}, 0.52, 24.0, {castle})
+    elseif tick_n == 2 then
+        -- Trigger all 3 reported Play-mode ECS sync paths while DebrisIsland is active:
+        -- (1) ctx.world.spawn_entity with short TTL (structure_changed + later TTL despawn)
+        ctx.world.spawn_entity({{
+            name = "BlastFlash",
+            active = true,
+            transform = {{ pos = {{0.0, 1.5, 0.0}}, rot_deg = {{0, 0, 0}}, scale = {{1, 1, 1}} }},
+            components = {{
+                point_light = {{ enabled = true, color = {{1.0, 0.56, 0.18}}, intensity = 12.0, radius = 10.0 }},
+            }},
+        }}, 0.05)
+        -- (2) ctx.volume.spawn_smoke (spawns temporary VolumeComp entity -> structure_changed)
+        ctx.volume.spawn_smoke("BlastSmoke", {{0.0, 1.5, 0.0}}, {{2.0, 2.0, 2.0}}, 2.5, 0.06)
+        -- (3) pre-placed PointLight set_transform + set_light (dirty_instances)
+        ctx.world.set_transform({light}, {{ pos = {{0.5, 2.2, 1.0}} }})
+        ctx.world.set_light({light}, 14.0, {{1.0, 0.6, 0.2}}, true)
+    end
+end
+return M
+"#,
+            castle = castle_id.0,
+            light = light_id.0
+        );
+        std::fs::write(tmp.join("scripts").join("blast_driver.luau"), script_src).unwrap();
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "BlastDriver".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &engine_ecs::components::ScriptComp {
+                    script_path: "blast_driver".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ),
+        );
+
+        host.scripts = LuauRuntime::new(&tmp.join("scripts")).expect("LuauRuntime");
+        host.state.world = world;
+        host.state.world.rebuild_children_and_transforms();
+        host.sync_world_to_gpu(&gpu.device, &gpu.queue);
+        host.state.camera.target = Vec3::new(0.0, 1.4, 0.0);
+        host.state.camera.distance = 6.0;
+        host.state.camera.yaw = 0.6;
+        host.state.camera.pitch = 0.25;
+
+        host.enter_play();
+        // Tick 1: blast spawns DebrisIsland; Tick 2: spawn_entity + spawn_smoke + set_transform/set_light;
+        // Ticks 3..12: TTL despawns trigger additional structure_changed syncs!
+        host.step_sim(12, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        assert!(
+            !host
+                .scripts
+                .logs
+                .iter()
+                .any(|l| l.level == ScriptLogLevel::Error),
+            "Zero Luau errors expected: {:?}",
+            host.scripts.logs
+        );
+
+        // Also exercise full-world Sequencer O(1) instance sync path (`sync_play_world_instances_o1`).
+        let pw_clone = host.play_world.as_ref().unwrap().clone_snapshot();
+        host.sync_play_world_instances_o1(&gpu.queue, &pw_clone);
+
+        let pw = host.play_world.as_ref().expect("active play_world");
+        let debris_ids: Vec<EntityId> = pw
+            .entity_ids()
+            .iter()
+            .copied()
+            .filter(|&id| {
+                pw.hecs_entity(id)
+                    .and_then(|e| pw.ecs.get::<&Name>(e).ok().map(|n| n.0.contains("_Debris_")))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(
+            !debris_ids.is_empty(),
+            "Blast must detach at least one MultiColorCastle_Debris_* DebrisIsland"
+        );
+
+        for did in &debris_ids {
+            let inst_idx = *host
+                .entity_to_instance
+                .get(did)
+                .expect("DebrisIsland must have a GPU instance slot") as usize;
+            let inst = host.pool.instances_cpu[inst_idx];
+            assert_eq!(
+                inst.entity_id_flags[2] & INSTANCE_FLAG_TINT_OVERRIDE,
+                0,
+                "DebrisIsland #{} must NOT have INSTANCE_FLAG_TINT_OVERRIDE set after Play ECS sync (flags={:#x}, tint={:?})",
+                did.0,
+                inst.entity_id_flags[2],
+                inst.tint_material
+            );
+            let mat_slot = inst.material_id() as usize;
+            let mat_gpu = host.pool.materials_cpu[mat_slot];
+            let mat_flags = (mat_gpu.packed_ext[0] >> 30) & 0x3;
+            assert_eq!(
+                mat_flags & MAT_FLAG_TINT_OVERRIDE,
+                0,
+                "DebrisIsland #{} MaterialGpu must NOT set MAT_FLAG_TINT_OVERRIDE",
+                did.0
+            );
+            assert!(
+                (mat_gpu.pbr_params[1] - 0.72).abs() < 1e-3,
+                "DebrisIsland #{} must inherit parent PixelMaterialComp.roughness (0.72), got {}",
+                did.0,
+                mat_gpu.pbr_params[1]
+            );
+            // Verify baked splats owned by this DebrisIsland still carry distinct VoxelPalette colors (e.g. orange [255,148,0]).
+            let mut orange_splats = 0usize;
+            let mut distinct_rgb = HashSet::new();
+            for (s, &sid) in host
+                .pool_splats_cpu
+                .iter()
+                .zip(host.pool.splat_instance_ids_cpu.iter())
+            {
+                if sid as usize == inst_idx {
+                    let (rgb, _) = engine_splat::types::unpack_rgb_ramp(s.cov0_color[3]);
+                    distinct_rgb.insert(rgb);
+                    if rgb[0] > 210 && rgb[1] > 100 && rgb[1] < 190 && rgb[2] < 50 {
+                        orange_splats += 1;
+                    }
+                }
+            }
+            assert!(
+                distinct_rgb.len() >= 4 && orange_splats > 0,
+                "DebrisIsland #{} must preserve multi-color VoxelPalette splats (distinct_rgb={}, orange_splats={})",
+                did.0,
+                distinct_rgb.len(),
+                orange_splats
+            );
+        }
+
+        // Verify actual GPU base-color G-Buffer render preserves orange VoxelPalette pixels on screen
+        // (and does NOT collapse everything to flat gray-white RGB(220, 214, 204)).
+        let base_color_png = tmp.join("debris_base_color.png");
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.render_shot",
+            serde_json::json!({
+                "out": base_color_png,
+                "pass": "base_color",
+                "scale": 1
+            }),
+        )
+        .expect("render base-color pass");
+        let img = image::open(&base_color_png)
+            .expect("open base-color png")
+            .to_rgba8();
+        let mut orange_px = 0usize;
+        let mut gray_220_px = 0usize;
+        for px in img.pixels() {
+            let [r, g, b, _] = px.0;
+            if r > 200 && g > 100 && g < 185 && b < 45 {
+                orange_px += 1;
+            }
+            if r.abs_diff(220) <= 2 && g.abs_diff(214) <= 2 && b.abs_diff(204) <= 2 {
+                gray_220_px += 1;
+            }
+        }
+        assert!(
+            orange_px > 20,
+            "base-color G-Buffer must render vibrant orange VoxelPalette debris pixels (orange_px={orange_px}, gray_220_px={gray_220_px})"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -18267,6 +18718,59 @@ fn inject_terrain_trail_into_world(
     false
 }
 
+/// Immutable per-instance GPU feature bits preserved when Play-mode instance sync rebuilds
+/// a `GpuInstance` from transforms / active state (prevents wiping volumetric, shadow, crisp-normal,
+/// oct12-normal, or PBR sideband flags on MPM & static entities).
+const PLAY_SYNC_PRESERVED_INSTANCE_FLAGS: u32 = engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT
+    | engine_splat::types::INSTANCE_FLAG_VOLUMETRIC_MEDIA
+    | engine_splat::types::INSTANCE_FLAG_CRISP_NORMALS
+    | engine_splat::types::INSTANCE_FLAG_NO_SHADOW
+    | engine_splat::types::INSTANCE_FLAG_OCT12_NORMALS
+    | engine_splat::types::INSTANCE_FLAG_HAS_PBR_SIDEBAND;
+
+struct PendingDebrisIslandSpawn {
+    parent_name: String,
+    parent_global: Mat4,
+    splat_scale: f32,
+    outline_group: u16,
+    parent_gen: u32,
+    parent_material: Option<PixelMaterialComp>,
+    island: engine_destruct::DebrisIsland,
+}
+
+/// Snapshot baseline `PixelMaterialComp` for Play-mode entities whose splats have been baked
+/// into `GpuSplatPool`, preserving pre-existing baselines across incremental rebuilds (e.g. an
+/// active hit-flash on an existing entity) while pruning despawned entities.
+fn sync_play_baked_materials_baseline_fields(
+    play_baked_materials: &mut HashMap<EntityId, PixelMaterialComp>,
+    entity_to_instance: &HashMap<EntityId, u32>,
+    pw: &GameWorld,
+    reset: bool,
+) {
+    if reset {
+        play_baked_materials.clear();
+        for &eid in pw.entity_ids() {
+            if let Some(e) = pw.hecs_entity(eid) {
+                if let Ok(mat) = pw.ecs.get::<&PixelMaterialComp>(e) {
+                    play_baked_materials.insert(eid, (*mat).clone());
+                }
+            }
+        }
+        return;
+    }
+    play_baked_materials.retain(|eid, _| entity_to_instance.contains_key(eid));
+    for &eid in entity_to_instance.keys() {
+        if play_baked_materials.contains_key(&eid) {
+            continue;
+        }
+        if let Some(e) = pw.hecs_entity(eid) {
+            if let Ok(mat) = pw.ecs.get::<&PixelMaterialComp>(e) {
+                play_baked_materials.insert(eid, (*mat).clone());
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 struct PlayMaterialOverride {
     color: [u8; 3],
@@ -18274,28 +18778,34 @@ struct PlayMaterialOverride {
     footprint: engine_splat::types::FootprintShape,
     outline_group_id: u16,
     opacity_mult: f32,
+    tint_override: bool,
 }
 
-/// Compare an entity's Play-mode `PixelMaterialComp` against its Edit rest baseline.
-/// Returns `Some(...)` only when runtime scripts/cues altered its color/ramp/material so GPU
-/// instancing can apply a zero-rebake, zero-MPM-reset `INSTANCE_FLAG_MAT_OVERRIDE | TINT_OVERRIDE`.
+/// Compare an entity's Play-mode `PixelMaterialComp` against its baked Play baseline (falling back
+/// to Edit rest baseline for Edit-mode preview). Returns `Some(...)` only when runtime scripts/cues
+/// altered its color/ramp/opacity/material so GPU instancing can apply a zero-rebake, zero-MPM-reset
+/// `INSTANCE_FLAG_MAT_OVERRIDE` (and `INSTANCE_FLAG_TINT_OVERRIDE` strictly when color changed or
+/// `tint_override` is explicitly enabled).
 fn play_material_override(
     edit_world: &GameWorld,
+    play_baked_materials: &HashMap<EntityId, PixelMaterialComp>,
     play_world: &GameWorld,
     id: EntityId,
 ) -> Option<PlayMaterialOverride> {
     let pe = play_world.hecs_entity(id)?;
     let pm = play_world.ecs.get::<&PixelMaterialComp>(pe).ok()?;
-    let rest_mat = edit_world
-        .hecs_entity(id)
-        .and_then(|ee| edit_world.ecs.get::<&PixelMaterialComp>(ee).ok().map(|m| (*m).clone()));
+    let rest_mat = play_baked_materials.get(&id).cloned().or_else(|| {
+        edit_world
+            .hecs_entity(id)
+            .and_then(|ee| edit_world.ecs.get::<&PixelMaterialComp>(ee).ok().map(|m| (*m).clone()))
+    });
     if let Some(rm) = rest_mat {
-        if pm.color == rm.color
-            && pm.ramp_id == rm.ramp_id
-            && pm.footprint == rm.footprint
-            && pm.outline_group_id == rm.outline_group_id
-            && (pm.opacity - rm.opacity).abs() < 1e-4
-        {
+        let color_changed = pm.color != rm.color;
+        let opacity_changed = (pm.opacity - rm.opacity).abs() >= 1e-4;
+        let meta_changed = pm.ramp_id != rm.ramp_id
+            || pm.footprint != rm.footprint
+            || pm.outline_group_id != rm.outline_group_id;
+        if !color_changed && !opacity_changed && !meta_changed {
             return None;
         }
         let opacity_mult = if rm.opacity > 1e-4 {
@@ -18309,15 +18819,22 @@ fn play_material_override(
             footprint: pm.footprint,
             outline_group_id: pm.outline_group_id,
             opacity_mult,
+            tint_override: color_changed || pm.tint_override,
         })
-    } else {
+    } else if pm.tint_override {
         Some(PlayMaterialOverride {
             color: pm.color,
             ramp_id: pm.ramp_id,
             footprint: pm.footprint,
             outline_group_id: pm.outline_group_id,
             opacity_mult: 1.0,
+            tint_override: true,
         })
+    } else {
+        // Runtime-spawned entities (e.g. DebrisIsland, spawn_entity, spawn_prefab) were baked
+        // directly from their Play components and must never be flat-overridden with their
+        // PixelMaterialComp.color unless explicitly tinted via set_color/flash_color/tint_override.
+        None
     }
 }
 
