@@ -3,18 +3,26 @@ pub mod biome;
 pub mod brush;
 pub mod generator;
 pub mod grid;
+pub mod query;
 pub mod scatter;
 pub mod spline;
+pub mod tiled;
 pub mod trails;
 
 pub use baker::{MAX_SPLATS_PER_CHUNK, TerrainChunkBake, bake_terrain_chunk};
 pub use biome::{BiomeLayer, TrailReaction, default_biomes};
 pub use brush::{BrushStrokeResult, TerrainBrushKind, TerrainBrushOp, apply_brush_to_grid};
-pub use generator::{TerrainGenConfig, classify_biomes, generate_heightfield};
-pub use grid::{
-    HeightfieldGrid, MAX_CELL_SIZE, MAX_CHUNK_SIZE, MAX_GRID_DIM, MIN_CELL_SIZE, MIN_CHUNK_SIZE,
-    MIN_GRID_DIM, TerrainRaycastHit, TerrainSample,
+pub use generator::{
+    TerrainClipmapConfig, TerrainGenConfig, TerrainRenderMode, TerrainWaterMode, classify_biomes,
+    generate_heightfield,
 };
+pub use grid::{
+    DirtyRect, HeightfieldGrid, MAX_CELL_SIZE, MAX_CHUNK_SIZE, MAX_GRID_DIM, MIN_CELL_SIZE,
+    MIN_CHUNK_SIZE, MIN_GRID_DIM, TerrainFieldPack, TerrainFieldSubRect, TerrainRaycastHit,
+    TerrainSample,
+};
+pub use query::{WorldTerrainEntry, WorldTerrainQuery};
+pub use tiled::{TerrainTileData, TileCoord, TileStreamDelta, TiledHeightfield, TiledTerrainConfig};
 pub use scatter::{ScatterKind, ScatterRule, default_scatter_rules};
 pub use spline::{TerrainSpline, TerrainSplineKind, apply_spline, sample_catmull_rom};
 pub use trails::{TerrainTrailConfig, TerrainTrailContact, TrailChannel};
@@ -108,6 +116,10 @@ pub struct TerrainComp {
     #[serde(skip)]
     #[schemars(skip)]
     pub dirty_chunks: Vec<(u32, u32)>,
+    /// Accumulated dirty vertex rect for O(brush_area) incremental `GpuTerrainField` texture uploads.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub pending_dirty_rect: Option<DirtyRect>,
 }
 
 impl Default for TerrainComp {
@@ -128,6 +140,7 @@ impl Default for TerrainComp {
             base_flow: None,
             active_trails: Vec::new(),
             dirty_chunks: Vec::new(),
+            pending_dirty_rect: None,
         }
     }
 }
@@ -170,6 +183,34 @@ impl TerrainComp {
         self.base_flow = None;
         self.active_trails.clear();
         self.dirty_chunks.clear();
+        self.pending_dirty_rect = None;
+    }
+
+    /// Take and clear the accumulated vertex-space dirty rect for incremental GPU field upload.
+    pub fn take_pending_dirty_rect(&mut self) -> Option<DirtyRect> {
+        self.pending_dirty_rect.take()
+    }
+
+    /// Build a GPU-ready full `TerrainFieldPack` in world space using `global` transform.
+    pub fn build_gpu_field_pack(&self, global: Mat4) -> TerrainFieldPack {
+        let grid = self.grid_cow();
+        let (scale, _rot, trans) = if global.is_finite() && global.determinant().abs() > 1e-6 {
+            global.to_scale_rotation_translation()
+        } else {
+            (Vec3::ONE, glam::Quat::IDENTITY, Vec3::ZERO)
+        };
+        grid.build_full_field_pack(trans, scale)
+    }
+
+    /// Build a GPU-ready incremental sub-rect field pack in world space.
+    pub fn build_gpu_subrect_field(&self, rect: DirtyRect, global: Mat4) -> TerrainFieldSubRect {
+        let grid = self.grid_cow();
+        let (scale, _rot, trans) = if global.is_finite() && global.determinant().abs() > 1e-6 {
+            global.to_scale_rotation_translation()
+        } else {
+            (Vec3::ONE, glam::Quat::IDENTITY, Vec3::ZERO)
+        };
+        grid.build_subrect_field(rect, trans.y, scale.y)
     }
 
     /// Zero-allocation slice of effective biome layers (falls back to static default biomes when empty).
@@ -328,7 +369,7 @@ impl TerrainComp {
         let len = grid.cell_count();
         for (&idx, &dh) in &self.height_deltas {
             if (idx as usize) < len && dh.is_finite() {
-                grid.heights[idx as usize] = (grid.heights[idx as usize] + dh).clamp(-32.0, 32.0);
+                grid.heights[idx as usize] = (grid.heights[idx as usize] + dh).clamp(-512.0, 512.0);
             }
         }
         for (&idx, &b) in &self.biome_overrides {
@@ -357,6 +398,8 @@ impl TerrainComp {
         c.scatter_density.to_bits().hash(&mut h);
         c.splat_scale.to_bits().hash(&mut h);
         c.outline_group_id.hash(&mut h);
+        c.render_mode.hash(&mut h);
+        c.water_mode.hash(&mut h);
         for b in self.effective_biomes_slice() {
             b.name.hash(&mut h);
             b.color.hash(&mut h);
@@ -428,6 +471,12 @@ impl TerrainComp {
             if !self.dirty_chunks.contains(&c) {
                 self.dirty_chunks.push(c);
             }
+        }
+        if let Some(dr) = res.dirty_rect {
+            self.pending_dirty_rect = Some(match self.pending_dirty_rect {
+                Some(prev) => prev.union(dr),
+                None => dr,
+            });
         }
         res
     }
@@ -966,5 +1015,69 @@ mod tests {
                 .is_none(),
             "Underground ray shooting downward away from surface must return None"
         );
+    }
+
+    #[test]
+    fn large_scale_terrain_field_dirty_rect_and_external_water_mode() {
+        // 1. Verify grid dimensions beyond legacy 256 limit (e.g. 512x512 covering 512m x 512m)
+        let cfg = TerrainGenConfig {
+            grid_x: 512,
+            grid_z: 512,
+            cell_size: 1.0,
+            amplitude: 48.0,
+            water_level: Some(-2.0),
+            render_mode: TerrainRenderMode::GpuClipmapSplats,
+            water_mode: TerrainWaterMode::ExternalWaterSystem,
+            ..Default::default()
+        };
+        let mut tc = TerrainComp::new(cfg);
+        let g = tc.ensure_grid();
+        assert_eq!(g.grid_x, 512);
+        assert_eq!(g.grid_z, 512);
+        assert!((g.world_size_x() - 511.0).abs() < 1e-3);
+
+        // 2. ExternalWaterSystem must skip baking legacy water splats
+        let mut legacy_tc = TerrainComp::new(TerrainGenConfig {
+            grid_x: 32,
+            grid_z: 32,
+            water_level: Some(10.0),
+            water_mode: TerrainWaterMode::LegacyBakedWater,
+            scatter_enabled: false,
+            cliff_fill_enabled: false,
+            ..Default::default()
+        });
+        let g_leg = legacy_tc.ensure_grid().clone();
+        let bake_leg = legacy_tc.bake_chunk(&g_leg, 0, 0);
+
+        legacy_tc.config.water_mode = TerrainWaterMode::ExternalWaterSystem;
+        let bake_ext = legacy_tc.bake_chunk(&g_leg, 0, 0);
+        assert!(
+            bake_ext.splats.len() < bake_leg.splats.len(),
+            "ExternalWaterSystem must omit legacy static water splats ({} vs {})",
+            bake_ext.splats.len(),
+            bake_leg.splats.len()
+        );
+
+        // 3. Brush stroke produces accurate DirtyRect & incremental sub-rect GPU field pack
+        let stroke = tc.apply_brush_local(&TerrainBrushOp {
+            kind: TerrainBrushKind::Raise,
+            center_xz: [0.0, 0.0],
+            radius: 4.0,
+            strength: 3.0,
+            ..Default::default()
+        });
+        assert!(stroke.dirty_rect.is_some());
+        let dr = tc.take_pending_dirty_rect().expect("pending dirty rect");
+        assert!(dr.width() >= 5 && dr.width() <= 20);
+        let sub = tc.build_gpu_subrect_field(dr, Mat4::IDENTITY);
+        assert_eq!(sub.height_normal_rgba.len(), (dr.width() * dr.height()) as usize);
+        assert_eq!(sub.biome_flow_rgba.len(), (dr.width() * dr.height()) as usize);
+
+        // 4. Unified WorldTerrainQuery matches direct sampling
+        let mut wq = WorldTerrainQuery::new();
+        wq.push(WorldTerrainEntry::from_comp(7, &tc, Mat4::IDENTITY));
+        let (eid, h, n, _f) = wq.sample_surface(0.0, 0.0).expect("hit");
+        assert_eq!(eid, 7);
+        assert!(h.is_finite() && n.length() > 0.9);
     }
 }

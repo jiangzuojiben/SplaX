@@ -1,7 +1,106 @@
 use crate::biome::BiomeLayer;
 use crate::grid::{HeightfieldGrid, MAX_CELL_SIZE, MAX_CHUNK_SIZE, MAX_GRID_DIM, MIN_CELL_SIZE, MIN_CHUNK_SIZE, MIN_GRID_DIM, sanitize_f32};
+use crate::tiled::TiledTerrainConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// Terrain rendering backend mode.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TerrainRenderMode {
+    /// Legacy static CPU chunk baking into `rest_splats_buf` (default for 100% compatibility with small scenes).
+    #[default]
+    StaticBakedSplats,
+    /// Large-scale camera-following GPU Clipmap concentric ring splat emitter reading shared `GpuTerrainField`.
+    GpuClipmapSplats,
+}
+
+/// Coupling mode between `TerrainComp` and the Water System.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TerrainWaterMode {
+    /// Legacy static water splats baked at `water_level` inside `baker.rs` (default for existing scenes).
+    #[default]
+    LegacyBakedWater,
+    /// Defer all water rendering to first-class `WaterBodyComp` entities (`engine-water`), keeping seabed clean.
+    ExternalWaterSystem,
+}
+
+/// GPU Clipmap concentric-ring terrain emitter tuning parameters (used when `render_mode == GpuClipmapSplats`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TerrainClipmapConfig {
+    /// Number of nested concentric clipmap rings around the camera (`2..=8`, default `5`).
+    #[serde(default = "default_clipmap_rings")]
+    pub rings: u32,
+    /// Sample grid width per ring along X and Z (`32..=128`, must be even; default `64`).
+    #[serde(default = "default_clipmap_ring_grid")]
+    pub ring_grid: u32,
+    /// Base world-space sample spacing of ring 0 (`0.08..=4.0`, default `0.35`).
+    #[serde(default = "default_clipmap_inner_step")]
+    pub inner_step: f32,
+    /// Emit vertical cliff-fill splats when neighboring heights jump steeply.
+    #[serde(default = "default_true")]
+    pub cliff_fill: bool,
+    /// World-space procedural macro detail contrast (`0.0..=1.0`) preventing far splat blobs.
+    #[serde(default = "default_clipmap_macro_detail")]
+    pub macro_detail_strength: f32,
+    /// Reserved live splat pool budget for clipmap rings (`16_384..=524_288`, default `131_072`).
+    #[serde(default = "default_clipmap_max_splats")]
+    pub max_splats: u32,
+}
+
+fn default_clipmap_rings() -> u32 {
+    5
+}
+fn default_clipmap_ring_grid() -> u32 {
+    64
+}
+fn default_clipmap_inner_step() -> f32 {
+    0.35
+}
+fn default_clipmap_macro_detail() -> f32 {
+    0.22
+}
+fn default_clipmap_max_splats() -> u32 {
+    131_072
+}
+
+impl Default for TerrainClipmapConfig {
+    fn default() -> Self {
+        Self {
+            rings: default_clipmap_rings(),
+            ring_grid: default_clipmap_ring_grid(),
+            inner_step: default_clipmap_inner_step(),
+            cliff_fill: true,
+            macro_detail_strength: default_clipmap_macro_detail(),
+            max_splats: default_clipmap_max_splats(),
+        }
+    }
+}
+
+impl TerrainClipmapConfig {
+    pub fn sanitized(&self) -> Self {
+        let rg = (self.ring_grid.clamp(16, 128) / 2) * 2;
+        Self {
+            rings: self.rings.clamp(1, 8),
+            ring_grid: rg.max(16),
+            inner_step: sanitize_f32(self.inner_step, 0.35).clamp(0.06, 8.0),
+            cliff_fill: self.cliff_fill,
+            macro_detail_strength: sanitize_f32(self.macro_detail_strength, 0.22).clamp(0.0, 1.0),
+            max_splats: self.max_splats.clamp(8_192, 524_288),
+        }
+    }
+
+    /// Exact number of primary grid slots emitted across all concentric rings (excluding cliff fill).
+    pub fn primary_slot_count(&self) -> u32 {
+        let c = self.sanitized();
+        let rg = c.ring_grid;
+        let inner_hole = (rg / 2) * (rg / 2);
+        let ring0 = rg * rg;
+        let outer_per_ring = rg * rg - inner_hole;
+        ring0 + c.rings.saturating_sub(1) * outer_per_ring
+    }
+}
 
 /// Deterministic procedural terrain generation & baking parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -58,6 +157,18 @@ pub struct TerrainGenConfig {
     /// Base outline group ID for terrain splats (`0` = shared default).
     #[serde(default = "default_outline_id")]
     pub outline_group_id: u16,
+    /// Rendering backend (`static_baked_splats` default for compat; `gpu_clipmap_splats` for large worlds).
+    #[serde(default)]
+    pub render_mode: TerrainRenderMode,
+    /// Water coupling mode (`legacy_baked_water` default for compat; `external_water_system` for `engine-water`).
+    #[serde(default)]
+    pub water_mode: TerrainWaterMode,
+    /// GPU Clipmap concentric-ring emitter parameters (used when `render_mode == GpuClipmapSplats`).
+    #[serde(default)]
+    pub clipmap: TerrainClipmapConfig,
+    /// Optional multi-tile World Partition streaming configuration (`Some` enables infinite tiled worlds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiled: Option<TiledTerrainConfig>,
 }
 
 fn default_seed() -> u32 {
@@ -129,6 +240,10 @@ impl Default for TerrainGenConfig {
             scatter_density: 1.0,
             splat_scale: default_splat_scale(),
             outline_group_id: default_outline_id(),
+            render_mode: TerrainRenderMode::StaticBakedSplats,
+            water_mode: TerrainWaterMode::LegacyBakedWater,
+            clipmap: TerrainClipmapConfig::default(),
+            tiled: None,
         }
     }
 }
@@ -141,8 +256,8 @@ impl TerrainGenConfig {
             grid_z: self.grid_z.clamp(MIN_GRID_DIM, MAX_GRID_DIM),
             cell_size: sanitize_f32(self.cell_size, 0.16).clamp(MIN_CELL_SIZE, MAX_CELL_SIZE),
             chunk_size: self.chunk_size.clamp(MIN_CHUNK_SIZE, MAX_CHUNK_SIZE),
-            amplitude: sanitize_f32(self.amplitude, 1.8).clamp(0.0, 32.0),
-            frequency: sanitize_f32(self.frequency, 0.18).clamp(0.005, 8.0),
+            amplitude: sanitize_f32(self.amplitude, 1.8).clamp(0.0, 256.0),
+            frequency: sanitize_f32(self.frequency, 0.18).clamp(0.0005, 8.0),
             octaves: self.octaves.clamp(1, 8),
             ridge_weight: sanitize_f32(self.ridge_weight, 0.35).clamp(0.0, 1.0),
             terrace_steps: self.terrace_steps.map(|s| s.clamp(2, 64)),
@@ -150,12 +265,16 @@ impl TerrainGenConfig {
             erosion_iterations: self.erosion_iterations.min(24),
             water_level: self.water_level.filter(|w| w.is_finite()),
             contour_enabled: self.contour_enabled,
-            contour_step: sanitize_f32(self.contour_step, 0.45).clamp(0.08, 10.0),
+            contour_step: sanitize_f32(self.contour_step, 0.45).clamp(0.08, 25.0),
             cliff_fill_enabled: self.cliff_fill_enabled,
             scatter_enabled: self.scatter_enabled,
             scatter_density: sanitize_f32(self.scatter_density, 1.0).clamp(0.0, 2.5),
             splat_scale: sanitize_f32(self.splat_scale, 0.96).clamp(0.35, 2.5),
             outline_group_id: self.outline_group_id,
+            render_mode: self.render_mode,
+            water_mode: self.water_mode,
+            clipmap: self.clipmap.sanitized(),
+            tiled: self.tiled.as_ref().map(|t| t.sanitized()),
         }
     }
 }

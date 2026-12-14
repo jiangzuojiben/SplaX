@@ -5,11 +5,94 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 pub const MIN_GRID_DIM: u32 = 2;
-pub const MAX_GRID_DIM: u32 = 256;
+pub const MAX_GRID_DIM: u32 = 2048;
 pub const MIN_CHUNK_SIZE: u32 = 4;
 pub const MAX_CHUNK_SIZE: u32 = 64;
 pub const MIN_CELL_SIZE: f32 = 0.04;
-pub const MAX_CELL_SIZE: f32 = 4.0;
+pub const MAX_CELL_SIZE: f32 = 16.0;
+
+/// Inclusive vertex-coordinate rectangle `[min_x..=max_x, min_z..=max_z]` marking a modified
+/// region of a `HeightfieldGrid` for O(brush_area) incremental `GpuTerrainField` texture uploads.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct DirtyRect {
+    pub min_x: u32,
+    pub min_z: u32,
+    pub max_x: u32,
+    pub max_z: u32,
+}
+
+impl DirtyRect {
+    #[inline]
+    pub fn new(min_x: u32, min_z: u32, max_x: u32, max_z: u32) -> Self {
+        Self {
+            min_x: min_x.min(max_x),
+            min_z: min_z.min(max_z),
+            max_x: max_x.max(min_x),
+            max_z: max_z.max(min_z),
+        }
+    }
+
+    #[inline]
+    pub fn width(self) -> u32 {
+        self.max_x.saturating_sub(self.min_x) + 1
+    }
+
+    #[inline]
+    pub fn height(self) -> u32 {
+        self.max_z.saturating_sub(self.min_z) + 1
+    }
+
+    #[inline]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_z: self.min_z.min(other.min_z),
+            max_x: self.max_x.max(other.max_x),
+            max_z: self.max_z.max(other.max_z),
+        }
+    }
+
+    #[inline]
+    pub fn expand_halo(self, halo: u32, grid_x: u32, grid_z: u32) -> Self {
+        let max_ix = grid_x.saturating_sub(1);
+        let max_iz = grid_z.saturating_sub(1);
+        Self {
+            min_x: self.min_x.saturating_sub(halo).min(max_ix),
+            min_z: self.min_z.saturating_sub(halo).min(max_iz),
+            max_x: self.max_x.saturating_add(halo).min(max_ix),
+            max_z: self.max_z.saturating_add(halo).min(max_iz),
+        }
+    }
+}
+
+/// Shared CPU-packed world-space terrain field consumed by `GpuTerrainField` (for GPU Clipmap
+/// terrain rendering, Water shoaling / shoreline reflection / river flow, MPM collision & Chemistry).
+#[derive(Clone, Debug)]
+pub struct TerrainFieldPack {
+    pub grid_x: u32,
+    pub grid_z: u32,
+    pub world_min_x: f32,
+    pub world_min_z: f32,
+    pub world_size_x: f32,
+    pub world_size_z: f32,
+    pub min_y: f32,
+    pub max_y: f32,
+    pub water_level: Option<f32>,
+    /// Row-major `grid_x * grid_z`: `[world_height, nx, ny, nz]`.
+    pub height_normal_rgba: Vec<[f32; 4]>,
+    /// Row-major `grid_x * grid_z`: `[biome_id_f32, moisture_01, flow_x, flow_z]`.
+    pub biome_flow_rgba: Vec<[f32; 4]>,
+}
+
+/// Incremental sub-rectangle payload for `GpuTerrainField::upload_dirty_rect`.
+#[derive(Clone, Debug)]
+pub struct TerrainFieldSubRect {
+    pub rect: DirtyRect,
+    /// Row-major `rect.width() * rect.height()`: `[world_height, nx, ny, nz]`.
+    pub height_normal_rgba: Vec<[f32; 4]>,
+    /// Row-major `rect.width() * rect.height()`: `[biome_id_f32, moisture_01, flow_x, flow_z]`.
+    pub biome_flow_rgba: Vec<[f32; 4]>,
+}
 
 #[inline]
 pub fn sanitize_f32(v: f32, fallback: f32) -> f32 {
@@ -432,6 +515,120 @@ impl HeightfieldGrid {
             }
         }
         out
+    }
+
+    /// Pack `(biome_id as f32, moisture_01, flow_x, flow_z)` rows for shared `GpuTerrainField`.
+    pub fn build_biome_flow_pixels(&self) -> Vec<[f32; 4]> {
+        let gx = self.grid_x as usize;
+        let gz = self.grid_z as usize;
+        let mut out = Vec::with_capacity(gx * gz);
+        for iz in 0..self.grid_z {
+            for ix in 0..self.grid_x {
+                let i = self.idx(ix, iz);
+                let b = self.biomes[i] as f32;
+                let m = (self.moisture[i] as f32) * (1.0 / 255.0);
+                let f = self.flow[i];
+                out.push([
+                    b,
+                    m,
+                    sanitize_f32(f[0], 0.0),
+                    sanitize_f32(f[1], 0.0),
+                ]);
+            }
+        }
+        out
+    }
+
+    /// Build a compact sub-rectangle payload for incremental `GpuTerrainField` updates after brush/spline edits.
+    pub fn build_subrect_field(
+        &self,
+        rect: DirtyRect,
+        world_y_offset: f32,
+        world_y_scale: f32,
+    ) -> TerrainFieldSubRect {
+        let r = rect.expand_halo(0, self.grid_x, self.grid_z);
+        let w = r.width() as usize;
+        let h = r.height() as usize;
+        let mut hn = Vec::with_capacity(w * h);
+        let mut bf = Vec::with_capacity(w * h);
+        let sy = if world_y_scale.is_finite() && world_y_scale.abs() > 1e-4 {
+            world_y_scale
+        } else {
+            1.0
+        };
+        let oy = sanitize_f32(world_y_offset, 0.0);
+        for iz in r.min_z..=r.max_z {
+            for ix in r.min_x..=r.max_x {
+                let i = self.idx(ix, iz);
+                let (lx, lz) = self.vertex_local_xz(ix, iz);
+                let wy = self.height_at_vertex(ix, iz) * sy + oy;
+                let ln = self.sample_normal(lx, lz);
+                let wn = Vec3::new(ln.x * sy, ln.y, ln.z * sy).normalize_or_zero();
+                let n = if wn.is_finite() && wn.length_squared() > 0.25 {
+                    wn
+                } else {
+                    Vec3::Y
+                };
+                hn.push([wy, n.x, n.y, n.z]);
+                let b = self.biomes[i] as f32;
+                let m = (self.moisture[i] as f32) * (1.0 / 255.0);
+                let f = self.flow[i];
+                bf.push([b, m, sanitize_f32(f[0], 0.0), sanitize_f32(f[1], 0.0)]);
+            }
+        }
+        TerrainFieldSubRect {
+            rect: r,
+            height_normal_rgba: hn,
+            biome_flow_rgba: bf,
+        }
+    }
+
+    /// Pack full axis-aligned world-space `TerrainFieldPack` for `GpuTerrainField`.
+    pub fn build_full_field_pack(
+        &self,
+        world_origin_offset: Vec3,
+        world_scale: Vec3,
+    ) -> TerrainFieldPack {
+        let sx = if world_scale.x.is_finite() && world_scale.x.abs() > 1e-4 {
+            world_scale.x.abs()
+        } else {
+            1.0
+        };
+        let sy = if world_scale.y.is_finite() && world_scale.y.abs() > 1e-4 {
+            world_scale.y
+        } else {
+            1.0
+        };
+        let sz = if world_scale.z.is_finite() && world_scale.z.abs() > 1e-4 {
+            world_scale.z.abs()
+        } else {
+            1.0
+        };
+        let hn = self.build_height_normal_pixels(world_origin_offset.y, sy);
+        let bf = self.build_biome_flow_pixels();
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for px in &hn {
+            min_y = min_y.min(px[0]);
+            max_y = max_y.max(px[0]);
+        }
+        if !min_y.is_finite() || !max_y.is_finite() {
+            min_y = -1.0;
+            max_y = 1.0;
+        }
+        TerrainFieldPack {
+            grid_x: self.grid_x,
+            grid_z: self.grid_z,
+            world_min_x: self.origin_x() * sx + world_origin_offset.x,
+            world_min_z: self.origin_z() * sz + world_origin_offset.z,
+            world_size_x: (self.world_size_x() * sx).max(1e-3),
+            world_size_z: (self.world_size_z() * sz).max(1e-3),
+            min_y,
+            max_y,
+            water_level: self.water_level.map(|w| w * sy + world_origin_offset.y),
+            height_normal_rgba: hn,
+            biome_flow_rgba: bf,
+        }
     }
 
     /// Pack normalized grayscale heightmap RGBA8 bytes (`grid_x * grid_z * 4`) for CLI export.

@@ -1,5 +1,5 @@
 use crate::generator::smoothstep;
-use crate::grid::{HeightfieldGrid, sanitize_f32};
+use crate::grid::{DirtyRect, HeightfieldGrid, sanitize_f32};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -74,6 +74,8 @@ impl Default for TerrainBrushOp {
 pub struct BrushStrokeResult {
     pub modified_vertices: Vec<u32>,
     pub dirty_chunks: Vec<(u32, u32)>,
+    /// Inclusive vertex-coordinate bounding box (with 1-cell normal halo) for incremental `GpuTerrainField` uploads.
+    pub dirty_rect: Option<DirtyRect>,
 }
 
 /// Apply one `TerrainBrushOp` onto `grid` and return the exact modified vertex indices and
@@ -231,8 +233,15 @@ pub fn apply_brush_to_grid(
         }
     }
 
+    let dirty_rect = if modified_vertices.is_empty() {
+        None
+    } else {
+        Some(DirtyRect::new(min_ix, min_iz, max_ix, max_iz).expand_halo(1, grid.grid_x, grid.grid_z))
+    };
+
     BrushStrokeResult {
         modified_vertices,
         dirty_chunks: dirty_chunk_set.into_iter().collect(),
+        dirty_rect,
     }
 }

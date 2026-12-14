@@ -339,6 +339,7 @@ pub fn compile_world_recipe(recipe: &PcgWorldRecipe) -> CompiledWorldPlan {
         scatter_density: 1.0,
         splat_scale: 0.96,
         outline_group_id: 1,
+        ..TerrainGenConfig::default()
     };
 
     let mut compiled_splines: Vec<TerrainSpline> = Vec::new();

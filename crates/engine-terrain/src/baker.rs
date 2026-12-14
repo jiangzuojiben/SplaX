@@ -1,5 +1,5 @@
 use crate::biome::{BiomeLayer, TrailReaction};
-use crate::generator::TerrainGenConfig;
+use crate::generator::{TerrainGenConfig, TerrainWaterMode};
 use crate::grid::HeightfieldGrid;
 use crate::scatter::{ScatterRule, emit_cell_scatter};
 use engine_core::render_settings::{AnimMode, FootprintShape};
@@ -208,46 +208,49 @@ pub fn bake_terrain_chunk(
                 }
             }
 
-            // 4. Water surface layer where terrain dips below `water_level`
-            if let Some(water_y) = wl {
-                if h < water_y - 0.01 && splats.len() < MAX_SPLATS_PER_CHUNK {
-                    let depth = (water_y - h).clamp(0.0, 2.5);
-                    let flow = grid.sample_flow(lx, lz);
-                    let flow_spd = (flow[0] * flow[0] + flow[1] * flow[1]).sqrt();
-                    // Shallow foam/turquoise -> deep cobalt pixel palette gradient
-                    let shallow_t = (depth / 0.85).clamp(0.0, 1.0);
-                    let foam = if depth < 0.14 { 0.45 } else { 0.0 };
-                    let r = ((74.0 * (1.0 - shallow_t) + 28.0 * shallow_t) * (1.0 - foam)
-                        + 210.0 * foam) as u8;
-                    let g = ((204.0 * (1.0 - shallow_t) + 114.0 * shallow_t) * (1.0 - foam)
-                        + 244.0 * foam) as u8;
-                    let b = ((238.0 * (1.0 - shallow_t) + 196.0 * shallow_t) * (1.0 - foam)
-                        + 255.0 * foam) as u8;
-                    let water_cov = covariance_from_basis(
-                        Vec3::X,
-                        Vec3::Z,
-                        Vec3::Y,
-                        base_r * 1.16,
-                        base_r * 1.16,
-                        (cs * 0.18).max(0.02),
-                    );
-                    let phase = (lx * 1.9 + lz * 1.3) + noise_jitter(ix, iz, c.seed ^ 0x5555) * 0.4;
-                    splats.push(SplatGpu::new(
-                        Vec3::new(lx, water_y, lz),
-                        0.92,
-                        water_cov,
-                        [r, g, b],
-                        3,
-                        c.outline_group_id.saturating_add(3),
-                        FootprintShape::Square,
-                        0,
-                        Vec3::Y,
-                        AnimMode::BobFloat,
-                        phase,
-                        1.8 + flow_spd * 0.8,
-                        0.022 + (flow_spd * 0.008).min(0.025),
-                    ));
-                    reactions.push(TrailReaction::WaterRipple as u8);
+            // 4. Legacy water surface layer where terrain dips below `water_level`
+            //    (skipped when `water_mode == ExternalWaterSystem` so `engine-water` renders cleanly!)
+            if c.water_mode == TerrainWaterMode::LegacyBakedWater {
+                if let Some(water_y) = wl {
+                    if h < water_y - 0.01 && splats.len() < MAX_SPLATS_PER_CHUNK {
+                        let depth = (water_y - h).clamp(0.0, 2.5);
+                        let flow = grid.sample_flow(lx, lz);
+                        let flow_spd = (flow[0] * flow[0] + flow[1] * flow[1]).sqrt();
+                        // Shallow foam/turquoise -> deep cobalt pixel palette gradient
+                        let shallow_t = (depth / 0.85).clamp(0.0, 1.0);
+                        let foam = if depth < 0.14 { 0.45 } else { 0.0 };
+                        let r = ((74.0 * (1.0 - shallow_t) + 28.0 * shallow_t) * (1.0 - foam)
+                            + 210.0 * foam) as u8;
+                        let g = ((204.0 * (1.0 - shallow_t) + 114.0 * shallow_t) * (1.0 - foam)
+                            + 244.0 * foam) as u8;
+                        let b = ((238.0 * (1.0 - shallow_t) + 196.0 * shallow_t) * (1.0 - foam)
+                            + 255.0 * foam) as u8;
+                        let water_cov = covariance_from_basis(
+                            Vec3::X,
+                            Vec3::Z,
+                            Vec3::Y,
+                            base_r * 1.16,
+                            base_r * 1.16,
+                            (cs * 0.18).max(0.02),
+                        );
+                        let phase = (lx * 1.9 + lz * 1.3) + noise_jitter(ix, iz, c.seed ^ 0x5555) * 0.4;
+                        splats.push(SplatGpu::new(
+                            Vec3::new(lx, water_y, lz),
+                            0.92,
+                            water_cov,
+                            [r, g, b],
+                            3,
+                            c.outline_group_id.saturating_add(3),
+                            FootprintShape::Square,
+                            0,
+                            Vec3::Y,
+                            AnimMode::BobFloat,
+                            phase,
+                            1.8 + flow_spd * 0.8,
+                            0.022 + (flow_spd * 0.008).min(0.025),
+                        ));
+                        reactions.push(TrailReaction::WaterRipple as u8);
+                    }
                 }
             }
 
