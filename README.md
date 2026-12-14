@@ -3,7 +3,7 @@
 **SplaX** is a production-ready, agent-native **Pixel / HD-2D / Painterly Gaussian Splat** game engine written in **Rust + WebGPU (`wgpu 24`) + `hecs` ECS + Luau + `egui_dock`**, designed for desktop, WebGPU browsers, and mobile (Android / iOS) from a single layered 38-member workspace.
 
 > **Production Documentation Suite**
-> - [API Reference (v0.7.0)](docs/API_REFERENCE.md) — Complete public interfaces across Luau SDK, RenderGraph, 62 ECS components, 105 OpenRPC methods, 56 CLI subcommands, 29 Stdio MCP tools (6 resources), and C-ABI extensions.
+> - [API Reference (v0.7.1)](docs/API_REFERENCE.md) — Complete public interfaces across Luau SDK, RenderGraph, 62 ECS components, 105 OpenRPC methods, 56 CLI subcommands, 29 Stdio MCP tools (6 resources), and C-ABI extensions.
 > - [Agentic 3D Modeling Skill & MCP Reference](docs/AGENT_MODELING_SKILL.md) — Extensible 2D Canvas Workflows (`modeling_strict` & `lighting_cinematic` in `splax-harness`), `LightingAuthor` geometry guard, Lookdev QC & Master Light Rigs, L2.5 Sandboxed Luau Authoring PTC (`splax_ptc_luau`), declarative layout solver, multi-level deterministic verifier, read-only multi-view/`#ID` observers, 3-tier memory, and `splax mcp serve`.
 > - [Architecture & Decoupling Guide](docs/ARCHITECTURE.md) — 38-member layered workspace architecture, dependency red lines, optional scripting feature (`2B`), RenderGraph, and O(1) `Edit ↔ Play` rollback.
 > - [Luau Scripting & SDK Guide](docs/SCRIPTING_GUIDE.md) — Entity/Autoload/Ability/Cue/Editor-Hook lifecycles, `ctx.*` SDK, Native `mlua` vs WebGPU WASM Sidecar, and `splax.d.luau` LSP workflow.

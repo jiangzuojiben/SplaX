@@ -1,6 +1,6 @@
-# SplaX Engine v0.7.0 接口参考文档 (API Reference)
+# SplaX Engine v0.7.1 接口参考文档 (API Reference)
 
-> **适用版本**：SplaX Engine `v0.7.0`（涵盖 `v0.4.0`–`v0.7.0` 全部公开接口演进）  
+> **适用版本**：SplaX Engine `v0.7.1`（涵盖 `v0.4.0`–`v0.7.1` 全部公开接口演进）  
 > **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。  
 > **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
 
@@ -36,7 +36,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 | **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
 
 > [!NOTE]
-> **v0.4.0 → v0.7.0 主要接口演进速览**：
+> **v0.4.0 → v0.7.1 主要接口演进速览**：
 > - **全局光照与阴影**：以 **World-Space 3D Radiance Cascades + 4 级 Surfel Clipmap 全场景远景 GI** 替代旧版 2.5D SSRC / SSGI（`GiTier::WorldRcVctSsr`、`DebugView::WorldRc`、`RenderShowFlags.world_rc`）；以确定性 **Voxel Cone AO (VCAO)** 与 **Soft Vogel PCF / PCSS + 方向光 Cookie** 替代 Contact Shadow & Bitmask GTAO，并支持阴影动静分离缓存。
 > - **GPU-Driven 3DGS 与超分/景深**：新增 `NormalFilterMode::ScreenBilateral`（默认）、`EdgeSupersampleMode`（边缘 2×2 超采样）、`UpscalerMode`（TAA / FSR 1.0 / FSR 2）、`DepthOfFieldSettings`（物理薄透镜 + 移轴）、`VolumetricFogSettings.start_distance`、`sh_max_degree`/`sh_strength`（SH 1-3 阶球谐）以及 254 色 `32³` Oklab Shortlist LUT 调色板。
 > - **多材质、程序化建模与流式容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）、4 个程序化建模组件（`VegetationComp` / `GeoFormComp` / `ArchBuildComp` / `CableAndClothComp`）；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1 / v2**（分层粗到细流式块）容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
@@ -58,6 +58,8 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 >   - **P2 光泽光追反射、动态增量 BVH、ReSTIR DI 与 32B 静态压缩**：新增共享 Cluster-BVH 半分辨率 1-spp GGX VNDF 光泽光追反射（`rt_glossy_trace.wgsl` / `rt_glossy_denoise.wgsl` 虚拟反射点时序 + 2-Pass À-Trous + 4 层高光合成）、动态 Cluster $O(D \log N)$ 增量 TLAS Refit 与脏叶 GPU 微树调度、MegaLights **ReSTIR DI** 时空水塘复用（`megalights_restir_reuse.wgsl`，Temporal `M ≤ 20` + 1-Pass 4 邻域无偏 MIS）以及 32 字节静态紧凑 Splat 投影（`SplatCompact32B` / `project_splats_compact32.wgsl`）。
 >   - **Splat 原生水体与大世界分区地形**：集成 `engine-water`（3 级海洋 FFT、MPM 瀑布、湿润岸线与水下折射/苛性效果）与 `STERR1` World Partition 分块地形及 DirtyRect Clipmap。
 >   - **平台预设策略与 Studio `Graphics Settings` 面板**：桌面写实预设默认开启 `rt_glossy_reflections = true`（`rt_glossy_max_roughness = 0.38`）与 `restir_di_enabled = true`；风格化 / WebGPU / 移动端预设与运行时护栏自动保持 `rt_glossy_reflections = false`（走免费 Hi-Z SSR + VCT + HDRI PMREM）与 `use_compact_32b_static = false`；Studio 新增可停靠 **`Graphics Settings`** 面板（`EditorTab::GraphicsSettings`）。
+> - **v0.7.1 补丁更新**：
+>   - **Play 模式动态刚体碎块（`DebrisIsland`）`VoxelPalette` 色彩与材质同步修复**：`EngineHost` 新增 `play_baked_materials` 运行时烘焙材质基线追踪（覆盖 `enter_play`、`rebuild_play_gpu_world`、非 MPM 重建、`apply_play_terrain_crater_inner` 与 `transition_play_scene`），修复 `play_material_override` 将 Play 态动态生成实体（`DebrisIsland`、`spawn_entity`、`spawn_prefab` 等）误判为覆写并强制置位 `INSTANCE_FLAG_TINT_OVERRIDE`、导致爆破碎块在触发 `ctx.world.spawn_entity` / `ctx.volume.spawn_smoke` / `set_transform` + `set_light` / Sequencer 同步后退化为纯灰白 `RGB(220, 214, 204)` 的问题；同时区分颜色变更与仅透明度/元数据变更，避免误覆写多色调色板，在 MPM Play 同步中完整保留 `GpuInstance` 不可变特性位（Volumetric / CrispNormals / NoShadow / Oct12 / PbrSideband），并使脱落 `DebrisIsland` 继承父实体 `PixelMaterialComp`（强制 `tint_override = false`）以保持 PBR 粗糙度与风格化属性一致。
 
 ---
 
@@ -655,7 +657,7 @@ export type WindSample = {
 
 ### 5.2 全量 105 个 OpenRPC 方法目录
 
-按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.0`）：
+按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.1`）：
 
 | 子系统 | 方法名 (`method`) |
 | --- | --- |
