@@ -33,7 +33,8 @@ splax --attach auto lighting rig list
 # Quantitative PNG Regression Diff (RMSE, PSNR, changed pixel %, bounding box)
 splax --json render diff baseline.png candidate.png --out-diff diff.png --max-rmse 0.01
 
-# Asset Conversion, Dirty-Mesh Repair, RGB-D Normal/Semantic Import & MagicaVoxel Import (v0.6.1–v0.6.2)
+# Asset Conversion, PBR/GStex Baking, Dirty-Mesh Repair, RGB-D & MagicaVoxel Import (v0.6.1–v0.7.0)
+splax asset convert scene.gltf --out scene_gstex.spxg2 --oct12-normals --bake-gstex --gstex-dim 512
 splax asset convert dirty_mesh.glb --out clean.spxg2 --fix-winding --recompute-normals
 splax asset depth-to-splat --rgb photo.png --depth depth.png --normal-map normals.png --semantic-mask mask.png --out diorama.spz
 splax --scene my_scene.ron --in-place asset import castle.vox --as-destructible --link-vox
@@ -74,7 +75,7 @@ All 42 `DebugView` modes are accessible via:
 
 - **10 Real-Time Lighting Show Flags**: Independently toggle `Direct Sun`, `Local Lights`, `Sky IBL`, `Surfel VCT`, `World RC`, `SSR`, `Hybrid AO`, `Emissive`, `Bloom`, and `Volumetrics` — plus 1-click **`All On`**, **`Direct Only`**, and **`Indirect Only`** isolation presets.
 - **Material & Exposure Overrides**: Neutral 18% mid-grey albedo override, forced roughness (`0.04..1.0`), forced metallic (`0.0..1.0`), and False Color EV Bias (`-4..+4 EV`, gated to `FalseColorExposure` mode).
-- **Mode-Gated Studio Panels & Viewport `Cam ▾` Menu** *(v0.6.1)*: `Style`, `Environment`, `Post-Process` (4-band grading tabs + AA/Upscaling), and `World Settings` (Normal Filter & Ambient Animation) dynamically gate controls to the active `StylizationPipelineMode` (`StylizedHdrToPixel` / `PainterlyImpasto` / `GlyphAscii` / `None`), paired with a quick Viewport `Cam ▾` camera/preset menu.
+- **Dedicated `Graphics Settings` & Mode-Gated Studio Panels** *(v0.6.1–v0.7.0)*: `Graphics Settings` (`Window → Scene & Lookdev → Graphics Settings`) centralizes 1-click platform/style profiles (`Desktop Realistic (PBR + RT)` with `rt_glossy_reflections = true` / `max_roughness = 0.38`, `Stylized Pixel`, `Painterly Oil`, `WebGPU / Mobile Balanced` with `rt_glossy_reflections = false`), Cluster-BVH Glossy RT Reflections, MegaLights ReSTIR DI, 2DGS Visibility Buffer, Stochastic Alpha, experimental 32B Compact Static Splats, and PBR/GI/Upscaler controls; `Style`, `Environment`, `Post-Process`, and `World Settings` dynamically gate controls to the active `StylizationPipelineMode`, paired with a quick Viewport `Cam ▾` camera/preset menu.
 - **Single-Frame GPU Compare Modes**:
   - **Split-Screen A/B**: Left half renders pixel-exact `Final Lit`, right half renders any selected `DebugView`, with an interactive draggable vertical divider handle directly in the Studio Viewport.
   - **2×2 Quad Overview**: Zero double-rasterization 4-quadrant live viewport with 3 presets (`Lighting`, `Material`, `GI Breakdown`) and corner badges.

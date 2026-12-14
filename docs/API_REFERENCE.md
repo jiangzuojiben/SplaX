@@ -1,6 +1,6 @@
-# SplaX Engine v0.6.4 接口参考文档 (API Reference)
+# SplaX Engine v0.7.0 接口参考文档 (API Reference)
 
-> **适用版本**：SplaX Engine `v0.6.4`（涵盖 `v0.4.0`–`v0.6.4` 全部公开接口演进）  
+> **适用版本**：SplaX Engine `v0.7.0`（涵盖 `v0.4.0`–`v0.7.0` 全部公开接口演进）  
 > **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。  
 > **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
 
@@ -36,7 +36,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 | **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
 
 > [!NOTE]
-> **v0.4.0 → v0.6.4 主要接口演进速览**：
+> **v0.4.0 → v0.7.0 主要接口演进速览**：
 > - **全局光照与阴影**：以 **World-Space 3D Radiance Cascades + 4 级 Surfel Clipmap 全场景远景 GI** 替代旧版 2.5D SSRC / SSGI（`GiTier::WorldRcVctSsr`、`DebugView::WorldRc`、`RenderShowFlags.world_rc`）；以确定性 **Voxel Cone AO (VCAO)** 与 **Soft Vogel PCF / PCSS + 方向光 Cookie** 替代 Contact Shadow & Bitmask GTAO，并支持阴影动静分离缓存。
 > - **GPU-Driven 3DGS 与超分/景深**：新增 `NormalFilterMode::ScreenBilateral`（默认）、`EdgeSupersampleMode`（边缘 2×2 超采样）、`UpscalerMode`（TAA / FSR 1.0 / FSR 2）、`DepthOfFieldSettings`（物理薄透镜 + 移轴）、`VolumetricFogSettings.start_distance`、`sh_max_degree`/`sh_strength`（SH 1-3 阶球谐）以及 254 色 `32³` Oklab Shortlist LUT 调色板。
 > - **多材质、程序化建模与流式容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）、4 个程序化建模组件（`VegetationComp` / `GeoFormComp` / `ArchBuildComp` / `CableAndClothComp`）；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1 / v2**（分层粗到细流式块）容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
@@ -52,6 +52,12 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 > - **v0.6.4 补丁更新**：
 >   - **确定性离线音频录制（`--audio-wav`）修复**：`AudioDriver` 新增 `pause()`（`CpalAudioDriver` 原子静音门控 + `mixer.lock()` 同步屏障）与 `AudioEngine::begin_offline_capture()` / `end_offline_capture()` 作用域管理，在 `record_clip_deterministic`（`engine.render_record_clip`）与 `render_sequence_offline`（`splax seq render`）期间暂停实时声卡回调并禁止非硬件驱动在 `tick_frame` 中重复步进，彻底消除 `--attach auto` 下的 ~2.35× 音频加速、非硬件模式 2.0× 双重混音及 24 Hz 帧边界断层，同时采用累计采样点计数消除非整数帧率/采样率漂移。
 >   - **无头 CLI 录屏与调试图集路由修复**：修复 `apps/cli` 离线路由守卫导致的 `splax render record clip --scene ...` 与 `splax render debug-sheet` panic；新增 `EngineHost::new_with_project_and_audio_mode`，无头 CLI 录制与序列渲染默认使用确定性 `48,000 Hz` `AudioDriverMode::Null` 驱动并自动解析场景所属工程上下文。
+> - **v0.7.0 大版本更新（动态可重光照实时渲染 PBR Splat 管线 P0–P2 + 水体/大世界地形 + Graphics Settings 面板）**：
+>   - **P0 物理着色与材质底座**：逐 Splat 8-bit 连续 PBR 侧带（`pbr_sideband_eval.wgsl`）、12+12-bit 八面体法线（`--oct12-normals`）、纹理梯度各向异性烘焙与 Toksvig LOD 粗糙度膨胀、`GeometricNormal` / `ShadingNormal` 分离（`split_shading_normal`）、Kaplanyan 屏幕空间高光抗锯齿（`specular_aa_strength`）与 HDRI Octahedral PMREM IBL（`env_pmrem_gen.wgsl`）。
+>   - **P1 2DGS Visibility Buffer、GStex 纹理化 Splat 与 StochasticSplats**：新增 `SplatRasterMode::VisBuffer2dgs`（精确 2DGS 射线-切平面求交 + 单 Pass 4B/px `R32Uint` Visibility Buffer + 零 Overdraw 7-MRT Resolve）、**GStex** 逐 Splat 切平面 UV 偏导与 Mipmap Albedo/Normal/ORM 2D 纹理阵列（SPXG v2 全量/流式 + CLI `--bake-gstex` / `--gstex-dim`），以及 `StochasticSplats` 时空 R2 蓝噪声顺序无关透明测试（`stochastic_alpha` + TAA/FSR2 历史收敛适配）。
+>   - **P2 光泽光追反射、动态增量 BVH、ReSTIR DI 与 32B 静态压缩**：新增共享 Cluster-BVH 半分辨率 1-spp GGX VNDF 光泽光追反射（`rt_glossy_trace.wgsl` / `rt_glossy_denoise.wgsl` 虚拟反射点时序 + 2-Pass À-Trous + 4 层高光合成）、动态 Cluster $O(D \log N)$ 增量 TLAS Refit 与脏叶 GPU 微树调度、MegaLights **ReSTIR DI** 时空水塘复用（`megalights_restir_reuse.wgsl`，Temporal `M ≤ 20` + 1-Pass 4 邻域无偏 MIS）以及 32 字节静态紧凑 Splat 投影（`SplatCompact32B` / `project_splats_compact32.wgsl`）。
+>   - **Splat 原生水体与大世界分区地形**：集成 `engine-water`（3 级海洋 FFT、MPM 瀑布、湿润岸线与水下折射/苛性效果）与 `STERR1` World Partition 分块地形及 DirtyRect Clipmap。
+>   - **平台预设策略与 Studio `Graphics Settings` 面板**：桌面写实预设默认开启 `rt_glossy_reflections = true`（`rt_glossy_max_roughness = 0.38`）与 `restir_di_enabled = true`；风格化 / WebGPU / 移动端预设与运行时护栏自动保持 `rt_glossy_reflections = false`（走免费 Hi-Z SSR + VCT + HDRI PMREM）与 `use_compact_32b_static = false`；Studio 新增可停靠 **`Graphics Settings`** 面板（`EditorTab::GraphicsSettings`）。
 
 ---
 
@@ -524,14 +530,17 @@ export type WindSample = {
   - **阴影与 PCSS**：`shadows_enabled`, `shadow_filter`, `shadow_resolution` (默认 `1024`), `shadow_alpha_cutoff` (`0.35`), `shadow_bias` (`0.0025`), `shadow_normal_bias` (`0.045`), `voxel_soft_shadow_strength` (`0.45`), `shadow_tint` (`[1, 1, 1]`), `pcss_light_size` (`0.04`), `pcss_min_penumbra_texels` (`1.0`), `pcss_max_penumbra_texels` (`12.0`)
   - **方向光 Cookie 投射** *(v0.4.0 新增)*：`dir_cookie_uri`, `dir_cookie_scale` (`[0.08, 0.08]`), `dir_cookie_scroll` (`[0.0, 0.0]`), `dir_cookie_rotation_deg` (`0.0`), `dir_cookie_strength` (`1.0`)
   - **确定性 Voxel Cone AO (VCAO)** *(v0.5.0 替代 Contact Shadow & Bitmask GTAO)*：`ao_enabled`, `ao_radius` (`1.25` m), `ao_intensity` (`0.75`), `ao_min_floor` (`0.28`)
-  - **GI 与反射**：`gi_tier`, `surfel_gi_intensity` (`1.0`), `ssr_intensity` (`0.75`), `ssr_max_roughness` (`0.45`), `gi_bounce_saturation` (`1.15`), `gi_diffuse_color_boost` (`1.25`), `sky_intensity` (`1.0`)
+  - **GI、光追反射与多光源 ReSTIR DI** *(v0.7.0 增强)*：`gi_tier`, `surfel_gi_intensity` (`1.0`), `ssr_intensity` (`0.75`), `ssr_max_roughness` (`0.45`), `gi_bounce_saturation` (`1.15`), `gi_diffuse_color_boost` (`1.25`), `sky_intensity` (`1.0`), `specular_aa_strength` (`0.5`), `split_shading_normal` (`true`), `rt_glossy_reflections` (`false`，桌面写实预设开启为 `true`), `rt_glossy_max_roughness` (`0.42`，桌面写实预设设为 `0.38`), `restir_di_enabled` (`true`)
 - **`VolumetricFogSettings` & `VolumeSettings`**：
   - `VolumetricFogSettings` 新增 `start_distance`（前景无雾起始距离，米，默认 `0.0`）与 `start_fade_distance`（平滑淡入带宽，米，默认 `0.0`），配合 MBOIT 体积阴影与 Froxel 散射。
   - `VolSplatBlendMode`：`auto` (`0`, 默认) | `sorted_alpha` (`1`) | `stochastic1_spp` (`2`) | `stochastic4_spp` (`3`)；`VolumeStylizeMode`：`scene_default` (`0`) | `pixelized` (`1`)。
 
 ### 3.7 后处理、超分 (`UpscalerMode`)、景深 (`DepthOfFieldSettings`) 与 3DGS 控制 *(v0.4.0–v0.5.0 新增)*
 
-- **`RenderSettings` 顶层新增字段**：
+- **`RenderSettings` 顶层新增字段** *(含 v0.7.0 P1/P2 字段)*：
+  - `raster_mode: SplatRasterMode`（`legacy_early_z` [默认] | `vis_buffer2dgs` [2DGS 精确射线-切平面 + 4B/px Visibility Buffer + 零 Overdraw 7-MRT Resolve]）
+  - `stochastic_alpha: bool`（默认 `false`，半透明 Splat 时空蓝噪声 OIT，配合 TAA/FSR2 自动放宽裁剪与累积上限）
+  - `use_compact_32b_static: bool`（默认 `false`，实验性 32B 静态紧凑 Splat 投影，节省 50% 静态显存）
   - `normal_filter_mode: NormalFilterMode`（默认 `screen_bilateral`）
   - `sh_max_degree: u8`（`0..=3`，默认 `3`）与 `sh_strength: f32`（`0.0..=2.0`，默认 `1.0`）— 控制 3DGS 高阶球谐视角相关色彩
   - `sun_intensity: f32`（默认 `1.0`）
@@ -646,7 +655,7 @@ export type WindSample = {
 
 ### 5.2 全量 105 个 OpenRPC 方法目录
 
-按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.6.4`）：
+按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.0`）：
 
 | 子系统 | 方法名 (`method`) |
 | --- | --- |
@@ -681,7 +690,7 @@ export type WindSample = {
 - `SimControl`：`edit` | `play` | `pause` | `stop`
 - `CapabilityScope`：`read_only` | `lighting_author` *(v0.6.3 新增：锁定场景几何体，仅允许 5 类光源、`splax_lookdev_probe` 标定球、`RenderSettings`、`Camera`、检查点与几何受保护的 `engine.ptc_run`)* | `scene_author` | `script_author` | `full_control`
 - `CameraPatch`：10 个可选字段（`target`, `yaw`, `pitch`, `distance`, `fov_y_deg`, `ortho_half_height`, `projection`, `pixel_snap`, `auto_turntable`, `turntable_speed`）
-- `RenderSettingsPatch`：支持 `style_preset`（`"pixel"`, `"oil"`, `"impasto"`, `"watercolor"`）及 `RenderSettings` 全部一级字段与子结构增量补丁（含 `sun_intensity`、`sh_max_degree`、`sh_strength`、`lighting`、`color`、`post` [含 `upscaler_mode`/`dof`]、`volumetric_fog` [含 `start_distance`/`start_fade_distance`]、`painterly`、`glyph_ascii` 与 `debug_config`）
+- `RenderSettingsPatch`：支持 `style_preset`（`"none_pbr"` / `"desktop_realistic"`, `"web_mobile"`, `"pixel"`, `"oil"`, `"impasto"`, `"watercolor"`）及 `RenderSettings` 全部一级字段与子结构增量补丁（含 `raster_mode`、`stochastic_alpha`、`use_compact_32b_static`、`sun_intensity`、`sh_max_degree`、`sh_strength`、`lighting` [含 `rt_glossy_reflections`/`rt_glossy_max_roughness`/`restir_di_enabled`/`split_shading_normal`/`specular_aa_strength`]、`color`、`post` [含 `upscaler_mode`/`dof`]、`volumetric_fog` [含 `start_distance`/`start_fade_distance`]、`painterly`、`glyph_ascii` 与 `debug_config`）
 - `CommandReceipt`：`{ command_id, source, label, dirty_bits, affected_entity, message }`
 - `HistoryEntryInfo`：`{ id, source, label, undoable }`
 
