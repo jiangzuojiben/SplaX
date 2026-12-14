@@ -28,6 +28,9 @@ use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_terrain::TerrainComp;
 use engine_vfx::VfxEmitterComp;
 use engine_volume::VolumeComp;
+use engine_water::{
+    BuoyancyComp, WaterBodyComp, WaterMaterialPreset, WaterfallParams,
+};
 use engine_wind::{WindFieldComp, WindMotorComp};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -1004,6 +1007,120 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
                     ..Default::default()
                 }
                 .with_comp("wind_field", &WindFieldComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "water_ocean_fft",
+            label: "Water Ocean (Infinite CDLOD + FFT)",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Volume,
+            tooltip: "Infinite nested CDLOD ocean driven by 3-Cascade WebGPU JONSWAP FFT & Wave Particles",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("Ocean_{}", n + 1),
+                    tags: vec!["water".into(), "ocean".into()],
+                    ..Default::default()
+                }
+                .with_comp("water_body", &WaterBodyComp::ocean(WaterMaterialPreset::DeepOcean))
+            },
+        },
+        ActorTemplate {
+            id: "water_lake_clear",
+            label: "Water Lake (Clear Tropical)",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Volume,
+            tooltip: "Bounded water basin with anti-leak refraction, Beer-Lambert absorption, caustics & Hi-Z SSR",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("Lake_{}", n + 1),
+                    tags: vec!["water".into(), "lake".into()],
+                    ..Default::default()
+                }
+                .with_comp("water_body", &WaterBodyComp::lake([24.0, 24.0], WaterMaterialPreset::ClearTropical))
+            },
+        },
+        ActorTemplate {
+            id: "water_river_spline",
+            label: "Water River (Spline3D FlowMap)",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Volume,
+            tooltip: "Sloping variable-width Spline3D river ribbon with Dual-Phase FlowMap advection",
+            build: |n, parent| {
+                let mut p0 = engine_curve::ControlPoint::at([-8.0, 2.0, -8.0]);
+                p0.width = 3.2;
+                let mut p1 = engine_curve::ControlPoint::at([0.0, 1.0, 0.0]);
+                p1.width = 4.2;
+                let mut p2 = engine_curve::ControlPoint::at([8.0, 0.0, 8.0]);
+                p2.width = 5.0;
+                let sp = engine_curve::Spline3D {
+                    points: vec![p0, p1, p2],
+                    ..Default::default()
+                };
+                EntityBlueprint {
+                    name: format!("River_{}", n + 1),
+                    parent,
+                    tags: vec!["water".into(), "river".into()],
+                    ..Default::default()
+                }
+                .with_comp("water_body", &WaterBodyComp::river(sp, 4.0, 2.2))
+            },
+        },
+        ActorTemplate {
+            id: "water_waterfall_4stage",
+            label: "Waterfall (4-Stage Parabolic)",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Vfx,
+            tooltip: "Parabolic refracting dual-layer waterfall with plunge-pool Wave Particles & rainbow shimmer",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Waterfall_{}", n + 1),
+                    parent,
+                    tags: vec!["water".into(), "waterfall".into()],
+                    transform: Transform {
+                        pos: [0.0, 6.0, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("water_body", &WaterBodyComp::waterfall(WaterfallParams::default()))
+            },
+        },
+        ActorTemplate {
+            id: "water_buoyant_raft",
+            label: "Buoyant Wooden Raft",
+            category: ActorCategory::PhysicsAndDestruct,
+            icon: IconKind::Physics,
+            tooltip: "Multi-probe Archimedes buoyant wooden raft with Kelvin wake Wave Particle emission",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("BuoyantRaft_{}", n + 1),
+                    parent,
+                    tags: vec!["water".into(), "buoyancy".into()],
+                    transform: Transform {
+                        pos: [0.0, 0.25, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::RoundBox {
+                            half_extents: [1.1, 0.16, 1.5],
+                            radius: 0.06,
+                        },
+                        op: CsgOp::Union,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: [148, 102, 62],
+                        ..Default::default()
+                    },
+                )
+                .with_comp("buoyancy", &BuoyancyComp::default())
             },
         },
         ActorTemplate {

@@ -6,7 +6,7 @@
 //! while this deterministic iterative solver computes exact collision-aware transforms while
 //! strictly respecting `locked_entities` (human-pinned or already-verified requirements).
 
-use crate::scene_doc::resolve_entity_local_asset;
+use crate::scene_doc::{resolve_entity_local_asset, resolve_entity_terrain_chunks};
 use engine_assets::asset_server::AssetServer;
 use engine_ecs::components::{EntityId, GlobalTransform, Name, Parent, Transform};
 use engine_ecs::world::{EntityPatch, GameWorld};
@@ -190,6 +190,22 @@ pub fn compute_entity_world_aabb(
     default_res: f32,
 ) -> Option<(Vec3, Vec3, usize)> {
     let e = world.hecs_entity(id)?;
+    if world.ecs.get::<&engine_terrain::TerrainComp>(e).is_ok() {
+        let resolved = resolve_entity_terrain_chunks(world, id, assets, false)?;
+        let total_cnt: usize = resolved
+            .chunk_asset_ids
+            .iter()
+            .filter_map(|aid| assets.get(*aid).map(|a| a.splats.len()))
+            .sum();
+        if total_cnt == 0 {
+            return None;
+        }
+        let (wmin, wmax) = transform_aabb(resolved.model, resolved.local_bounds.0, resolved.local_bounds.1);
+        if !wmin.is_finite() || !wmax.is_finite() {
+            return None;
+        }
+        return Some((wmin, wmax, total_cnt));
+    }
     let (aid, global, _, _) = resolve_entity_local_asset(world, id, assets, default_res)?;
     let asset = assets.get(aid)?;
     if asset.splats.is_empty() {

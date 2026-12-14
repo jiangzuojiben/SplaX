@@ -23,8 +23,8 @@ use engine_splat::proc_generators::{
 };
 use engine_splat::sprite_extrude::{SpriteExtrudeComp, SpriteExtrudeProfile};
 use engine_splat::types::{
-    GpuInstance, MaterialGpu, ShInstanceMetaGpu, SplatGpu, WorldBuffer, compute_bounds,
-    covariance_from_basis, pack_kind_footprint, pack_rgb_ramp, tangent_basis,
+    GpuInstance, INSTANCE_FLAG_NO_SHADOW, MaterialGpu, ShInstanceMetaGpu, SplatGpu, WorldBuffer,
+    compute_bounds, covariance_from_basis, pack_kind_footprint, pack_rgb_ramp, tangent_basis,
     unpack_kind_footprint, unpack_rgb_ramp,
 };
 use engine_splat::{
@@ -32,6 +32,7 @@ use engine_splat::{
 };
 use engine_terrain::TerrainComp;
 use engine_vfs::Vfs;
+use engine_water::{WaterBodyComp, WaterKind};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1544,6 +1545,161 @@ pub struct TerrainTrailBinding {
     pub press_displacement: f32,
 }
 
+/// Compute `(primary, secondary)` Splat grid dimensions for a surface `WaterBodyComp`.
+/// - `Ocean`: `(ring_grid, rings)`
+/// - `Lake | Pond`: `(grid_x, grid_z)`
+/// - `River`: `(segs_along, segs_across)`
+pub fn water_surface_splat_grid(wb: &WaterBodyComp) -> (u32, u32) {
+    let dens = wb.splat_density.clamp(0.25, 2.0);
+    match wb.kind {
+        WaterKind::Ocean => (
+            wb.quality_tier.splat_ring_grid(),
+            wb.quality_tier.splat_clipmap_rings(),
+        ),
+        WaterKind::Lake | WaterKind::Pond => {
+            let sx = wb.size_xz[0].clamp(0.5, 400.0);
+            let sz = wb.size_xz[1].clamp(0.5, 400.0);
+            let step = (0.36 / dens).clamp(0.14, 1.5);
+            let mut gx = ((sx / step).round() as u32).clamp(16, 160);
+            let mut gz = ((sz / step).round() as u32).clamp(16, 160);
+            while (gx as usize) * (gz as usize) > 16_384 {
+                gx = (gx * 3 / 4).max(16);
+                gz = (gz * 3 / 4).max(16);
+            }
+            (gx, gz)
+        }
+        WaterKind::River => {
+            let len = wb
+                .spline3d
+                .as_ref()
+                .map(|sp| sp.build_lut().total_length)
+                .unwrap_or_else(|| wb.size_xz[0].max(16.0));
+            let along = ((len * 2.4 * dens).round() as u32).clamp(24, 256);
+            let across = ((wb.river_width * 2.6 * dens).round() as u32).clamp(6, 24);
+            (along, across)
+        }
+        WaterKind::Waterfall => (0, 0),
+    }
+}
+
+/// Reserved `GpuSplatPool` capacity for a `GpuWaterSplats` surface `WaterBodyComp`.
+pub fn water_surface_splat_capacity(wb: &WaterBodyComp) -> usize {
+    let (a, b) = water_surface_splat_grid(wb);
+    (a as usize) * (b as usize)
+}
+
+/// Construct `SHADING_CLEAR_COAT` Track A `MaterialGpu` for a surface `WaterBodyComp`.
+pub fn water_surface_material_gpu(wb: &WaterBodyComp) -> MaterialGpu {
+    let m = wb.material.sanitized();
+    let s = m.scatter_rgb;
+    let lin_to_u8 = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+    let col = [lin_to_u8(s[0]), lin_to_u8(s[1]), lin_to_u8(s[2])];
+    let is_dark_mirror = (s[0] + s[1] + s[2]) < 0.28 && m.ssr_strength > 0.85;
+    let cc_amt = if is_dark_mirror { 0.85 } else { 0.16 };
+    let spec_amt = if is_dark_mirror { 0.88 } else { 0.32 };
+    let cc_rough = (m.roughness * 0.85).clamp(0.03, 0.16);
+    MaterialGpu::from_params(
+        col,
+        1.0,
+        0.0,
+        m.roughness.clamp(0.05, 0.35),
+        spec_amt,
+        1.0,
+        [0.0; 3],
+        0.0,
+        4, // SHADING_CLEAR_COAT
+        cc_amt,
+        cc_rough,
+        [0; 3],
+        0.0,
+        FootprintShape::SoftGaussian,
+        0, // ramp_id = 0 preserves water palette colors cleanly
+        0,
+        0,
+        false,
+        false, // tint_override = false so each splat carries Beer-Lambert depth + foam RGB
+        false,
+    )
+}
+
+/// Construct Track B `VolumetricMedia` `MaterialGpu` for an MLS-MPM `WaterKind::Waterfall`.
+pub fn waterfall_volumetric_material_gpu(wb: &WaterBodyComp) -> MaterialGpu {
+    let m = wb.material.sanitized();
+    let base = MaterialGpu::from_params(
+        [45, 185, 240],
+        1.0,
+        0.0,
+        0.15,
+        0.5,
+        1.0,
+        [0.0; 3],
+        0.0,
+        engine_splat::types::SHADING_MODEL_VOLUMETRIC_MEDIA,
+        0.0,
+        0.5,
+        [0; 3],
+        0.0,
+        FootprintShape::SoftGaussian,
+        0,
+        0,
+        0,
+        false,
+        false,
+        false,
+    );
+    base.with_volumetric_media_params(
+        (1.35 + m.sss_strength * 0.25).clamp(0.8, 2.2),
+        0.48,
+        0.22,
+        -0.12,
+        0.65,
+        0.0,
+        0.0,
+        0.55,
+        0,
+        false, // Waterfall mist & falling sheet let cave crystals glow through without blocking sunlight
+        true,
+    )
+}
+
+/// World-space bounding box for a surface `WaterBodyComp`.
+pub fn water_surface_world_bounds(wb: &WaterBodyComp, model: Mat4) -> (Vec3, Vec3) {
+    let p = model.transform_point3(Vec3::ZERO);
+    match wb.kind {
+        WaterKind::Ocean => (
+            Vec3::new(p.x - 160.0, p.y - 1.5, p.z - 160.0),
+            Vec3::new(p.x + 160.0, p.y + 1.5, p.z + 160.0),
+        ),
+        WaterKind::Lake | WaterKind::Pond => {
+            let hx = wb.size_xz[0].max(1.0) * 0.5;
+            let hz = wb.size_xz[1].max(1.0) * 0.5;
+            (
+                Vec3::new(p.x - hx, p.y - 0.8, p.z - hz),
+                Vec3::new(p.x + hx, p.y + 0.8, p.z + hz),
+            )
+        }
+        WaterKind::River => {
+            if let Some(ref sp) = wb.spline3d {
+                let mut bmin = Vec3::splat(f32::INFINITY);
+                let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+                for pt in &sp.points {
+                    let wp = model.transform_point3(Vec3::from(pt.pos));
+                    bmin = bmin.min(wp - Vec3::splat(wb.river_width));
+                    bmax = bmax.max(wp + Vec3::splat(wb.river_width));
+                }
+                if bmin.is_finite() && bmax.is_finite() {
+                    return (bmin, bmax);
+                }
+            }
+            (p - Vec3::splat(10.0), p + Vec3::splat(10.0))
+        }
+        WaterKind::Waterfall => (
+            Vec3::new(p.x - 4.0, p.y - wb.waterfall.drop_height - 1.0, p.z - 4.0),
+            Vec3::new(p.x + 4.0, p.y + 1.0, p.z + 6.0),
+        ),
+    }
+}
+
 /// Chunk-level cached resolution output for a `TerrainComp` entity.
 #[derive(Clone, Debug)]
 pub struct ResolvedTerrainChunks {
@@ -1554,6 +1710,8 @@ pub struct ResolvedTerrainChunks {
     pub print_depth: f32,
     pub press_displacement: f32,
     pub trails_enabled: bool,
+    /// True when `render_mode == GpuClipmapSplats` (reserves zeroed dynamic splat slice instead of CPU chunk baking).
+    pub is_gpu_clipmap: bool,
 }
 
 /// Resolve a `TerrainComp` entity into its per-chunk `AssetId`s inside `AssetServer`,
@@ -1582,6 +1740,38 @@ pub fn resolve_entity_terrain_chunks(
 
     let grid = tc.materialize_grid();
     let style_salt = tc.bake_style_salt();
+
+    // Large-scale GPU Clipmap mode: reserve a fixed-capacity live splat slice with ZERO CPU chunk baking!
+    if tc.config.render_mode == engine_terrain::TerrainRenderMode::GpuClipmapSplats {
+        let cm = tc.config.clipmap.sanitized();
+        let cap = (cm.rings * cm.ring_grid * cm.ring_grid).min(cm.max_splats) as usize;
+        let hash = 0x434C_4950_4D41_5000u64 ^ (cap as u64);
+        let aid = assets.get_or_bake_procedural_with_meta(
+            hash,
+            format!("{name}_clipmap_slice_{cap}"),
+            || {
+                let zero = engine_splat::types::SplatGpu {
+                    pos_density: [0.0; 4],
+                    cov0_color: [0.0; 4],
+                    cov1_kind: [0.0; 4],
+                    anim_extra: [0.0; 4],
+                };
+                let placeholder = vec![zero; cap];
+                (placeholder, Vec::new())
+            },
+        );
+        return Some(ResolvedTerrainChunks {
+            chunk_asset_ids: vec![aid],
+            model: global,
+            local_bounds: grid.local_bounds(),
+            ripple_speed: tc.trails_config.ripple_speed,
+            print_depth: tc.trails_config.print_depth,
+            press_displacement: tc.trails_config.press_displacement,
+            trails_enabled: false,
+            is_gpu_clipmap: true,
+        });
+    }
+
     let (chunks_x, chunks_z) = grid.chunk_counts();
     let mut chunk_asset_ids = Vec::with_capacity((chunks_x * chunks_z) as usize);
 
@@ -1608,6 +1798,7 @@ pub fn resolve_entity_terrain_chunks(
         print_depth: tc.trails_config.print_depth,
         press_displacement: tc.trails_config.press_displacement,
         trails_enabled: tc.trails_config.enabled,
+        is_gpu_clipmap: false,
     })
 }
 
@@ -2620,6 +2811,45 @@ pub fn assemble_scene_instances(
                                 splat_offset,
                                 capacity: cap,
                             });
+                        }
+                    }
+                } else if let Ok(wb) = world.ecs.get::<&WaterBodyComp>(e) {
+                    if wb.enabled
+                        && wb.kind != WaterKind::Waterfall
+                        && world.is_effective_active(id)
+                    {
+                        let cap = water_surface_splat_capacity(&wb);
+                        if cap > 0 {
+                            let model = world
+                                .ecs
+                                .get::<&GlobalTransform>(e)
+                                .map(|g| g.0)
+                                .unwrap_or(Mat4::IDENTITY);
+                            let mat_slot = materials.len() as u32;
+                            materials.push(water_surface_material_gpu(&wb));
+                            entity_to_material.insert(id, mat_slot);
+                            let mut inst = GpuInstance::identity_live(id.0)
+                                .with_material_id(mat_slot, false);
+                            inst.entity_id_flags[2] |= INSTANCE_FLAG_NO_SHADOW;
+                            let inst_idx = instances.len() as u32;
+                            instances.push(inst);
+                            instance_local_bounds.push(water_surface_world_bounds(&wb, model));
+                            entity_to_instance.insert(id, inst_idx);
+                            let splat_offset = local_splats.len() as u32;
+                            sh_instance_meta.push(ShInstanceMetaGpu {
+                                byte_offset: 0,
+                                degree: 0,
+                                scale: 1.0,
+                                base_splat: splat_offset,
+                            });
+                            let zero = SplatGpu {
+                                pos_density: [0.0; 4],
+                                cov0_color: [0.0; 4],
+                                cov1_kind: [0.0; 4],
+                                anim_extra: [0.0; 4],
+                            };
+                            local_splats.extend(std::iter::repeat_n(zero, cap));
+                            splat_instance_ids.resize(local_splats.len(), inst_idx);
                         }
                     }
                 }

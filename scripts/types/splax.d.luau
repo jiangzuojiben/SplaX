@@ -434,6 +434,10 @@ export type WindApi = {
     add_impulse: (x: number, y: number, z: number, dx: number, dy: number, dz: number, strength: number, radius: number?, ttl: number?) -> (),
 }
 
+export type WaterApi = {
+    inject_wave: (x: number, z: number, radius: number?, amplitude: number?, dir_x: number?, dir_z: number?) -> (),
+}
+
 export type ScriptContext = {
     owner: EntityId,
     target: EntityId?,
@@ -477,6 +481,7 @@ export type ScriptContext = {
     vfx: VfxApi,
     contact: ContactApi,
     wind: WindApi,
+    water: WaterApi,
     render: RenderApi,
     texture: TextureApi,
     splat: SplatApi,

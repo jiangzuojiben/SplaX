@@ -14,10 +14,12 @@ pub mod rpc;
 pub mod schedule;
 pub(crate) mod script_shim;
 pub mod semantic_motion_bridge;
+pub mod terrain_bridge;
 pub mod ui_bridge;
 pub mod vfx_bridge;
 pub mod video_bridge;
 pub mod volume_sync;
+pub mod water_bridge;
 pub mod wind_bridge;
 
 #[cfg(all(test, feature = "scripting"))]
@@ -48,6 +50,8 @@ mod ui_input_scene_tests;
 mod vfx_tests;
 #[cfg(all(test, feature = "scripting"))]
 mod volume_tests;
+#[cfg(all(test, feature = "scripting"))]
+mod water_scene_tests;
 #[cfg(all(test, feature = "scripting"))]
 mod wind_field_scene_tests;
 #[cfg(all(test, feature = "scripting"))]

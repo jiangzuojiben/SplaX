@@ -20,7 +20,8 @@ pub use commands::{
     DynamicSplatPointDto, ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptCommand,
     ScriptDebugAction, ScriptInputAction, ScriptLogEntry, ScriptLogLevel, ScriptPaintAction,
     ScriptRenderExtCmd, ScriptSceneAction, ScriptSequenceAction, ScriptSplatActiveCountCmd,
-    ScriptSplatPatchCmd, ScriptStepOutput, ScriptTextureCmd, ScriptVfxAction, ScriptWindAction,
+    ScriptSplatPatchCmd, ScriptStepOutput, ScriptTextureCmd, ScriptVfxAction, ScriptWaterAction,
+    ScriptWindAction,
 };
 pub use editor_hooks::{
     EditorScriptAction, EditorScriptHost, EditorViewerSnapshot, RelatedAssetAction,

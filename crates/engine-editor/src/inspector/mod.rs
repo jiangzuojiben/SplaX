@@ -283,9 +283,10 @@ pub fn component_category(type_id: &str) -> ComponentCategory {
         | "force_field"
         | "destructible_voxel"
         | "collider_layer"
-        | "surface_material" => ComponentCategory::PhysicsDestruction,
+        | "surface_material"
+        | "buoyancy" => ComponentCategory::PhysicsDestruction,
 
-        "terrain" | "pcg_world" | "environment_field" => ComponentCategory::TerrainWorld,
+        "terrain" | "water_body" | "pcg_world" | "environment_field" => ComponentCategory::TerrainWorld,
 
         "ability_system"
         | "character_controller"
@@ -1171,7 +1172,7 @@ mod tests {
     #[test]
     fn all_50_registered_inspectors_map_to_explicit_categories() {
         let list = components_ui::registered_component_inspectors();
-        assert_eq!(list.len(), 63);
+        assert_eq!(list.len(), 65);
         let mut counts: HashMap<ComponentCategory, usize> = HashMap::new();
         for insp in list {
             let cat = component_category(insp.type_id());
@@ -1185,6 +1186,6 @@ mod tests {
                 cat
             );
         }
-        assert_eq!(counts.values().sum::<usize>(), 63);
+        assert_eq!(counts.values().sum::<usize>(), 65);
     }
 }

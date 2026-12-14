@@ -1,6 +1,6 @@
 # SplaX 测试场景说明文档总索引
 
-本目录汇总了 SplaX 引擎 `scenes/` 下全部 **28 个测试与展示场景** 的技术说明、实体组件清单、Studio 手工验收步骤与自动化回归测试命令。
+本目录汇总了 SplaX 引擎 `scenes/` 下全部 **31 个测试与展示场景** 的技术说明、实体组件清单、Studio 手工验收步骤与自动化回归测试命令。
 
 > **在 SplaX Studio 中使用提示**
 > - 在 `Content Drawer`（`Ctrl+Space`）左侧 Favorites 中点击 `Contents` 即可浏览全部文档；文档中的 `res://scenes/...` 链接可直接点击加载场景，`res://scripts/...` 链接可在 `Asset Viewer` 中直接查看脚本。
@@ -29,7 +29,7 @@
 | Cornell Box GI & PBR Showcase | [cornell_box_showcase.ron](res://scenes/cornell_box_showcase.ron) | [cornell_box_showcase.md](res://Contents/scenes/cornell_box_showcase.md) | 纯封闭零天光 RectLight 基准盒、红绿多弹跳溢色、32-bit Contact AO 与镜面/清漆球切换 |
 | Amazon Lumberyard Bistro Showcase | [bistro_showcase.ron](res://scenes/bistro_showcase.ron) | [bistro_showcase.md](res://Contents/scenes/bistro_showcase.md) | 4.23M 点巴黎街景与酒馆室内、BC7 DDS/SpecGloss 导入、36 盏聚类点光源、昼夜与 SSR |
 
-## 三、World, Terrain & Physics（物理、地形、化学与程序化世界，7 个）
+## 三、World, Terrain & Physics（物理、地形、水体、化学与程序化世界，10 个）
 
 | 场景名称 | 场景文件 | 说明文档 | 核心验证模块 |
 |---|---|---|---|
@@ -40,6 +40,9 @@
 | Chemistry & Destruct Lab | [chemistry_destruct_lab.ron](res://scenes/chemistry_destruct_lab.ron) | [chemistry_destruct_lab.md](res://Contents/scenes/chemistry_destruct_lab.md) | 元素化学场（火/水/冰/电/油）、冰块融化、悬臂桥锚点坍塌与连锁爆破 |
 | PCG Biomes Lab | [pcg_biomes_lab.ron](res://scenes/pcg_biomes_lab.ron) | [pcg_biomes_lab.md](res://Contents/scenes/pcg_biomes_lab.md) | 多生态区 PCG 世界图编译、地形生成与程序化物件散布 |
 | Wind Field Lab | [wind_field_lab.ron](res://scenes/wind_field_lab.ron) | [wind_field_lab.md](res://Contents/scenes/wind_field_lab.md) | 战神式 3D 欧拉风场、6 类 Wind Motors、植被弹簧阻尼圆弧弯曲、MPM 战旗/雪、VFX 飘叶与风丝、化学热上升气流 |
+| Water Showcase 1: Ocean Coast | [water_ocean_coast.ron](res://scenes/water_ocean_coast.ron) | [water_ocean_coast.md](res://Contents/scenes/water_ocean_coast.md) | 512×512 `GpuClipmapSplats` 海岸地形、3-Cascade JONSWAP FFT 海浪、Yuksel Wave Particles、巡航浮力艇 Kelvin 尾迹与海风耦合 |
+| Water Showcase 2: River & Waterfall | [water_river_waterfall.ron](res://scenes/water_river_waterfall.ron) | [water_river_waterfall.md](res://Contents/scenes/water_river_waterfall.md) | `Spline3D` 陡坡河流 Dual-Phase FlowMap、4 阶段自由落体瀑布、瀑布后发光水晶+营火洞穴折射、深潭 Wave Particles 与水雾 |
+| Water Showcase 3: Night Canal SSR | [water_night_canal.ron](res://scenes/water_night_canal.ron) | [water_night_canal.md](res://Contents/scenes/water_night_canal.md) | 夜间深色运河 Hi-Z SSR、Visible LTC 面光源霓虹与簇点光源倒影、石拱桥湿润岸线、4 种风格化管线统一渲染 |
 
 ## 四、Motion, VFX & Cinematics（动画、曲线、特效与过场，5 个）
 

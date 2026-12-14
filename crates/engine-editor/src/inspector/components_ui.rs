@@ -111,6 +111,8 @@ pub fn registered_component_inspectors() -> &'static [Box<dyn ComponentInspector
             Box::new(WindFieldInspector),
             Box::new(WindMotorInspector),
             Box::new(WindResponderInspector),
+            Box::new(WaterBodyInspector),
+            Box::new(BuoyancyInspector),
             Box::new(VideoSourceInspector),
             Box::new(CustomRenderPassInspector),
             Box::new(DynamicSplatInspector),
@@ -10958,6 +10960,206 @@ impl ComponentInspector for SemanticMotionInspector {
     }
 }
 
+// ─────────────────────────── WaterBodyComp & BuoyancyComp ───────────────────────────
+
+struct WaterBodyInspector;
+
+impl ComponentInspector for WaterBodyInspector {
+    fn type_id(&self) -> &'static str {
+        "water_body"
+    }
+    fn title(&self) -> &'static str {
+        "Water Body (Splat / FFT / MPM Waterfall)"
+    }
+    fn icon(&self) -> &'static str {
+        "~"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("water_body")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("water_body", &engine_water::WaterBodyComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("water_body")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut wb) = bp.get_comp::<engine_water::WaterBodyComp>("water_body") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut wb.enabled, "Enabled").changed();
+            changed |= ui.checkbox(&mut wb.enable_splat_spray, "Foam & Spray").changed();
+        });
+        changed |= ui
+            .add(egui::Slider::new(&mut wb.splat_density, 0.25..=2.0).text("Splat Density"))
+            .changed();
+
+        ui.horizontal(|ui| {
+            ui.label("Kind:");
+            egui::ComboBox::from_id_salt(format!("water_kind_{}", id.0))
+                .selected_text(wb.kind.label())
+                .show_ui(ui, |ui| {
+                    for k in engine_water::WaterKind::ALL {
+                        if ui.selectable_value(&mut wb.kind, k, k.label()).changed() {
+                            changed = true;
+                        }
+                    }
+                });
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Preset:");
+            for (lbl, preset) in [
+                ("Ocean", engine_water::WaterMaterialPreset::DeepOcean),
+                ("Tropical", engine_water::WaterMaterialPreset::ClearTropical),
+                ("River", engine_water::WaterMaterialPreset::AlpineRiver),
+                ("Night", engine_water::WaterMaterialPreset::NightCanal),
+                ("Pixel", engine_water::WaterMaterialPreset::StylizedPixel),
+                ("Painterly", engine_water::WaterMaterialPreset::PainterlyWatercolor),
+            ] {
+                if ui.small_button(lbl).clicked() {
+                    wb.material = engine_water::WaterMaterial::from_preset(preset);
+                    changed = true;
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Quality:");
+            egui::ComboBox::from_id_salt(format!("water_qual_{}", id.0))
+                .selected_text(format!("{:?}", wb.quality_tier))
+                .show_ui(ui, |ui| {
+                    for q in [
+                        engine_water::WaterQualityTier::Low,
+                        engine_water::WaterQualityTier::Medium,
+                        engine_water::WaterQualityTier::High,
+                    ] {
+                        if ui.selectable_value(&mut wb.quality_tier, q, format!("{q:?}")).changed() {
+                            changed = true;
+                        }
+                    }
+                });
+        });
+
+        changed |= ui
+            .add(egui::Slider::new(&mut wb.ocean_spectrum.wind_speed, 0.5..=30.0).text("FFT Wind (m/s)"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut wb.ocean_spectrum.wave_scale, 0.0..=3.0).text("Wave Scale"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut wb.material.caustics_strength, 0.0..=3.0).text("Caustics"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut wb.material.wet_band_height, 0.0..=1.0).text("Wet Shore (m)"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut wb.material.foam_depth, 0.0..=2.0).text("Shore Foam (m)"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut wb.material.ssr_strength, 0.0..=1.0).text("Hi-Z SSR"))
+            .changed();
+
+        if matches!(wb.kind, engine_water::WaterKind::Lake | engine_water::WaterKind::Pond) {
+            ui.horizontal(|ui| {
+                ui.label("Size XZ:");
+                changed |= ui.add(egui::DragValue::new(&mut wb.size_xz[0]).speed(0.5)).changed();
+                changed |= ui.add(egui::DragValue::new(&mut wb.size_xz[1]).speed(0.5)).changed();
+                changed |= ui.checkbox(&mut wb.circular, "Circular").changed();
+            });
+        } else if wb.kind == engine_water::WaterKind::Waterfall {
+            changed |= ui
+                .add(egui::Slider::new(&mut wb.waterfall.width, 0.5..=32.0).text("Lip Width"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut wb.waterfall.drop_height, 1.0..=64.0).text("Drop Height"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut wb.waterfall.rainbow_strength, 0.0..=1.0).text("Rainbow"))
+                .changed();
+            changed |= ui
+                .add(egui::DragValue::new(&mut wb.mpm_fluid_budget).range(512..=16_384).speed(128))
+                .changed();
+        }
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("water_body", &wb)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+struct BuoyancyInspector;
+
+impl ComponentInspector for BuoyancyInspector {
+    fn type_id(&self) -> &'static str {
+        "buoyancy"
+    }
+    fn title(&self) -> &'static str {
+        "Archimedes Buoyancy"
+    }
+    fn icon(&self) -> &'static str {
+        "B"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("buoyancy")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("buoyancy", &engine_water::BuoyancyComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("buoyancy")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        _id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut bc) = bp.get_comp::<engine_water::BuoyancyComp>("buoyancy") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut bc.enabled, "Enabled").changed();
+            changed |= ui.checkbox(&mut bc.emit_wake_particles, "Kelvin Wake").changed();
+        });
+        changed |= ui
+            .add(egui::Slider::new(&mut bc.mass, 5.0..=2000.0).text("Mass (kg)"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut bc.linear_drag, 0.1..=10.0).text("Linear Drag"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut bc.flow_coupling, 0.0..=2.0).text("Flow Coupling"))
+            .changed();
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("buoyancy", &bc)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10966,9 +11168,11 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 63);
+        assert_eq!(list.len(), 65);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 63, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 65, "all inspector type_ids must be unique");
+        assert!(ids.contains("water_body"));
+        assert!(ids.contains("buoyancy"));
         assert!(ids.contains("custom_normal_map"));
         assert!(ids.contains("semantic_motion"));
         assert!(ids.contains("vegetation"));

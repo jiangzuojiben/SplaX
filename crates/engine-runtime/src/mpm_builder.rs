@@ -5,26 +5,29 @@ use engine_ecs::components::*;
 use engine_ecs::world::GameWorld;
 use engine_gpu::splat_pool::GpuSplatPool;
 pub use engine_physics_mpm::builder::{
-    ClothSheetGpu, ForceFieldGpu, MAX_COLLIDERS, MAX_FORCE_FIELDS, MpmSimPayload,
-    MpmTerrainField, RigidBodyGpu, SdfColliderGpu, extract_mpm_terrain_field,
+    ClothSheetGpu, FluidEmitterGpu, ForceFieldGpu, MAX_COLLIDERS, MAX_FLUID_EMITTERS,
+    MAX_FORCE_FIELDS, MpmSimPayload, MpmTerrainField, RigidBodyGpu, SdfColliderGpu,
+    extract_mpm_terrain_field,
 };
 use engine_physics_mpm::solver::MpmSolver;
 use engine_scene::scene_doc::{
     ChemistrySurfaceBinding, SkinnedSplatBinding, TerrainTrailBinding, WindFoliageBinding,
     apply_entity_paint_layer_in_place, apply_pixel_material_to_external_splat, collect_world_solids,
     emit_entity_materials, extract_wind_foliage_binding, resolve_entity_destruct_bricks,
-    resolve_entity_local_asset, resolve_entity_terrain_chunks,
+    resolve_entity_local_asset, resolve_entity_terrain_chunks, water_surface_material_gpu,
+    water_surface_splat_capacity, waterfall_volumetric_material_gpu,
 };
 use engine_splat::sdf::{
     CsgOp, SdfModifier, SdfShape, bounds_with_modifiers, eval_shape_with_modifiers,
 };
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_splat::types::{
-    AnimMode, GpuInstance, MaterialGpu, SplatGpu, WorldBuffer, compute_bounds,
-    covariance_from_basis, tangent_basis, unpack_normal_anim,
+    AnimMode, GpuInstance, INSTANCE_FLAG_NO_SHADOW, MaterialGpu, SplatGpu, WorldBuffer,
+    compute_bounds, covariance_from_basis, tangent_basis, unpack_normal_anim,
 };
 use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_terrain::TerrainComp;
+use engine_water::{WaterBodyComp, WaterKind};
 use glam::{Mat4, Vec3};
 use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
@@ -66,6 +69,10 @@ pub fn world_has_mpm(world: &GameWorld) -> bool {
         if let Some(e) = world.hecs_entity(id) {
             if world.ecs.get::<&MpmBodyComp>(e).is_ok()
                 || world.ecs.get::<&ClothSheetComp>(e).is_ok()
+                || world
+                    .ecs
+                    .get::<&WaterBodyComp>(e)
+                    .is_ok_and(|wb| wb.enabled && wb.kind == WaterKind::Waterfall)
             {
                 return true;
             }
@@ -122,6 +129,7 @@ pub fn rebuild_mpm_from_world_with_assets(
         cloth_sheets: built.cloth_sheets,
         force_fields: built.force_fields,
         colliders: built.colliders,
+        fluid_emitters: built.fluid_emitters,
         domain_min: built.domain_min,
         domain_size: built.domain_size,
         floor_y: built.floor_y,
@@ -164,6 +172,7 @@ pub struct MpmBuildOutput {
     pub cloth_sheets: Vec<ClothSheetGpu>,
     pub force_fields: Vec<ForceFieldGpu>,
     pub colliders: Vec<SdfColliderGpu>,
+    pub fluid_emitters: Vec<FluidEmitterGpu>,
     pub domain_min: [f32; 3],
     pub domain_size: f32,
     pub floor_y: f32,
@@ -261,6 +270,8 @@ pub fn build_mpm_world_with_assets(
     let mut mpm_emitter_entities: Vec<(EntityId, ParticleVolumeComp, MpmBodyComp)> = Vec::new();
     let mut mpm_external_entities: Vec<(EntityId, MpmBodyComp)> = Vec::new();
     let mut mpm_voxel_entities: Vec<(EntityId, MpmBodyComp)> = Vec::new();
+    let mut mpm_waterfall_entities: Vec<(EntityId, WaterBodyComp, Mat4)> = Vec::new();
+    let mut water_surface_entities: Vec<(EntityId, WaterBodyComp, Mat4)> = Vec::new();
     let mut terrain_entities: Vec<EntityId> = Vec::new();
     let mut static_voxel_entities: Vec<EntityId> = Vec::new();
 
@@ -322,6 +333,21 @@ pub fn build_mpm_world_with_assets(
         }
         if world.ecs.get::<&DestructibleVoxelComp>(e).is_ok() {
             static_voxel_entities.push(id);
+            continue;
+        }
+        if let Ok(wb) = world.ecs.get::<&WaterBodyComp>(e) {
+            if wb.enabled {
+                let model = world
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|g| g.0)
+                    .unwrap_or(Mat4::IDENTITY);
+                if wb.kind == WaterKind::Waterfall {
+                    mpm_waterfall_entities.push((id, (*wb).clone(), model));
+                } else {
+                    water_surface_entities.push((id, (*wb).clone(), model));
+                }
+            }
             continue;
         }
 
@@ -681,7 +707,145 @@ pub fn build_mpm_world_with_assets(
         }
     }
 
-    // 3. Bake Unified 2D Cloth Sheets (MPM grid coupled + Jacobi-XPBD + Pin mask)
+    // 4b. Continuous MLS-MPM Waterfall Streams (`WaterKind::Waterfall` -> MAT_FLUID + Track B Volumetric Splats)
+    let mut fluid_emitters: Vec<FluidEmitterGpu> = Vec::new();
+    let default_basin_y = water_surface_entities
+        .iter()
+        .find(|(_, wb, _)| matches!(wb.kind, WaterKind::Lake | WaterKind::Pond | WaterKind::Ocean))
+        .map(|(_, _, m)| m.w_axis.y);
+    for (id, wb, model) in mpm_waterfall_entities {
+        let inst_idx = instances.len() as u32;
+        instances.push(GpuInstance::identity_live(id.0));
+        entity_to_instance.insert(id, inst_idx);
+        mpm_entity_ids.insert(id);
+
+        let wf = &wb.waterfall;
+        let lip_world = model.transform_point3(Vec3::ZERO);
+        let fwd_raw = model.transform_vector3(Vec3::Z);
+        let fwd = Vec3::new(fwd_raw.x, 0.0, fwd_raw.z).normalize_or(Vec3::Z);
+        let right_raw = model.transform_vector3(Vec3::X);
+        let right = Vec3::new(right_raw.x, 0.0, right_raw.z).normalize_or(Vec3::X);
+
+        let count = wb
+            .mpm_fluid_budget
+            .min(wb.quality_tier.mpm_waterfall_particles())
+            .clamp(512, 16_384);
+        let hw = (wf.width * 0.5).max(0.25);
+        let drop = wf.drop_height.max(0.8);
+        let v0 = wf.initial_speed.max(0.2);
+        let grav = wf.gravity.max(1.0);
+        let t_fall = (2.0 * drop / grav).sqrt();
+        let recycle_y = wb
+            .mpm_recycle_basin_y
+            .or_else(|| default_basin_y.map(|wy| wy - 0.35))
+            .unwrap_or(lip_world.y - drop - 0.25);
+
+        let kind_id = world
+            .hecs_entity(id)
+            .and_then(|he| {
+                world
+                    .ecs
+                    .get::<&PixelMaterialComp>(he)
+                    .ok()
+                    .map(|m| m.outline_group_id)
+            })
+            .unwrap_or(1);
+
+        let scat = wb.material.scatter_rgb;
+        let lin_to_u8 = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+        let base_rgb = [
+            lin_to_u8((scat[0] * 0.85 + 0.03).min(1.0)),
+            lin_to_u8((scat[1] * 1.95 + 0.18).min(1.0)),
+            lin_to_u8((scat[2] * 2.25 + 0.34).min(1.0)),
+        ];
+
+        let p_start = pb.pos_mass.len() as u32;
+        let particle_rad = (wf.width / 32.0).clamp(0.075, 0.14);
+        let vol0 = (particle_rad * 2.0).powi(3).max(1e-5);
+        let p_mass = 900.0 * vol0 * 0.08;
+        let mpm_fluid = MpmBodyComp {
+            material: MpmMaterialKind::Fluid,
+            density: 1.0,
+            youngs_modulus: 420.0,
+            poissons_ratio: 0.38,
+            ..Default::default()
+        };
+
+        let mut prng = 0x9E37_79B9u32 ^ (id.0 as u32);
+        let mut next_u01 = || -> f32 {
+            prng ^= prng << 13;
+            prng ^= prng >> 17;
+            prng ^= prng << 5;
+            (prng & 0xFFFF) as f32 / 65535.0
+        };
+
+        for idx in 0..count {
+            let u_across = next_u01() * 2.0 - 1.0;
+            let phase = (idx as f32 + next_u01()) / (count as f32);
+            let jitter_x = (next_u01() - 0.5) * 0.14;
+            let jitter_y = (next_u01() - 0.5) * 0.12;
+            let (pos, vel) = if phase <= 0.80 {
+                let tau = (phase / 0.80) * t_fall;
+                let p = lip_world
+                    + right * (u_across * hw + jitter_x)
+                    + fwd * (v0 * tau + jitter_y.abs() * 0.4)
+                    + Vec3::new(0.0, -0.5 * grav * tau * tau + jitter_y, 0.0);
+                let v = fwd * v0 + Vec3::new(0.0, -grav * tau, 0.0);
+                (p, v)
+            } else {
+                // Seed frothy plunge-pool splash crown directly below the stream impact
+                let ang = next_u01() * std::f32::consts::TAU;
+                let rad = (0.3 + next_u01() * hw * 0.95) * wf.plunge_splash_strength.clamp(0.4, 1.8);
+                let splash_center = lip_world + fwd * (v0 * t_fall) + Vec3::new(0.0, -drop + 0.25, 0.0);
+                let out = Vec3::new(ang.cos(), 0.0, ang.sin());
+                let p = splash_center + right * (u_across * hw * 0.65) + out * rad;
+                let v = out * (1.2 + next_u01() * 1.4) + Vec3::new(0.0, 0.4 + next_u01() * 0.9, 0.0);
+                (p, v)
+            };
+
+            let cov = covariance_from_basis(Vec3::X, Vec3::Z, Vec3::Y, particle_rad, particle_rad, particle_rad);
+            let streak = ((u_across * 6.0).sin() * 0.5 + 0.5).powf(2.0);
+            let p_rgb = [
+                (base_rgb[0] as f32 * (1.0 - streak) + 236.0 * streak).round() as u8,
+                (base_rgb[1] as f32 * (1.0 - streak) + 246.0 * streak).round() as u8,
+                (base_rgb[2] as f32 * (1.0 - streak) + 255.0 * streak).round() as u8,
+            ];
+            let s = SplatGpu::new_volumetric(
+                pos,
+                0.92,
+                cov,
+                p_rgb,
+                0, // ramp_id = 0 so Endesga-32 renders crisp aqua/whitewater!
+                kind_id,
+                (idx & 3) as u8,
+                0.0,
+                0.24,
+                0.38,
+                AnimMode::Static,
+                0.0,
+                0.0,
+                0.0,
+            );
+            let splat_idx = splats.len() as u32;
+            splats.push(s);
+            splat_instance_ids.push(inst_idx);
+
+            let mut mpm_p = mpm_fluid.clone();
+            mpm_p.initial_velocity = vel.to_array();
+            pb.push(splat_idx, &s, &mpm_p, 0, true, false, p_mass, vol0);
+        }
+
+        if fluid_emitters.len() < MAX_FLUID_EMITTERS {
+            fluid_emitters.push(FluidEmitterGpu {
+                lip_center_hw: [lip_world.x, lip_world.y, lip_world.z, hw],
+                outflow_vel_thick: [fwd.x * v0, -0.45, fwd.z * v0, 0.28],
+                recycle_dir_jitter: [recycle_y, right.x, right.z, 0.45],
+                range_enabled: [p_start, count, 1, 0],
+            });
+        }
+    }
+
+    // 5. Bake Unified 2D Cloth Sheets (MPM grid coupled + Jacobi-XPBD + Pin mask)
     for &id in world.entity_ids() {
         if !world.is_effective_active(id) {
             continue;
@@ -1090,6 +1254,27 @@ pub fn build_mpm_world_with_assets(
         }
     }
 
+    // 7b. Tail-packed reserved slices for `GpuWaterSplats` surface bodies (Ocean/Lake/Pond/River)
+    for (id, wb, _model) in &water_surface_entities {
+        let cap = water_surface_splat_capacity(wb);
+        if cap == 0 {
+            continue;
+        }
+        let mut inst = GpuInstance::identity_live(id.0);
+        inst.entity_id_flags[2] |= INSTANCE_FLAG_NO_SHADOW;
+        let inst_idx = instances.len() as u32;
+        instances.push(inst);
+        entity_to_instance.insert(*id, inst_idx);
+        let zero = SplatGpu {
+            pos_density: [0.0; 4],
+            cov0_color: [0.0; 4],
+            cov1_kind: [0.0; 4],
+            anim_extra: [0.0; 4],
+        };
+        splats.extend(std::iter::repeat_n(zero, cap));
+        splat_instance_ids.resize(splats.len(), inst_idx);
+    }
+
     if instances.is_empty() {
         instances.push(GpuInstance::identity_live(0));
     }
@@ -1099,6 +1284,23 @@ pub fn build_mpm_world_with_assets(
     for inst in &mut instances {
         let eid = EntityId(inst.entity_id());
         if eid.0 == 0 {
+            continue;
+        }
+        if let Some(wb) = world
+            .hecs_entity(eid)
+            .and_then(|e| world.ecs.get::<&WaterBodyComp>(e).ok().map(|w| (*w).clone()))
+        {
+            let mat_slot = materials.len() as u32;
+            if wb.kind == WaterKind::Waterfall {
+                materials.push(waterfall_volumetric_material_gpu(&wb));
+                *inst = inst
+                    .with_material_id(mat_slot, false)
+                    .with_volumetric_media(true);
+            } else {
+                materials.push(water_surface_material_gpu(&wb));
+                *inst = inst.with_material_id(mat_slot, false);
+                inst.entity_id_flags[2] |= INSTANCE_FLAG_NO_SHADOW;
+            }
             continue;
         }
         let (mat_base, per_splat_mat) =
@@ -1185,7 +1387,7 @@ pub fn build_mpm_world_with_assets(
             pmin = pmin.min(p);
             pmax = pmax.max(p);
         }
-        let mut min_y = (pmin.y - 1.2).min(-1.2);
+        let mut min_y = (pmin.y - 2.4).min(-1.5);
         if let Some(ref tf) = terrain_field {
             min_y = min_y.min(tf.min_y - 2.2);
             // Expand horizontal MPM domain to cover the valley beneath the MPM particles
@@ -1237,6 +1439,7 @@ pub fn build_mpm_world_with_assets(
         cloth_sheets,
         force_fields,
         colliders,
+        fluid_emitters,
         domain_min,
         domain_size,
         floor_y,

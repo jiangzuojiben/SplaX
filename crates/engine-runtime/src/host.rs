@@ -55,14 +55,18 @@ use engine_gas::{
 use engine_gpu::chemistry_surface::{
     ChemSplatMetaGpu, GpuChemistrySurface, MAX_GPU_CHEM_MODELS,
 };
+use engine_gpu::ocean_fft::GpuOceanFft;
 use engine_gpu::skinning::{GpuSplatSkinner, SkinnedEntitySlice, SplatSkinWeightGpu};
 use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool, INSTANCE_FLAG_ACTIVE};
+use engine_gpu::terrain_clipmap::GpuTerrainClipmap;
+use engine_gpu::terrain_field::GpuTerrainField;
 use engine_gpu::terrain_trails::{
     GpuTerrainTrails, MAX_GPU_TRAIL_TERRAINS, TrailContactGpu, TrailSplatMetaGpu,
     TrailTerrainTransformGpu,
 };
 use engine_gpu::semantic_motion::GpuSemanticMotion;
 use engine_gpu::vfx_gpu::GpuVfxSim;
+use engine_gpu::water_splats::GpuWaterSplats;
 use engine_gpu::wind_field::{GpuWindField, WindMotorGpu, WindObstacleGpu};
 use engine_gpu::wind_foliage::GpuWindFoliage;
 use engine_pcg::PcgWorldComp;
@@ -189,6 +193,22 @@ pub struct EngineHost {
     /// Dedicated GPU interactive `TerrainTrails` Compute Pass (`Print`/`Press`/`Ripple`)
     /// writing `rest_splats_buf` -> `live_splats_buf` BEFORE `project_splats.wgsl` (4/8 storage buffers).
     pub terrain_trails: GpuTerrainTrails,
+    /// Shared GPU World Terrain Field (`height_normal_tex` mipmapped + `biome_flow_tex`) consumed by
+    /// `GpuTerrainClipmap`, `GpuWaterSplats`, and MPM.
+    pub gpu_terrain_field: GpuTerrainField,
+    /// Large-scale camera-following GPU Clipmap concentric-ring terrain splat emitter.
+    pub gpu_terrain_clipmap: GpuTerrainClipmap,
+    pub(crate) cached_terrain_field_sig: u64,
+    /// Optional multi-tile World Partition streaming terrain runtime (M1.5).
+    pub tiled_terrain: Option<engine_terrain::TiledHeightfield>,
+    pub(crate) tiled_terrain_frame: u64,
+    /// Multi-cascade WebGPU Compute Ocean FFT solver (JONSWAP/TMA + Stockham Radix-2 + 32x32 Buoyancy Readback).
+    pub gpu_ocean_fft: GpuOceanFft,
+    /// Unified GPU 3DGS Water Surface Splat emitter (Ocean Clipmap / Lake / Pond / Spline3D River).
+    pub gpu_water_splats: GpuWaterSplats,
+    /// Deterministic CPU mirror of all active water bodies + latest FFT async height readback.
+    pub water_query: engine_water::WaterQueryWorld,
+    pub(crate) pending_water_splat_impulses: Vec<([f32; 3], [f32; 3], f32)>,
     /// Dedicated GPU `ChemistrySurface` Compute Pass (`burn`/`char_ash`/`frost`/`charge`)
     /// sampling `Rgba32Float` chemistry field texture (3/8 storage buffers, 0 impact on project_splats/mpm!).
     pub chemistry_surface: GpuChemistrySurface,
@@ -587,6 +607,10 @@ impl EngineHost {
         let pool = GpuSplatPool::new(device, 256);
         let skinner = GpuSplatSkinner::new(device);
         let terrain_trails = GpuTerrainTrails::new(device);
+        let gpu_terrain_field = GpuTerrainField::new(device);
+        let gpu_terrain_clipmap = GpuTerrainClipmap::new(device);
+        let gpu_ocean_fft = GpuOceanFft::new(device, 128, 3);
+        let gpu_water_splats = GpuWaterSplats::new(device);
         let chemistry_surface = GpuChemistrySurface::new(device);
         let gpu_wind = GpuWindField::new(device);
         let gpu_wind_foliage = GpuWindFoliage::new(device);
@@ -694,6 +718,15 @@ impl EngineHost {
             pool,
             skinner,
             terrain_trails,
+            gpu_terrain_field,
+            gpu_terrain_clipmap,
+            cached_terrain_field_sig: 0,
+            tiled_terrain: None,
+            tiled_terrain_frame: 0,
+            gpu_ocean_fft,
+            gpu_water_splats,
+            water_query: engine_water::WaterQueryWorld::new(),
+            pending_water_splat_impulses: Vec::new(),
             chemistry_surface,
             wind_state: engine_wind::WindFieldState::new(),
             wind_streaks: engine_wind::WindStreakTracker::new(),
@@ -2856,6 +2889,7 @@ impl EngineHost {
         self.wind_state.reset();
         self.wind_streaks.reset();
         self.gpu_wind.reset();
+        self.pending_water_splat_impulses.clear();
         self.prev_wind_motor_pos.clear();
         self.cached_wind_motors_gpu.clear();
         self.cached_wind_obstacles_gpu.clear();
@@ -2965,6 +2999,7 @@ impl EngineHost {
         self.wind_state.reset();
         self.wind_streaks.reset();
         self.gpu_wind.reset();
+        self.pending_water_splat_impulses.clear();
         self.gpu_wind_foliage.deactivate_and_restore();
         self.gpu_semantic_motion.deactivate();
         self.gpu_vfx.clear();
@@ -8541,6 +8576,20 @@ impl EngineHost {
                             let wacts = std::mem::take(&mut out.wind_actions);
                             self.apply_script_wind_actions(&wacts);
                         }
+                        if !out.water_actions.is_empty() {
+                            let wa = std::mem::take(&mut out.water_actions);
+                            for act in wa {
+                                match act {
+                                    crate::script_shim::ScriptWaterAction::InjectWave {
+                                        x,
+                                        z,
+                                        radius,
+                                        amplitude,
+                                        dir_xz,
+                                    } => self.inject_water_wave(x, z, radius, amplitude, dir_xz),
+                                }
+                            }
+                        }
                         let t_gp = engine_core::time::Instant::now();
                         let mut landing_contacts = Vec::new();
                         step_play_gameplay_tick(
@@ -8559,6 +8608,7 @@ impl EngineHost {
                         );
                         self.profiler
                             .record_scope_us("Gameplay", "gameplay", t_gp.elapsed().as_micros() as u64);
+                        self.step_play_water_ecosystem(&mut pw, &eff_cam, tick_dt, step_time);
                         engine_ecs::plugin::NativeExtensionHost::tick_all(
                             &mut self.native_plugins,
                             tick_dt,
@@ -8605,6 +8655,20 @@ impl EngineHost {
                         if !out.wind_actions.is_empty() {
                             let wacts = std::mem::take(&mut out.wind_actions);
                             self.apply_script_wind_actions(&wacts);
+                        }
+                        if !out.water_actions.is_empty() {
+                            let wa = std::mem::take(&mut out.water_actions);
+                            for act in wa {
+                                match act {
+                                    crate::script_shim::ScriptWaterAction::InjectWave {
+                                        x,
+                                        z,
+                                        radius,
+                                        amplitude,
+                                        dir_xz,
+                                    } => self.inject_water_wave(x, z, radius, amplitude, dir_xz),
+                                }
+                            }
                         }
                         self.apply_play_world_script_output(device, queue, &out);
                         any_script = true;
@@ -9304,6 +9368,8 @@ impl EngineHost {
         self.sync_bloom_kernel(device, queue, &eff_settings);
         self.sync_external_cube_lut_from_settings(queue, &eff_settings);
         self.flush_dynamic_surfaces_and_videos(device, queue);
+        self.sync_and_dispatch_gpu_terrain(device, queue, encoder, eff_cam.eye_position());
+        self.sync_and_dispatch_gpu_water(device, queue, encoder, &eff_cam, &eff_settings);
         self.sync_custom_render_passes(device, queue);
         let rtt_cams =
             engine_scene::scene_doc::resolve_rtt_cameras(self.active_world(), &eff_cam);

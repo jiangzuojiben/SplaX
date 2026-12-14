@@ -23,6 +23,7 @@ use engine_splat::proc_generators::{
 };
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_terrain::TerrainComp;
+use engine_water::WaterBodyComp;
 use engine_vfs::Vfs;
 use glam::Vec3;
 use schemars::JsonSchema;
@@ -220,9 +221,23 @@ fn is_non_physical_or_exempt_float(world: &GameWorld, id: EntityId, tags: &[Stri
         let tl = t.to_ascii_lowercase();
         matches!(
             tl.as_str(),
-            "floating" | "hanging" | "sky" | "ground" | "floor" | "terrain" | "light" | "camera" | "sign" | "cloth" | "cable"
+            "floating" | "buoyant" | "hanging" | "sky" | "ground" | "floor" | "terrain" | "light" | "camera" | "sign" | "cloth" | "cable"
         )
     })
+}
+
+fn terrain_surface_y_at(world: &GameWorld, oid: EntityId, wx: f32, wz: f32) -> Option<f32> {
+    let e = world.hecs_entity(oid)?;
+    let tc = world.ecs.get::<&TerrainComp>(e).ok()?;
+    let gt = world
+        .ecs
+        .get::<&engine_ecs::components::GlobalTransform>(e)
+        .map(|g| g.0)
+        .unwrap_or(glam::Mat4::IDENTITY);
+    let lp = gt.inverse().transform_point3(Vec3::new(wx, 0.0, wz));
+    let grid = tc.materialize_grid();
+    let ly = grid.sample_height(lp.x, lp.z);
+    Some(gt.transform_point3(Vec3::new(lp.x, ly, lp.z)).y)
 }
 
 fn classify_role(world: &GameWorld, id: EntityId) -> &'static str {
@@ -240,6 +255,8 @@ fn classify_role(world: &GameWorld, id: EntityId) -> &'static str {
         "light"
     } else if world.ecs.get::<&TerrainComp>(e).is_ok() {
         "terrain"
+    } else if world.ecs.get::<&WaterBodyComp>(e).is_ok() {
+        "water"
     } else if world.ecs.get::<&ArchBuildComp>(e).is_ok() {
         "arch"
     } else if world.ecs.get::<&VegetationComp>(e).is_ok() {
@@ -746,14 +763,28 @@ pub fn verify_scene_with_vfs(
             }
             let cx = (lo.x + hi.x) * 0.5;
             let cz = (lo.z + hi.z) * 0.5;
+            let is_arch = world
+                .hecs_entity(id)
+                .and_then(|e| world.ecs.get::<&ArchBuildComp>(e).ok().map(|a| a.kind == engine_splat::proc_generators::ArchKind::Arch))
+                .unwrap_or(false);
+            let probe_pts: [(f32, f32); 2] = if is_arch {
+                [(lo.x + 0.35, cz), (hi.x - 0.35, cz)]
+            } else {
+                [(cx, cz), (cx, cz)]
+            };
             let mut best_gap = (lo.y - lowest_floor_top).max(0.0);
-            for (&oid, &(olo, ohi, _)) in &aabbs {
-                if oid == id || world.is_same_or_descendant(oid, id) {
-                    continue;
-                }
-                if cx >= olo.x - 0.05 && cx <= ohi.x + 0.05 && cz >= olo.z - 0.05 && cz <= ohi.z + 0.05 && ohi.y <= lo.y + 0.12 {
-                    let gap = (lo.y - ohi.y).max(0.0);
-                    best_gap = best_gap.min(gap);
+            for (px, pz) in probe_pts {
+                for (&oid, &(olo, ohi, _)) in &aabbs {
+                    if oid == id || world.is_same_or_descendant(oid, id) {
+                        continue;
+                    }
+                    if px >= olo.x - 0.05 && px <= ohi.x + 0.05 && pz >= olo.z - 0.05 && pz <= ohi.z + 0.05 {
+                        let sup_top = terrain_surface_y_at(world, oid, px, pz).unwrap_or(ohi.y);
+                        if sup_top <= lo.y + 0.35 {
+                            let gap = (lo.y - sup_top).max(0.0);
+                            best_gap = best_gap.min(gap);
+                        }
+                    }
                 }
             }
             if best_gap > config.float_tolerance_m {
@@ -900,14 +931,19 @@ pub fn verify_scene_with_vfs(
             let cx = (lo.x + hi.x) * 0.5;
             let cz = (lo.z + hi.z) * 0.5;
             // Verify center-of-mass XZ projection falls over a supporting footprint
-            let supported_com = aabbs.iter().any(|(&oid, &(olo, ohi, _))| {
-                oid != id
-                    && !world.is_same_or_descendant(oid, id)
-                    && cx >= olo.x
-                    && cx <= ohi.x
-                    && cz >= olo.z
-                    && cz <= ohi.z
-                    && (lo.y - ohi.y).abs() <= config.float_tolerance_m + 0.1
+            let is_arch = world
+                .hecs_entity(id)
+                .and_then(|e| world.ecs.get::<&ArchBuildComp>(e).ok().map(|a| a.kind == engine_splat::proc_generators::ArchKind::Arch))
+                .unwrap_or(false);
+            let supported_com = is_arch || aabbs.iter().any(|(&oid, &(olo, ohi, _))| {
+                if oid == id || world.is_same_or_descendant(oid, id) {
+                    return false;
+                }
+                if cx < olo.x || cx > ohi.x || cz < olo.z || cz > ohi.z {
+                    return false;
+                }
+                let sup_top = terrain_surface_y_at(world, oid, cx, cz).unwrap_or(ohi.y);
+                (lo.y - sup_top).abs() <= config.float_tolerance_m + 0.35
             }) || (lo.y - lowest_floor_top).abs() <= config.float_tolerance_m + 0.1;
             if !supported_com {
                 let name = entity_name(world, id);

@@ -146,6 +146,7 @@ fn commands_mutate_world(cmds: &[ScriptCommand]) -> bool {
                 | ScriptCommand::DebugAction(_)
                 | ScriptCommand::VfxAction(_)
                 | ScriptCommand::WindAction(_)
+                | ScriptCommand::WaterAction(_)
                 | ScriptCommand::SequenceAction(_)
                 | ScriptCommand::RenderExt(_)
                 | ScriptCommand::Texture(_)
@@ -4021,6 +4022,9 @@ impl LuauRuntime {
                 }
                 ScriptCommand::WindAction(act) => {
                     out.wind_actions.push(act);
+                }
+                ScriptCommand::WaterAction(act) => {
+                    out.water_actions.push(act);
                 }
                 ScriptCommand::SequenceAction(act) => {
                     out.sequence_actions.push(act);

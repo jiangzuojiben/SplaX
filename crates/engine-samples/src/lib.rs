@@ -9,6 +9,7 @@ pub mod living_world_preset;
 pub mod presets;
 pub mod render_physics_presets;
 pub mod ui_input_preset;
+pub mod water_presets;
 pub mod wind_preset;
 pub mod world_sim_presets;
 
@@ -34,6 +35,10 @@ pub use ui_input_preset::{
     UI_SANDBOX_HUD_LUAU, UI_SANDBOX_HUD_MODULE, preset_ui_input_sandbox,
 };
 pub use wind_preset::preset_wind_field_lab;
+pub use water_presets::{
+    preset_water_night_canal, preset_water_ocean_coast, preset_water_river_waterfall,
+    water_showcase_editor_camera, water_showcase_render_settings,
+};
 pub use world_sim_presets::{preset_chemistry_destruct_lab, preset_pcg_biomes_lab};
 
 use engine_ecs::world::GameWorld;
@@ -67,6 +72,9 @@ pub const BUILTIN_PRESETS: &[&str] = &[
     "infra_debug_lab",
     "wind_field_lab",
     "diorama_micro_motion_lab",
+    "water_ocean_coast",
+    "water_river_waterfall",
+    "water_night_canal",
 ];
 
 pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
@@ -125,6 +133,15 @@ pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
         }
         "diorama_micro_motion_lab" | "diorama-micro-motion-lab" | "diorama" => {
             return Some(preset_diorama_micro_motion_lab());
+        }
+        "water_ocean_coast" | "water-ocean-coast" => {
+            return Some(preset_water_ocean_coast());
+        }
+        "water_river_waterfall" | "water-river-waterfall" => {
+            return Some(preset_water_river_waterfall());
+        }
+        "water_night_canal" | "water-night-canal" => {
+            return Some(preset_water_night_canal());
         }
         _ => {}
     }

@@ -89,6 +89,18 @@ pub const MODULE_LAB_GROUPS: &[(&str, &[(&str, LabTarget)])] = &[
             ),
             ("PCG Biomes Lab", LabTarget::Preset("pcg_biomes_lab")),
             ("Wind Field Lab", LabTarget::Preset("wind_field_lab")),
+            (
+                "Water Showcase 1: Ocean Coast (FFT + Clipmap)",
+                LabTarget::SceneUri("res://scenes/water_ocean_coast.ron"),
+            ),
+            (
+                "Water Showcase 2: River & Waterfall Cave",
+                LabTarget::SceneUri("res://scenes/water_river_waterfall.ron"),
+            ),
+            (
+                "Water Showcase 3: Night Canal SSR",
+                LabTarget::SceneUri("res://scenes/water_night_canal.ron"),
+            ),
         ],
     ),
     (

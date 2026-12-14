@@ -340,6 +340,7 @@ fn workspace_engine_script_boundary_and_stub_sync_gate() {
         "engine-volume",
         "engine-wind",
         "engine-terrain",
+        "engine-water",
         "engine-pcg",
         "engine-chemistry",
         "engine-anim",

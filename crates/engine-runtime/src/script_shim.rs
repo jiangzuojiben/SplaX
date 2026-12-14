@@ -126,6 +126,11 @@ mod null_backend {
     }
 
     #[derive(Clone, Debug)]
+    pub enum ScriptWaterAction {
+        InjectWave { x: f32, z: f32, radius: f32, amplitude: f32, dir_xz: Option<[f32; 2]> },
+    }
+
+    #[derive(Clone, Debug)]
     pub enum ScriptVfxAction {
         Spawn { recipe: String, pos: [f32; 3], normal: [f32; 3], scale: f32 },
         Stop { handle: u64 },
@@ -236,6 +241,7 @@ mod null_backend {
         pub debug_actions: Vec<ScriptDebugAction>,
         pub vfx_actions: Vec<ScriptVfxAction>,
         pub wind_actions: Vec<ScriptWindAction>,
+        pub water_actions: Vec<ScriptWaterAction>,
         pub camera_actions: Vec<ScriptCameraAction>,
         pub sequence_actions: Vec<ScriptSequenceAction>,
         pub scene_actions: Vec<ScriptSceneAction>,
@@ -267,6 +273,7 @@ mod null_backend {
             self.debug_actions.extend(other.debug_actions);
             self.vfx_actions.extend(other.vfx_actions);
             self.wind_actions.extend(other.wind_actions);
+            self.water_actions.extend(other.water_actions);
             self.camera_actions.extend(other.camera_actions);
             self.sequence_actions.extend(other.sequence_actions);
             self.scene_actions.extend(other.scene_actions);

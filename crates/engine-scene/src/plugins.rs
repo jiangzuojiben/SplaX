@@ -22,6 +22,7 @@ use engine_splat::proc_generators::{
 };
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_terrain::TerrainComp;
+use engine_water::{BuoyancyComp, WaterBodyComp};
 use engine_wind::{WindFieldComp, WindMotorComp, WindResponderComp};
 use std::sync::{Arc, Once};
 
@@ -511,6 +512,29 @@ impl EnginePlugin for WindPlugin {
     }
 }
 
+pub struct WaterPlugin;
+impl EnginePlugin for WaterPlugin {
+    fn name(&self) -> &'static str {
+        "water"
+    }
+    fn register_components(&self, reg: &mut ComponentRegistry) {
+        reg.register(
+            TypedComponent::<WaterBodyComp>::new("water_body", "WaterBody", "World", "WATR")
+                .with_sanitize(|c| {
+                    c.material = c.material.sanitized();
+                    c.ocean_spectrum = c.ocean_spectrum.sanitized();
+                }),
+        );
+        reg.register(
+            TypedComponent::<BuoyancyComp>::new("buoyancy", "Buoyancy", "Physics", "BUOY")
+                .with_reset_runtime(|c| {
+                    c.velocity = [0.0; 3];
+                    c.angular_velocity = [0.0; 3];
+                }),
+        );
+    }
+}
+
 /// Build the default `PluginRegistry` containing all standard SplaX engine domain plugins.
 pub fn standard_plugin_registry() -> PluginRegistry {
     let mut reg = PluginRegistry::new();
@@ -521,6 +545,7 @@ pub fn standard_plugin_registry() -> PluginRegistry {
     reg.add_plugin(GasPlugin);
     reg.add_plugin(AnimPlugin);
     reg.add_plugin(TerrainPlugin);
+    reg.add_plugin(WaterPlugin);
     reg.add_plugin(PcgPlugin);
     reg.add_plugin(ChemistryPlugin);
     reg.add_plugin(WindPlugin);

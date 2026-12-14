@@ -12,11 +12,14 @@ use engine_input::PlayerInputComp;
 use engine_pcg::PcgWorldComp;
 use engine_splat::components::{PixelMaterialComp, ProceduralSdfComp};
 use engine_splat::paint::SplatPaintLayerComp;
+use engine_splat::proc_generators::{ArchBuildComp, GeoFormComp, VegetationComp};
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_terrain::TerrainComp;
 use engine_ui::UiCanvasComp;
 use engine_vfx::{RibbonTrailComp, SurfaceMaterialComp, VfxEmitterComp};
 use engine_volume::VolumeComp;
+use engine_water::{BuoyancyComp, WaterBodyComp};
+use engine_wind::{WindFieldComp, WindResponderComp};
 
 /// Ergonomic typed builder strictly inside `engine-samples` that compiles sample entity literals
 /// into L1 open `engine_ecs::EntityBlueprint` (`components: BTreeMap<String, serde_json::Value>`).
@@ -77,6 +80,13 @@ pub struct SampleBlueprint {
     pub virtual_camera: Option<VirtualCameraComp>,
     pub camera_brain: Option<CameraBrainComp>,
     pub sequencer: Option<SequencerComp>,
+    pub water_body: Option<WaterBodyComp>,
+    pub buoyancy: Option<BuoyancyComp>,
+    pub vegetation: Option<VegetationComp>,
+    pub geo_form: Option<GeoFormComp>,
+    pub arch_build: Option<ArchBuildComp>,
+    pub wind_field: Option<WindFieldComp>,
+    pub wind_responder: Option<WindResponderComp>,
 }
 
 impl Default for SampleBlueprint {
@@ -137,6 +147,13 @@ impl Default for SampleBlueprint {
             virtual_camera: None,
             camera_brain: None,
             sequencer: None,
+            water_body: None,
+            buoyancy: None,
+            vegetation: None,
+            geo_form: None,
+            arch_build: None,
+            wind_field: None,
+            wind_responder: None,
         }
     }
 }
@@ -208,6 +225,13 @@ impl From<SampleBlueprint> for CoreEntityBlueprint {
         opt!(virtual_camera, "virtual_camera");
         opt!(camera_brain, "camera_brain");
         opt!(sequencer, "sequencer");
+        opt!(water_body, "water_body");
+        opt!(buoyancy, "buoyancy");
+        opt!(vegetation, "vegetation");
+        opt!(geo_form, "geo_form");
+        opt!(arch_build, "arch_build");
+        opt!(wind_field, "wind_field");
+        opt!(wind_responder, "wind_responder");
         bp
     }
 }

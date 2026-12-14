@@ -2147,6 +2147,10 @@ enum CliPass {
     Bloom,
     FalseColorExposure,
     NanInfDetector,
+    WaterDepth,
+    WaterNormals,
+    WaterRefraction,
+    WaterReflection,
 }
 
 impl From<CliPass> for DebugView {
@@ -2194,6 +2198,10 @@ impl From<CliPass> for DebugView {
             CliPass::Bloom => DebugView::Bloom,
             CliPass::FalseColorExposure => DebugView::FalseColorExposure,
             CliPass::NanInfDetector => DebugView::NanInfDetector,
+            CliPass::WaterDepth => DebugView::WaterDepth,
+            CliPass::WaterNormals => DebugView::WaterNormals,
+            CliPass::WaterRefraction => DebugView::WaterRefraction,
+            CliPass::WaterReflection => DebugView::WaterReflection,
         }
     }
 }
@@ -6922,6 +6930,105 @@ fn dispatch_offline_part2(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
 
                     let eff_settings =
                         resolve_effective_render_settings(&state.world, &state.settings);
+                    let needs_host_passes = state
+                        .world
+                        .ecs
+                        .query::<&engine_water::WaterBodyComp>()
+                        .iter()
+                        .next()
+                        .is_some()
+                        || state
+                            .world
+                            .ecs
+                            .query::<&engine_terrain::TerrainComp>()
+                            .iter()
+                            .any(|(_, tc)| {
+                                tc.config.render_mode
+                                    == engine_terrain::TerrainRenderMode::GpuClipmapSplats
+                            });
+                    if needs_host_passes {
+                        let proj = resolve_offline_project_context(cli.project.as_deref(), cli.scene.as_deref())?
+                            .unwrap_or_else(|| {
+                                engine_vfs::ProjectContext::open_dir(Path::new("."))
+                                    .expect("cwd project")
+                            });
+                        let mut host = engine_runtime::host::EngineHost::new_with_project_and_audio_mode(
+                            &gpu.device,
+                            &gpu.queue,
+                            wgpu::TextureFormat::Rgba8UnormSrgb,
+                            w,
+                            h,
+                            proj,
+                            cli.scene.as_deref(),
+                            Some(engine_audio::AudioDriverMode::Null),
+                        );
+                        let doc = engine_scene::scene_doc::SceneDoc::from_world_with_settings(
+                            &state.world,
+                            Some(eff_settings.clone()),
+                            Some(state.camera.clone()),
+                        );
+                        host.execute_command(
+                            &gpu.device,
+                            &gpu.queue,
+                            CommandSource::Cli,
+                            EngineCommand::LoadSceneDoc { doc, reframe: false },
+                            None,
+                        )
+                        .map_err(CliErr::validation)?;
+                        host.state.camera = state.camera;
+                        host.state.settings = eff_settings.clone();
+                        host.elapsed_anim = *time;
+                        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+                        if host.mpm.fluid_emitter_count() > 0 {
+                            host.prewarm_mpm_waterfalls(&gpu.device, &gpu.queue, 18);
+                        }
+                        let dummy = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("shot_host_dummy"),
+                            size: wgpu::Extent3d {
+                                width: w,
+                                height: h,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            view_formats: &[],
+                        });
+                        let view = dummy.create_view(&Default::default());
+                        let warm_frames = if eff_settings.lighting.gi_tier
+                            != engine_core::render_settings::GiTier::SkyShOnly
+                        {
+                            8
+                        } else {
+                            2
+                        };
+                        let mut warm_settings = eff_settings.clone();
+                        warm_settings.debug_view = engine_core::render_settings::DebugView::Final;
+                        for fi in 0..warm_frames {
+                            host.state.settings = if fi + 1 < warm_frames {
+                                warm_settings.clone()
+                            } else {
+                                eff_settings.clone()
+                            };
+                            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                            host.encode_render_to_view(&gpu.device, &gpu.queue, &mut encoder, &view);
+                            gpu.queue.submit(Some(encoder.finish()));
+                        }
+                        gpu.device.poll(wgpu::Maintain::Wait);
+                        let (ew, eh) = host
+                            .renderer
+                            .export_png(&gpu.device, &gpu.queue, out, sc)
+                            .map_err(CliErr::internal)?;
+                        return Ok(serde_json::json!({
+                            "scene": state.world.meta.name,
+                            "splats": host.pool.splat_count,
+                            "output": out.display().to_string(),
+                            "width": ew,
+                            "height": eh,
+                        }));
+                    }
                     // If the scene has MPM physics bodies (e.g. direct MPM Smoke or MpmInject),
                     // advance the GPU MLS-MPM solver to `time` so live deformed/stretched splats render!
                     if let Some(ref mut solver) = mpm_solver {

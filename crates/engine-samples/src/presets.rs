@@ -2353,6 +2353,7 @@ pub fn preset_terrain_valley() -> GameWorld {
         scatter_density: 0.95,
         splat_scale: 1.08,
         outline_group_id: 200,
+        ..TerrainGenConfig::default()
     });
     valley_tc.splines = vec![
         TerrainSpline {

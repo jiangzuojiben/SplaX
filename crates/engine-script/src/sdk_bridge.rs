@@ -1883,6 +1883,7 @@ pub(crate) fn attach_sdk_apis(
     attach_spline_and_curve_sdk(lua, ctx)?;
     attach_vfx_and_contact_sdk(lua, ctx)?;
     attach_wind_sdk(lua, ctx)?;
+    attach_water_sdk(lua, ctx)?;
     attach_render_ext_sdk(lua, ctx)?;
 
     Ok(())
@@ -1999,6 +2000,46 @@ fn attach_wind_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
         )?,
     )?;
     ctx.set("wind", wind_api)?;
+    Ok(())
+}
+
+fn attach_water_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
+    use crate::commands::ScriptWaterAction;
+
+    let water_api = lua.create_table()?;
+    water_api.set(
+        "inject_wave",
+        lua.create_function(
+            |lua,
+             (x, z, radius, amplitude, dir_x, dir_z): (
+                f32,
+                f32,
+                Option<f32>,
+                Option<f32>,
+                Option<f32>,
+                Option<f32>,
+            )|
+             -> LuaResult<()> {
+                let dir_xz = match (dir_x, dir_z) {
+                    (Some(dx), Some(dz)) => Some([dx, dz]),
+                    _ => None,
+                };
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::WaterAction(
+                        ScriptWaterAction::InjectWave {
+                            x,
+                            z,
+                            radius: radius.unwrap_or(1.0),
+                            amplitude: amplitude.unwrap_or(0.28),
+                            dir_xz,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    ctx.set("water", water_api)?;
     Ok(())
 }
 
