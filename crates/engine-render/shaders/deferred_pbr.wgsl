@@ -53,8 +53,8 @@ struct LightingUniform {
     rc_gi_params: vec4<f32>,
 };
 
-// Group 0: 3 Uniforms + 2/8 Storage Buffers + 9/16 Sampled Textures + 1 Sampler
-// (Group 1 adds 1 Storage Buffer + 2 Sampled Textures => 3/8 SB, 11/16 Tex total!)
+// Group 0: 3 Uniforms + 2/8 Storage Buffers + 10/16 Sampled Textures + 1 Sampler
+// (Group 1 adds 1 Storage Buffer + 2 Sampled Textures => 3/8 SB, 12/16 Tex total!)
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> style: StyleUniform;
 @group(0) @binding(2) var<uniform> light_u: LightingUniform;
@@ -70,6 +70,7 @@ struct LightingUniform {
 @group(0) @binding(15) var ml_spec_tex: texture_2d<f32>;
 @group(0) @binding(17) var linear_sampler: sampler;
 @group(0) @binding(19) var dir_cookie_tex: texture_2d<f32>;
+@group(0) @binding(20) var gbuf_shade_normal: texture_2d<f32>;
 
 // Group 1: Phase 3 Smolder 4-Moment MBOIT Volumetric Shadow Maps (Volume -> Scene!)
 @group(1) @binding(0) var<uniform> vol_u: VolumePassUniform;
@@ -345,6 +346,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let px = clamp(vec2<i32>(floor(in.uv * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
 
     let alb_a = textureLoad(gbuf_albedo, px, 0);
+    // P0: Compute high-frequency ShadingNormal + Kaplanyan screen-space derivative in uniform control flow
+    let depth_raw = textureLoad(gbuf_depth, px, 0).r;
+    let n_shade_raw = decode_octahedral_normal(textureLoad(gbuf_shade_normal, px, 0).xy);
+    let dndx = dpdx(n_shade_raw);
+    let dndy = dpdy(n_shade_raw);
+    let dalpha = max(abs(dpdx(alb_a.a)), abs(dpdy(alb_a.a)));
+    let ddepth_rel = max(abs(dpdx(depth_raw)), abs(dpdy(depth_raw))) / max(depth_raw, 0.25);
+    let spec_aa_edge_guard = select(1.0, 0.0, dalpha > 0.25 || ddepth_rel > 0.08);
+    let spec_aa_kernel_var = min(dot(dndx, dndx) + dot(dndy, dndy), 0.18) * spec_aa_edge_guard;
+
     if (alb_a.a < 0.08) {
         if (light_u.sky_horizon.w > 0.5 && light_u.sky_zenith.w > 1e-4) {
             let vw = cam.viewport_focal.x;
@@ -375,7 +386,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let oct_n = textureLoad(gbuf_normal, px, 0).xy;
-    let depth = textureLoad(gbuf_depth, px, 0).r;
+    let depth = depth_raw;
     let pbr_u = textureLoad(gbuf_pbr, px, 0);
     let mat_kind = textureLoad(gbuf_mat_kind, px, 0).xy;
 
@@ -401,7 +412,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         albedo = vec3<f32>(0.18, 0.18, 0.18);
     }
 
-    let n = decode_octahedral_normal(oct_n);
+    let n_geom = decode_octahedral_normal(oct_n);
+    let n_shade = n_shade_raw;
     var rough = select(f32(pbr_u.r) / 255.0, 0.72, is_clay || is_lighting_only);
     var metal = select(f32(pbr_u.g) / 255.0, 0.0, is_clay || is_lighting_only);
     if ((ovr_mask & 2u) != 0u) {
@@ -452,16 +464,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rough = mix(rough, min(rough, 0.08), wet);
     }
 
+    // P0: Kaplanyan & Hill (SIGGRAPH 2016) screen-space Geometric Specular AA in GGX alpha^2 space
+    let spec_aa_k = clamp(light_u.rc_gi_params.z, 0.0, 2.0);
+    if (spec_aa_k > 1e-4 && !is_clay && !is_lighting_only && (ovr_mask & 2u) == 0u) {
+        let alpha = rough * rough;
+        let alpha2_filt = clamp(
+            alpha * alpha + min(spec_aa_kernel_var * (0.35 * spec_aa_k), 0.18),
+            0.000016,
+            1.0
+        );
+        rough = sqrt(sqrt(alpha2_filt));
+    }
+
     let surf = build_surface_pbr(albedo, rough, metal, ao, shading_model, mat);
-    let view_cache = prepare_surface_view_cache(surf, n, v);
+    let view_cache = prepare_surface_view_cache(surf, n_shade, v);
     let needs_backface_trans = (shading_model == SHADING_SUBSURFACE) || (shading_model == SHADING_TWOSIDED_FOLIAGE);
 
     // 1. Directional Sun + Compute 8-Splat BVH Ray-Gaussian Soft Shadows + MBOIT VolShadows
     let sun_vol_vis = sample_sun_vol_shadow(world_pos);
-    let sun_rt = eval_dir_shadow(depth, n, px, dims);
+    let sun_rt = eval_dir_shadow(depth, n_geom, px, dims);
     let sun_vis = sun_rt.x * sun_vol_vis;
     let sun_hit_dist = sun_rt.y;
-    let sun_bxdf = eval_ue5_direct_bxdf_cached(surf, view_cache, n, v, sun_dir, sun_dir, 0.0);
+    let sun_bxdf = eval_ue5_direct_bxdf_cached(surf, view_cache, n_shade, v, sun_dir, sun_dir, 0.0);
     let sun_cookie = eval_dir_cookie(world_pos);
     let sun_radiance = style.sun_color.rgb * style.sun_color.w * sun_cookie * PI;
     var direct_diff = vec3<f32>(0.0);
@@ -511,7 +535,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 2. UE5 MegaLights Unified Punctual (Point/Spot) + Area (Rect/Disk/Tube) Bilateral Upsample & Remodulation
     let has_local_or_area = (light_u.gi_flags.z + light_u.shadow_flags.w) > 0u;
     if (show_local && has_local_or_area) {
-        let ml = sample_megalights_bilateral(px, dims, depth, n);
+        let ml = sample_megalights_bilateral(px, dims, depth, n_geom);
         let raw_diff_mod = surf.diffuse_color * view_cache.energy_diff_preserve;
         let diff_mod = select(raw_diff_mod, max(raw_diff_mod, vec3<f32>(0.02)), needs_backface_trans);
         let spec_mod = max(env_brdf_approx(surf.f0, surf.roughness, view_cache.NoV) * view_cache.energy_w_ms, vec3<f32>(0.02));

@@ -71,7 +71,13 @@ struct LightSampleGpu {
     sample_uv_packed: u32,
 };
 
-// 5/8 Storage Buffers, 6/16 Sampled Textures
+struct DiReservoirGpu {
+    sample_pos_dist: vec4<f32>,
+    weights_pdf: vec4<f32>,
+    meta_uv: vec4<u32>,
+};
+
+// 6/8 Storage Buffers, 7/16 Sampled Textures
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> light_u: LightingUniform;
 @group(0) @binding(2) var<uniform> ml_u: MegaLightsUniform;
@@ -87,6 +93,7 @@ struct LightSampleGpu {
 @group(0) @binding(12) var prev_guide_tex: texture_2d<f32>;
 @group(0) @binding(13) var blue_noise: texture_2d<f32>;
 @group(0) @binding(14) var gbuf_velocity: texture_2d<f32>;
+@group(0) @binding(15) var<storage, read_write> reservoirs_cur: array<DiReservoirGpu>;
 
 const ML_QUADRANT_OFFSETS = array<vec2<i32>, 4>(
     vec2<i32>(0, 0),
@@ -266,6 +273,7 @@ fn cs_megalights_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var s = 0u; s < k_spp; s = s + 1u) {
             light_samples[out_base + s] = LightSampleGpu(0u, 0.0, 0.0, 0.0, vec3<f32>(0.0), 0u);
         }
+        reservoirs_cur[pix_idx] = DiReservoirGpu(vec4<f32>(0.0), vec4<f32>(0.0), vec4<u32>(0u));
         return;
     }
 
@@ -285,6 +293,7 @@ fn cs_megalights_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var s = 0u; s < k_spp; s = s + 1u) {
             light_samples[out_base + s] = LightSampleGpu(0u, 0.0, 0.0, 0.0, vec3<f32>(0.0), 0u);
         }
+        reservoirs_cur[pix_idx] = DiReservoirGpu(vec4<f32>(0.0), vec4<f32>(0.0), vec4<u32>(0u));
         return;
     }
 
@@ -415,6 +424,7 @@ fn cs_megalights_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var s = 0u; s < k_spp; s = s + 1u) {
             light_samples[out_base + s] = LightSampleGpu(0u, 0.0, 0.0, 0.0, vec3<f32>(0.0), 0u);
         }
+        reservoirs_cur[pix_idx] = DiReservoirGpu(vec4<f32>(0.0), vec4<f32>(0.0), vec4<u32>(0u));
         return;
     }
 
@@ -469,13 +479,28 @@ fn cs_megalights_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ray_dist = length(s_pos - world_pos);
         // Mark valid (bit 13) and initialize trans_u8 = 255 (unoccluded) in bits[16..24]
         let out_meta = cid_bits | (1u << 13u) | (255u << 16u);
+        let uv_packed = ml_pack_uv(u1, u2);
         light_samples[out_base + s] = LightSampleGpu(
             out_meta,
             ris_w,
             ray_dist,
             0.0,
             s_pos,
-            ml_pack_uv(u1, u2)
+            uv_packed
         );
+        if (s == 0u) {
+            if (active_cnt > k_spp) {
+                let p_hat = max(cand_w[chosen_c], 1e-6);
+                let w_unbiased = total_w / p_hat;
+                reservoirs_cur[pix_idx] = DiReservoirGpu(
+                    vec4<f32>(s_pos, ray_dist),
+                    vec4<f32>(total_w, w_unbiased, p_hat, 1.0),
+                    vec4<u32>(out_meta, uv_packed, 1u, 0u)
+                );
+            } else {
+                // Deterministic low-light fast path: bypass ReSTIR reuse to keep zero variance!
+                reservoirs_cur[pix_idx] = DiReservoirGpu(vec4<f32>(0.0), vec4<f32>(0.0), vec4<u32>(0u));
+            }
+        }
     }
 }

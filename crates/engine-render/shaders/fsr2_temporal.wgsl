@@ -239,10 +239,13 @@ fn fs_main(in: VsOut) -> FsOut {
         return out;
     }
 
+    let stochastic_on = (up_u.flags.z & 2u) != 0u;
+    let max_accum = select(32.0, 48.0, stochastic_on);
+
     let hist_comp = sample_history_bicubic_comp(prev_uv, hdims);
     let hist_y = rgb_to_ycocg(hist_comp);
     let prev_state = textureSampleLevel(history_state, linear_sampler, prev_uv, 0.0).xy;
-    let prev_accum = clamp(prev_state.x, 0.0, 32.0);
+    let prev_accum = clamp(prev_state.x, 0.0, max_accum);
     let prev_lock = clamp(prev_state.y, 0.0, 1.0);
 
     let inv_kw = 1.0 / max(sum_kw, 1e-4);
@@ -268,7 +271,7 @@ fn fs_main(in: VsOut) -> FsOut {
     let motion_gate = smoothstep(0.15, 1.25, speed_px);
     let disocc = clamp(clip_dist * 4.5 * motion_gate, 0.0, 0.85);
     let accum_inc = mix(0.35, 1.0, sample_prox);
-    let next_accum = clamp(prev_accum * (1.0 - disocc) + accum_inc, 1.0, 32.0);
+    let next_accum = clamp(prev_accum * (1.0 - disocc) + accum_inc, 1.0, max_accum);
 
     // Persistent Luma Instability Lock: stabilizes thin high-frequency 3DGS geometry across
     // upscaled Halton phases, unlocking immediately on motion/disocclusion to avoid ghosting.
@@ -278,7 +281,11 @@ fn fs_main(in: VsOut) -> FsOut {
     let next_lock = clamp(prev_lock * (1.0 - lock_decay) + lock_gain, 0.0, 1.0);
 
     let lock_boost = next_lock * select(0.65, 1.0, is_static_cam);
-    let gamma_eff = mix(gamma, max(gamma * 1.9, 2.6), lock_boost);
+    var gamma_eff = mix(gamma, max(gamma * 1.9, 2.6), lock_boost);
+    if (stochastic_on) {
+        let stoch_still = 1.0 - motion_gate;
+        gamma_eff = max(gamma_eff, mix(gamma, 2.40, stoch_still));
+    }
     let lock_margin = max(vec3<f32>(0.045, 0.025, 0.025), std_y * 0.80) * lock_boost;
     let aabb_min = max(min_y - lock_margin, mean_y - std_y * gamma_eff);
     let aabb_max = min(max_y + lock_margin, mean_y + std_y * gamma_eff);
@@ -293,8 +300,9 @@ fn fs_main(in: VsOut) -> FsOut {
     let reactive = max(motion_reactive, disocc * clamp(up_u.params.z + 0.35, 0.35, 1.0));
 
     let conv_w = 1.0 - (1.0 / next_accum);
-    let steady_w = clamp(mix(up_u.params.x, max(up_u.params.x, 0.96), lock_boost), 0.05, 0.97);
-    let base_hist_w = clamp(min(conv_w, steady_w) * (1.0 - reactive), 0.0, 0.97);
+    let max_hist_w = select(0.97, 0.978, stochastic_on);
+    let steady_w = clamp(mix(up_u.params.x, max(up_u.params.x, select(0.96, 0.976, stochastic_on)), lock_boost), 0.05, max_hist_w);
+    let base_hist_w = clamp(min(conv_w, steady_w) * (1.0 - reactive), 0.0, max_hist_w);
 
     // Modulate current-sample injection by sub-pixel proximity once past initial warmup/disocclusion
     let prox_scale = select(1.0, mix(0.28, 1.0, sample_prox), prev_accum >= 2.0 && disocc < 0.2);

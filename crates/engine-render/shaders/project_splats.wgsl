@@ -86,6 +86,23 @@ fn unpack_snorm8(byte_val: u32) -> f32 {
     return clamp(f32(signed_val) / 127.0, -1.0, 1.0);
 }
 
+// P0: Exact match to Rust `pack_normal_oct12_raw_anim` (zero-centered 12-bit snorm in 0..=4094).
+fn unpack_oct12_normal(bits: u32) -> vec3<f32> {
+    let qx = clamp((f32(bits & 0xFFFu) - 2047.0) * (1.0 / 2047.0), -1.0, 1.0);
+    let qy = clamp((f32((bits >> 12u) & 0xFFFu) - 2047.0) * (1.0 / 2047.0), -1.0, 1.0);
+    var vx = qx;
+    var vy = qy;
+    let vz = 1.0 - abs(vx) - abs(vy);
+    if (vz < 0.0) {
+        let fx = (1.0 - abs(vy)) * select(-1.0, 1.0, vx >= 0.0);
+        let fy = (1.0 - abs(vx)) * select(-1.0, 1.0, vy >= 0.0);
+        vx = fx;
+        vy = fy;
+    }
+    let n = vec3<f32>(vx, vy, vz);
+    return select(vec3<f32>(0.0, 1.0, 0.0), normalize(n), dot(n, n) > 1e-6);
+}
+
 fn encode_back_to_front_depth_key(depth: f32, is_vol_media: bool) -> u32 {
     // Positive finite IEEE-754 f32 has sign bit 0, so bitcast<u32>(depth) is strictly monotonic
     // with depth at full 31-bit float precision (~1e-7 relative resolution, independent of near/far).
@@ -161,14 +178,18 @@ fn project_one_splat(idx: u32) -> u32 {
     let anim_mode = (normal_anim_bits >> 24u) & 0xFFu;
     var normal = vec3<f32>(0.0, 1.0, 0.0);
     if (!is_vol_media) {
-        let nx = unpack_snorm8(normal_anim_bits & 0xFFu);
-        let ny = unpack_snorm8((normal_anim_bits >> 8u) & 0xFFu);
-        let nz = unpack_snorm8((normal_anim_bits >> 16u) & 0xFFu);
-        normal = vec3<f32>(nx, ny, nz);
-        if (dot(normal, normal) < 1e-4) {
-            normal = vec3<f32>(0.0, 1.0, 0.0);
+        if ((inst_flags & 256u) != 0u) {
+            normal = unpack_oct12_normal(normal_anim_bits);
         } else {
-            normal = normalize(normal);
+            let nx = unpack_snorm8(normal_anim_bits & 0xFFu);
+            let ny = unpack_snorm8((normal_anim_bits >> 8u) & 0xFFu);
+            let nz = unpack_snorm8((normal_anim_bits >> 16u) & 0xFFu);
+            normal = vec3<f32>(nx, ny, nz);
+            if (dot(normal, normal) < 1e-4) {
+                normal = vec3<f32>(0.0, 1.0, 0.0);
+            } else {
+                normal = normalize(normal);
+            }
         }
     }
 

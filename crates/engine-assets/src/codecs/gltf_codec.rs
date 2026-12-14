@@ -326,6 +326,9 @@ fn decode_gltf_document(
     }
 
     let mut skin_weights: Vec<([u16; 4], [f32; 4])> = Vec::new();
+    let mut pbr_packed: Vec<u32> = Vec::new();
+    let mut gstex_data = engine_splat::types::SplatGstexData::default();
+    let mut oct12_normals = false;
     let mut bake_warnings: Vec<String> = Vec::new();
     if !mesh_primitives.is_empty() {
         let sampled = bake_mesh_primitives_with_materials(
@@ -335,11 +338,34 @@ fn decode_gltf_document(
             Some(&mut mat_table),
         )?;
         bake_warnings.extend(sampled.import_warnings);
+        let pre_len = direct_splats.len();
         if !sampled.skin_weights.is_empty() {
-            if !direct_splats.is_empty() {
-                skin_weights.resize(direct_splats.len(), ([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]));
+            if pre_len > 0 {
+                skin_weights.resize(pre_len, ([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]));
             }
             skin_weights.extend(sampled.skin_weights);
+        }
+        if !sampled.pbr.is_empty() {
+            if pre_len > 0 {
+                pbr_packed.resize(pre_len, 0);
+            }
+            pbr_packed.extend(sampled.pbr.packed_u32);
+        }
+        if !sampled.gstex.is_empty() {
+            let mut uvs = if pre_len > 0 {
+                vec![engine_splat::types::SplatGstexUvGpu::default(); pre_len]
+            } else {
+                Vec::new()
+            };
+            uvs.extend(sampled.gstex.uvs);
+            gstex_data = engine_splat::types::SplatGstexData {
+                atlas_dim: sampled.gstex.atlas_dim,
+                layers: sampled.gstex.layers,
+                uvs,
+            };
+        }
+        if pre_len == 0 {
+            oct12_normals = sampled.oct12_normals;
         }
         direct_splats.extend(sampled.splats);
     }
@@ -372,6 +398,15 @@ fn decode_gltf_document(
         ));
     }
     wb.skin_weights = skin_weights;
+    wb.oct12_normals = oct12_normals;
+    if pbr_packed.len() == wb.splats.len() && !pbr_packed.is_empty() {
+        wb.pbr = engine_splat::types::SplatPbrData {
+            packed_u32: pbr_packed,
+        };
+    }
+    if !gstex_data.is_empty() && gstex_data.uvs.len() == wb.splats.len() {
+        wb.gstex = gstex_data;
+    }
 
     // 4. Parse glTF 2.0 `skins[]` and `animations[]` into `wb.skeleton` + `wb.animations`!
     let (skeleton, node_to_bone) = parse_gltf_primary_skin(root, &nodes, &buffers, &buffer_views, &accessors);

@@ -37,7 +37,16 @@ pub struct LightSampleGpu {
     pub sample_uv_packed: u32,
 }
 
-/// 80-byte uniform shared by all 4 MegaLights compute passes.
+/// 48-byte ReSTIR DI reservoir per half-res pixel (`sample -> temporal -> spatial`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct DiReservoirGpu {
+    pub sample_pos_dist: [f32; 4],
+    pub weights_pdf: [f32; 4],
+    pub meta_uv: [u32; 4],
+}
+
+/// 80-byte uniform shared by all MegaLights compute passes.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct MegaLightsUniform {
@@ -209,6 +218,11 @@ pub struct MegaLightsSystem {
     pub sample_layout_key: LayoutKey,
     pub sample_pipeline: wgpu::ComputePipeline,
 
+    pub restir_bgl: wgpu::BindGroupLayout,
+    pub restir_layout_key: LayoutKey,
+    pub restir_temporal_pipeline: wgpu::ComputePipeline,
+    pub restir_spatial_pipeline: wgpu::ComputePipeline,
+
     pub trace_bgl: wgpu::BindGroupLayout,
     pub trace_layout_key: LayoutKey,
     pub trace_pipeline: wgpu::ComputePipeline,
@@ -232,6 +246,14 @@ pub struct MegaLightsSystem {
     pub light_samples_cap: u64,
     pub light_samples_pid: PhysicalId,
     pub light_samples_gen: u64,
+
+    // P2: Ping-pong + temp 48B ReSTIR DI reservoir buffers (1 per half-res pixel)
+    pub reservoirs_buf: [wgpu::Buffer; 2],
+    pub reservoirs_tmp_buf: wgpu::Buffer,
+    pub reservoirs_cap: u64,
+    pub reservoirs_pid: PhysicalId,
+    pub reservoirs_gen: u64,
+    pub restir_enabled: bool,
 
     // Half-res textures (W/2 x H/2 Rgba16Float)
     pub half_w: u32,
@@ -271,6 +293,7 @@ impl MegaLightsSystem {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         sample_wgsl: &str,
+        restir_wgsl: &str,
         trace_wgsl: &str,
         shade_wgsl: &str,
         denoise_wgsl: &str,
@@ -297,6 +320,7 @@ impl MegaLightsSystem {
                 tex_2d_entry(12, false),
                 tex_2d_entry(13, false),
                 tex_2d_entry(14, false), // gbuf_velocity for GuideByHistory reprojection
+                storage_entry(15, false), // P2: reservoirs_cur (ReSTIR DI seed)
             ],
         });
         let sample_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -312,6 +336,54 @@ impl MegaLightsSystem {
             compilation_options: Default::default(),
             cache: None,
         });
+
+        let restir_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("megalights_restir_reuse_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(restir_wgsl.into()),
+        });
+        let restir_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("megalights_restir_bgl"),
+            entries: &[
+                uniform_entry(0),
+                uniform_entry(1),
+                uniform_entry(2),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, true),
+                storage_entry(6, true),
+                storage_entry(7, false),
+                storage_entry(8, false),
+                tex_2d_entry(9, false),
+                tex_2d_entry(10, false),
+                tex_2d_uint_entry(11),
+                tex_2d_entry(12, false),
+                tex_2d_entry(13, false),
+                tex_2d_entry(14, false),
+            ],
+        });
+        let restir_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("megalights_restir_layout"),
+            bind_group_layouts: &[&restir_bgl],
+            push_constant_ranges: &[],
+        });
+        let restir_temporal_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cs_megalights_restir_temporal"),
+                layout: Some(&restir_layout),
+                module: &restir_shader,
+                entry_point: Some("cs_megalights_restir_temporal"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let restir_spatial_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cs_megalights_restir_spatial"),
+                layout: Some(&restir_layout),
+                module: &restir_shader,
+                entry_point: Some("cs_megalights_restir_spatial"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
 
         let trace_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("megalights_trace_wgsl"),
@@ -466,6 +538,20 @@ impl MegaLightsSystem {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let init_res_cap = 64u64 * 64;
+        let make_res_buf = |label: &str, cap: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: cap * (std::mem::size_of::<DiReservoirGpu>() as u64),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let reservoirs_buf = [
+            make_res_buf("megalights_res_0", init_res_cap),
+            make_res_buf("megalights_res_1", init_res_cap),
+        ];
+        let reservoirs_tmp_buf = make_res_buf("megalights_res_tmp", init_res_cap);
 
         let (diff_raw_tex, diff_raw_view) = create_half_rgba16f(device, "ml_diff_raw", 64, 64);
         let (spec_raw_tex, spec_raw_view) = create_half_rgba16f(device, "ml_spec_raw", 64, 64);
@@ -491,6 +577,10 @@ impl MegaLightsSystem {
             sample_bgl,
             sample_layout_key: LayoutKey::next(),
             sample_pipeline,
+            restir_bgl,
+            restir_layout_key: LayoutKey::next(),
+            restir_temporal_pipeline,
+            restir_spatial_pipeline,
             trace_bgl,
             trace_layout_key: LayoutKey::next(),
             trace_pipeline,
@@ -510,6 +600,12 @@ impl MegaLightsSystem {
             light_samples_cap: init_cap,
             light_samples_pid: PhysicalId::next(),
             light_samples_gen: 1,
+            reservoirs_buf,
+            reservoirs_tmp_buf,
+            reservoirs_cap: init_res_cap,
+            reservoirs_pid: PhysicalId::next(),
+            reservoirs_gen: 1,
+            restir_enabled: true,
             half_w: 64,
             half_h: 64,
             target_gen: 1,
@@ -644,6 +740,28 @@ impl MegaLightsSystem {
         self.light_samples_gen = self.light_samples_gen.wrapping_add(1).max(1);
     }
 
+    fn ensure_reservoirs_capacity(&mut self, device: &wgpu::Device, needed_pixels: u64) {
+        let min_need = needed_pixels.max(1024);
+        if min_need <= self.reservoirs_cap {
+            return;
+        }
+        let cap = min_need.next_power_of_two();
+        let bytes = cap * (std::mem::size_of::<DiReservoirGpu>() as u64);
+        let mk = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        self.reservoirs_buf = [mk("megalights_res_0"), mk("megalights_res_1")];
+        self.reservoirs_tmp_buf = mk("megalights_res_tmp");
+        self.reservoirs_cap = cap;
+        self.reservoirs_gen = self.reservoirs_gen.wrapping_add(1).max(1);
+        self.history_valid = false;
+    }
+
     /// Prepare MegaLights uniforms and advance temporal state.
     /// Returns `(cur_slot, prev_slot, is_crisp)`.
     #[allow(clippy::too_many_arguments)]
@@ -663,6 +781,7 @@ impl MegaLightsSystem {
         is_offline_single_frame: bool,
         light_sig: u64,
         animate_enabled: bool,
+        restir_di_enabled: bool,
         jitter_delta_px: [f32; 2],
         jitter_active: bool,
     ) -> (usize, usize, bool) {
@@ -679,8 +798,11 @@ impl MegaLightsSystem {
             self.half_w,
             self.half_h,
         );
-        let needed_samples = (self.half_w as u64) * (self.half_h as u64) * (spp as u64);
+        let half_pixels = (self.half_w as u64) * (self.half_h as u64);
+        let needed_samples = half_pixels * (spp as u64);
         self.ensure_samples_capacity(device, needed_samples);
+        self.ensure_reservoirs_capacity(device, half_pixels);
+        self.restir_enabled = restir_di_enabled;
 
         // Fixed quadrant (0, 0) eliminates 4-frame cross-quadrant temporal disocclusion & period-4 flicker
         let quad_phase = 0u32;
@@ -703,6 +825,9 @@ impl MegaLightsSystem {
         flags |= (footprint_override & 7) << 8;
         if animate_enabled {
             flags |= 1 << 11;
+        }
+        if restir_di_enabled {
+            flags |= 1 << 12;
         }
 
         let s_mult = splat_scale.max(0.2);
@@ -750,6 +875,7 @@ mod tests {
     #[test]
     fn gpu_struct_sizes_match_wgsl_layout() {
         assert_eq!(std::mem::size_of::<LightSampleGpu>(), 32);
+        assert_eq!(std::mem::size_of::<DiReservoirGpu>(), 48);
         assert_eq!(std::mem::size_of::<MegaLightsUniform>(), 80);
     }
 

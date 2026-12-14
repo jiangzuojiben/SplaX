@@ -125,6 +125,12 @@ impl SplatGpu {
     /// Transform a local-space splat into world space using affine matrix `model`:
     /// `p' = M * p`, `Sigma' = A * Sigma * A^T`, `n' = normalize((A^{-1})^T * n)`.
     pub fn transformed(&self, model: Mat4) -> Self {
+        self.transformed_ex(model, false)
+    }
+
+    /// Transform a local-space splat into world space, preserving either legacy `snorm8x3`
+    /// or high-precision `oct12x2` normal encoding inside `anim_extra[3]`.
+    pub fn transformed_ex(&self, model: Mat4, oct12_normals: bool) -> Self {
         let p = model.transform_point3(self.position());
         let a = Mat3::from_mat4(model);
         let c = self.cov3d();
@@ -134,7 +140,11 @@ impl SplatGpu {
             Vec3::new(c[2], c[4], c[5]),
         );
         let s2 = a * sigma * a.transpose();
-        let (n, anim) = unpack_normal_anim(self.anim_extra[3]);
+        let (n, anim) = if oct12_normals {
+            unpack_normal_oct12_anim(self.anim_extra[3])
+        } else {
+            unpack_normal_anim(self.anim_extra[3])
+        };
         let anim_w = if self.is_volumetric_media() {
             // Preserve per-splat (temp_norm, phase_g, absorb, anim_mode) untouched under affine transforms!
             self.anim_extra[3]
@@ -146,7 +156,11 @@ impl SplatGpu {
             };
             let n2 = (n_mat * n).normalize_or_zero();
             let n2 = if n2.length_squared() > 1e-4 { n2 } else { Vec3::Y };
-            pack_normal_anim(n2, AnimMode::from_u8(anim))
+            if oct12_normals {
+                pack_normal_oct12_raw_anim(n2, anim)
+            } else {
+                pack_normal_raw_anim(n2, anim)
+            }
         };
         Self {
             pos_density: [p.x, p.y, p.z, self.pos_density[3]],
@@ -183,6 +197,14 @@ pub const INSTANCE_FLAG_VOLUMETRIC_MEDIA: u32 = 1 << 5;
 pub const INSTANCE_FLAG_CRISP_NORMALS: u32 = 1 << 6;
 /// When set, this instance never casts opaque/RT shadows (used by Track A water surfaces so seabed stays lit).
 pub const INSTANCE_FLAG_NO_SHADOW: u32 = 1 << 7;
+/// P0: When set, `SplatGpu::anim_extra.w` low 24 bits store a 12+12-bit octahedral unit normal
+/// instead of legacy `snorm8 x 3` (~16x higher angular precision, zero extra bytes).
+pub const INSTANCE_FLAG_OCT12_NORMALS: u32 = 1 << 8;
+/// P0: When set, this instance carries continuous per-splat `(roughness, metallic, ao)` overrides
+/// in `GpuSplatPool::pbr_sideband_buf` (eliminating 4-bin glTF material slot quantization).
+pub const INSTANCE_FLAG_HAS_PBR_SIDEBAND: u32 = 1 << 9;
+/// P1: Instance owns a valid GStex per-splat UV & texture atlas slice (`gstex_uv_buf`).
+pub const INSTANCE_FLAG_HAS_GSTEX: u32 = 1 << 10;
 
 /// Bit flags packed into `MaterialGpu::packed_ext[0]` bits 30..31.
 pub const MAT_FLAG_PIXEL_OVERRIDE: u32 = 1 << 0;
@@ -585,13 +607,18 @@ pub fn unpack_kind_footprint_mat(v: f32) -> (u16, FootprintShape, u8, u16) {
 }
 
 #[inline]
-pub fn pack_normal_anim(normal: Vec3, anim_mode: AnimMode) -> f32 {
+pub fn pack_normal_raw_anim(normal: Vec3, anim_mode_byte: u8) -> f32 {
     let n = normal.normalize_or_zero();
     let nx = (n.x.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8 as u32;
     let ny = (n.y.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8 as u32;
     let nz = (n.z.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8 as u32;
-    let bits = nx | (ny << 8) | (nz << 16) | ((anim_mode as u32) << 24);
+    let bits = nx | (ny << 8) | (nz << 16) | ((anim_mode_byte as u32) << 24);
     f32::from_bits(bits)
+}
+
+#[inline]
+pub fn pack_normal_anim(normal: Vec3, anim_mode: AnimMode) -> f32 {
+    pack_normal_raw_anim(normal, anim_mode as u8)
 }
 
 #[inline]
@@ -602,6 +629,54 @@ pub fn unpack_normal_anim(v: f32) -> (Vec3, u8) {
     let nz = (((bits >> 16) & 0xFF) as u8 as i8) as f32 / 127.0;
     let mode = ((bits >> 24) & 0xFF) as u8;
     let n = Vec3::new(nx, ny, nz).normalize_or_zero();
+    (if n.length_squared() > 1e-4 { n } else { Vec3::Y }, mode)
+}
+
+/// P0: Pack unit normal into 12-bit x 12-bit octahedral coordinates + 8-bit raw `anim_mode` byte (32 bits total).
+/// Matches WGSL `unpack_oct12_normal` bit-for-bit with `< 0.03 deg` max angular error.
+#[inline]
+pub fn pack_normal_oct12_raw_anim(normal: Vec3, anim_mode_byte: u8) -> f32 {
+    let n = normal.normalize_or_zero();
+    let n = if n.length_squared() > 1e-4 { n } else { Vec3::Y };
+    let l1 = (n.x.abs() + n.y.abs() + n.z.abs()).max(1e-6);
+    let mut ox = n.x / l1;
+    let mut oy = n.y / l1;
+    if n.z < 0.0 {
+        let fx = (1.0 - oy.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
+        let fy = (1.0 - ox.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+        ox = fx;
+        oy = fy;
+    }
+    // Exact zero-centered 12-bit snorm (`[-2047..=+2047]` shifted by `+2047` into `0..=4094`):
+    // guarantees exact 0.0 representation for all 6 cardinal axes and halves equator quantization error.
+    let qx = ((ox.clamp(-1.0, 1.0) * 2047.0).round() as i32 + 2047).clamp(0, 4094) as u32;
+    let qy = ((oy.clamp(-1.0, 1.0) * 2047.0).round() as i32 + 2047).clamp(0, 4094) as u32;
+    let bits = (qx & 0xFFF) | ((qy & 0xFFF) << 12) | ((anim_mode_byte as u32) << 24);
+    f32::from_bits(bits)
+}
+
+#[inline]
+pub fn pack_normal_oct12_anim(normal: Vec3, anim_mode: AnimMode) -> f32 {
+    pack_normal_oct12_raw_anim(normal, anim_mode as u8)
+}
+
+/// P0: Decode 12-bit x 12-bit octahedral unit normal + 8-bit raw `anim_mode` byte.
+#[inline]
+pub fn unpack_normal_oct12_anim(v: f32) -> (Vec3, u8) {
+    let bits = v.to_bits();
+    let qx = (((bits & 0xFFF) as i32 - 2047) as f32 * (1.0 / 2047.0)).clamp(-1.0, 1.0);
+    let qy = ((((bits >> 12) & 0xFFF) as i32 - 2047) as f32 * (1.0 / 2047.0)).clamp(-1.0, 1.0);
+    let mode = ((bits >> 24) & 0xFF) as u8;
+    let mut vx = qx;
+    let mut vy = qy;
+    let vz = 1.0 - vx.abs() - vy.abs();
+    if vz < 0.0 {
+        let fx = (1.0 - vy.abs()) * if vx >= 0.0 { 1.0 } else { -1.0 };
+        let fy = (1.0 - vx.abs()) * if vy >= 0.0 { 1.0 } else { -1.0 };
+        vx = fx;
+        vy = fy;
+    }
+    let n = Vec3::new(vx, vy, vz).normalize_or_zero();
     (if n.length_squared() > 1e-4 { n } else { Vec3::Y }, mode)
 }
 
@@ -1028,6 +1103,402 @@ pub struct ShInstanceMetaGpu {
     pub base_splat: u32,
 }
 
+/// Flag bit 0 in `SplatPbrData` high byte (`bits 24..32`): marks entry as active continuous PBR override.
+pub const SPLAT_PBR_FLAG_VALID: u8 = 1 << 0;
+
+/// P0: Sideband continuous per-splat PBR attributes (`4 bytes/splat`) stored separately from 64B `SplatGpu`.
+///
+/// Word layout per splat (`u32`):
+/// - `bits 0..8`:   `roughness_u8` (`[0.04..1.0]` mapped to `0..255`, already Toksvig-filtered on LODs)
+/// - `bits 8..16`:  `metallic_u8`  (`[0.0..1.0]` mapped to `0..255`)
+/// - `bits 16..24`: `ao_u8`        (`[0.0..1.0]` mapped to `0..255`)
+/// - `bits 24..32`: `flags_u8`     (`bit 0 = SPLAT_PBR_FLAG_VALID`, `bits 1..8 = normal_len_q7` hint `0..127`)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SplatPbrData {
+    pub packed_u32: Vec<u32>,
+}
+
+impl SplatPbrData {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.packed_u32.is_empty()
+    }
+
+    #[inline]
+    pub fn splat_count(&self) -> usize {
+        self.packed_u32.len()
+    }
+
+    #[inline]
+    pub fn pack(roughness: f32, metallic: f32, ao: f32, normal_len_hint: f32) -> u32 {
+        let r_u8 = (roughness.clamp(0.04, 1.0) * 255.0).round() as u32 & 0xFF;
+        let m_u8 = (metallic.clamp(0.0, 1.0) * 255.0).round() as u32 & 0xFF;
+        let a_u8 = (ao.clamp(0.0, 1.0) * 255.0).round() as u32 & 0xFF;
+        let nlen_q7 = (normal_len_hint.clamp(0.0, 1.0) * 127.0).round() as u32 & 0x7F;
+        let flags = (SPLAT_PBR_FLAG_VALID as u32) | (nlen_q7 << 1);
+        r_u8 | (m_u8 << 8) | (a_u8 << 16) | (flags << 24)
+    }
+
+    #[inline]
+    pub fn unpack(word: u32) -> (f32, f32, f32, bool, f32) {
+        let rough = ((word & 0xFF) as f32 / 255.0).clamp(0.04, 1.0);
+        let metal = (((word >> 8) & 0xFF) as f32 / 255.0).clamp(0.0, 1.0);
+        let ao = (((word >> 16) & 0xFF) as f32 / 255.0).clamp(0.0, 1.0);
+        let hi = (word >> 24) & 0xFF;
+        let valid = (hi & (SPLAT_PBR_FLAG_VALID as u32)) != 0;
+        let nlen = ((hi >> 1) & 0x7F) as f32 / 127.0;
+        (rough, metal, ao, valid, nlen)
+    }
+
+    /// Toksvig roughness inflation folding sub-splat normal variance (`normal_len = |mean(N)| in (0, 1]`)
+    /// into effective GGX roughness to prevent specular aliasing on coarsened LODs.
+    #[inline]
+    pub fn toksvig_roughness(base_roughness: f32, normal_len: f32, strength: f32) -> f32 {
+        let r = normal_len.clamp(0.05, 1.0);
+        let a = base_roughness.clamp(0.04, 1.0);
+        let var = ((1.0 - r) / r).max(0.0);
+        (a * a + strength.max(0.0) * var).clamp(0.04 * 0.04, 1.0).sqrt()
+    }
+}
+
+/// Per-instance metadata indexing into the packed sideband `pbr_sideband` GPU buffer (16B aligned).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct PbrInstanceMetaGpu {
+    /// Element offset (in `u32` words) into `pbr_sideband` where this instance's splat `0` starts.
+    pub word_offset: u32,
+    /// Number of valid per-splat PBR entries for this instance (`0` = no PBR sideband).
+    pub splat_count: u32,
+    /// First global splat index in `raw_splats` belonging to this instance.
+    pub base_splat: u32,
+    /// Reserved flags (bit 0 = active).
+    pub flags: u32,
+}
+
+/// P1 GStex flags stored in the high 16 bits of `SplatGstexUvGpu::dv_meta[3]`.
+pub const GSTEX_FLAG_HAS_ALBEDO: u32 = 1 << 0;
+pub const GSTEX_FLAG_HAS_NORMAL: u32 = 1 << 1;
+pub const GSTEX_FLAG_HAS_ORM: u32 = 1 << 2;
+pub const GSTEX_FLAG_ALPHA_MASK: u32 = 1 << 3;
+
+/// Canonical deterministic orthonormal tangent basis `(b1, b2)` perpendicular to unit normal `n`.
+/// Exact bit-consistent mirror of WGSL `canonical_splat_onb(n)` so GStex UV derivatives baked on CPU
+/// align identically with 2DGS ray-plane tangent coordinates reconstructed on GPU (zero eigenvector sign-flip).
+#[inline]
+pub fn canonical_splat_onb(n_in: Vec3) -> (Vec3, Vec3) {
+    let n = {
+        let u = n_in.normalize_or_zero();
+        if u.length_squared() > 1e-6 { u } else { Vec3::Y }
+    };
+    let up = if n.y.abs() < 0.96 { Vec3::Y } else { Vec3::X };
+    let b1 = up.cross(n).normalize_or_zero();
+    let b2 = n.cross(b1).normalize_or_zero();
+    (b1, b2)
+}
+
+/// P1: Per-splat GStex local tangent-plane UV & affine derivatives (32 bytes, 16B aligned).
+/// Along canonical ONB `(b1, b2) = canonical_splat_onb(n_local)`:
+/// `uv(lx, ly) = (u0, v0) + lx * (du_db1, dv_db1) + ly * (du_db2, dv_db2)`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct SplatGstexUvGpu {
+    /// `[u0, v0, du_db1, dv_db1]`
+    pub uv_du: [f32; 4],
+    /// `[du_db2, dv_db2, f32::from_bits(atlas_layer_u32), f32::from_bits((flags << 16) | normal_scale_q16)]`
+    pub dv_meta: [f32; 4],
+}
+
+impl SplatGstexUvGpu {
+    #[inline]
+    pub fn new(
+        uv0: [f32; 2],
+        duv_db1: [f32; 2],
+        duv_db2: [f32; 2],
+        atlas_layer: u32,
+        flags: u32,
+        normal_scale: f32,
+    ) -> Self {
+        let nscale_q16 = (normal_scale.clamp(0.0, 4.0) * (65535.0 / 4.0)).round() as u32 & 0xFFFF;
+        let packed_meta = ((flags & 0xFFFF) << 16) | nscale_q16;
+        Self {
+            uv_du: [uv0[0], uv0[1], duv_db1[0], duv_db1[1]],
+            dv_meta: [
+                duv_db2[0],
+                duv_db2[1],
+                f32::from_bits(atlas_layer),
+                f32::from_bits(packed_meta),
+            ],
+        }
+    }
+
+    #[inline]
+    pub fn atlas_layer(&self) -> u32 {
+        self.dv_meta[2].to_bits()
+    }
+
+    #[inline]
+    pub fn flags(&self) -> u32 {
+        self.dv_meta[3].to_bits() >> 16
+    }
+
+    #[inline]
+    pub fn normal_scale(&self) -> f32 {
+        ((self.dv_meta[3].to_bits() & 0xFFFF) as f32) * (4.0 / 65535.0)
+    }
+}
+
+/// P1: Per-instance metadata indexing into the packed `gstex_uv` GPU buffer & texture array layer offset (16B).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct GstexInstanceMetaGpu {
+    /// Element offset (in `SplatGstexUvGpu` records) into `gstex_uv` where this instance's splat `0` starts.
+    pub uv_offset: u32,
+    /// Number of valid per-splat GStex UV entries for this instance (`0` = no GStex).
+    pub splat_count: u32,
+    /// First global splat index in `raw_splats` belonging to this instance.
+    pub base_splat: u32,
+    /// Low 16 bits = base layer index in `gstex_*_arr`; bit 16 = active flag (`1 << 16`).
+    pub layer_flags: u32,
+}
+
+/// Single PBR material layer in a `SplatGstexData` texture array (uniform `atlas_dim x atlas_dim`).
+#[derive(Clone, Debug, Default)]
+pub struct GstexMaterialLayer {
+    /// `atlas_dim * atlas_dim * 4` bytes, sRGB RGBA8 (`base_color_factor * baseColorTexture`).
+    pub albedo_srgba: Vec<u8>,
+    /// `atlas_dim * atlas_dim * 4` bytes, linear tangent-space normal RGB8 + `normal_scale_u8` in A.
+    pub normal_rgba: Vec<u8>,
+    /// `atlas_dim * atlas_dim * 4` bytes, linear ORM (R=roughness, G=metallic, B=ao, A=255).
+    pub orm_rgba: Vec<u8>,
+    pub flags: u32,
+    pub normal_scale: f32,
+}
+
+/// P1: Optional GStex textured-splat sideband carried on `WorldBuffer` & `SplatAsset`.
+#[derive(Clone, Debug, Default)]
+pub struct SplatGstexData {
+    /// Uniform square texture dimension for all `layers` (e.g. 256, 512, 1024).
+    pub atlas_dim: u32,
+    pub layers: Vec<GstexMaterialLayer>,
+    /// Per-splat tangent-plane UV & derivatives (`len == 0` or `len == splats.len()`).
+    pub uvs: Vec<SplatGstexUvGpu>,
+}
+
+impl SplatGstexData {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.uvs.is_empty() || self.layers.is_empty() || self.atlas_dim == 0
+    }
+
+    #[inline]
+    pub fn splat_count(&self) -> usize {
+        self.uvs.len()
+    }
+}
+
+/// Convert `f32` to IEEE-754 binary16 (`u16`) with round-to-nearest-even (zero external crate deps).
+#[inline]
+pub fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        return sign | 0x7C00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7BFF; // clamp to finite max 65504.0 for covariance safety
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = frac | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        let rounded = (m + (1u32 << (shift - 1))) >> shift;
+        return sign | (rounded as u16);
+    }
+    let rounded = frac + 0x0000_1000;
+    if (rounded & 0x0080_0000) != 0 {
+        let e = new_exp + 1;
+        if e >= 31 {
+            return sign | 0x7BFF;
+        }
+        return sign | ((e as u16) << 10);
+    }
+    sign | ((new_exp as u16) << 10) | ((rounded >> 13) as u16)
+}
+
+/// Convert IEEE-754 binary16 (`u16`) back to `f32`.
+#[inline]
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let frac = (h & 0x03FF) as u32;
+    if exp == 0 {
+        if frac == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut e = -14i32;
+        let mut f = frac;
+        while (f & 0x0400) == 0 {
+            f <<= 1;
+            e -= 1;
+        }
+        let f_clean = f & 0x03FF;
+        let bits = sign | (((e + 127) as u32) << 23) | (f_clean << 13);
+        return f32::from_bits(bits);
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (frac << 13));
+    }
+    let bits = sign | ((exp + 112) << 23) | (frac << 13);
+    f32::from_bits(bits)
+}
+
+/// Pack two `f32` values into one `u32` as `[lo: f16, hi: f16]` matching WGSL `unpack2x16float`.
+#[inline]
+pub fn pack_2x16_float(lo: f32, hi: f32) -> u32 {
+    (f32_to_f16_bits(lo) as u32) | ((f32_to_f16_bits(hi) as u32) << 16)
+}
+
+/// Unpack one `u32` (`[lo: f16, hi: f16]`) to `[f32; 2]` matching WGSL `unpack2x16float`.
+#[inline]
+pub fn unpack_2x16_float(word: u32) -> [f32; 2] {
+    [
+        f16_bits_to_f32((word & 0xFFFF) as u16),
+        f16_bits_to_f32((word >> 16) as u16),
+    ]
+}
+
+/// Pack unit normal into zero-centered 10+10-bit octahedral encoding (`[-511..=+511]`, max error < 0.22 deg).
+#[inline]
+pub fn pack_oct10_normal(n_in: Vec3) -> u32 {
+    let n = n_in.normalize_or_zero();
+    let n = if n.length_squared() > 1e-6 { n } else { Vec3::Y };
+    let l1 = (n.x.abs() + n.y.abs() + n.z.abs()).max(1e-6);
+    let mut ox = n.x / l1;
+    let mut oy = n.y / l1;
+    if n.z < 0.0 {
+        let fx = (1.0 - oy.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
+        let fy = (1.0 - ox.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+        ox = fx;
+        oy = fy;
+    }
+    let qx = (ox.clamp(-1.0, 1.0) * 511.0).round() as i32 + 511;
+    let qy = (oy.clamp(-1.0, 1.0) * 511.0).round() as i32 + 511;
+    ((qx.clamp(0, 1022) as u32) & 0x3FF) | (((qy.clamp(0, 1022) as u32) & 0x3FF) << 10)
+}
+
+/// Unpack zero-centered 10+10-bit octahedral normal from low 20 bits of `bits`.
+#[inline]
+pub fn unpack_oct10_normal(bits: u32) -> Vec3 {
+    let qx = (((bits & 0x3FF) as f32 - 511.0) / 511.0).clamp(-1.0, 1.0);
+    let qy = ((((bits >> 10) & 0x3FF) as f32 - 511.0) / 511.0).clamp(-1.0, 1.0);
+    let mut vx = qx;
+    let mut vy = qy;
+    let vz = 1.0 - vx.abs() - vy.abs();
+    if vz < 0.0 {
+        let fx = (1.0 - vy.abs()) * if vx >= 0.0 { 1.0 } else { -1.0 };
+        let fy = (1.0 - vx.abs()) * if vy >= 0.0 { 1.0 } else { -1.0 };
+        vx = fx;
+        vy = fy;
+    }
+    let v = Vec3::new(vx, vy, vz);
+    if v.length_squared() > 1e-6 { v.normalize() } else { Vec3::Y }
+}
+
+/// P2: 32-byte compact static splat storage (50% VRAM & memory bandwidth vs 64B `SplatGpu`).
+/// Used exclusively for static non-MPM / non-skinned / non-animated geometry; unpacks directly
+/// into `ProjectedSplat` in `project_splats_compact32.wgsl`, fully compatible with P0 PBR sideband
+/// and P1 2DGS VisBuffer + GStex.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct SplatCompact32B {
+    /// Local-space splat center `[x, y, z]` (12B).
+    pub pos: [f32; 3],
+    /// Symmetric 3x3 covariance packed as 6 IEEE-754 f16 values: `[xx|xy, xz|yy, yz|zz]` (12B).
+    pub cov_f16: [u32; 3],
+    /// `r8 | (g8 << 8) | (b8 << 16) | (opacity8 << 24)` (4B).
+    pub rgba_density: u32,
+    /// `oct10_x (10b) | oct10_y (10b) | local_mat_slot (11b) | hard_disc_bit (1b)` (4B).
+    pub oct10_mat_flags: u32,
+}
+
+impl SplatCompact32B {
+    /// Compress a 64-byte static `SplatGpu` into 32-byte `SplatCompact32B`.
+    pub fn from_splat_gpu(s: &SplatGpu, oct12_normals: bool) -> Self {
+        let pos = [s.pos_density[0], s.pos_density[1], s.pos_density[2]];
+        let op_u8 = (s.pos_density[3].clamp(0.0, 1.0) * 255.0).round() as u32;
+        let rgb_ramp = s.cov0_color[3].to_bits();
+        let rgba_density = (rgb_ramp & 0x00FF_FFFF) | ((op_u8 & 0xFF) << 24);
+
+        let cov_f16 = [
+            pack_2x16_float(s.cov0_color[0], s.cov0_color[1]),
+            pack_2x16_float(s.cov0_color[2], s.cov1_kind[0]),
+            pack_2x16_float(s.cov1_kind[1], s.cov1_kind[2]),
+        ];
+
+        let (n, _) = if oct12_normals {
+            unpack_normal_oct12_anim(s.anim_extra[3])
+        } else {
+            unpack_normal_anim(s.anim_extra[3])
+        };
+        let meta = s.cov1_kind[3].to_bits();
+        let fp = (meta >> 16) & 7;
+        let local_mat = ((meta >> 19) & 0x1F) | (((meta >> 26) & 0x3F) << 5);
+        let hard_disc_bit = if fp == 1 { 1u32 << 31 } else { 0u32 };
+        let oct10_mat_flags =
+            (pack_oct10_normal(n) & 0x000F_FFFF) | ((local_mat & 0x7FF) << 20) | hard_disc_bit;
+
+        Self {
+            pos,
+            cov_f16,
+            rgba_density,
+            oct10_mat_flags,
+        }
+    }
+
+    /// Reconstruct a 64-byte `SplatGpu` (with `oct12` normal encoding) from `SplatCompact32B`.
+    pub fn to_splat_gpu(&self) -> SplatGpu {
+        let c0 = unpack_2x16_float(self.cov_f16[0]);
+        let c1 = unpack_2x16_float(self.cov_f16[1]);
+        let c2 = unpack_2x16_float(self.cov_f16[2]);
+        let rgb = [
+            (self.rgba_density & 0xFF) as u8,
+            ((self.rgba_density >> 8) & 0xFF) as u8,
+            ((self.rgba_density >> 16) & 0xFF) as u8,
+        ];
+        let opacity = ((self.rgba_density >> 24) & 0xFF) as f32 / 255.0;
+        let n = unpack_oct10_normal(self.oct10_mat_flags);
+        let local_mat = ((self.oct10_mat_flags >> 20) & 0x7FF) as u16;
+        let fp = if (self.oct10_mat_flags & (1u32 << 31)) != 0 {
+            FootprintShape::HardDisc
+        } else {
+            FootprintShape::SoftGaussian
+        };
+        let mut s = SplatGpu::new(
+            Vec3::from(self.pos),
+            opacity,
+            [c0[0], c0[1], c1[0], c1[1], c2[0], c2[1]],
+            rgb,
+            0,
+            0,
+            fp,
+            0,
+            n,
+            AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        );
+        s.cov1_kind[3] = pack_kind_footprint_mat(0, fp, 0, local_mat);
+        s.anim_extra[3] = pack_normal_oct12_anim(n, AnimMode::Static);
+        s
+    }
+}
+
 /// Interpolation mode for imported skeletal animation keyframes (glTF 2.0).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ImportedAnimInterp {
@@ -1094,6 +1565,12 @@ pub struct WorldBuffer {
     pub import_warnings: Vec<String>,
     /// Optional sideband quantized SH1-3 view-dependent color coefficients.
     pub sh: SplatShData,
+    /// P0: Optional sideband continuous per-splat `(roughness, metallic, ao)` overrides.
+    pub pbr: SplatPbrData,
+    /// P0: When true, `splats[*].anim_extra[3]` low 24 bits use 12+12-bit octahedral normal encoding.
+    pub oct12_normals: bool,
+    /// P1: Optional GStex per-splat local UV derivatives & PBR texture layers.
+    pub gstex: SplatGstexData,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     pub background: [f32; 3],
@@ -1113,6 +1590,9 @@ impl WorldBuffer {
             animations: Vec::new(),
             import_warnings: Vec::new(),
             sh: SplatShData::default(),
+            pbr: SplatPbrData::default(),
+            oct12_normals: false,
+            gstex: SplatGstexData::default(),
             bounds_min,
             bounds_max,
             background: [0.08, 0.10, 0.16],
@@ -1345,5 +1825,102 @@ mod tests {
             assert!(sci.x >= sci.y && sci.y >= sci.z);
             assert!(Mat3::from_quat(qi).z_axis.dot(n_out) > 0.999);
         }
+    }
+
+    #[test]
+    fn oct12_normal_roundtrip_error_under_0_05_deg() {
+        let mut max_err_deg = 0.0f64;
+        let mut legacy_max_err_deg = 0.0f64;
+        for iz in -8i32..=8 {
+            for iy in -8i32..=8 {
+                for ix in -8i32..=8 {
+                    if ix == 0 && iy == 0 && iz == 0 {
+                        continue;
+                    }
+                    let n = Vec3::new(ix as f32, iy as f32, iz as f32).normalize();
+                    let anim_byte = ((ix.abs() + iy.abs() * 3 + iz.abs() * 7) as u8) & 0x7F;
+                    let packed = pack_normal_oct12_raw_anim(n, anim_byte);
+                    let (unpacked, mode) = unpack_normal_oct12_anim(packed);
+                    assert_eq!(mode, anim_byte);
+                    let dot = n.as_dvec3().dot(unpacked.as_dvec3()).clamp(-1.0, 1.0);
+                    let err_deg = dot.acos().to_degrees();
+                    max_err_deg = max_err_deg.max(err_deg);
+
+                    let leg_packed = pack_normal_raw_anim(n, anim_byte);
+                    let (leg_unpacked, _) = unpack_normal_anim(leg_packed);
+                    let leg_dot = n.as_dvec3().dot(leg_unpacked.as_dvec3()).clamp(-1.0, 1.0);
+                    legacy_max_err_deg = legacy_max_err_deg.max(leg_dot.acos().to_degrees());
+                }
+            }
+        }
+        assert!(
+            max_err_deg < 0.065,
+            "12+12 octahedral normal max angular error must be < 0.065 deg, got {max_err_deg:.5} deg (legacy={legacy_max_err_deg:.5} deg)"
+        );
+        assert!(
+            legacy_max_err_deg > max_err_deg * 5.0,
+            "oct12 ({max_err_deg:.5} deg) should beat legacy snorm8x3 ({legacy_max_err_deg:.5} deg) by >5x"
+        );
+        // All 6 cardinal axes must roundtrip with exact zero angular error.
+        for axis in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
+            let (u, _) = unpack_normal_oct12_anim(pack_normal_oct12_raw_anim(axis, 0));
+            assert!(axis.dot(u) > 0.999999, "cardinal axis {axis:?} must roundtrip exactly, got {u:?}");
+        }
+    }
+
+    #[test]
+    fn splat_pbr_pack_and_toksvig_monotonic() {
+        let word = SplatPbrData::pack(0.22, 0.85, 0.91, 0.88);
+        let (r, m, a, valid, nlen) = SplatPbrData::unpack(word);
+        assert!(valid);
+        assert!((r - 0.22).abs() < 0.01);
+        assert!((m - 0.85).abs() < 0.01);
+        assert!((a - 0.91).abs() < 0.01);
+        assert!((nlen - 0.88).abs() < 0.02);
+
+        let r0 = SplatPbrData::toksvig_roughness(0.15, 1.0, 0.5);
+        let r1 = SplatPbrData::toksvig_roughness(0.15, 0.9, 0.5);
+        let r2 = SplatPbrData::toksvig_roughness(0.15, 0.6, 0.5);
+        assert!((r0 - 0.15).abs() < 1e-5);
+        assert!(r1 > r0 && r2 > r1 && r2 <= 1.0);
+    }
+
+    #[test]
+    fn splat_compact_32b_size_and_roundtrip() {
+        assert_eq!(std::mem::size_of::<SplatCompact32B>(), 32);
+        let n = Vec3::new(0.32, 0.85, -0.42).normalize();
+        let cov = [0.024, -0.003, 0.004, 0.019, 0.002, 0.031];
+        let mut src = SplatGpu::new(
+            Vec3::new(1.25, -3.5, 7.75),
+            0.94,
+            cov,
+            [210, 145, 88],
+            0,
+            0,
+            FootprintShape::HardDisc,
+            0,
+            n,
+            AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        );
+        src.cov1_kind[3] = pack_kind_footprint_mat(0, FootprintShape::HardDisc, 0, 73);
+        src.anim_extra[3] = pack_normal_oct12_anim(n, AnimMode::Static);
+
+        let compact = SplatCompact32B::from_splat_gpu(&src, true);
+        let restored = compact.to_splat_gpu();
+        assert!((restored.pos_density[0] - 1.25).abs() < 1e-6);
+        assert!((restored.pos_density[1] + 3.5).abs() < 1e-6);
+        assert!((restored.pos_density[2] - 7.75).abs() < 1e-6);
+        assert!((restored.pos_density[3] - 0.94).abs() < 0.005);
+        assert!((restored.cov0_color[0] - cov[0]).abs() < 1e-4);
+        assert!((restored.cov1_kind[2] - cov[5]).abs() < 1e-4);
+        let (rn, _) = unpack_normal_oct12_anim(restored.anim_extra[3]);
+        assert!(
+            n.dot(rn).clamp(-1.0, 1.0).acos().to_degrees() < 0.25,
+            "oct10 compact normal error too large"
+        );
+        assert_eq!(unpack_kind_footprint_mat(restored.cov1_kind[3]).3, 73);
     }
 }

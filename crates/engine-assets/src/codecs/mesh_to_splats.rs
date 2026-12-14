@@ -3,8 +3,11 @@
 
 use crate::codecs::{AssetImportOptions, CoordSystem, convert_pos, splat_to_gaussian};
 use engine_splat::types::{
-    AnimMode, FootprintShape, SplatGpu, WorldBuffer, covariance_from_basis,
-    pack_kind_footprint_mat, tangent_basis,
+    AnimMode, FootprintShape, GSTEX_FLAG_ALPHA_MASK, GSTEX_FLAG_HAS_ALBEDO, GSTEX_FLAG_HAS_NORMAL,
+    GSTEX_FLAG_HAS_ORM, GstexMaterialLayer, SplatGpu, SplatGstexData, SplatGstexUvGpu,
+    SplatPbrData, WorldBuffer, canonical_splat_onb, covariance_from_basis,
+    pack_kind_footprint_mat, pack_normal_oct12_anim, tangent_basis, unpack_normal_anim,
+    unpack_normal_oct12_anim,
 };
 use glam::{Mat3, Vec2, Vec3};
 use std::collections::HashMap;
@@ -397,6 +400,75 @@ fn triangle_uv_tangent(p0: Vec3, p1: Vec3, p2: Vec3, uv0: Vec2, uv1: Vec2, uv2: 
     let face_n = e1.cross(e2).normalize_or_zero();
     let sign = if face_n.cross(t_norm).dot(b) < 0.0 { -1.0 } else { 1.0 };
     Some((t_norm, sign))
+}
+
+/// P0: Compute exact 3D surface position derivatives `(dp/du, dp/dv)` on a triangle for UV-gradient
+/// edge-aligned anisotropic covariance fitting.
+fn triangle_uv_partials(p0: Vec3, p1: Vec3, p2: Vec3, uv0: Vec2, uv1: Vec2, uv2: Vec2) -> Option<(Vec3, Vec3)> {
+    let e1 = p1 - p0;
+    let e2 = p2 - p0;
+    let duv1 = uv1 - uv0;
+    let duv2 = uv2 - uv0;
+    let det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if !det.is_finite() || det.abs() < 1e-8 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let dp_du = (e1 * duv2.y - e2 * duv1.y) * inv;
+    let dp_dv = (e2 * duv1.x - e1 * duv2.x) * inv;
+    if dp_du.is_finite() && dp_dv.is_finite() {
+        Some((dp_du, dp_dv))
+    } else {
+        None
+    }
+}
+
+/// P0: Fast 4-tap texture color contrast score in `[0, 1]` across a triangle's UV footprint.
+#[inline]
+fn triangle_texture_gradient_score(
+    tex: &TextureBinding,
+    uv0: Vec2,
+    uv1: Vec2,
+    uv2: Vec2,
+    uv1_0: Vec2,
+    uv1_1: Vec2,
+    uv1_2: Vec2,
+) -> f32 {
+    let c0 = tex.sample(uv0, uv1_0);
+    let c1 = tex.sample(uv1, uv1_1);
+    let c2 = tex.sample(uv2, uv1_2);
+    let uvc = (uv0 + uv1 + uv2) * (1.0 / 3.0);
+    let uv1c = (uv1_0 + uv1_1 + uv1_2) * (1.0 / 3.0);
+    let cc = tex.sample(uvc, uv1c);
+    let dist = |a: [f32; 4], b: [f32; 4]| -> f32 {
+        let dr = a[0] - b[0];
+        let dg = a[1] - b[1];
+        let db = a[2] - b[2];
+        (dr * dr + dg * dg + db * db).sqrt()
+    };
+    let max_d = dist(c0, c1)
+        .max(dist(c1, c2))
+        .max(dist(c2, c0))
+        .max(dist(c0, cc))
+        .max(dist(c1, cc))
+        .max(dist(c2, cc));
+    (max_d / 1.25).clamp(0.0, 1.0)
+}
+
+/// P0: Estimate local 2D texture luminance gradient `(g_u, g_v)` around `(uv0, uv1)` via central differences.
+#[inline]
+fn sample_local_texture_gradient(tex: &TextureBinding, uv0: Vec2, uv1: Vec2) -> (f32, f32, f32) {
+    let du = (1.0 / tex.image.width.max(16) as f32).max(1e-4);
+    let dv = (1.0 / tex.image.height.max(16) as f32).max(1e-4);
+    let luma = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let lx1 = luma(tex.sample(uv0 + Vec2::new(du, 0.0), uv1 + Vec2::new(du, 0.0)));
+    let lx0 = luma(tex.sample(uv0 - Vec2::new(du, 0.0), uv1 - Vec2::new(du, 0.0)));
+    let ly1 = luma(tex.sample(uv0 + Vec2::new(0.0, dv), uv1 + Vec2::new(0.0, dv)));
+    let ly0 = luma(tex.sample(uv0 - Vec2::new(0.0, dv), uv1 - Vec2::new(0.0, dv)));
+    let gx = (lx1 - lx0) * 0.5;
+    let gy = (ly1 - ly0) * 0.5;
+    let mag = (gx * gx + gy * gy).sqrt();
+    (gx, gy, mag)
 }
 
 /// Bake one or more `MeshPrimitive`s into a stylized or soft-Gaussian `WorldBuffer` using
@@ -876,6 +948,8 @@ pub fn bake_mesh_primitives_with_materials(
     for (prim_idx, prim) in primitives.iter().enumerate() {
         let tri_count = prim.indices.len() / 3;
         let has_nrm = prim.normals.len() == prim.positions.len();
+        let has_uv0 = prim.uvs.len() == prim.positions.len();
+        let has_uv1 = prim.uvs1.len() == prim.positions.len();
         let is_double = s_opts.bake_double_sided && prim.double_sided;
         let is_mask = prim.alpha_mode == AlphaMode::Mask && prim.texture.is_some();
         let p_creases = &crease_flags[prim_idx];
@@ -909,12 +983,29 @@ pub fn bake_mesh_primitives_with_materials(
                 } else {
                     0.0
                 };
+                let tex_grad = if s_opts.adaptive_detail > 0.0 && (has_uv0 || has_uv1) {
+                    if let Some(ref tex) = prim.texture {
+                        let u0 = if has_uv0 { prim.uvs[i0] } else { Vec2::ZERO };
+                        let u1 = if has_uv0 { prim.uvs[i1] } else { Vec2::ZERO };
+                        let u2 = if has_uv0 { prim.uvs[i2] } else { Vec2::ZERO };
+                        let v0 = if has_uv1 { prim.uvs1[i0] } else { u0 };
+                        let v1 = if has_uv1 { prim.uvs1[i1] } else { u1 };
+                        let v2 = if has_uv1 { prim.uvs1[i2] } else { u2 };
+                        triangle_texture_gradient_score(tex, u0, u1, u2, v0, v1, v2)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
                 let is_crease = p_creases.get(t).copied().unwrap_or(false);
                 let crease_add = if is_crease { 0.75 * (s_opts.adaptive_detail as f64) } else { 0.0 };
                 let mask_boost = if is_mask { 1.45 } else { 1.0 };
                 let ds_mult = if is_double { 2.0 } else { 1.0 };
                 let w = area
-                    * (1.0 + (s_opts.adaptive_detail as f64) * (curv as f64) + crease_add)
+                    * (1.0
+                        + (s_opts.adaptive_detail as f64) * ((curv as f64) + 0.85 * (tex_grad as f64))
+                        + crease_add)
                     * mask_boost
                     * ds_mult;
                 total_area += area;
@@ -966,7 +1057,38 @@ pub fn bake_mesh_primitives_with_materials(
             && p.weights.len() == p.positions.len()
             && !p.joints.is_empty()
     });
+    // P0: Populate continuous per-splat PBR sideband whenever any primitive carries spatially varying
+    // PBR maps (roughness/metallic/specular-glossiness/AO/clearcoat), eliminating 4-bin quantization!
+    let any_pbr_maps = primitives.iter().any(|p| {
+        p.metallic_roughness_texture.is_some()
+            || p.specular_glossiness_texture.is_some()
+            || p.occlusion_texture.is_some()
+            || p.clearcoat_texture.is_some()
+    });
+
+    // P1: Optional GStex PBR texture layer packing (deduplicated per material/texture set, parallelized).
+    let (gstex_atlas_dim, gstex_layers, prim_gstex_info): (
+        u32,
+        Vec<GstexMaterialLayer>,
+        Vec<Option<(u32, u32, f32)>>,
+    ) = if s_opts.bake_gstex {
+        build_gstex_material_layers(primitives, s_opts.gstex_atlas_dim, s_opts.ignore_normal_map)
+    } else {
+        (0, Vec::new(), vec![None; primitives.len()])
+    };
+    let any_gstex = !gstex_layers.is_empty();
+
     let mut splats = Vec::with_capacity(desired_total.min(max_splats));
+    let mut pbr_sideband: Vec<u32> = if any_pbr_maps {
+        Vec::with_capacity(desired_total.min(max_splats))
+    } else {
+        Vec::new()
+    };
+    let mut gstex_uvs: Vec<SplatGstexUvGpu> = if any_gstex {
+        Vec::with_capacity(desired_total.min(max_splats))
+    } else {
+        Vec::new()
+    };
     let mut skin_weights: Vec<([u16; 4], [f32; 4])> = if any_skinned {
         Vec::with_capacity(desired_total.min(max_splats))
     } else {
@@ -1021,7 +1143,12 @@ pub fn bake_mesh_primitives_with_materials(
             } else {
                 1.0
             };
-            let use_normal_map = !s_opts.ignore_normal_map && prim.normal_texture.is_some() && nrm_scale > 1e-5;
+            let prim_gstex = prim_gstex_info[prim_idx];
+            // When GStex carries a per-pixel tangent-space normal map, keep the splat's geometric disk normal
+            // unperturbed so 2DGS stays coplanar with the mesh and Resolve applies the normal map once.
+            let gstex_has_normal = prim_gstex.is_some_and(|(_, fl, _)| (fl & GSTEX_FLAG_HAS_NORMAL) != 0);
+            let use_normal_map =
+                !s_opts.ignore_normal_map && !gstex_has_normal && prim.normal_texture.is_some() && nrm_scale > 1e-5;
             let is_double = s_opts.bake_double_sided && prim.double_sided;
             let is_mask = prim.alpha_mode == AlphaMode::Mask && prim.texture.is_some();
             let occ_strength = prim.occlusion_strength.clamp(0.0, 1.0);
@@ -1092,12 +1219,31 @@ pub fn bake_mesh_primitives_with_materials(
                 } else {
                     0.0
                 };
+                let uv0 = if has_uv0 { prim.uvs[i0] } else { Vec2::ZERO };
+                let uv1 = if has_uv0 { prim.uvs[i1] } else { Vec2::ZERO };
+                let uv2 = if has_uv0 { prim.uvs[i2] } else { Vec2::ZERO };
+
+                let uv1_0 = if has_uv1 { prim.uvs1[i0] } else { uv0 };
+                let uv1_1 = if has_uv1 { prim.uvs1[i1] } else { uv1 };
+                let uv1_2 = if has_uv1 { prim.uvs1[i2] } else { uv2 };
+
+                let tex_grad = if s_opts.adaptive_detail > 0.0 && (has_uv0 || has_uv1) {
+                    if let Some(ref tex) = prim.texture {
+                        triangle_texture_gradient_score(tex, uv0, uv1, uv2, uv1_0, uv1_1, uv1_2)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
                 let is_crease = p_creases.get(t).copied().unwrap_or(false);
                 let crease_add = if is_crease { 0.75 * (s_opts.adaptive_detail as f64) } else { 0.0 };
                 let mask_boost = if is_mask { 1.45 } else { 1.0 };
                 let ds_mult = if is_double { 2.0 } else { 1.0 };
                 let w = area
-                    * (1.0 + (s_opts.adaptive_detail as f64) * (curv as f64) + crease_add)
+                    * (1.0
+                        + (s_opts.adaptive_detail as f64) * ((curv as f64) + 0.85 * (tex_grad as f64))
+                        + crease_add)
                     * mask_boost
                     * ds_mult;
 
@@ -1169,13 +1315,25 @@ pub fn bake_mesh_primitives_with_materials(
                 let tri_radius_tangent = local_res * tangent_scale_factor;
                 let tri_radius_normal = (local_res * 0.20).clamp(1e-4, radius_normal_cap);
 
-                let uv0 = if has_uv0 { prim.uvs[i0] } else { Vec2::ZERO };
-                let uv1 = if has_uv0 { prim.uvs[i1] } else { Vec2::ZERO };
-                let uv2 = if has_uv0 { prim.uvs[i2] } else { Vec2::ZERO };
-
-                let uv1_0 = if has_uv1 { prim.uvs1[i0] } else { uv0 };
-                let uv1_1 = if has_uv1 { prim.uvs1[i1] } else { uv1 };
-                let uv1_2 = if has_uv1 { prim.uvs1[i2] } else { uv2 };
+                let tri_uv_partials = if s_opts.anisotropic_fit && prim.texture.is_some() && (has_uv0 || has_uv1) {
+                    let tex_b = prim.texture.as_ref().unwrap();
+                    let (tu0, tu1, tu2) = if tex_b.transform.tex_coord == 1 && has_uv1 {
+                        (
+                            tex_b.transform.apply(uv1_0),
+                            tex_b.transform.apply(uv1_1),
+                            tex_b.transform.apply(uv1_2),
+                        )
+                    } else {
+                        (
+                            tex_b.transform.apply(uv0),
+                            tex_b.transform.apply(uv1),
+                            tex_b.transform.apply(uv2),
+                        )
+                    };
+                    triangle_uv_partials(p0, p1, p2, tu0, tu1, tu2)
+                } else {
+                    None
+                };
 
                 let c0 = if has_col { prim.colors[i0] } else { [1.0; 4] };
                 let c1 = if has_col { prim.colors[i1] } else { [1.0; 4] };
@@ -1197,6 +1355,46 @@ pub fn bake_mesh_primitives_with_materials(
                             )
                         };
                         triangle_uv_tangent(p0, p1, p2, tu0, tu1, tu2)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                // P1: Exact 3D triangle UV gradients (grad_u, grad_v) for GStex tangent-plane UV affine projection.
+                let tri_gstex_grads: Option<(Vec3, Vec3, UvTransform)> = if prim_gstex.is_some() && (has_uv0 || has_uv1) {
+                    let uv_xf = prim
+                        .texture
+                        .as_ref()
+                        .map(|t| t.transform)
+                        .or_else(|| prim.normal_texture.as_ref().map(|t| t.transform))
+                        .or_else(|| prim.metallic_roughness_texture.as_ref().map(|t| t.transform))
+                        .unwrap_or_default();
+                    let (a_uv0, a_uv1, a_uv2) = if uv_xf.tex_coord == 1 {
+                        (uv_xf.apply(uv1_0), uv_xf.apply(uv1_1), uv_xf.apply(uv1_2))
+                    } else {
+                        (uv_xf.apply(uv0), uv_xf.apply(uv1), uv_xf.apply(uv2))
+                    };
+                    let e1 = p1 - p0;
+                    let e2 = p2 - p0;
+                    let fn_v = e1.cross(e2);
+                    let a2 = fn_v.length_squared();
+                    if a2 > 1e-12 {
+                        let inv_a2 = 1.0 / a2;
+                        let g1 = e2.cross(fn_v) * inv_a2;
+                        let g2 = fn_v.cross(e1) * inv_a2;
+                        let du1 = a_uv1.x - a_uv0.x;
+                        let du2 = a_uv2.x - a_uv0.x;
+                        let dv1 = a_uv1.y - a_uv0.y;
+                        let dv2 = a_uv2.y - a_uv0.y;
+                        let grad_u = g1 * du1 + g2 * du2;
+                        let grad_v = g1 * dv1 + g2 * dv2;
+                        if grad_u.is_finite() && grad_v.is_finite() {
+                            Some((grad_u, grad_v, uv_xf))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -1323,10 +1521,12 @@ pub fn bake_mesh_primitives_with_materials(
                     }
                     }
 
-                    // Apply ambient occlusion texture directly in linear space!
+                    // Apply ambient occlusion texture directly in linear space & record continuous AO for PBR sideband!
+                    let mut cont_ao = 1.0f32;
                     if let Some(ref otex) = prim.occlusion_texture {
                         let occ = otex.sample(uv_0, uv_1)[0].clamp(0.0, 1.0);
                         let ao_mul = (1.0 + occ_strength * (occ - 1.0)).clamp(0.0, 1.0);
+                        cont_ao = ao_mul;
                         if ao_mul < 0.999 {
                             col_lin[0] *= ao_mul;
                             col_lin[1] *= ao_mul;
@@ -1334,24 +1534,24 @@ pub fn bake_mesh_primitives_with_materials(
                         }
                     }
 
-                    // Quantized metallic/roughness (or Specular-Glossiness converted) material slot lookup
+                    // Continuous per-splat roughness/metallic + legacy 4-bin material slot lookup
+                    let mut cont_rough = rough_factor;
+                    let mut cont_metal = metal_factor;
                     let mut local_mat_slot = prim.material_slot;
-                    if let (Some(mr_tex), Some(mat_idx), Some(resolver)) = (
-                        prim.metallic_roughness_texture.as_ref(),
-                        prim.gltf_material_idx,
-                        mr_resolver.as_deref_mut(),
-                    ) {
+                    if let Some(mr_tex) = prim.metallic_roughness_texture.as_ref() {
                         let mr = mr_tex.sample(uv_0, uv_1);
-                        let rough = (mr[1] * rough_factor).clamp(0.0, 1.0);
+                        let rough = (mr[1] * rough_factor).clamp(0.04, 1.0);
                         let metal = (mr[2] * metal_factor).clamp(0.0, 1.0);
-                        let ri = (rough * 3.999).floor().clamp(0.0, 3.0) as u8;
-                        let mi = (metal * 3.999).floor().clamp(0.0, 3.0) as u8;
-                        local_mat_slot = resolver.resolve_mr_slot(mat_idx, mi, ri);
-                    } else if let (Some(sg_tex), Some(mat_idx), Some(resolver)) = (
-                        prim.specular_glossiness_texture.as_ref(),
-                        prim.gltf_material_idx,
-                        mr_resolver.as_deref_mut(),
-                    ) {
+                        cont_rough = rough;
+                        cont_metal = metal;
+                        if let (Some(mat_idx), Some(resolver)) =
+                            (prim.gltf_material_idx, mr_resolver.as_deref_mut())
+                        {
+                            let ri = (rough * 3.999).floor().clamp(0.0, 3.0) as u8;
+                            let mi = (metal * 3.999).floor().clamp(0.0, 3.0) as u8;
+                            local_mat_slot = resolver.resolve_mr_slot(mat_idx, mi, ri);
+                        }
+                    } else if let Some(sg_tex) = prim.specular_glossiness_texture.as_ref() {
                         let sg = sg_tex.sample(uv_0, uv_1);
                         let gloss = (sg[3] * prim.glossiness_factor).clamp(0.0, 1.0);
                         let rough = (1.0 - gloss).clamp(0.04, 1.0);
@@ -1364,9 +1564,15 @@ pub fn bake_mesh_primitives_with_materials(
                         } else {
                             0.0
                         };
-                        let ri = (rough * 3.999).floor().clamp(0.0, 3.0) as u8;
-                        let mi = (metal * 3.999).floor().clamp(0.0, 3.0) as u8;
-                        local_mat_slot = resolver.resolve_mr_slot(mat_idx, mi, ri);
+                        cont_rough = rough;
+                        cont_metal = metal;
+                        if let (Some(mat_idx), Some(resolver)) =
+                            (prim.gltf_material_idx, mr_resolver.as_deref_mut())
+                        {
+                            let ri = (rough * 3.999).floor().clamp(0.0, 3.0) as u8;
+                            let mi = (metal * 3.999).floor().clamp(0.0, 3.0) as u8;
+                            local_mat_slot = resolver.resolve_mr_slot(mat_idx, mi, ri);
+                        }
                     }
 
                     // Continuous linear-space emissive blending (eliminates harsh threshold artifacts).
@@ -1391,12 +1597,15 @@ pub fn bake_mesh_primitives_with_materials(
                     // Optional clearcoat micro-sheen hint when a clearcoat texture modulates roughness.
                     if let Some(ref cctex) = prim.clearcoat_texture {
                         let cc = (cctex.sample(uv_0, uv_1)[0] * prim.clearcoat_factor).clamp(0.0, 1.0);
+                        if cc > 0.05 && prim.metallic_roughness_texture.is_none() {
+                            cont_rough = (cont_rough * (1.0 - 0.35 * cc)).clamp(0.04, 1.0);
+                        }
                         if cc > 0.5 && prim.metallic_roughness_texture.is_none() {
                             if let (Some(mat_idx), Some(resolver)) =
                                 (prim.gltf_material_idx, mr_resolver.as_deref_mut())
                             {
                                 let mi = (metal_factor * 3.999).floor().clamp(0.0, 3.0) as u8;
-                                let ri = ((rough_factor * (1.0 - 0.35 * cc)) * 3.999)
+                                let ri = (cont_rough * 3.999)
                                     .floor()
                                     .clamp(0.0, 3.0) as u8;
                                 local_mat_slot = resolver.resolve_mr_slot(mat_idx, mi, ri);
@@ -1404,21 +1613,65 @@ pub fn bake_mesh_primitives_with_materials(
                         }
                     }
 
+                    // P0: Edge-aligned anisotropy along texture luminance isophotes when texture contrast is strong.
+                    let tex_edge_axis: Option<(Vec3, f32)> = if let (Some(tex), Some((dp_du, dp_dv))) =
+                        (prim.texture.as_ref(), tri_uv_partials)
+                    {
+                        let (gx, gy, gmag) = sample_local_texture_gradient(tex, uv_0, uv_1);
+                        if gmag > 0.06 {
+                            // Isophote direction in UV is perpendicular to gradient: `(-gy, gx)`
+                            let iso_3d = dp_du * (-gy) + dp_dv * gx;
+                            let iso_dir = iso_3d.normalize_or_zero();
+                            if iso_dir.length_squared() > 1e-4 {
+                                let edge_aspect = (1.0 + gmag * 4.5).clamp(1.2, max_aspect.min(2.8));
+                                Some((iso_dir, edge_aspect))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
                     let rgb = [
                         linear_to_srgb_u8(col_lin[0]),
                         linear_to_srgb_u8(col_lin[1]),
                         linear_to_srgb_u8(col_lin[2]),
                     ];
                     let kind_id = ((prim_idx % 250) + 1) as u16;
+                    let pbr_word = if any_pbr_maps {
+                        SplatPbrData::pack(cont_rough, cont_metal, cont_ao, 1.0)
+                    } else {
+                        0
+                    };
 
                     let emit_one = |pos_e: Vec3,
                                     n_e: Vec3,
                                     splats_vec: &mut Vec<SplatGpu>,
+                                    pbr_vec: &mut Vec<u32>,
+                                    gstex_vec: &mut Vec<SplatGstexUvGpu>,
                                     skin_vec: &mut Vec<([u16; 4], [f32; 4])>| {
                         if splats_vec.len() >= max_splats {
                             return;
                         }
-                        let (t1, t2, r1, r2) = if s_opts.anisotropic_fit && tri_aspect > 1.05 {
+                        let (t1, t2, r1, r2) = if let Some((iso_dir, edge_aspect)) = tex_edge_axis {
+                            let proj = iso_dir - n_e * iso_dir.dot(n_e);
+                            let t1_dir = proj.normalize_or_zero();
+                            if t1_dir.length_squared() > 1e-4 {
+                                let t2_dir = n_e.cross(t1_dir).normalize_or_zero();
+                                let sqrt_a = edge_aspect.sqrt();
+                                let s1 = (tri_radius_tangent * sqrt_a)
+                                    .min(long_len * 0.65)
+                                    .max(1e-4);
+                                let s2 = (tri_radius_tangent / sqrt_a).max(1e-4);
+                                (t1_dir, t2_dir, s1, s2)
+                            } else {
+                                let (a, b) = tangent_basis(n_e);
+                                (a, b, tri_radius_tangent, tri_radius_tangent)
+                            }
+                        } else if s_opts.anisotropic_fit && tri_aspect > 1.05 {
                             let proj = long_edge - n_e * long_edge.dot(n_e);
                             let t1_dir = proj.normalize_or_zero();
                             if t1_dir.length_squared() > 1e-4 {
@@ -1454,11 +1707,44 @@ pub fn bake_mesh_primitives_with_materials(
                             0.0,
                             0.0,
                         );
+                        if s_opts.oct12_normals {
+                            sp.anim_extra[3] = pack_normal_oct12_anim(n_e, AnimMode::Static);
+                        }
                         if local_mat_slot > 0 {
                             sp.cov1_kind[3] =
                                 pack_kind_footprint_mat(kind_id, footprint, seed, local_mat_slot);
                         }
+                        if any_gstex {
+                            if let (Some((layer_idx, layer_flags, layer_nscale)), Some((grad_u, grad_v, uv_xf))) =
+                                (prim_gstex, tri_gstex_grads)
+                            {
+                                // Use exact decoded stored normal so CPU baker & GPU resolve build identical ONB!
+                                let n_stored = if s_opts.oct12_normals {
+                                    unpack_normal_oct12_anim(sp.anim_extra[3]).0
+                                } else {
+                                    unpack_normal_anim(sp.anim_extra[3]).0
+                                };
+                                let (b1, b2) = canonical_splat_onb(n_stored);
+                                let base_uv = if uv_xf.tex_coord == 1 { uv_1 } else { uv_0 };
+                                let tuv = uv_xf.apply(base_uv);
+                                let duv_b1 = [grad_u.dot(b1), grad_v.dot(b1)];
+                                let duv_b2 = [grad_u.dot(b2), grad_v.dot(b2)];
+                                gstex_vec.push(SplatGstexUvGpu::new(
+                                    [tuv.x, tuv.y],
+                                    duv_b1,
+                                    duv_b2,
+                                    layer_idx,
+                                    layer_flags,
+                                    layer_nscale,
+                                ));
+                            } else {
+                                gstex_vec.push(SplatGstexUvGpu::default());
+                            }
+                        }
                         splats_vec.push(sp);
+                        if any_pbr_maps {
+                            pbr_vec.push(pbr_word);
+                        }
                         if any_skinned {
                             if has_skin {
                                 skin_vec.push(blend_triangle_skin_weights(
@@ -1478,10 +1764,17 @@ pub fn bake_mesh_primitives_with_materials(
                         }
                     };
 
-                    emit_one(pos, n, &mut splats, &mut skin_weights);
+                    emit_one(pos, n, &mut splats, &mut pbr_sideband, &mut gstex_uvs, &mut skin_weights);
                     if is_double && splats.len() < max_splats {
                         let back_offset = (tri_radius_normal * 0.65).max(5e-4);
-                        emit_one(pos - n * back_offset, -n, &mut splats, &mut skin_weights);
+                        emit_one(
+                            pos - n * back_offset,
+                            -n,
+                            &mut splats,
+                            &mut pbr_sideband,
+                            &mut gstex_uvs,
+                            &mut skin_weights,
+                        );
                     }
                 }
             }
@@ -1493,8 +1786,221 @@ pub fn bake_mesh_primitives_with_materials(
     }
     let mut wb = WorldBuffer::from_splats(name, splats);
     wb.skin_weights = skin_weights;
+    wb.oct12_normals = s_opts.oct12_normals;
+    if any_pbr_maps && pbr_sideband.len() == wb.splats.len() {
+        wb.pbr = SplatPbrData {
+            packed_u32: pbr_sideband,
+        };
+    }
+    if any_gstex && gstex_uvs.len() == wb.splats.len() {
+        wb.gstex = SplatGstexData {
+            atlas_dim: gstex_atlas_dim,
+            layers: gstex_layers,
+            uvs: gstex_uvs,
+        };
+    }
     wb.import_warnings.extend(preprocess_warnings);
     Ok(wb)
+}
+
+/// P1: Deduplicate and pack glTF/OBJ primitive PBR textures into uniform `atlas_dim x atlas_dim`
+/// `GstexMaterialLayer` arrays (up to 64 layers) in parallel on native targets.
+fn build_gstex_material_layers(
+    primitives: &[MeshPrimitive],
+    atlas_dim: u32,
+    ignore_normal_map: bool,
+) -> (u32, Vec<GstexMaterialLayer>, Vec<Option<(u32, u32, f32)>>) {
+    const MAX_GSTEX_LAYERS: usize = 64;
+    let dim = atlas_dim.clamp(64, 1024).next_power_of_two().min(1024);
+    let mut key_to_layer: HashMap<(Option<usize>, usize, usize, usize), (u32, u32, f32)> =
+        HashMap::new();
+    let mut layer_src_prims: Vec<usize> = Vec::new();
+    let mut prim_info: Vec<Option<(u32, u32, f32)>> = vec![None; primitives.len()];
+
+    for (pi, prim) in primitives.iter().enumerate() {
+        let has_alb = prim.texture.is_some();
+        let has_nrm = !ignore_normal_map && prim.normal_texture.is_some() && prim.normal_scale > 1e-5;
+        let has_orm = prim.metallic_roughness_texture.is_some()
+            || prim.specular_glossiness_texture.is_some()
+            || prim.occlusion_texture.is_some();
+        if !has_alb && !has_nrm && !has_orm {
+            continue;
+        }
+        let alb_ptr = prim.texture.as_ref().map(|t| Arc::as_ptr(&t.image) as usize).unwrap_or(0);
+        let nrm_ptr = if has_nrm {
+            prim.normal_texture.as_ref().map(|t| Arc::as_ptr(&t.image) as usize).unwrap_or(0)
+        } else {
+            0
+        };
+        let orm_ptr = prim
+            .metallic_roughness_texture
+            .as_ref()
+            .map(|t| Arc::as_ptr(&t.image) as usize)
+            .unwrap_or(0);
+        let key = (prim.gltf_material_idx, alb_ptr, nrm_ptr, orm_ptr);
+        if let Some(&existing) = key_to_layer.get(&key) {
+            prim_info[pi] = Some(existing);
+            continue;
+        }
+        if layer_src_prims.len() >= MAX_GSTEX_LAYERS {
+            continue;
+        }
+        let layer_idx = layer_src_prims.len() as u32;
+        let mut fl = 0u32;
+        if has_alb {
+            fl |= GSTEX_FLAG_HAS_ALBEDO;
+        }
+        if has_nrm {
+            fl |= GSTEX_FLAG_HAS_NORMAL;
+        }
+        if has_orm {
+            fl |= GSTEX_FLAG_HAS_ORM;
+        }
+        if prim.alpha_mode == AlphaMode::Mask {
+            fl |= GSTEX_FLAG_ALPHA_MASK;
+        }
+        let nscale = if has_nrm {
+            prim.normal_scale.clamp(0.0, 4.0)
+        } else {
+            1.0
+        };
+        key_to_layer.insert(key, (layer_idx, fl, nscale));
+        layer_src_prims.push(pi);
+        prim_info[pi] = Some((layer_idx, fl, nscale));
+    }
+
+    if layer_src_prims.is_empty() {
+        return (0, Vec::new(), prim_info);
+    }
+
+    let build_one_layer = |prim_idx: usize| -> GstexMaterialLayer {
+        let prim = &primitives[prim_idx];
+        let (_, fl, nscale) = prim_info[prim_idx].unwrap();
+        let n_px = (dim as usize) * (dim as usize);
+        let mut albedo_srgba = vec![255u8; n_px * 4];
+        let mut normal_rgba = vec![0u8; n_px * 4];
+        let mut orm_rgba = vec![255u8; n_px * 4];
+
+        let rough_fac = if prim.roughness_factor.is_finite() {
+            prim.roughness_factor.clamp(0.04, 1.0)
+        } else {
+            1.0
+        };
+        let metal_fac = if prim.metallic_factor.is_finite() {
+            prim.metallic_factor.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let occ_str = prim.occlusion_strength.clamp(0.0, 1.0);
+        let nscale_u8 = (nscale.clamp(0.0, 2.0) * 127.5).round() as u8;
+        let inv_dim = 1.0 / (dim as f32);
+
+        for y in 0..dim {
+            let v = (y as f32 + 0.5) * inv_dim;
+            for x in 0..dim {
+                let u = (x as f32 + 0.5) * inv_dim;
+                let uv = Vec2::new(u, v);
+                let dst = ((y * dim + x) as usize) * 4;
+
+                // 1. Albedo (sRGB RGBA8, pre-multiplied by linear base_color factor)
+                let mut col = prim.base_color;
+                if let Some(ref tex) = prim.texture {
+                    let s = tex.image.sample_uv_wrapped(uv, tex.wrap_s, tex.wrap_t);
+                    col[0] *= srgb_f32_to_linear(s[0]);
+                    col[1] *= srgb_f32_to_linear(s[1]);
+                    col[2] *= srgb_f32_to_linear(s[2]);
+                    col[3] *= s[3];
+                }
+                albedo_srgba[dst] = linear_to_srgb_u8(col[0]);
+                albedo_srgba[dst + 1] = linear_to_srgb_u8(col[1]);
+                albedo_srgba[dst + 2] = linear_to_srgb_u8(col[2]);
+                albedo_srgba[dst + 3] = (col[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+
+                // 2. Normal (linear tangent-space RGB8 + normal_scale in A)
+                if (fl & GSTEX_FLAG_HAS_NORMAL) != 0 {
+                    if let Some(ref ntex) = prim.normal_texture {
+                        let ns = ntex.image.sample_uv_wrapped(uv, ntex.wrap_s, ntex.wrap_t);
+                        normal_rgba[dst] = (ns[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        normal_rgba[dst + 1] = (ns[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        normal_rgba[dst + 2] = (ns[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        normal_rgba[dst + 3] = nscale_u8;
+                    }
+                } else {
+                    normal_rgba[dst] = 128;
+                    normal_rgba[dst + 1] = 128;
+                    normal_rgba[dst + 2] = 255;
+                    normal_rgba[dst + 3] = 128;
+                }
+
+                // 3. ORM (R=roughness, G=metallic, B=ao, A=255)
+                let mut r_val = rough_fac;
+                let mut m_val = metal_fac;
+                let mut ao_val = 1.0f32;
+                if let Some(ref mr) = prim.metallic_roughness_texture {
+                    let s = mr.image.sample_uv_wrapped(uv, mr.wrap_s, mr.wrap_t);
+                    r_val = (s[1] * rough_fac).clamp(0.04, 1.0);
+                    m_val = (s[2] * metal_fac).clamp(0.0, 1.0);
+                } else if let Some(ref sg) = prim.specular_glossiness_texture {
+                    let s = sg.image.sample_uv_wrapped(uv, sg.wrap_s, sg.wrap_t);
+                    let gloss = (s[3] * prim.glossiness_factor).clamp(0.0, 1.0);
+                    r_val = (1.0 - gloss).clamp(0.04, 1.0);
+                    let max_spec = (srgb_f32_to_linear(s[0]) * prim.specular_factor[0])
+                        .max(srgb_f32_to_linear(s[1]) * prim.specular_factor[1])
+                        .max(srgb_f32_to_linear(s[2]) * prim.specular_factor[2]);
+                    m_val = ((max_spec - 0.04) / 0.96).clamp(0.0, 1.0);
+                }
+                if let Some(ref occ) = prim.occlusion_texture {
+                    let s = occ.image.sample_uv_wrapped(uv, occ.wrap_s, occ.wrap_t);
+                    ao_val = (1.0 + occ_str * (s[0] - 1.0)).clamp(0.05, 1.0);
+                }
+                orm_rgba[dst] = (r_val * 255.0).round() as u8;
+                orm_rgba[dst + 1] = (m_val * 255.0).round() as u8;
+                orm_rgba[dst + 2] = (ao_val * 255.0).round() as u8;
+                orm_rgba[dst + 3] = 255;
+            }
+        }
+
+        GstexMaterialLayer {
+            albedo_srgba,
+            normal_rgba,
+            orm_rgba,
+            flags: fl,
+            normal_scale: nscale,
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let layers: Vec<GstexMaterialLayer> = {
+        let mut results: Vec<Option<GstexMaterialLayer>> = vec![None; layer_src_prims.len()];
+        let threads = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(layer_src_prims.len().max(1));
+        if threads > 1 {
+            let chunk_sz = layer_src_prims.len().div_ceil(threads);
+            std::thread::scope(|s| {
+                let mut offset = 0usize;
+                for slot_chunk in results.chunks_mut(chunk_sz) {
+                    let start = offset;
+                    offset += slot_chunk.len();
+                    let src_slice = &layer_src_prims[start..start + slot_chunk.len()];
+                    s.spawn(move || {
+                        for (slot, &pi) in slot_chunk.iter_mut().zip(src_slice.iter()) {
+                            *slot = Some(build_one_layer(pi));
+                        }
+                    });
+                }
+            });
+            results.into_iter().map(|o| o.unwrap()).collect()
+        } else {
+            layer_src_prims.iter().map(|&pi| build_one_layer(pi)).collect()
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let layers: Vec<GstexMaterialLayer> = layer_src_prims.iter().map(|&pi| build_one_layer(pi)).collect();
+
+    (dim, layers, prim_info)
 }
 
 /// Decode mip 0 of a DDS buffer (including DX10 BC1-BC7 compressed textures) into an `image::DynamicImage`.

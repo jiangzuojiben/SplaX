@@ -12,8 +12,9 @@
 //!    **Moment-Matched Gaussian Mixture** (`mu`, `Sigma + dp*dp^T`, energy-conserving `alpha`).
 
 use crate::types::{
-    AnimMode, SplatGpu, compute_bounds, morton_code_3d, pack_normal_anim, pack_rgb_ramp,
-    unpack_normal_anim, unpack_rgb_ramp,
+    SplatGpu, SplatPbrData, compute_bounds, morton_code_3d, pack_normal_oct12_raw_anim,
+    pack_normal_raw_anim, pack_rgb_ramp, unpack_normal_anim, unpack_normal_oct12_anim,
+    unpack_rgb_ramp,
 };
 use glam::Vec3;
 
@@ -33,6 +34,10 @@ pub struct ChunkLodConfig {
     pub boundary_preserve_ratio: f32,
     /// Minimum leaf chunk count required before building coarser parent levels.
     pub min_chunks_for_hierarchy: usize,
+    /// P0: When true, input splats encode normals as 12+12-bit octahedral (`pack_normal_oct12_raw_anim`).
+    pub oct12_normals: bool,
+    /// P0: Toksvig normal-variance roughness inflation factor when coarsening LODs (default `0.5`).
+    pub toksvig_strength: f32,
 }
 
 impl Default for ChunkLodConfig {
@@ -43,6 +48,8 @@ impl Default for ChunkLodConfig {
             target_coarse_ratio: 0.065,
             boundary_preserve_ratio: 0.40,
             min_chunks_for_hierarchy: 4,
+            oct12_normals: false,
+            toksvig_strength: 0.5,
         }
     }
 }
@@ -79,6 +86,9 @@ pub struct ChunkLodTree {
     pub chunks: Vec<ChunkLodNode>,
     /// All splats concatenated in exact `chunks` order (`[0..coarse_splat_count]` is the coarse root).
     pub splats: Vec<SplatGpu>,
+    /// P0: Optional per-splat continuous PBR sideband words in exact `chunks` order (empty when absent,
+    /// otherwise `pbr_packed.len() == splats.len()`, with Toksvig roughness inflation on coarsened LODs).
+    pub pbr_packed: Vec<u32>,
     /// Original input splat indices for every LOD 0 leaf splat in exact leaf order (length == `leaf_splat_count`).
     pub leaf_source_indices: Vec<u32>,
     pub max_lod: u8,
@@ -285,10 +295,12 @@ pub fn sort_chunk_by_boundary_importance(chunk: &mut [SplatGpu]) -> (Vec<f32>, u
     (scores, boundary_clamped)
 }
 
-/// Variant of `sort_chunk_by_boundary_importance` that also permutes `src_indices` in lockstep.
+/// Variant of `sort_chunk_by_boundary_importance` that also permutes `src_indices` and optional `pbr` in lockstep.
 fn sort_chunk_by_boundary_importance_indexed(
     chunk: &mut [SplatGpu],
     src_indices: &mut [u32],
+    mut pbr: Option<&mut [u32]>,
+    oct12_normals: bool,
 ) -> (Vec<f32>, u16) {
     let n = chunk.len();
     if n <= 1 {
@@ -296,8 +308,7 @@ fn sort_chunk_by_boundary_importance_indexed(
     }
     let orig: Vec<SplatGpu> = chunk.to_vec();
     let orig_idx: Vec<u32> = src_indices.to_vec();
-    // Temporarily stash local index 0..n in a parallel map using exact sort_chunk_by_boundary_importance logic.
-    // Recompute lightweight scores identically so ordering is 100% deterministic.
+    let orig_pbr: Option<Vec<u32>> = pbr.as_deref().map(|s| s.to_vec());
     let mut pos_sum = Vec3::ZERO;
     let mut nrm_sum = Vec3::ZERO;
     let mut rgb_sum = Vec3::ZERO;
@@ -313,7 +324,11 @@ fn sort_chunk_by_boundary_importance_indexed(
         pos_sum += pf;
         pmin = pmin.min(pf);
         pmax = pmax.max(pf);
-        let (nrm, _) = unpack_normal_anim(s.anim_extra[3]);
+        let (nrm, _) = if oct12_normals {
+            unpack_normal_oct12_anim(s.anim_extra[3])
+        } else {
+            unpack_normal_anim(s.anim_extra[3])
+        };
         let nf = if nrm.is_finite() && nrm.length_squared() > 1e-6 { nrm.normalize() } else { Vec3::Y };
         nrm_sum += nf;
         normals.push(nf);
@@ -384,7 +399,14 @@ fn sort_chunk_by_boundary_importance_indexed(
     let mut boundary_count = 0usize;
     for (dst, &(score, src_i)) in keyed.iter().enumerate() {
         chunk[dst] = orig[src_i];
-        src_indices[dst] = orig_idx[src_i];
+        if dst < src_indices.len() && src_i < orig_idx.len() {
+            src_indices[dst] = orig_idx[src_i];
+        }
+        if let (Some(dst_pbr), Some(src_pbr)) = (pbr.as_deref_mut(), orig_pbr.as_deref()) {
+            if dst < dst_pbr.len() && src_i < src_pbr.len() {
+                dst_pbr[dst] = src_pbr[src_i];
+            }
+        }
         scores.push(score);
         if score >= 0.45 {
             boundary_count += 1;
@@ -398,9 +420,21 @@ fn sort_chunk_by_boundary_importance_indexed(
 /// Conserves first & second spatial moments (`mu`, `Sigma = sum w_i (Sigma_i + dp_i dp_i^T) / W`),
 /// total opacity (`alpha = 1 - prod(1 - alpha_i)`), weighted RGB albedo, and weighted surface normal.
 pub fn moment_match_merge(group: &[SplatGpu]) -> SplatGpu {
+    moment_match_merge_with_pbr(group, None, false, 0.5).0
+}
+
+/// P0: Extended Moment-Matched Gaussian Mixture Merge supporting `oct12_normals` and
+/// Toksvig normal-variance roughness inflation over continuous per-splat PBR sideband words.
+pub fn moment_match_merge_with_pbr(
+    group: &[SplatGpu],
+    pbr_group: Option<&[u32]>,
+    oct12_normals: bool,
+    toksvig_strength: f32,
+) -> (SplatGpu, u32) {
     debug_assert!(!group.is_empty());
     if group.len() == 1 {
-        return group[0];
+        let pbr_w = pbr_group.and_then(|p| p.first().copied()).unwrap_or(0);
+        return (group[0], pbr_w);
     }
 
     let mut w_sum = 0.0f64;
@@ -408,6 +442,11 @@ pub fn moment_match_merge(group: &[SplatGpu]) -> SplatGpu {
     let mut rgb_acc = [0.0f64; 3];
     let mut nrm_acc = [0.0f64; 3];
     let mut transmittance = 1.0f64;
+
+    let mut pbr_w_sum = 0.0f64;
+    let mut rough_sq_acc = 0.0f64;
+    let mut metal_acc = 0.0f64;
+    let mut ao_acc = 0.0f64;
 
     let mut dom_idx = 0usize;
     let mut dom_w = -1.0f64;
@@ -437,11 +476,27 @@ pub fn moment_match_merge(group: &[SplatGpu]) -> SplatGpu {
         rgb_acc[1] += w * rgb[1] as f64;
         rgb_acc[2] += w * rgb[2] as f64;
 
-        let (nrm, _) = unpack_normal_anim(s.anim_extra[3]);
+        let (nrm, _) = if oct12_normals {
+            unpack_normal_oct12_anim(s.anim_extra[3])
+        } else {
+            unpack_normal_anim(s.anim_extra[3])
+        };
         if nrm.is_finite() {
             nrm_acc[0] += w * nrm.x as f64;
             nrm_acc[1] += w * nrm.y as f64;
             nrm_acc[2] += w * nrm.z as f64;
+        }
+
+        if let Some(pbr_slice) = pbr_group {
+            if let Some(&pw) = pbr_slice.get(i) {
+                let (r, m, a, valid, _) = SplatPbrData::unpack(pw);
+                if valid {
+                    rough_sq_acc += w * (r as f64) * (r as f64);
+                    metal_acc += w * (m as f64);
+                    ao_acc += w * (a as f64);
+                    pbr_w_sum += w;
+                }
+            }
         }
 
         transmittance *= (1.0 - op).clamp(0.0, 1.0);
@@ -497,54 +552,94 @@ pub fn moment_match_merge(group: &[SplatGpu]) -> SplatGpu {
     ];
     let merged_op = (1.0 - transmittance).clamp(0.02, 1.0) as f32;
 
+    let mean_n_vec = Vec3::new(
+        (nrm_acc[0] * inv_w) as f32,
+        (nrm_acc[1] * inv_w) as f32,
+        (nrm_acc[2] * inv_w) as f32,
+    );
+    let mean_normal_len = mean_n_vec.length().clamp(0.05, 1.0);
     let anim_w = if dom.is_volumetric_media() {
         dom.anim_extra[3]
     } else {
-        let (_, dom_anim) = unpack_normal_anim(dom.anim_extra[3]);
-        let n_vec = Vec3::new(nrm_acc[0] as f32, nrm_acc[1] as f32, nrm_acc[2] as f32);
-        let n_unit = if n_vec.length_squared() > 1e-6 {
-            n_vec.normalize()
+        let (_, dom_anim) = if oct12_normals {
+            unpack_normal_oct12_anim(dom.anim_extra[3])
+        } else {
+            unpack_normal_anim(dom.anim_extra[3])
+        };
+        let n_unit = if mean_n_vec.length_squared() > 1e-6 {
+            mean_n_vec.normalize()
         } else {
             Vec3::Y
         };
-        pack_normal_anim(n_unit, AnimMode::from_u8(dom_anim))
+        if oct12_normals {
+            pack_normal_oct12_raw_anim(n_unit, dom_anim)
+        } else {
+            pack_normal_raw_anim(n_unit, dom_anim)
+        }
     };
 
-    SplatGpu {
-        pos_density: [mu[0] as f32, mu[1] as f32, mu[2] as f32, merged_op],
-        cov0_color: [
-            c00 as f32,
-            c01 as f32,
-            c02 as f32,
-            pack_rgb_ramp(merged_rgb, dom_ramp),
-        ],
-        cov1_kind: [c11 as f32, c12 as f32, c22 as f32, dom.cov1_kind[3]],
-        anim_extra: [
-            dom.anim_extra[0],
-            dom.anim_extra[1],
-            dom.anim_extra[2],
-            anim_w,
-        ],
-    }
+    let merged_pbr = if pbr_w_sum > 1e-12 {
+        let inv_pw = 1.0 / pbr_w_sum;
+        let avg_rough = (rough_sq_acc * inv_pw).clamp(0.04 * 0.04, 1.0).sqrt() as f32;
+        let toksvig_r = SplatPbrData::toksvig_roughness(avg_rough, mean_normal_len, toksvig_strength);
+        let avg_metal = (metal_acc * inv_pw).clamp(0.0, 1.0) as f32;
+        let avg_ao = (ao_acc * inv_pw).clamp(0.0, 1.0) as f32;
+        SplatPbrData::pack(toksvig_r, avg_metal, avg_ao, mean_normal_len)
+    } else {
+        0
+    };
+
+    (
+        SplatGpu {
+            pos_density: [mu[0] as f32, mu[1] as f32, mu[2] as f32, merged_op],
+            cov0_color: [
+                c00 as f32,
+                c01 as f32,
+                c02 as f32,
+                pack_rgb_ramp(merged_rgb, dom_ramp),
+            ],
+            cov1_kind: [c11 as f32, c12 as f32, c22 as f32, dom.cov1_kind[3]],
+            anim_extra: [
+                dom.anim_extra[0],
+                dom.anim_extra[1],
+                dom.anim_extra[2],
+                anim_w,
+            ],
+        },
+        merged_pbr,
+    )
 }
 
 /// Coarsen a group of up to `fanout` boundary-ordered child chunks into a single `<= 256`-splat
 /// parent chunk, preserving outer silhouette/boundary splats verbatim and moment-matching interior splats.
 fn coarsen_child_chunks(
-    children: &[(&[SplatGpu], &[f32])],
+    children: &[(&[SplatGpu], &[u32], &[f32])],
     preserve_ratio: f32,
-) -> (Vec<SplatGpu>, Vec<f32>, u16) {
-    let total_in: usize = children.iter().map(|(s, _)| s.len()).sum();
+    has_pbr: bool,
+    oct12_normals: bool,
+    toksvig_strength: f32,
+) -> (Vec<SplatGpu>, Vec<u32>, Vec<f32>, u16) {
+    let total_in: usize = children.iter().map(|(s, _, _)| s.len()).sum();
     if total_in == 0 {
-        return (Vec::new(), Vec::new(), 0);
+        return (Vec::new(), Vec::new(), Vec::new(), 0);
     }
     if total_in <= CHUNK_LOD_SIZE {
         let mut combined = Vec::with_capacity(total_in);
-        for &(s, _) in children {
+        let mut combined_pbr = Vec::with_capacity(if has_pbr { total_in } else { 0 });
+        for &(s, pbr, _) in children {
             combined.extend_from_slice(s);
+            if has_pbr {
+                combined_pbr.extend_from_slice(pbr);
+            }
         }
-        let (scores, bcnt) = sort_chunk_by_boundary_importance(&mut combined);
-        return (combined, scores, bcnt);
+        let mut dummy_idx = Vec::new();
+        let (scores, bcnt) = sort_chunk_by_boundary_importance_indexed(
+            &mut combined,
+            &mut dummy_idx,
+            if has_pbr { Some(combined_pbr.as_mut_slice()) } else { None },
+            oct12_normals,
+        );
+        return (combined, combined_pbr, scores, bcnt);
     }
 
     let target_len = CHUNK_LOD_SIZE;
@@ -553,12 +648,13 @@ fn coarsen_child_chunks(
     let merge_budget = target_len - preserve_budget;
 
     // Gather all child splats with their local boundary importance score.
-    let mut ranked: Vec<(f32, usize, SplatGpu)> = Vec::with_capacity(total_in);
+    let mut ranked: Vec<(f32, usize, SplatGpu, u32)> = Vec::with_capacity(total_in);
     let mut seq = 0usize;
-    for &(splats, scores) in children {
+    for &(splats, pbr, scores) in children {
         for (i, &s) in splats.iter().enumerate() {
             let sc = scores.get(i).copied().unwrap_or(0.5);
-            ranked.push((sc, seq, s));
+            let pw = if has_pbr { pbr.get(i).copied().unwrap_or(0) } else { 0 };
+            ranked.push((sc, seq, s, pw));
             seq += 1;
         }
     }
@@ -566,27 +662,37 @@ fn coarsen_child_chunks(
     ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut out = Vec::with_capacity(target_len);
+    let mut out_pbr = Vec::with_capacity(if has_pbr { target_len } else { 0 });
     for item in ranked.iter().take(preserve_budget) {
         out.push(item.2);
+        if has_pbr {
+            out_pbr.push(item.3);
+        }
     }
 
     // Remaining interior splats -> spatial Morton sort within parent AABB -> moment-matched merge!
-    let mut interior: Vec<SplatGpu> = ranked
+    let mut interior: Vec<(SplatGpu, u32)> = ranked
         .into_iter()
         .skip(preserve_budget)
-        .map(|(_, _, s)| s)
+        .map(|(_, _, s, pw)| (s, pw))
         .collect();
     if interior.len() <= merge_budget {
-        out.extend_from_slice(&interior);
+        for (s, pw) in interior {
+            out.push(s);
+            if has_pbr {
+                out_pbr.push(pw);
+            }
+        }
     } else {
         // Local 3D Morton sort so merged micro-clusters are spatially compact!
-        let (bmin, bmax) = compute_bounds(&interior);
+        let int_splats: Vec<SplatGpu> = interior.iter().map(|(s, _)| *s).collect();
+        let (bmin, bmax) = compute_bounds(&int_splats);
         let ext = (bmax - bmin).max(Vec3::splat(1e-5));
         let inv = Vec3::new(1023.0 / ext.x, 1023.0 / ext.y, 1023.0 / ext.z);
         let mut keyed: Vec<(u32, usize)> = interior
             .iter()
             .enumerate()
-            .map(|(i, s)| {
+            .map(|(i, (s, _))| {
                 let p = s.position();
                 let qx = if p.x.is_finite() { ((p.x - bmin.x) * inv.x).clamp(0.0, 1023.0) as u32 } else { 0 };
                 let qy = if p.y.is_finite() { ((p.y - bmin.y) * inv.y).clamp(0.0, 1023.0) as u32 } else { 0 };
@@ -595,26 +701,49 @@ fn coarsen_child_chunks(
             })
             .collect();
         keyed.sort_unstable_by_key(|&(code, i)| (code, i));
-        let sorted_interior: Vec<SplatGpu> = keyed.into_iter().map(|(_, i)| interior[i]).collect();
+        let sorted_interior: Vec<(SplatGpu, u32)> = keyed.into_iter().map(|(_, i)| interior[i]).collect();
         interior = sorted_interior;
+        let sorted_splats: Vec<SplatGpu> = interior.iter().map(|(s, _)| *s).collect();
+        let sorted_pbr: Vec<u32> = if has_pbr {
+            interior.iter().map(|(_, pw)| *pw).collect()
+        } else {
+            Vec::new()
+        };
 
         let n_int = interior.len();
         for b in 0..merge_budget {
             let start = (b * n_int) / merge_budget;
             let end = ((b + 1) * n_int) / merge_budget;
             if start < end {
-                out.push(moment_match_merge(&interior[start..end]));
+                let pbr_slice = if has_pbr { Some(&sorted_pbr[start..end]) } else { None };
+                let (m_splat, m_pbr) = moment_match_merge_with_pbr(
+                    &sorted_splats[start..end],
+                    pbr_slice,
+                    oct12_normals,
+                    toksvig_strength,
+                );
+                out.push(m_splat);
+                if has_pbr {
+                    out_pbr.push(m_pbr);
+                }
             }
         }
     }
 
-    let (scores, bcnt) = sort_chunk_by_boundary_importance(&mut out);
-    (out, scores, bcnt)
+    let mut dummy_idx = Vec::new();
+    let (scores, bcnt) = sort_chunk_by_boundary_importance_indexed(
+        &mut out,
+        &mut dummy_idx,
+        if has_pbr { Some(out_pbr.as_mut_slice()) } else { None },
+        oct12_normals,
+    );
+    (out, out_pbr, scores, bcnt)
 }
 
 #[derive(Clone)]
 struct TempChunk {
     splats: Vec<SplatGpu>,
+    pbr_packed: Vec<u32>,
     source_indices: Vec<u32>,
     scores: Vec<f32>,
     aabb_min: [f32; 3],
@@ -630,7 +759,7 @@ pub fn build_boundary_aware_chunk_lod(
     splats: &[SplatGpu],
     config: ChunkLodConfig,
 ) -> ChunkLodTree {
-    build_boundary_aware_chunk_lod_owned(splats.to_vec(), config)
+    build_boundary_aware_chunk_lod_with_pbr(splats.to_vec(), None, config)
 }
 
 /// Build a full coarse-to-fine boundary-aware Chunk LOD tree taking ownership of `splats`
@@ -639,10 +768,21 @@ pub fn build_boundary_aware_chunk_lod_owned(
     splats: Vec<SplatGpu>,
     config: ChunkLodConfig,
 ) -> ChunkLodTree {
+    build_boundary_aware_chunk_lod_with_pbr(splats, None, config)
+}
+
+/// P0: Build a coarse-to-fine boundary-aware Chunk LOD tree with optional continuous per-splat PBR
+/// sideband words (applying Toksvig roughness inflation during moment-matched LOD coarsening).
+pub fn build_boundary_aware_chunk_lod_with_pbr(
+    splats: Vec<SplatGpu>,
+    pbr_sideband: Option<&[u32]>,
+    config: ChunkLodConfig,
+) -> ChunkLodTree {
     if splats.is_empty() {
         return ChunkLodTree {
             chunks: Vec::new(),
             splats: Vec::new(),
+            pbr_packed: Vec::new(),
             leaf_source_indices: Vec::new(),
             max_lod: 0,
             coarse_chunk_count: 0,
@@ -654,6 +794,8 @@ pub fn build_boundary_aware_chunk_lod_owned(
             bounds_max: [0.0; 3],
         };
     }
+
+    let has_pbr = pbr_sideband.is_some_and(|p| p.len() == splats.len());
 
     // 1. Global Morton sort for tight spatial locality across 256-splat leaf chunks,
     //    tracking original input indices for exact SH1-3 & skin_weights permutation!
@@ -674,23 +816,39 @@ pub fn build_boundary_aware_chunk_lod_owned(
         .collect();
     keyed.sort_unstable_by_key(|&(code, idx)| (code, idx));
     let mut morton_splats = Vec::with_capacity(splats.len());
+    let mut morton_pbr = Vec::with_capacity(if has_pbr { splats.len() } else { 0 });
     let mut morton_indices = Vec::with_capacity(splats.len());
     for (_, src_idx) in keyed {
         morton_splats.push(splats[src_idx as usize]);
+        if has_pbr {
+            morton_pbr.push(pbr_sideband.unwrap()[src_idx as usize]);
+        }
         morton_indices.push(src_idx);
     }
     drop(splats);
 
     // 2. Build LOD 0 leaf chunks & boundary-sort each 256-splat chunk (parallel on native).
-    let raw_leaf_slices: Vec<(Vec<SplatGpu>, Vec<u32>)> = morton_splats
-        .chunks(CHUNK_LOD_SIZE)
-        .zip(morton_indices.chunks(CHUNK_LOD_SIZE))
-        .map(|(cs, ci)| (cs.to_vec(), ci.to_vec()))
+    let raw_leaf_slices: Vec<(Vec<SplatGpu>, Vec<u32>, Vec<u32>)> = (0..morton_splats.len())
+        .step_by(CHUNK_LOD_SIZE)
+        .map(|start| {
+            let end = (start + CHUNK_LOD_SIZE).min(morton_splats.len());
+            let cp = if has_pbr {
+                morton_pbr[start..end].to_vec()
+            } else {
+                Vec::new()
+            };
+            (
+                morton_splats[start..end].to_vec(),
+                cp,
+                morton_indices[start..end].to_vec(),
+            )
+        })
         .collect();
     drop(morton_splats);
+    drop(morton_pbr);
     drop(morton_indices);
 
-    let leaf_chunks: Vec<TempChunk> = build_leaf_chunks_parallel(raw_leaf_slices);
+    let leaf_chunks: Vec<TempChunk> = build_leaf_chunks_parallel(raw_leaf_slices, config.oct12_normals);
     let leaf_chunk_count = leaf_chunks.len();
 
     // 3. Build bottom-up coarsened LOD levels (4-way moment-matched merge + silhouette preservation).
@@ -708,7 +866,14 @@ pub fn build_boundary_aware_chunk_lod_owned(
             if prev.len() <= target_coarse_chunks || prev.len() <= 1 {
                 break;
             }
-            let next_level = coarsen_level_parallel(prev, fanout, config.boundary_preserve_ratio);
+            let next_level = coarsen_level_parallel(
+                prev,
+                fanout,
+                config.boundary_preserve_ratio,
+                has_pbr,
+                config.oct12_normals,
+                config.toksvig_strength,
+            );
             if next_level.is_empty() || next_level.len() >= prev.len() {
                 break;
             }
@@ -734,6 +899,7 @@ pub fn build_boundary_aware_chunk_lod_owned(
         .sum();
     let mut flat_chunks = Vec::with_capacity(running_chunks);
     let mut flat_splats = Vec::with_capacity(total_splats);
+    let mut flat_pbr = Vec::with_capacity(if has_pbr { total_splats } else { 0 });
 
     // Precompute parent index for each chunk in level `lvl` from `lvl + 1`.
     let mut parent_indices: Vec<Vec<u32>> = levels
@@ -758,6 +924,9 @@ pub fn build_boundary_aware_chunk_lod_owned(
         for (local_idx, tc) in levels[lvl].iter().enumerate() {
             let splat_offset = flat_splats.len() as u32;
             flat_splats.extend_from_slice(&tc.splats);
+            if has_pbr {
+                flat_pbr.extend_from_slice(&tc.pbr_packed);
+            }
             let (first_child, child_count) = if lvl > 0 && tc.child_count > 0 {
                 ((child_base + tc.child_start_in_finer) as u32, tc.child_count as u16)
             } else {
@@ -801,6 +970,7 @@ pub fn build_boundary_aware_chunk_lod_owned(
     ChunkLodTree {
         chunks: flat_chunks,
         splats: flat_splats,
+        pbr_packed: flat_pbr,
         leaf_source_indices,
         max_lod,
         coarse_chunk_count,
@@ -813,12 +983,21 @@ pub fn build_boundary_aware_chunk_lod_owned(
     }
 }
 
-fn process_leaf_chunk((mut splats, mut source_indices): (Vec<SplatGpu>, Vec<u32>)) -> TempChunk {
-    let (scores, boundary_count) =
-        sort_chunk_by_boundary_importance_indexed(&mut splats, &mut source_indices);
+fn process_leaf_chunk(
+    (mut splats, mut pbr_packed, mut source_indices): (Vec<SplatGpu>, Vec<u32>, Vec<u32>),
+    oct12_normals: bool,
+) -> TempChunk {
+    let has_pbr = pbr_packed.len() == splats.len();
+    let (scores, boundary_count) = sort_chunk_by_boundary_importance_indexed(
+        &mut splats,
+        &mut source_indices,
+        if has_pbr { Some(pbr_packed.as_mut_slice()) } else { None },
+        oct12_normals,
+    );
     let (aabb_min, aabb_max) = compute_chunk_aabb_3sigma(&splats);
     TempChunk {
         splats,
+        pbr_packed,
         source_indices,
         scores,
         aabb_min,
@@ -829,7 +1008,10 @@ fn process_leaf_chunk((mut splats, mut source_indices): (Vec<SplatGpu>, Vec<u32>
     }
 }
 
-fn build_leaf_chunks_parallel(raw_chunks: Vec<(Vec<SplatGpu>, Vec<u32>)>) -> Vec<TempChunk> {
+fn build_leaf_chunks_parallel(
+    raw_chunks: Vec<(Vec<SplatGpu>, Vec<u32>, Vec<u32>)>,
+    oct12_normals: bool,
+) -> Vec<TempChunk> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let n = raw_chunks.len();
@@ -848,7 +1030,7 @@ fn build_leaf_chunks_parallel(raw_chunks: Vec<(Vec<SplatGpu>, Vec<u32>)>) -> Vec
                     offset += slice.len();
                     s.spawn(move || {
                         for (i, dst) in slice.iter_mut().enumerate() {
-                            *dst = Some(process_leaf_chunk(raw_ref[start + i].clone()));
+                            *dst = Some(process_leaf_chunk(raw_ref[start + i].clone(), oct12_normals));
                         }
                     });
                 }
@@ -856,25 +1038,43 @@ fn build_leaf_chunks_parallel(raw_chunks: Vec<(Vec<SplatGpu>, Vec<u32>)>) -> Vec
             return slots.into_iter().map(|o| o.unwrap()).collect();
         }
     }
-    raw_chunks.into_iter().map(process_leaf_chunk).collect()
+    raw_chunks
+        .into_iter()
+        .map(|item| process_leaf_chunk(item, oct12_normals))
+        .collect()
 }
 
-fn build_parent_chunk(prev: &[TempChunk], start: usize, count: usize, preserve_ratio: f32) -> TempChunk {
-    let mut child_refs: Vec<(&[SplatGpu], &[f32])> = Vec::with_capacity(count);
+fn build_parent_chunk(
+    prev: &[TempChunk],
+    start: usize,
+    count: usize,
+    preserve_ratio: f32,
+    has_pbr: bool,
+    oct12_normals: bool,
+    toksvig_strength: f32,
+) -> TempChunk {
+    let mut child_refs: Vec<(&[SplatGpu], &[u32], &[f32])> = Vec::with_capacity(count);
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
     for tc in &prev[start..start + count] {
-        child_refs.push((tc.splats.as_slice(), tc.scores.as_slice()));
+        child_refs.push((tc.splats.as_slice(), tc.pbr_packed.as_slice(), tc.scores.as_slice()));
         let (u_min, u_max) = union_aabb(bmin, bmax, tc.aabb_min, tc.aabb_max);
         bmin = u_min;
         bmax = u_max;
     }
-    let (splats, scores, boundary_count) = coarsen_child_chunks(&child_refs, preserve_ratio);
+    let (splats, pbr_packed, scores, boundary_count) = coarsen_child_chunks(
+        &child_refs,
+        preserve_ratio,
+        has_pbr,
+        oct12_normals,
+        toksvig_strength,
+    );
     let (p_min, p_max) = compute_chunk_aabb_3sigma(&splats);
     // Parent AABB strictly encloses both its own 3-sigma splats AND all child AABBs!
     let (aabb_min, aabb_max) = union_aabb(bmin, bmax, p_min, p_max);
     TempChunk {
         splats,
+        pbr_packed,
         source_indices: Vec::new(),
         scores,
         aabb_min,
@@ -889,6 +1089,9 @@ fn coarsen_level_parallel(
     prev: &[TempChunk],
     fanout: usize,
     preserve_ratio: f32,
+    has_pbr: bool,
+    oct12_normals: bool,
+    toksvig_strength: f32,
 ) -> Vec<TempChunk> {
     let parent_count = prev.len().div_ceil(fanout);
     #[cfg(not(target_arch = "wasm32"))]
@@ -910,7 +1113,15 @@ fn coarsen_level_parallel(
                             let p_idx = p_start + i;
                             let c_start = p_idx * fanout;
                             let c_count = (prev.len() - c_start).min(fanout);
-                            *dst = Some(build_parent_chunk(prev, c_start, c_count, preserve_ratio));
+                            *dst = Some(build_parent_chunk(
+                                prev,
+                                c_start,
+                                c_count,
+                                preserve_ratio,
+                                has_pbr,
+                                oct12_normals,
+                                toksvig_strength,
+                            ));
                         }
                     });
                 }
@@ -922,7 +1133,15 @@ fn coarsen_level_parallel(
         .map(|p_idx| {
             let c_start = p_idx * fanout;
             let c_count = (prev.len() - c_start).min(fanout);
-            build_parent_chunk(prev, c_start, c_count, preserve_ratio)
+            build_parent_chunk(
+                prev,
+                c_start,
+                c_count,
+                preserve_ratio,
+                has_pbr,
+                oct12_normals,
+                toksvig_strength,
+            )
         })
         .collect()
 }
@@ -930,7 +1149,7 @@ fn coarsen_level_parallel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::FootprintShape;
+    use crate::types::{AnimMode, FootprintShape};
 
     fn make_splat(pos: Vec3, nrm: Vec3, rgb: [u8; 3], scale: f32, opacity: f32) -> SplatGpu {
         let s2 = scale * scale;
@@ -1065,5 +1284,29 @@ mod tests {
                 assert_eq!(node.first_child, u32::MAX);
             }
         }
+    }
+
+    #[test]
+    fn chunk_lod_toksvig_roughness_inflation_monotonic() {
+        let flat = vec![
+            make_splat(Vec3::new(-0.1, 0.0, 0.0), Vec3::Y, [200, 200, 200], 0.1, 0.9),
+            make_splat(Vec3::new(0.1, 0.0, 0.0), Vec3::Y, [200, 200, 200], 0.1, 0.9),
+        ];
+        let curved = vec![
+            make_splat(Vec3::new(-0.1, 0.0, 0.0), Vec3::new(-0.6, 0.8, 0.0).normalize(), [200, 200, 200], 0.1, 0.9),
+            make_splat(Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.6, 0.8, 0.0).normalize(), [200, 200, 200], 0.1, 0.9),
+        ];
+        let pbr_in = [
+            SplatPbrData::pack(0.12, 0.9, 1.0, 1.0),
+            SplatPbrData::pack(0.12, 0.9, 1.0, 1.0),
+        ];
+        let (_, flat_pbr) = moment_match_merge_with_pbr(&flat, Some(&pbr_in), false, 0.5);
+        let (_, curved_pbr) = moment_match_merge_with_pbr(&curved, Some(&pbr_in), false, 0.5);
+        let (r_flat, m_flat, _, v_flat, _) = SplatPbrData::unpack(flat_pbr);
+        let (r_curved, m_curved, _, v_curved, _) = SplatPbrData::unpack(curved_pbr);
+        assert!(v_flat && v_curved);
+        assert!((r_flat - 0.12).abs() < 0.015, "flat merge should keep ~0.12 roughness, got {r_flat}");
+        assert!(r_curved > r_flat + 0.15, "curved normal variance must inflate Toksvig roughness: flat={r_flat}, curved={r_curved}");
+        assert!((m_flat - 0.9).abs() < 0.02 && (m_curved - 0.9).abs() < 0.02);
     }
 }

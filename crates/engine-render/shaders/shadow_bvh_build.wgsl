@@ -38,7 +38,7 @@ struct SubClusterBuildUniform {
     params: vec4<f32>,
 };
 
-// 6/8 WebGPU Core Storage Buffers
+// 7/8 WebGPU Core Storage Buffers
 @group(0) @binding(0) var<uniform> cfg: SubClusterBuildUniform;
 @group(0) @binding(1) var<storage, read> raw_splats: array<SplatGpu>;
 @group(0) @binding(2) var<storage, read> clusters: array<SplatClusterGpu>;
@@ -46,6 +46,7 @@ struct SubClusterBuildUniform {
 @group(0) @binding(4) var<storage, read> materials: array<MaterialGpu>;
 @group(0) @binding(5) var<storage, read_write> sub_buckets: array<QuantizedAabb8B>;
 @group(0) @binding(6) var<storage, read_write> sub_perm: array<u32>;
+@group(0) @binding(7) var<storage, read> dirty_clusters: array<u32>;
 
 // Workgroup LDS (~6 KB total, strictly <= 16 KB WebGPU Core limit)
 var<workgroup> wg_keys: array<u32, 256>;
@@ -100,8 +101,13 @@ fn cs_subcluster_build(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let cid = wg_id.x;
-    if (cid >= cfg.counts_flags.x) {
+    let dispatch_idx = wg_id.x;
+    if (dispatch_idx >= cfg.counts_flags.x) {
+        return;
+    }
+    let is_dirty_list = (cfg.counts_flags.z & 2u) != 0u;
+    let cid = select(dispatch_idx, dirty_clusters[dispatch_idx], is_dirty_list);
+    if (cid >= arrayLength(&clusters)) {
         return;
     }
     let lid = lid_v.x;

@@ -2,6 +2,7 @@ use crate::bloom_kernel::{BloomKernelData, default_embedded_kernel};
 use crate::cluster_cull::{GpuClusterCuller, OcclusionHiZ};
 use crate::custom_graph::{CustomRenderGraphRuntime, HookTexSlots};
 use crate::dynamic_textures::DynamicTexturePool;
+use crate::env_ibl::EnvIblCache;
 use crate::gpu_profiler::{GpuPassTiming, GpuTimestampProfiler};
 use crate::graph::{
     BindGroupCache, BindGroupCacheStats, ExternalTexture, ExtractedTargets, ExtractionSlot,
@@ -22,6 +23,7 @@ use crate::lighting::{
 use crate::light_tex_array::{LightTexSlotTracker, LightTextureArray};
 use crate::ltc_lut::create_ltc_lut_texture;
 use crate::megalights::MegaLightsSystem;
+use crate::rt_glossy::RtGlossySystem;
 use crate::postfx::{
     BloomRoi, COLOR_LUT_DIM, CombineLutUniform, ConvolutionBloomUniform, DofUniform,
     ExposureUniform, FinalCompositeUniform, GlyphAsciiUniform, HISTOGRAM_BINS, PainterlyUniform,
@@ -51,7 +53,8 @@ use engine_core::palette::{
     PALETTE_SHORTLIST_DIM, PalettePreset, PaletteUniform, generate_blue_noise_64,
 };
 use engine_core::render_settings::{
-    DofMode, DofStage, NormalFilterMode, StylizationPipelineMode, UpscalerMode, VolSplatBlendMode,
+    DofMode, DofStage, NormalFilterMode, SplatRasterMode, StylizationPipelineMode, UpscalerMode,
+    VolSplatBlendMode,
 };
 use engine_gpu::splat_pool::GpuSplatPool;
 use engine_splat::footprint_atlas::{ATLAS_HEIGHT, ATLAS_WIDTH, generate_footprint_atlas};
@@ -79,6 +82,7 @@ const HIZ_TRACE_COMMON_WGSL: &str = include_str!("../shaders/common/hiz_trace.wg
 const WORLD_RC_COMMON_WGSL: &str = include_str!("../shaders/common/world_rc.wgsl");
 const GAUSSIAN_CELL_COMMON_WGSL: &str =
     include_str!("../shaders/common/gaussian_cell_integral.wgsl");
+const SPLAT_2DGS_COMMON_WGSL: &str = include_str!("../shaders/common/splat_2dgs.wgsl");
 const RAY_GAUSSIAN_COMMON_WGSL: &str = include_str!("../shaders/common/ray_gaussian.wgsl");
 const EDGE_SSAA_VOTE_WGSL: &str = include_str!("../shaders/edge_ssaa_vote.wgsl");
 const BLOOM_FFT_WGSL: &str = include_str!("../shaders/bloom_fft.wgsl");
@@ -105,6 +109,27 @@ fn compose_bloom_fft_wgsl(fft_n: u32) -> String {
 fn bloom_freq_buf_size(fft_n: u32) -> u64 {
     let n = fft_n.max(256) as u64;
     3 * (n / 2) * n * 8
+}
+
+fn compose_2dgs_wgsl(body: &str) -> String {
+    let mut s = String::with_capacity(
+        PBR_COMMON_WGSL.len()
+            + SPLAT_ANIM_COMMON_WGSL.len()
+            + GAUSSIAN_CELL_COMMON_WGSL.len()
+            + SPLAT_2DGS_COMMON_WGSL.len()
+            + body.len()
+            + 8,
+    );
+    s.push_str(PBR_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(SPLAT_ANIM_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(GAUSSIAN_CELL_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(SPLAT_2DGS_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(body);
+    s
 }
 
 fn compose_wgsl(body: &str) -> String {
@@ -413,6 +438,8 @@ pub struct PixelPickResult {
 pub struct SceneGBuffer {
     pub albedo: RgTextureId,
     pub normal: RgTextureId,
+    /// P0: Unfiltered high-frequency ShadingNormal (`raw_n` when `split_shading_normal` is enabled, else `normal`).
+    pub shade_normal: RgTextureId,
     pub depth: RgTextureId,
     pub pbr: RgTextureId,
     pub mat_kind: RgTextureId,
@@ -437,6 +464,10 @@ pub struct ImportedSplatPoolBuffers {
     pub clusters: RgBufferId,
     pub sh_coeffs: RgBufferId,
     pub sh_meta: RgBufferId,
+    pub pbr_sideband: RgBufferId,
+    pub pbr_meta: RgBufferId,
+    pub gstex_uv: RgBufferId,
+    pub gstex_meta: RgBufferId,
 }
 
 /// Stable `PhysicalId`s for static uniforms, textures, samplers, and imported pool slots.
@@ -461,6 +492,7 @@ struct StaticPhysicalIds {
     painterly_buf: PhysicalId,
     glyph_ascii_buf: PhysicalId,
     sh_eval_buf: PhysicalId,
+    pbr_eval_buf: PhysicalId,
     temporal_buf: PhysicalId,
     upscaler_buf: PhysicalId,
     dof_buf: PhysicalId,
@@ -469,6 +501,8 @@ struct StaticPhysicalIds {
     blue_noise_tex: PhysicalId,
     paper_tex: PhysicalId,
     linear_sampler: PhysicalId,
+    gstex_sampler: PhysicalId,
+    env_pmrem_tex: PhysicalId,
     surfel_vol_a: PhysicalId,
     surfel_vol_b: PhysicalId,
     color_lut_tex: PhysicalId,
@@ -512,6 +546,14 @@ struct StaticPhysicalIds {
     pool_clusters: PhysicalId,
     pool_sh_coeffs: PhysicalId,
     pool_sh_meta: PhysicalId,
+    pool_pbr_sideband: PhysicalId,
+    pool_pbr_meta: PhysicalId,
+    pool_gstex_uv: PhysicalId,
+    pool_gstex_meta: PhysicalId,
+    pool_gstex_albedo: PhysicalId,
+    pool_gstex_normal: PhysicalId,
+    pool_gstex_orm: PhysicalId,
+    pool_compact_splats: PhysicalId,
     cpu_sort_staging: PhysicalId,
     retained_materials: PhysicalId,
 }
@@ -539,6 +581,7 @@ impl StaticPhysicalIds {
             painterly_buf: PhysicalId::next(),
             glyph_ascii_buf: PhysicalId::next(),
             sh_eval_buf: PhysicalId::next(),
+            pbr_eval_buf: PhysicalId::next(),
             temporal_buf: PhysicalId::next(),
             upscaler_buf: PhysicalId::next(),
             dof_buf: PhysicalId::next(),
@@ -547,6 +590,8 @@ impl StaticPhysicalIds {
             blue_noise_tex: PhysicalId::next(),
             paper_tex: PhysicalId::next(),
             linear_sampler: PhysicalId::next(),
+            gstex_sampler: PhysicalId::next(),
+            env_pmrem_tex: PhysicalId::next(),
             surfel_vol_a: PhysicalId::next(),
             surfel_vol_b: PhysicalId::next(),
             color_lut_tex: PhysicalId::next(),
@@ -590,6 +635,14 @@ impl StaticPhysicalIds {
             pool_clusters: PhysicalId::next(),
             pool_sh_coeffs: PhysicalId::next(),
             pool_sh_meta: PhysicalId::next(),
+            pool_pbr_sideband: PhysicalId::next(),
+            pool_pbr_meta: PhysicalId::next(),
+            pool_gstex_uv: PhysicalId::next(),
+            pool_gstex_meta: PhysicalId::next(),
+            pool_gstex_albedo: PhysicalId::next(),
+            pool_gstex_normal: PhysicalId::next(),
+            pool_gstex_orm: PhysicalId::next(),
+            pool_compact_splats: PhysicalId::next(),
             cpu_sort_staging: PhysicalId::next(),
             retained_materials: PhysicalId::next(),
         }
@@ -1095,10 +1148,17 @@ struct ShEvalUniform {
     params: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct PbrEvalUniform {
+    counts: [u32; 4],
+}
+
 #[derive(Copy, Clone)]
 struct ShadowMapBundle<'a> {
     shadow_bvh: &'a ShadowBvhSystem,
     megalights: &'a MegaLightsSystem,
+    rt_glossy: &'a RtGlossySystem,
 }
 
 #[repr(C)]
@@ -1465,6 +1525,9 @@ struct FramePrep {
     ml_cur_slot: usize,
     ml_prev_slot: usize,
     ml_is_crisp: bool,
+    run_rt_glossy: bool,
+    rt_glossy_cur_slot: usize,
+    rt_glossy_prev_slot: usize,
     has_active_cluster_lights: bool,
     has_visible_area_lights: bool,
     area_light_count: u32,
@@ -1504,6 +1567,9 @@ struct FramePrep {
     compare_mode: DebugCompareMode,
     pipeline_mode: StylizationPipelineMode,
     normal_filter_mode: NormalFilterMode,
+    split_shading_normal: bool,
+    raster_mode: SplatRasterMode,
+    compact_32b_active: bool,
     opaque_earlyz_active: bool,
     cluster_cull_active: bool,
     glyph_ascii_atlas_slot: String,
@@ -1937,6 +2003,7 @@ struct StaticPipelines {
     _ltc_lut_tex: wgpu::Texture,
     ltc_lut_view: wgpu::TextureView,
     light_tex_array: LightTextureArray,
+    env_ibl: EnvIblCache,
     lut_buf: wgpu::Buffer,
     exposure_buf: wgpu::Buffer,
     exposure_state_buf: wgpu::Buffer,
@@ -1946,6 +2013,7 @@ struct StaticPipelines {
     painterly_buf: wgpu::Buffer,
     glyph_ascii_buf: wgpu::Buffer,
     sh_eval_buf: wgpu::Buffer,
+    pbr_eval_buf: wgpu::Buffer,
     temporal_buf: wgpu::Buffer,
     upscaler_buf: wgpu::Buffer,
     dof_buf: wgpu::Buffer,
@@ -1961,6 +2029,7 @@ struct StaticPipelines {
     _paper_tex: wgpu::Texture,
     paper_view: wgpu::TextureView,
     linear_sampler: wgpu::Sampler,
+    gstex_sampler: wgpu::Sampler,
     _color_lut_tex: wgpu::Texture,
     color_lut_view: wgpu::TextureView,
     ext_lut_tex: wgpu::Texture,
@@ -1991,6 +2060,7 @@ struct StaticPipelines {
     project_layout_key: LayoutKey,
     project_pipeline: wgpu::ComputePipeline,
     project_clustered_pipeline: wgpu::ComputePipeline,
+    project_compact32_pipeline: wgpu::ComputePipeline,
 
     occlusion_hiz: OcclusionHiZ,
     cluster_culler: GpuClusterCuller,
@@ -1998,6 +2068,13 @@ struct StaticPipelines {
     sh_eval_bgl: wgpu::BindGroupLayout,
     sh_eval_layout_key: LayoutKey,
     sh_eval_pipeline: wgpu::ComputePipeline,
+
+    pbr_eval_bgl: wgpu::BindGroupLayout,
+    pbr_eval_layout_key: LayoutKey,
+    pbr_eval_pipeline: wgpu::ComputePipeline,
+    pbr_eval_clustered_bgl: wgpu::BindGroupLayout,
+    pbr_eval_clustered_layout_key: LayoutKey,
+    pbr_eval_clustered_pipeline: wgpu::ComputePipeline,
 
     vol_splat_fixup_bgl: wgpu::BindGroupLayout,
     vol_splat_fixup_layout_key: LayoutKey,
@@ -2014,6 +2091,14 @@ struct StaticPipelines {
     splat_depth_prepass_bgl: wgpu::BindGroupLayout,
     splat_depth_prepass_layout_key: LayoutKey,
     splat_depth_prepass_pipeline: wgpu::RenderPipeline,
+
+    splat_vis_bgl: wgpu::BindGroupLayout,
+    splat_vis_layout_key: LayoutKey,
+    splat_vis_pipeline: wgpu::RenderPipeline,
+
+    splat_gbuf_resolve_bgl: wgpu::BindGroupLayout,
+    splat_gbuf_resolve_layout_key: LayoutKey,
+    splat_gbuf_resolve_pipeline: wgpu::RenderPipeline,
 
     normal_ewa_accum_bgl: wgpu::BindGroupLayout,
     normal_ewa_accum_layout_key: LayoutKey,
@@ -2279,6 +2364,7 @@ pub struct SplatRenderer {
     scene_lighting: SceneLightingInput,
     shadow_bvh: ShadowBvhSystem,
     megalights: MegaLightsSystem,
+    rt_glossy: RtGlossySystem,
     last_static_shadow_ver: (u64, u64),
     last_dynamic_shadow_ver: u64,
     last_had_dynamic_shadows: bool,
@@ -2443,9 +2529,16 @@ impl SplatRenderer {
         });
         let (ltc_lut_tex, ltc_lut_view) = create_ltc_lut_texture(device, queue);
         let light_tex_array = LightTextureArray::new(device);
+        let env_ibl = EnvIblCache::new(device);
         let sh_eval_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sh_eval_uniform"),
             size: std::mem::size_of::<ShEvalUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let pbr_eval_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pbr_eval_uniform"),
+            size: std::mem::size_of::<PbrEvalUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2872,9 +2965,16 @@ impl SplatRenderer {
             device,
             queue,
             &compose_megalights_sample_wgsl(include_str!("../shaders/megalights_sample.wgsl")),
+            &compose_megalights_sample_wgsl(include_str!("../shaders/megalights_restir_reuse.wgsl")),
             &compose_megalights_trace_wgsl(include_str!("../shaders/megalights_trace.wgsl")),
             &compose_megalights_shade_wgsl(include_str!("../shaders/megalights_shade.wgsl")),
             &compose_rt_shadow_denoise_wgsl(include_str!("../shaders/megalights_denoise.wgsl")),
+        );
+        let rt_glossy = RtGlossySystem::new(
+            device,
+            queue,
+            &compose_megalights_trace_wgsl(include_str!("../shaders/rt_glossy_trace.wgsl")),
+            &compose_rt_shadow_denoise_wgsl(include_str!("../shaders/rt_glossy_denoise.wgsl")),
         );
 
         let surfel_vol_a = SurfelVolumeTex::new(device, "surfel_radiance_vol_a");
@@ -2922,6 +3022,17 @@ impl SplatRenderer {
             min_filter: wgpu::FilterMode::Linear,
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let gstex_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("gstex_pbr_atlas_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            anisotropy_clamp: 4,
             ..Default::default()
         });
 
@@ -3048,6 +3159,24 @@ impl SplatRenderer {
                 compilation_options: Default::default(),
                 cache: None,
             });
+        let project_compact32_src = format!(
+            "{PBR_COMMON_WGSL}\n{}",
+            include_str!("../shaders/project_splats_compact32.wgsl")
+        );
+        let project_compact32_shader =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("project_splats_compact32_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(project_compact32_src.into()),
+            });
+        let project_compact32_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("project_splats_compact32_pipeline"),
+                layout: Some(&project_layout),
+                module: &project_compact32_shader,
+                entry_point: Some("cs_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
         let occlusion_hiz = OcclusionHiZ::new(device);
         let cluster_culler = GpuClusterCuller::new(device);
 
@@ -3079,6 +3208,58 @@ impl SplatRenderer {
             layout: Some(&sh_eval_layout),
             module: &sh_eval_shader,
             entry_point: Some("cs_sh_eval"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        // P0 Pass 1A-PBR: Conditional Sideband Continuous Per-Splat PBR Evaluation (4/8 Storage Buffers)
+        let pbr_eval_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pbr_sideband_eval_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/pbr_sideband_eval.wgsl").into()),
+        });
+        let pbr_eval_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pbr_eval_bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                storage_entry(1, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(2, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(3, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(4, wgpu::ShaderStages::COMPUTE, false),
+            ],
+        });
+        let pbr_eval_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pbr_eval_layout"),
+            bind_group_layouts: &[&pbr_eval_bgl],
+            push_constant_ranges: &[],
+        });
+        let pbr_eval_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pbr_eval_pipeline"),
+            layout: Some(&pbr_eval_layout),
+            module: &pbr_eval_shader,
+            entry_point: Some("cs_pbr_sideband"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let pbr_eval_clustered_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pbr_eval_clustered_bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                storage_entry(2, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(3, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(4, wgpu::ShaderStages::COMPUTE, false),
+                storage_entry(5, wgpu::ShaderStages::COMPUTE, true),
+            ],
+        });
+        let pbr_eval_clustered_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pbr_eval_clustered_layout"),
+            bind_group_layouts: &[&pbr_eval_clustered_bgl],
+            push_constant_ranges: &[],
+        });
+        let pbr_eval_clustered_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pbr_eval_clustered_pipeline"),
+            layout: Some(&pbr_eval_clustered_layout),
+            module: &pbr_eval_shader,
+            entry_point: Some("cs_pbr_sideband_clustered"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -3281,6 +3462,228 @@ impl SplatRenderer {
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+
+        // P1: 2DGS Visibility Buffer Pass (`R32Uint vis_splat_id` + exact 2DGS `Depth32Float`, 4/8 SB, 2/16 Tex)
+        let splat_vis_src = compose_2dgs_wgsl(include_str!("../shaders/splat_vis_pass.wgsl"));
+        let splat_vis_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("splat_vis_pass_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(splat_vis_src.into()),
+        });
+        let splat_vis_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("splat_vis_bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                uniform_entry(1, wgpu::ShaderStages::FRAGMENT),
+                storage_entry(2, wgpu::ShaderStages::VERTEX, true),
+                storage_entry(3, wgpu::ShaderStages::VERTEX, true),
+                storage_entry(4, wgpu::ShaderStages::FRAGMENT, true),
+                storage_entry(5, wgpu::ShaderStages::FRAGMENT, true),
+                uniform_entry(6, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let splat_vis_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("splat_vis_layout"),
+            bind_group_layouts: &[&splat_vis_bgl],
+            push_constant_ranges: &[],
+        });
+        let splat_vis_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("splat_vis_pipeline"),
+            layout: Some(&splat_vis_layout),
+            vertex: wgpu::VertexState {
+                module: &splat_vis_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &splat_vis_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R32Uint,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // P1: Zero-Overdraw Fullscreen 7-MRT G-Buffer Resolve + GStex PBR Atlas Sampling (7/8 SB, 4/16 Tex, 32B/px)
+        let splat_gbuf_resolve_src =
+            compose_2dgs_wgsl(include_str!("../shaders/splat_gbuf_resolve.wgsl"));
+        let splat_gbuf_resolve_shader =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("splat_gbuf_resolve_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(splat_gbuf_resolve_src.into()),
+            });
+        let splat_gbuf_resolve_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("splat_gbuf_resolve_bgl"),
+                entries: &[
+                    uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                    uniform_entry(1, wgpu::ShaderStages::FRAGMENT),
+                    uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
+                    storage_entry(3, wgpu::ShaderStages::FRAGMENT, true),
+                    storage_entry(4, wgpu::ShaderStages::FRAGMENT, true),
+                    storage_entry(5, wgpu::ShaderStages::FRAGMENT, true),
+                    storage_entry(6, wgpu::ShaderStages::FRAGMENT, true),
+                    storage_entry(7, wgpu::ShaderStages::FRAGMENT, true),
+                    storage_entry(8, wgpu::ShaderStages::FRAGMENT, true),
+                    storage_entry(9, wgpu::ShaderStages::FRAGMENT, true),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 10,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 11,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 12,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 13,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 14,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let splat_gbuf_resolve_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("splat_gbuf_resolve_layout"),
+                bind_group_layouts: &[&splat_gbuf_resolve_bgl],
+                push_constant_ranges: &[],
+            });
+        let splat_gbuf_resolve_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("splat_gbuf_resolve_pipeline"),
+                layout: Some(&splat_gbuf_resolve_layout),
+                vertex: wgpu::VertexState {
+                    module: &splat_gbuf_resolve_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &splat_gbuf_resolve_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[
+                        Some(wgpu::ColorTargetState {
+                            format: VirtualTargets::GBUF_ALBEDO_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: VirtualTargets::GBUF_NORMAL_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: VirtualTargets::GBUF_DEPTH_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: VirtualTargets::GBUF_PBR_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: VirtualTargets::GBUF_MAT_KIND_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: VirtualTargets::GBUF_INSTANCE_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: VirtualTargets::GBUF_VELOCITY_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                    ],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
                 cache: None,
@@ -3888,6 +4291,7 @@ impl SplatRenderer {
                 tex_unfilterable_entry(15), // ml_spec_tex (MegaLights demodulated specular)
                 sampler_filter_entry(17, wgpu::ShaderStages::FRAGMENT),
                 tex_2d_filterable_entry(19, wgpu::ShaderStages::FRAGMENT),
+                tex_unfilterable_entry(20), // gbuf_shade_normal (P0 Geometric/Shading normal split)
             ],
         });
         let deferred_pbr_vol_bgl =
@@ -4032,6 +4436,9 @@ impl SplatRenderer {
                 storage_entry(17, wgpu::ShaderStages::FRAGMENT, true),
                 uniform_entry(18, wgpu::ShaderStages::FRAGMENT),
                 tex_3d_filterable_entry(19, wgpu::ShaderStages::FRAGMENT),
+                tex_unfilterable_entry(20), // gbuf_shade_normal (P0 Geometric/Shading normal split)
+                tex_2d_filterable_entry(21, wgpu::ShaderStages::FRAGMENT), // env_pmrem_tex (P0 HDRI Oct PMREM)
+                tex_2d_filterable_entry(22, wgpu::ShaderStages::FRAGMENT), // rt_glossy_tex (P2 Cluster-BVH Glossy RT)
             ],
         });
         let gi_ssr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -5952,6 +6359,7 @@ impl SplatRenderer {
                 _ltc_lut_tex: ltc_lut_tex,
                 ltc_lut_view,
                 light_tex_array,
+                env_ibl,
                 lut_buf,
                 exposure_buf,
                 exposure_state_buf,
@@ -5961,6 +6369,7 @@ impl SplatRenderer {
                 painterly_buf,
                 glyph_ascii_buf,
                 sh_eval_buf,
+                pbr_eval_buf,
                 temporal_buf,
                 upscaler_buf,
                 dof_buf,
@@ -5975,6 +6384,7 @@ impl SplatRenderer {
                 _paper_tex: paper_tex,
                 paper_view,
                 linear_sampler,
+                gstex_sampler,
                 _color_lut_tex: color_lut_tex,
                 color_lut_view,
                 ext_lut_tex,
@@ -6004,11 +6414,18 @@ impl SplatRenderer {
                 project_layout_key: LayoutKey::next(),
                 project_pipeline,
                 project_clustered_pipeline,
+                project_compact32_pipeline,
                 occlusion_hiz,
                 cluster_culler,
                 sh_eval_bgl,
                 sh_eval_layout_key: LayoutKey::next(),
                 sh_eval_pipeline,
+                pbr_eval_bgl,
+                pbr_eval_layout_key: LayoutKey::next(),
+                pbr_eval_pipeline,
+                pbr_eval_clustered_bgl,
+                pbr_eval_clustered_layout_key: LayoutKey::next(),
+                pbr_eval_clustered_pipeline,
                 vol_splat_fixup_bgl,
                 vol_splat_fixup_layout_key: LayoutKey::next(),
                 vol_splat_fixup_pipeline,
@@ -6021,6 +6438,12 @@ impl SplatRenderer {
                 splat_depth_prepass_bgl,
                 splat_depth_prepass_layout_key: LayoutKey::next(),
                 splat_depth_prepass_pipeline,
+                splat_vis_bgl,
+                splat_vis_layout_key: LayoutKey::next(),
+                splat_vis_pipeline,
+                splat_gbuf_resolve_bgl,
+                splat_gbuf_resolve_layout_key: LayoutKey::next(),
+                splat_gbuf_resolve_pipeline,
                 normal_ewa_accum_bgl,
                 normal_ewa_accum_layout_key: LayoutKey::next(),
                 normal_ewa_accum_pipeline,
@@ -6210,6 +6633,7 @@ impl SplatRenderer {
             scene_lighting: SceneLightingInput::default(),
             shadow_bvh,
             megalights,
+            rt_glossy,
             last_static_shadow_ver: (0, 0),
             last_dynamic_shadow_ver: 0,
             last_had_dynamic_shadows: false,
@@ -6938,6 +7362,12 @@ impl SplatRenderer {
             };
             queue.write_buffer(&self.res.sh_eval_buf, 0, bytemuck::bytes_of(&sh_u));
         }
+        if pool.pbr_sideband_count > 0 {
+            let pbr_u = PbrEvalUniform {
+                counts: [pool.splat_count, 0, 0, 0],
+            };
+            queue.write_buffer(&self.res.pbr_eval_buf, 0, bytemuck::bytes_of(&pbr_u));
+        }
         self.dynamic_textures.ensure_fallbacks(device, queue);
         let cur_vp = glam::Mat4::from_cols_array_2d(&cam_unjittered_u.view_proj);
         let cur_eye = camera.eye_position();
@@ -7021,7 +7451,7 @@ impl SplatRenderer {
             cam_u.params[0],
             if static_cam { 1.0 } else { 0.0 },
         ];
-        let upscaler_u = UpscalerUniform::from_settings(
+        let mut upscaler_u = UpscalerUniform::from_settings(
             &settings.post,
             render_w,
             render_h,
@@ -7034,6 +7464,9 @@ impl SplatRenderer {
             sky_reproj,
             upscaler_cam_params,
         );
+        if settings.stochastic_alpha {
+            upscaler_u.flags[2] |= 2;
+        }
         queue.write_buffer(&self.res.upscaler_buf, 0, bytemuck::bytes_of(&upscaler_u));
         let rcas_active = !is_stylized
             && !is_sub_camera
@@ -7188,6 +7621,13 @@ impl SplatRenderer {
                 }
             }
         }
+        // P0: Sync HDRI Octahedral PMREM IBL cache (GPU pre-convolves only on URI change; yaw updates SH in ~15us)
+        self.res.env_ibl.sync_uri_and_yaw(
+            device,
+            queue,
+            &settings.lighting.env_hdri_uri,
+            settings.lighting.env_hdri_rotation_deg.to_radians(),
+        );
         let mut prepared = prepare_frame_lighting_full(
             &self.scene_lighting,
             camera,
@@ -7202,6 +7642,19 @@ impl SplatRenderer {
                 Some(&resolved_light_tex_layers)
             },
         );
+        if self.res.env_ibl.is_active() && settings.lighting.env_hdri_intensity > 1e-4 {
+            let hdri_i = settings.lighting.env_hdri_intensity.clamp(0.0, 8.0);
+            prepared.uniform.gi_weights[1] = hdri_i;
+            if let Some(mut hdri_sh) = self.res.env_ibl.sky_sh() {
+                let scale = prepared.uniform.sky_zenith[3] * hdri_i;
+                for row in &mut hdri_sh {
+                    for v in row.iter_mut() {
+                        *v *= scale;
+                    }
+                }
+                prepared.uniform.sky_sh = hdri_sh;
+            }
+        }
         let has_visible_area_lights = prepared.has_visible_area_lights;
         let area_light_count = prepared.uniform.shadow_flags[3];
         if self.surfel_ready {
@@ -7247,7 +7700,8 @@ impl SplatRenderer {
             == engine_core::render_settings::ShadowFilterMode::CrispPixelSnapped;
         self.shadow_bvh
             .ensure_trace_res(device, render_w, render_h, is_crisp_shadow);
-        let need_subcluster_build = if needs_shadows && pool.cluster_count > 0 {
+        let need_subcluster_build =
+            if (needs_shadows || settings.lighting.rt_glossy_reflections) && pool.cluster_count > 0 {
             self.shadow_bvh.prepare_bvh(
                 device,
                 queue,
@@ -7354,6 +7808,7 @@ impl SplatRenderer {
                 is_offline_single_frame,
                 ml_sig,
                 has_anim_shadows,
+                settings.lighting.restir_di_enabled,
                 shadow_jitter_delta,
                 shadow_jitter_active,
             )
@@ -7363,6 +7818,30 @@ impl SplatRenderer {
             }
             (self.megalights.ping, 1 - self.megalights.ping, is_crisp_shadow)
         };
+
+        let run_rt_glossy = settings.lighting.rt_glossy_reflections
+            && pool.cluster_count > 0
+            && self.shadow_bvh.bvh_node_count > 0
+            && settings.debug_config.show_flags.ssr;
+        if run_rt_glossy {
+            self.rt_glossy.ensure_trace_res(device, render_w, render_h);
+        }
+        let (rt_glossy_cur_slot, rt_glossy_prev_slot) = self.rt_glossy.prepare_frame(
+            queue,
+            render_w,
+            render_h,
+            settings.splat_scale,
+            settings.lighting.rt_glossy_max_roughness,
+            scene_span,
+            self.shadow_bvh.bvh_node_count,
+            pool.splat_count,
+            sun_dir_w,
+            settings.sun_color_srgb,
+            settings.sun_intensity,
+            run_rt_glossy,
+            !is_sub_camera && !cam_cut,
+            has_anim_shadows,
+        );
 
         // Pass BVH node count, active interleaved quadrant offsets, and max trace distance to consumers
         prepared.uniform.dir_shadow_splits = [
@@ -8081,6 +8560,9 @@ impl SplatRenderer {
             ml_cur_slot,
             ml_prev_slot,
             ml_is_crisp,
+            run_rt_glossy,
+            rt_glossy_cur_slot,
+            rt_glossy_prev_slot,
             has_active_cluster_lights,
             has_visible_area_lights,
             area_light_count,
@@ -8120,6 +8602,9 @@ impl SplatRenderer {
             compare_mode: effective_compare,
             pipeline_mode: settings.pipeline_mode,
             normal_filter_mode: settings.normal_filter_mode,
+            split_shading_normal: settings.lighting.split_shading_normal,
+            raster_mode: settings.raster_mode,
+            compact_32b_active: settings.use_compact_32b_static && pool.compact_32b_ready(),
             opaque_earlyz_active,
             cluster_cull_active,
             glyph_ascii_atlas_slot,
@@ -8161,6 +8646,9 @@ impl SplatRenderer {
         cpu_draw_count: Option<(u32, u32)>,
         sh_eval_active: bool,
         normal_filter_mode: NormalFilterMode,
+        split_shading_normal: bool,
+        raster_mode: SplatRasterMode,
+        compact_32b_active: bool,
         opaque_earlyz_active: bool,
         cluster_cull_active: bool,
         custom_ctx: Option<(&'a CustomRenderGraphRuntime, &'a DynamicTexturePool)>,
@@ -8253,22 +8741,48 @@ impl SplatRenderer {
                 ids.pool_sh_meta,
                 pool_gen,
             ),
+            pbr_sideband: graph.import_buffer(
+                "pool_pbr_sideband",
+                &pool.pbr_sideband_buf,
+                ids.pool_pbr_sideband,
+                pool_gen,
+            ),
+            pbr_meta: graph.import_buffer(
+                "pool_pbr_meta",
+                &pool.pbr_instance_meta_buf,
+                ids.pool_pbr_meta,
+                pool_gen,
+            ),
+            gstex_uv: graph.import_buffer(
+                "pool_gstex_uv",
+                &pool.gstex_uv_buf,
+                ids.pool_gstex_uv,
+                pool_gen,
+            ),
+            gstex_meta: graph.import_buffer(
+                "pool_gstex_meta",
+                &pool.gstex_instance_meta_buf,
+                ids.pool_gstex_meta,
+                pool_gen,
+            ),
         };
         graph.blackboard_mut().insert(imported);
 
-        let gbuf = SceneGBuffer {
+        let gbuf_normal = graph.create_texture(RgTextureDesc::d2(
+            "gbuf_normal",
+            virtual_w,
+            virtual_h,
+            VirtualTargets::GBUF_NORMAL_FORMAT,
+        ));
+        let mut gbuf = SceneGBuffer {
             albedo: graph.create_texture(RgTextureDesc::d2(
                 "gbuf_albedo",
                 virtual_w,
                 virtual_h,
                 VirtualTargets::GBUF_ALBEDO_FORMAT,
             )),
-            normal: graph.create_texture(RgTextureDesc::d2(
-                "gbuf_normal",
-                virtual_w,
-                virtual_h,
-                VirtualTargets::GBUF_NORMAL_FORMAT,
-            )),
+            normal: gbuf_normal,
+            shade_normal: gbuf_normal,
             depth: graph.create_texture(RgTextureDesc::d2(
                 "gbuf_depth",
                 virtual_w,
@@ -8313,12 +8827,23 @@ impl SplatRenderer {
         let splat_count = pool.splat_count;
         let padded_count = pool.sort_slot_count();
         let cluster_count = pool.cluster_count;
-        let splat_hw_depth = if opaque_earlyz_active && splat_count > 0 {
+        let vis_buffer_active = raster_mode == SplatRasterMode::VisBuffer2dgs && splat_count > 0;
+        let splat_hw_depth = if (opaque_earlyz_active || vis_buffer_active) && splat_count > 0 {
             Some(graph.create_texture(RgTextureDesc::d2(
                 "splat_hw_depth",
                 virtual_w,
                 virtual_h,
                 wgpu::TextureFormat::Depth32Float,
+            )))
+        } else {
+            None
+        };
+        let vis_splat_id = if vis_buffer_active {
+            Some(graph.create_texture(RgTextureDesc::d2(
+                "vis_splat_id",
+                virtual_w,
+                virtual_h,
+                wgpu::TextureFormat::R32Uint,
             )))
         } else {
             None
@@ -8364,6 +8889,9 @@ impl SplatRenderer {
                         pb.read_write_buf(imported.opaque_vals);
                         if let Some(hw_d) = splat_hw_depth {
                             pb.depth_target(hw_d).sample_tex(hw_d);
+                        }
+                        if let Some(vis_id) = vis_splat_id {
+                            pb.color_target(vis_id);
                         }
                     }
                 },
@@ -8492,9 +9020,128 @@ impl SplatRenderer {
                             Some(&res.gpu_profiler),
                         );
 
-                        // 4. Phase 1 Opaque Depth Pre-Pass (Clear 1.0)
+                        // 4. Phase 1 Opaque Depth Pre-Pass or 2DGS Visibility Pass (Clear 1.0 / Clear 0)
                         if let Some(hw_d) = splat_hw_depth {
-                            {
+                            let vis_opaque_bg = vis_splat_id.map(|_| {
+                                let vis_keys = [
+                                    PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                                    PhysicalBindingKey::buffer(res.ids.style_buf, 0),
+                                    ctx.resources.buf_binding_key(imported.projected),
+                                    ctx.resources.buf_binding_key(imported.opaque_vals),
+                                    ctx.resources.buf_binding_key(imported.active_splats),
+                                    ctx.resources.buf_binding_key(imported.instances),
+                                    PhysicalBindingKey::buffer(res.ids.temporal_buf, 0),
+                                    PhysicalBindingKey::texture(res.ids.footprint_tex, 0),
+                                    PhysicalBindingKey::sampler(res.ids.atlas_sampler),
+                                    PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
+                                ];
+                                ctx.bind_cache.get_or_create(
+                                    res.splat_vis_layout_key,
+                                    &vis_keys,
+                                    || {
+                                        ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                            label: Some("splat_vis_opaque_bg"),
+                                            layout: &res.splat_vis_bgl,
+                                            entries: &[
+                                                wgpu::BindGroupEntry {
+                                                    binding: 0,
+                                                    resource: res.cam_buf.as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 1,
+                                                    resource: res.style_buf.as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 2,
+                                                    resource: ctx
+                                                        .resources
+                                                        .buffer(imported.projected)
+                                                        .as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 3,
+                                                    resource: ctx
+                                                        .resources
+                                                        .buffer(imported.opaque_vals)
+                                                        .as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 4,
+                                                    resource: ctx
+                                                        .resources
+                                                        .buffer(imported.active_splats)
+                                                        .as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 5,
+                                                    resource: ctx
+                                                        .resources
+                                                        .buffer(imported.instances)
+                                                        .as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 6,
+                                                    resource: res.temporal_buf.as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 7,
+                                                    resource: wgpu::BindingResource::TextureView(
+                                                        &res.footprint_view,
+                                                    ),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 8,
+                                                    resource: wgpu::BindingResource::Sampler(
+                                                        &res.atlas_sampler,
+                                                    ),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 9,
+                                                    resource: wgpu::BindingResource::TextureView(
+                                                        &res.blue_noise_view,
+                                                    ),
+                                                },
+                                            ],
+                                        })
+                                    },
+                                )
+                            });
+                            if let (Some(vis_id), Some(vbg)) = (vis_splat_id, &vis_opaque_bg) {
+                                let mut rpass = ctx.encoder.begin_render_pass(
+                                    &wgpu::RenderPassDescriptor {
+                                        label: Some("splat_vis_pass_p1"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: ctx.resources.texture_view(vis_id),
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(
+                                                        wgpu::Color::TRANSPARENT,
+                                                    ),
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: Some(
+                                            wgpu::RenderPassDepthStencilAttachment {
+                                                view: ctx.resources.texture_view(hw_d),
+                                                depth_ops: Some(wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(1.0),
+                                                    store: wgpu::StoreOp::Store,
+                                                }),
+                                                stencil_ops: None,
+                                            },
+                                        ),
+                                        timestamp_writes: res
+                                            .gpu_profiler
+                                            .render_writes("splat_vis_pass_p1"),
+                                        occlusion_query_set: None,
+                                    },
+                                );
+                                rpass.set_pipeline(&res.splat_vis_pipeline);
+                                rpass.set_bind_group(0, vbg.as_ref(), &[]);
+                                rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 32);
+                            } else {
                                 let mut rpass = ctx.encoder.begin_render_pass(
                                     &wgpu::RenderPassDescriptor {
                                         label: Some("splat_depth_prepass_p1"),
@@ -8571,39 +9218,167 @@ impl SplatRenderer {
                             Some(&res.gpu_profiler),
                         );
 
-                        // 9. Phase 2 Opaque Depth Pre-Pass Overlay (LoadOp::Load, 0 tris on static frames!)
+                        // 9. Phase 2 Opaque Depth Pre-Pass or 2DGS Vis Overlay (LoadOp::Load, 0 tris on static frames!)
                         if let Some(hw_d) = splat_hw_depth {
-                            let mut rpass = ctx.encoder.begin_render_pass(
-                                &wgpu::RenderPassDescriptor {
-                                    label: Some("splat_depth_prepass_p2"),
-                                    color_attachments: &[],
-                                    depth_stencil_attachment: Some(
-                                        wgpu::RenderPassDepthStencilAttachment {
-                                            view: ctx.resources.texture_view(hw_d),
-                                            depth_ops: Some(wgpu::Operations {
-                                                load: wgpu::LoadOp::Load,
-                                                store: wgpu::StoreOp::Store,
-                                            }),
-                                            stencil_ops: None,
-                                        },
-                                    ),
-                                    timestamp_writes: res
-                                        .gpu_profiler
-                                        .render_writes("splat_depth_prepass_p2"),
-                                    occlusion_query_set: None,
-                                },
-                            );
-                            rpass.set_pipeline(&res.splat_depth_prepass_pipeline);
-                            rpass.set_bind_group(0, depth_prepass_bg.as_ref(), &[]);
-                            rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 48);
+                            if let Some(vis_id) = vis_splat_id {
+                                let vis_keys = [
+                                    PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                                    PhysicalBindingKey::buffer(res.ids.style_buf, 0),
+                                    ctx.resources.buf_binding_key(imported.projected),
+                                    ctx.resources.buf_binding_key(imported.opaque_vals),
+                                    ctx.resources.buf_binding_key(imported.active_splats),
+                                    ctx.resources.buf_binding_key(imported.instances),
+                                    PhysicalBindingKey::buffer(res.ids.temporal_buf, 0),
+                                    PhysicalBindingKey::texture(res.ids.footprint_tex, 0),
+                                    PhysicalBindingKey::sampler(res.ids.atlas_sampler),
+                                    PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
+                                ];
+                                let vis_opaque_bg = ctx.bind_cache.get_or_create(
+                                    res.splat_vis_layout_key,
+                                    &vis_keys,
+                                    || {
+                                        ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                            label: Some("splat_vis_opaque_bg"),
+                                            layout: &res.splat_vis_bgl,
+                                            entries: &[
+                                                wgpu::BindGroupEntry {
+                                                    binding: 0,
+                                                    resource: res.cam_buf.as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 1,
+                                                    resource: res.style_buf.as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 2,
+                                                    resource: ctx
+                                                        .resources
+                                                        .buffer(imported.projected)
+                                                        .as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 3,
+                                                    resource: ctx
+                                                        .resources
+                                                        .buffer(imported.opaque_vals)
+                                                        .as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 4,
+                                                    resource: ctx
+                                                        .resources
+                                                        .buffer(imported.active_splats)
+                                                        .as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 5,
+                                                    resource: ctx
+                                                        .resources
+                                                        .buffer(imported.instances)
+                                                        .as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 6,
+                                                    resource: res.temporal_buf.as_entire_binding(),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 7,
+                                                    resource: wgpu::BindingResource::TextureView(
+                                                        &res.footprint_view,
+                                                    ),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 8,
+                                                    resource: wgpu::BindingResource::Sampler(
+                                                        &res.atlas_sampler,
+                                                    ),
+                                                },
+                                                wgpu::BindGroupEntry {
+                                                    binding: 9,
+                                                    resource: wgpu::BindingResource::TextureView(
+                                                        &res.blue_noise_view,
+                                                    ),
+                                                },
+                                            ],
+                                        })
+                                    },
+                                );
+                                let mut rpass = ctx.encoder.begin_render_pass(
+                                    &wgpu::RenderPassDescriptor {
+                                        label: Some("splat_vis_pass_p2"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: ctx.resources.texture_view(vis_id),
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Load,
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: Some(
+                                            wgpu::RenderPassDepthStencilAttachment {
+                                                view: ctx.resources.texture_view(hw_d),
+                                                depth_ops: Some(wgpu::Operations {
+                                                    load: wgpu::LoadOp::Load,
+                                                    store: wgpu::StoreOp::Store,
+                                                }),
+                                                stencil_ops: None,
+                                            },
+                                        ),
+                                        timestamp_writes: res
+                                            .gpu_profiler
+                                            .render_writes("splat_vis_pass_p2"),
+                                        occlusion_query_set: None,
+                                    },
+                                );
+                                rpass.set_pipeline(&res.splat_vis_pipeline);
+                                rpass.set_bind_group(0, vis_opaque_bg.as_ref(), &[]);
+                                rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 48);
+                            } else {
+                                let mut rpass = ctx.encoder.begin_render_pass(
+                                    &wgpu::RenderPassDescriptor {
+                                        label: Some("splat_depth_prepass_p2"),
+                                        color_attachments: &[],
+                                        depth_stencil_attachment: Some(
+                                            wgpu::RenderPassDepthStencilAttachment {
+                                                view: ctx.resources.texture_view(hw_d),
+                                                depth_ops: Some(wgpu::Operations {
+                                                    load: wgpu::LoadOp::Load,
+                                                    store: wgpu::StoreOp::Store,
+                                                }),
+                                                stencil_ops: None,
+                                            },
+                                        ),
+                                        timestamp_writes: res
+                                            .gpu_profiler
+                                            .render_writes("splat_depth_prepass_p2"),
+                                        occlusion_query_set: None,
+                                    },
+                                );
+                                rpass.set_pipeline(&res.splat_depth_prepass_pipeline);
+                                rpass.set_bind_group(0, depth_prepass_bg.as_ref(), &[]);
+                                rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 48);
+                            }
                         }
                         return;
                     }
 
+                    let use_c32 = compact_32b_active && !cluster_cull_active;
+                    let src_splats_key = if use_c32 {
+                        PhysicalBindingKey::buffer(res.ids.pool_compact_splats, pool_gen)
+                    } else {
+                        ctx.resources.buf_binding_key(imported.active_splats)
+                    };
+                    let src_splats_buf = if use_c32 {
+                        &pool.compact_splats_buf
+                    } else {
+                        ctx.resources.buffer(imported.active_splats)
+                    };
                     let keys = [
                         PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                         PhysicalBindingKey::buffer(res.ids.style_buf, 0),
-                        ctx.resources.buf_binding_key(imported.active_splats),
+                        src_splats_key,
                         ctx.resources.buf_binding_key(imported.projected),
                         ctx.resources.buf_binding_key(imported.sort_keys),
                         ctx.resources.buf_binding_key(imported.sort_vals),
@@ -8618,7 +9393,7 @@ impl SplatRenderer {
                             &res.project_bgl,
                             &res.cam_buf,
                             &res.style_buf,
-                            ctx.resources.buffer(imported.active_splats),
+                            src_splats_buf,
                             ctx.resources.buffer(imported.projected),
                             ctx.resources.buffer(imported.sort_keys),
                             ctx.resources.buffer(imported.sort_vals),
@@ -8634,7 +9409,11 @@ impl SplatRenderer {
                                 label: Some("project_splats_pass"),
                                 timestamp_writes: res.gpu_profiler.compute_writes("project_splats"),
                             });
-                    cpass.set_pipeline(&res.project_pipeline);
+                    cpass.set_pipeline(if use_c32 {
+                        &res.project_compact32_pipeline
+                    } else {
+                        &res.project_pipeline
+                    });
                     cpass.set_bind_group(0, bg.as_ref(), &[]);
                     let groups = padded_count.div_ceil(RADIX_BLOCK_SIZE);
                     cpass.dispatch_workgroups(groups, 1, 1);
@@ -8690,6 +9469,150 @@ impl SplatRenderer {
                         cpass.set_pipeline(&res.sh_eval_pipeline);
                         cpass.set_bind_group(0, bg.as_ref(), &[]);
                         cpass.dispatch_workgroups(splat_count.div_ceil(256), 1, 1);
+                    },
+                );
+            }
+
+            // P0 Pass 1A-PBR: Conditional Sideband Continuous Per-Splat PBR Evaluation (0 cost when unused)
+            if pool.pbr_sideband_count > 0 {
+                let pbr_clustered = cluster_cull_active;
+                graph.add_pass(
+                    "pbr_sideband_eval_pass",
+                    RgPassFlags::NONE,
+                    |pb| {
+                        pb.read_buf(imported.pbr_meta)
+                            .read_buf(imported.pbr_sideband)
+                            .read_write_buf(imported.projected);
+                        if !pbr_clustered {
+                            pb.read_buf(imported.splat_instance_ids);
+                        }
+                    },
+                    move |ctx| {
+                        let mut cpass =
+                            ctx.encoder
+                                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("pbr_sideband_eval_pass"),
+                                    timestamp_writes: res
+                                        .gpu_profiler
+                                        .compute_writes("pbr_sideband_eval"),
+                                });
+                        if pbr_clustered {
+                            let keys = [
+                                PhysicalBindingKey::buffer(res.ids.pbr_eval_buf, 0),
+                                ctx.resources.buf_binding_key(imported.pbr_meta),
+                                ctx.resources.buf_binding_key(imported.pbr_sideband),
+                                ctx.resources.buf_binding_key(imported.projected),
+                                PhysicalBindingKey::buffer(
+                                    res.ids.cluster_vis_clusters,
+                                    res.cluster_culler.vis_clusters_gen,
+                                ),
+                            ];
+                            let bg = ctx.bind_cache.get_or_create(
+                                res.pbr_eval_clustered_layout_key,
+                                &keys,
+                                || {
+                                    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some("pbr_eval_clustered_bg"),
+                                        layout: &res.pbr_eval_clustered_bgl,
+                                        entries: &[
+                                            wgpu::BindGroupEntry {
+                                                binding: 0,
+                                                resource: res.pbr_eval_buf.as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 2,
+                                                resource: ctx
+                                                    .resources
+                                                    .buffer(imported.pbr_meta)
+                                                    .as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 3,
+                                                resource: ctx
+                                                    .resources
+                                                    .buffer(imported.pbr_sideband)
+                                                    .as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 4,
+                                                resource: ctx
+                                                    .resources
+                                                    .buffer(imported.projected)
+                                                    .as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 5,
+                                                resource: res
+                                                    .cluster_culler
+                                                    .vis_clusters_buf()
+                                                    .as_entire_binding(),
+                                            },
+                                        ],
+                                    })
+                                },
+                            );
+                            cpass.set_pipeline(&res.pbr_eval_clustered_pipeline);
+                            cpass.set_bind_group(0, bg.as_ref(), &[]);
+                            cpass.dispatch_workgroups_indirect(
+                                res.cluster_culler.cull_meta_buf(),
+                                32,
+                            );
+                        } else {
+                            let keys = [
+                                PhysicalBindingKey::buffer(res.ids.pbr_eval_buf, 0),
+                                ctx.resources.buf_binding_key(imported.splat_instance_ids),
+                                ctx.resources.buf_binding_key(imported.pbr_meta),
+                                ctx.resources.buf_binding_key(imported.pbr_sideband),
+                                ctx.resources.buf_binding_key(imported.projected),
+                            ];
+                            let bg = ctx.bind_cache.get_or_create(
+                                res.pbr_eval_layout_key,
+                                &keys,
+                                || {
+                                    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some("pbr_eval_bg"),
+                                        layout: &res.pbr_eval_bgl,
+                                        entries: &[
+                                            wgpu::BindGroupEntry {
+                                                binding: 0,
+                                                resource: res.pbr_eval_buf.as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 1,
+                                                resource: ctx
+                                                    .resources
+                                                    .buffer(imported.splat_instance_ids)
+                                                    .as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 2,
+                                                resource: ctx
+                                                    .resources
+                                                    .buffer(imported.pbr_meta)
+                                                    .as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 3,
+                                                resource: ctx
+                                                    .resources
+                                                    .buffer(imported.pbr_sideband)
+                                                    .as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 4,
+                                                resource: ctx
+                                                    .resources
+                                                    .buffer(imported.projected)
+                                                    .as_entire_binding(),
+                                            },
+                                        ],
+                                    })
+                                },
+                            );
+                            cpass.set_pipeline(&res.pbr_eval_pipeline);
+                            cpass.set_bind_group(0, bg.as_ref(), &[]);
+                            cpass.dispatch_workgroups(splat_count.div_ceil(256), 1, 1);
+                        }
                     },
                 );
             }
@@ -8851,7 +9774,21 @@ impl SplatRenderer {
         } else {
             NormalFilterScratch::None
         };
+        if split_shading_normal {
+            match normal_scratch {
+                NormalFilterScratch::ScreenBilateral { raw_n }
+                | NormalFilterScratch::ObjectEwa { raw_n, .. } => {
+                    gbuf.shade_normal = raw_n;
+                    graph.blackboard_mut().insert(gbuf);
+                }
+                NormalFilterScratch::None => {}
+            }
+        }
 
+        let gstex_albedo_view = &pool.gstex_albedo_view;
+        let gstex_normal_view = &pool.gstex_normal_view;
+        let gstex_orm_view = &pool.gstex_orm_view;
+        let gstex_atlas_gen = pool.gstex_atlas_gen;
         graph.add_pass(
             "splat_gbuffer_mrt_pass",
             RgPassFlags::NONE,
@@ -8866,12 +9803,18 @@ impl SplatRenderer {
                     if opaque_earlyz_active {
                         pb.read_buf(imported.opaque_vals);
                     }
+                    if vis_buffer_active {
+                        pb.read_buf(imported.gstex_uv).read_buf(imported.gstex_meta);
+                    }
                     if cpu_draw_count.is_none() {
                         pb.indirect_buf(imported.draw_indirect);
                     }
                 }
                 if let Some(hw_d) = splat_hw_depth {
                     pb.depth_target(hw_d);
+                }
+                if let Some(vis_id) = vis_splat_id {
+                    pb.color_target(vis_id).sample_tex(vis_id);
                 }
                 match normal_scratch {
                     NormalFilterScratch::None => {}
@@ -8907,7 +9850,10 @@ impl SplatRenderer {
                     .color_target(gbuf.velocity);
             },
             move |ctx| {
-                let bg_sorted = if splat_count > 0 {
+                let need_legacy_bg = splat_count > 0
+                    && (!vis_buffer_active
+                        || matches!(normal_scratch, NormalFilterScratch::ObjectEwa { .. }));
+                let bg_sorted = if need_legacy_bg {
                     let keys = [
                         PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                         PhysicalBindingKey::buffer(res.ids.style_buf, 0),
@@ -8948,7 +9894,445 @@ impl SplatRenderer {
                     NormalFilterScratch::ObjectEwa { raw_n, raw_d, .. } => (raw_n, raw_d),
                 };
 
-                if let (Some(hw_d), Some(bg_sorted)) = (splat_hw_depth, &bg_sorted) {
+                if let (Some(hw_d), Some(vis_id)) = (splat_hw_depth, vis_splat_id) {
+                    // ─── P1: 2DGS Visibility Buffer + Zero-Overdraw Fullscreen 7-MRT Resolve (+ GStex) ───
+                    let vis_sorted_keys = [
+                        PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                        PhysicalBindingKey::buffer(res.ids.style_buf, 0),
+                        ctx.resources.buf_binding_key(imported.projected),
+                        ctx.resources.buf_binding_key(imported.sort_vals),
+                        ctx.resources.buf_binding_key(imported.active_splats),
+                        ctx.resources.buf_binding_key(imported.instances),
+                        PhysicalBindingKey::buffer(res.ids.temporal_buf, 0),
+                        PhysicalBindingKey::texture(res.ids.footprint_tex, 0),
+                        PhysicalBindingKey::sampler(res.ids.atlas_sampler),
+                        PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
+                    ];
+                    let vis_sorted_bg = ctx.bind_cache.get_or_create(
+                        res.splat_vis_layout_key,
+                        &vis_sorted_keys,
+                        || {
+                            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("splat_vis_sorted_bg"),
+                                layout: &res.splat_vis_bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: res.cam_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: res.style_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: ctx
+                                            .resources
+                                            .buffer(imported.projected)
+                                            .as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: ctx
+                                            .resources
+                                            .buffer(imported.sort_vals)
+                                            .as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: ctx
+                                            .resources
+                                            .buffer(imported.active_splats)
+                                            .as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 5,
+                                        resource: ctx
+                                            .resources
+                                            .buffer(imported.instances)
+                                            .as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 6,
+                                        resource: res.temporal_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 7,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            &res.footprint_view,
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 8,
+                                        resource: wgpu::BindingResource::Sampler(
+                                            &res.atlas_sampler,
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 9,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            &res.blue_noise_view,
+                                        ),
+                                    },
+                                ],
+                            })
+                        },
+                    );
+
+                    if !cluster_cull_active {
+                        let vis_opaque_bg = if opaque_earlyz_active {
+                            let vis_op_keys = [
+                                PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                                PhysicalBindingKey::buffer(res.ids.style_buf, 0),
+                                ctx.resources.buf_binding_key(imported.projected),
+                                ctx.resources.buf_binding_key(imported.opaque_vals),
+                                ctx.resources.buf_binding_key(imported.active_splats),
+                                ctx.resources.buf_binding_key(imported.instances),
+                                PhysicalBindingKey::buffer(res.ids.temporal_buf, 0),
+                                PhysicalBindingKey::texture(res.ids.footprint_tex, 0),
+                                PhysicalBindingKey::sampler(res.ids.atlas_sampler),
+                                PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
+                            ];
+                            Some(ctx.bind_cache.get_or_create(
+                                res.splat_vis_layout_key,
+                                &vis_op_keys,
+                                || {
+                                    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some("splat_vis_opaque_bg"),
+                                        layout: &res.splat_vis_bgl,
+                                        entries: &[
+                                            wgpu::BindGroupEntry {
+                                                binding: 0,
+                                                resource: res.cam_buf.as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 1,
+                                                resource: res.style_buf.as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 2,
+                                                resource: ctx
+                                                    .resources
+                                                    .buffer(imported.projected)
+                                                    .as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 3,
+                                                resource: ctx
+                                                    .resources
+                                                    .buffer(imported.opaque_vals)
+                                                    .as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 4,
+                                                resource: ctx
+                                                    .resources
+                                                    .buffer(imported.active_splats)
+                                                    .as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 5,
+                                                resource: ctx
+                                                    .resources
+                                                    .buffer(imported.instances)
+                                                    .as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 6,
+                                                resource: res.temporal_buf.as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 7,
+                                                resource: wgpu::BindingResource::TextureView(
+                                                    &res.footprint_view,
+                                                ),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 8,
+                                                resource: wgpu::BindingResource::Sampler(
+                                                    &res.atlas_sampler,
+                                                ),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 9,
+                                                resource: wgpu::BindingResource::TextureView(
+                                                    &res.blue_noise_view,
+                                                ),
+                                            },
+                                        ],
+                                    })
+                                },
+                            ))
+                        } else {
+                            None
+                        };
+
+                        let mut rpass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("splat_vis_pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: ctx.resources.texture_view(vis_id),
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: Some(
+                                wgpu::RenderPassDepthStencilAttachment {
+                                    view: ctx.resources.texture_view(hw_d),
+                                    depth_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(1.0),
+                                        store: wgpu::StoreOp::Discard,
+                                    }),
+                                    stencil_ops: None,
+                                },
+                            ),
+                            timestamp_writes: res.gpu_profiler.render_writes("splat_vis_pass"),
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(&res.splat_vis_pipeline);
+                        if let Some(ref vop) = vis_opaque_bg {
+                            rpass.set_bind_group(0, vop.as_ref(), &[]);
+                            rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 32);
+                        }
+                        rpass.set_bind_group(0, vis_sorted_bg.as_ref(), &[]);
+                        match cpu_draw_count {
+                            Some((op_n, _)) => {
+                                if op_n > 0 {
+                                    rpass.draw(0..6, 0..op_n);
+                                }
+                            }
+                            None => {
+                                rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 0)
+                            }
+                        }
+                    } else {
+                        // Clustered opaque splats are already in `vis_id` + `hw_d`; overlay remaining translucent splats.
+                        let mut rpass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("splat_vis_translucent_pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: ctx.resources.texture_view(vis_id),
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: Some(
+                                wgpu::RenderPassDepthStencilAttachment {
+                                    view: ctx.resources.texture_view(hw_d),
+                                    depth_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Load,
+                                        store: wgpu::StoreOp::Discard,
+                                    }),
+                                    stencil_ops: None,
+                                },
+                            ),
+                            timestamp_writes: res
+                                .gpu_profiler
+                                .render_writes("splat_vis_translucent"),
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(&res.splat_vis_pipeline);
+                        rpass.set_bind_group(0, vis_sorted_bg.as_ref(), &[]);
+                        rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 0);
+                    }
+
+                    // Pass 2: Zero-Overdraw Fullscreen 7-MRT G-Buffer Resolve (+ GStex analytical textureSampleGrad)
+                    let resolve_keys = [
+                        PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                        PhysicalBindingKey::buffer(res.ids.style_buf, 0),
+                        PhysicalBindingKey::buffer(res.ids.temporal_buf, 0),
+                        ctx.resources.buf_binding_key(imported.active_splats),
+                        ctx.resources.buf_binding_key(imported.projected),
+                        ctx.resources.buf_binding_key(imported.instances),
+                        ctx.resources.buf_binding_key(imported.prev_instances),
+                        ctx.resources.buf_binding_key(imported.motion_delta),
+                        ctx.resources.buf_binding_key(imported.gstex_uv),
+                        ctx.resources.buf_binding_key(imported.gstex_meta),
+                        ctx.resources.tex_binding_key(vis_id),
+                        PhysicalBindingKey::texture(res.ids.pool_gstex_albedo, gstex_atlas_gen),
+                        PhysicalBindingKey::texture(res.ids.pool_gstex_normal, gstex_atlas_gen),
+                        PhysicalBindingKey::texture(res.ids.pool_gstex_orm, gstex_atlas_gen),
+                        PhysicalBindingKey::sampler(res.ids.gstex_sampler),
+                    ];
+                    let resolve_bg = ctx.bind_cache.get_or_create(
+                        res.splat_gbuf_resolve_layout_key,
+                        &resolve_keys,
+                        || {
+                            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("splat_gbuf_resolve_bg"),
+                                layout: &res.splat_gbuf_resolve_bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: res.cam_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: res.style_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: res.temporal_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: ctx
+                                            .resources
+                                            .buffer(imported.active_splats)
+                                            .as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: ctx
+                                            .resources
+                                            .buffer(imported.projected)
+                                            .as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 5,
+                                        resource: ctx
+                                            .resources
+                                            .buffer(imported.instances)
+                                            .as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 6,
+                                        resource: ctx
+                                            .resources
+                                            .buffer(imported.prev_instances)
+                                            .as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 7,
+                                        resource: ctx
+                                            .resources
+                                            .buffer(imported.motion_delta)
+                                            .as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 8,
+                                        resource: ctx
+                                            .resources
+                                            .buffer(imported.gstex_uv)
+                                            .as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 9,
+                                        resource: ctx
+                                            .resources
+                                            .buffer(imported.gstex_meta)
+                                            .as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 10,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            ctx.resources.texture_view(vis_id),
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 11,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            gstex_albedo_view,
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 12,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            gstex_normal_view,
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 13,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            gstex_orm_view,
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 14,
+                                        resource: wgpu::BindingResource::Sampler(
+                                            &res.gstex_sampler,
+                                        ),
+                                    },
+                                ],
+                            })
+                        },
+                    );
+
+                    let mut rpass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("splat_gbuf_resolve_pass"),
+                        color_attachments: &[
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: ctx.resources.texture_view(gbuf.albedo),
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: ctx.resources.texture_view(mrt_normal_tex),
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: ctx.resources.texture_view(mrt_depth_tex),
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                                        r: 1000.0,
+                                        g: 0.0,
+                                        b: 0.0,
+                                        a: 0.0,
+                                    }),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: ctx.resources.texture_view(gbuf.pbr),
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: ctx.resources.texture_view(gbuf.mat_kind),
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: ctx.resources.texture_view(gbuf.instance_id),
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: ctx.resources.texture_view(gbuf.velocity),
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                        ],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: res.gpu_profiler.render_writes("splat_gbuf_resolve"),
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(&res.splat_gbuf_resolve_pipeline);
+                    rpass.set_bind_group(0, resolve_bg.as_ref(), &[]);
+                    rpass.draw(0..3, 0..1);
+                } else if let (Some(hw_d), Some(bg_sorted)) = (splat_hw_depth, &bg_sorted) {
                     // ─── Phase 2 Hardware Early-Z Path (Depth Pre-Pass -> Equal Opaque MRT -> Translucent MRT) ───
                     let depth_prepass_keys = [
                         PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
@@ -9851,6 +11235,7 @@ impl SplatRenderer {
                             ctx.resources.buf_binding_key(imp.materials),
                             ctx.resources.buf_binding_key(sub_buckets_rg),
                             ctx.resources.buf_binding_key(sub_perm_rg),
+                            PhysicalBindingKey::buffer(sbvh.dirty_clusters_pid, sbvh.dirty_clusters_gen),
                         ];
                         let bg = ctx.bind_cache.get_or_create(
                             sbvh.subcluster_layout_key,
@@ -9867,6 +11252,7 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 4, resource: ctx.resources.buffer(imp.materials).as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 5, resource: ctx.resources.buffer(sub_buckets_rg).as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 6, resource: ctx.resources.buffer(sub_perm_rg).as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 7, resource: sbvh.dirty_clusters_buf.as_entire_binding() },
                                     ],
                                 })
                             },
@@ -9877,7 +11263,8 @@ impl SplatRenderer {
                         });
                         cpass.set_pipeline(&sbvh.subcluster_pipeline);
                         cpass.set_bind_group(0, bg.as_ref(), &[]);
-                        cpass.dispatch_workgroups(cluster_count, 1, 1);
+                        let dispatch_wgs = sbvh.subcluster_dispatch_count.max(1).min(cluster_count);
+                        cpass.dispatch_workgroups(dispatch_wgs, 1, 1);
                     },
                 );
             }
@@ -11142,7 +12529,8 @@ impl SplatRenderer {
                         let wg_y = half_h.div_ceil(8).max(1);
                         let slot_tag = tgen.wrapping_mul(32) + (cur_slot as u64) * 8;
 
-                        // 1. `cs_megalights_sample`: Froxel RIS + GuideByHistory -> `light_samples_buf`
+                        // 1. `cs_megalights_sample`: Froxel RIS + GuideByHistory -> `light_samples_buf` + `reservoirs_buf[cur_slot]`
+                        let rgen = ml.reservoirs_gen;
                         let sample_keys = [
                             PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                             PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
@@ -11159,6 +12547,7 @@ impl SplatRenderer {
                             PhysicalBindingKey::texture(ml.diff_out_pid, slot_tag + 1),
                             PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
                             ctx.resources.tex_binding_key(gbuf.velocity),
+                            PhysicalBindingKey::buffer(ml.reservoirs_pid, rgen * 4 + cur_slot as u64),
                         ];
                         let sample_bg = ctx.bind_cache.get_or_create(
                             ml.sample_layout_key,
@@ -11183,6 +12572,7 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&ml.guide_view[prev_slot]) },
                                         wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&res.blue_noise_view) },
                                         wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
+                                        wgpu::BindGroupEntry { binding: 15, resource: ml.reservoirs_buf[cur_slot].as_entire_binding() },
                                     ],
                                 })
                             },
@@ -11195,6 +12585,112 @@ impl SplatRenderer {
                             cpass.set_pipeline(&ml.sample_pipeline);
                             cpass.set_bind_group(0, sample_bg.as_ref(), &[]);
                             cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                        }
+
+                        // 1B. P2 ReSTIR DI Temporal + 1-Pass Spatial Reservoir Reuse (upgrades slot 0 for multi-light pixels)
+                        if ml.restir_enabled {
+                            let restir_t_keys = [
+                                PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                                PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
+                                PhysicalBindingKey::buffer(ml.u_pid, 0),
+                                PhysicalBindingKey::buffer(res.ids.lights_buf, 0),
+                                PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
+                                PhysicalBindingKey::buffer(ml.reservoirs_pid, rgen * 16 + (cur_slot as u64) * 2),
+                                PhysicalBindingKey::buffer(ml.light_samples_pid, sgen),
+                                ctx.resources.tex_binding_key(gbuf.depth),
+                                ctx.resources.tex_binding_key(gbuf.normal),
+                                ctx.resources.tex_binding_key(gbuf.pbr),
+                                ctx.resources.tex_binding_key(gbuf.velocity),
+                                PhysicalBindingKey::texture(ml.diff_out_pid, slot_tag + 2),
+                                PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
+                            ];
+                            let restir_t_bg = ctx.bind_cache.get_or_create(
+                                ml.restir_layout_key,
+                                &restir_t_keys,
+                                || {
+                                    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some("megalights_restir_temporal_bg"),
+                                        layout: &ml.restir_bgl,
+                                        entries: &[
+                                            wgpu::BindGroupEntry { binding: 0, resource: res.cam_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 1, resource: res.lighting_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 2, resource: ml.ml_u_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 3, resource: res.lights_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 4, resource: res.area_lights_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 5, resource: ml.reservoirs_buf[cur_slot].as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 6, resource: ml.reservoirs_buf[prev_slot].as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 7, resource: ml.reservoirs_tmp_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 8, resource: ml.light_samples_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
+                                            wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
+                                            wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
+                                            wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
+                                            wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&ml.geom_view[prev_slot]) },
+                                            wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&res.blue_noise_view) },
+                                        ],
+                                    })
+                                },
+                            );
+                            let restir_s_keys = [
+                                PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                                PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
+                                PhysicalBindingKey::buffer(ml.u_pid, 0),
+                                PhysicalBindingKey::buffer(res.ids.lights_buf, 0),
+                                PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
+                                PhysicalBindingKey::buffer(ml.reservoirs_pid, rgen * 16 + (cur_slot as u64) * 2 + 1),
+                                PhysicalBindingKey::buffer(ml.light_samples_pid, sgen),
+                                ctx.resources.tex_binding_key(gbuf.depth),
+                                ctx.resources.tex_binding_key(gbuf.normal),
+                                ctx.resources.tex_binding_key(gbuf.pbr),
+                                ctx.resources.tex_binding_key(gbuf.velocity),
+                                PhysicalBindingKey::texture(ml.diff_out_pid, slot_tag + 2),
+                                PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
+                            ];
+                            let restir_s_bg = ctx.bind_cache.get_or_create(
+                                ml.restir_layout_key,
+                                &restir_s_keys,
+                                || {
+                                    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some("megalights_restir_spatial_bg"),
+                                        layout: &ml.restir_bgl,
+                                        entries: &[
+                                            wgpu::BindGroupEntry { binding: 0, resource: res.cam_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 1, resource: res.lighting_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 2, resource: ml.ml_u_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 3, resource: res.lights_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 4, resource: res.area_lights_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 5, resource: ml.reservoirs_tmp_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 6, resource: ml.reservoirs_buf[prev_slot].as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 7, resource: ml.reservoirs_buf[cur_slot].as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 8, resource: ml.light_samples_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
+                                            wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
+                                            wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
+                                            wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
+                                            wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&ml.geom_view[prev_slot]) },
+                                            wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&res.blue_noise_view) },
+                                        ],
+                                    })
+                                },
+                            );
+                            {
+                                let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("megalights_restir_temporal"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("megalights_restir_t"),
+                                });
+                                cpass.set_pipeline(&ml.restir_temporal_pipeline);
+                                cpass.set_bind_group(0, restir_t_bg.as_ref(), &[]);
+                                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                            }
+                            {
+                                let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("megalights_restir_spatial"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("megalights_restir_s"),
+                                });
+                                cpass.set_pipeline(&ml.restir_spatial_pipeline);
+                                cpass.set_bind_group(0, restir_s_bg.as_ref(), &[]);
+                                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                            }
                         }
 
                         // 2. `cs_megalights_trace`: Unified finite-distance 8-Splat Cluster-BVH visibility (7/8 SB)
@@ -11433,6 +12929,7 @@ impl SplatRenderer {
                     .read_buf(vol_shadow_slots_rg)
                     .sample_tex(gbuf.albedo)
                     .sample_tex(gbuf.normal)
+                    .sample_tex(gbuf.shade_normal)
                     .sample_tex(gbuf.depth)
                     .sample_tex(gbuf.pbr)
                     .sample_tex(gbuf.mat_kind)
@@ -11460,6 +12957,7 @@ impl SplatRenderer {
                     ctx.resources.tex_binding_key(ml_spec_rg),
                     PhysicalBindingKey::sampler(res.ids.linear_sampler),
                     dir_cookie_key,
+                    ctx.resources.tex_binding_key(gbuf.shade_normal),
                 ];
                 let bg = ctx.bind_cache.get_or_create(
                     res.deferred_pbr_layout_key,
@@ -11483,6 +12981,7 @@ impl SplatRenderer {
                             ctx.resources.texture_view(ml_spec_rg),
                             &res.linear_sampler,
                             dir_cookie_view,
+                            ctx.resources.texture_view(gbuf.shade_normal),
                         )
                     },
                 );
@@ -11784,6 +13283,246 @@ impl SplatRenderer {
             );
         }
 
+        // ─── Pass 4B-RT: P2 Cluster-BVH 1-spp Glossy Ray-Gaussian Reflections + Spatiotemporal Denoiser ─
+        let rt_glossy_sys = shadows.rt_glossy;
+        let rt_glossy_out_rg = graph.import_texture(
+            "rt_glossy_out",
+            ExternalTexture::view_only(
+                rt_glossy_sys.active_view(),
+                rt_glossy_sys.output_pid,
+                rt_glossy_sys.half_w,
+                rt_glossy_sys.half_h,
+                wgpu::TextureFormat::Rgba16Float,
+            )
+            .with_generation(rt_glossy_sys.target_gen),
+        );
+        if prep.run_rt_glossy {
+            if let Some(imp) = imported {
+                let sbvh = shadows.shadow_bvh;
+                let cur_slot = prep.rt_glossy_cur_slot;
+                let prev_slot = prep.rt_glossy_prev_slot;
+                let rt_hw = rt_glossy_sys.half_w;
+                let rt_hh = rt_glossy_sys.half_h;
+                graph.add_pass(
+                    "rt_glossy_reflections_pass",
+                    RgPassFlags::NONE,
+                    |pb| {
+                        pb.read_buf(bvh_nodes_rg)
+                            .read_buf(imp.active_splats)
+                            .read_buf(imp.clusters)
+                            .read_buf(imp.instances)
+                            .read_buf(sub_buckets_rg)
+                            .read_buf(sub_perm_rg)
+                            .sample_tex(gbuf.depth)
+                            .sample_tex(gbuf.normal)
+                            .sample_tex(gbuf.shade_normal)
+                            .sample_tex(gbuf.pbr)
+                            .sample_tex(gbuf.velocity)
+                            .sample_tex(surfel_active_rg)
+                            .storage_tex_write(rt_glossy_out_rg);
+                    },
+                    move |ctx| {
+                        let gx = rt_hw.div_ceil(8).max(1);
+                        let gy = rt_hh.div_ceil(8).max(1);
+
+                        // 1. Trace 1-spp GGX VNDF glossy ray through shared Cluster-BVH
+                        let trace_keys = [
+                            PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                            PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
+                            PhysicalBindingKey::buffer(rt_glossy_sys.u_pid, 0),
+                            PhysicalBindingKey::buffer(sbvh.bvh_nodes_pid, sbvh.bvh_nodes_gen),
+                            ctx.resources.buf_binding_key(imp.clusters),
+                            ctx.resources.buf_binding_key(sub_buckets_rg),
+                            ctx.resources.buf_binding_key(sub_perm_rg),
+                            ctx.resources.buf_binding_key(imp.active_splats),
+                            ctx.resources.buf_binding_key(imp.instances),
+                            ctx.resources.tex_binding_key(gbuf.depth),
+                            ctx.resources.tex_binding_key(gbuf.normal),
+                            ctx.resources.tex_binding_key(gbuf.shade_normal),
+                            ctx.resources.tex_binding_key(gbuf.pbr),
+                            PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
+                            ctx.resources.tex_binding_key(surfel_active_rg),
+                            PhysicalBindingKey::texture(res.ids.env_pmrem_tex, res.env_ibl.generation()),
+                            PhysicalBindingKey::sampler(res.ids.linear_sampler),
+                            PhysicalBindingKey::texture(rt_glossy_sys.output_pid, rt_glossy_sys.target_gen + 1000),
+                        ];
+                        let trace_bg = ctx.bind_cache.get_or_create(
+                            rt_glossy_sys.trace_layout_key,
+                            &trace_keys,
+                            || {
+                                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("rt_glossy_trace_bg"),
+                                    layout: &rt_glossy_sys.trace_bgl,
+                                    entries: &[
+                                        wgpu::BindGroupEntry { binding: 0, resource: res.cam_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 1, resource: res.lighting_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 2, resource: rt_glossy_sys.glossy_u_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 3, resource: sbvh.bvh_nodes_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 4, resource: ctx.resources.buffer(imp.clusters).as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 5, resource: ctx.resources.buffer(sub_buckets_rg).as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 6, resource: ctx.resources.buffer(sub_perm_rg).as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 7, resource: ctx.resources.buffer(imp.active_splats).as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 8, resource: ctx.resources.buffer(imp.instances).as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
+                                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
+                                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.shade_normal)) },
+                                        wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
+                                        wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&res.blue_noise_view) },
+                                        wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(surfel_active_rg)) },
+                                        wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(res.env_ibl.view()) },
+                                        wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::Sampler(&res.linear_sampler) },
+                                        wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.raw_view) },
+                                    ],
+                                })
+                            },
+                        );
+                        {
+                            let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("rt_glossy_trace"),
+                                timestamp_writes: res.gpu_profiler.compute_writes("rt_glossy_trace"),
+                            });
+                            cpass.set_pipeline(&rt_glossy_sys.trace_pipeline);
+                            cpass.set_bind_group(0, trace_bg.as_ref(), &[]);
+                            cpass.dispatch_workgroups(gx, gy, 1);
+                        }
+
+                        // 2. Virtual-reflection-point temporal accumulation: raw + hist[prev] -> hist[cur] + geom[cur]
+                        let temp_keys = [
+                            PhysicalBindingKey::buffer(rt_glossy_sys.u_pid, 0),
+                            PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                            PhysicalBindingKey::buffer(res.ids.temporal_buf, 0),
+                            PhysicalBindingKey::texture(rt_glossy_sys.output_pid, rt_glossy_sys.target_gen * 16 + (cur_slot as u64) * 2 + 1),
+                            ctx.resources.tex_binding_key(gbuf.depth),
+                            ctx.resources.tex_binding_key(gbuf.normal),
+                            ctx.resources.tex_binding_key(gbuf.pbr),
+                            ctx.resources.tex_binding_key(gbuf.velocity),
+                        ];
+                        let temp_bg = ctx.bind_cache.get_or_create(
+                            rt_glossy_sys.denoise_layout_key,
+                            &temp_keys,
+                            || {
+                                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("rt_glossy_temporal_bg"),
+                                    layout: &rt_glossy_sys.denoise_bgl,
+                                    entries: &[
+                                        wgpu::BindGroupEntry { binding: 0, resource: rt_glossy_sys.glossy_u_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 1, resource: res.cam_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 2, resource: res.temporal_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.raw_view) },
+                                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.hist_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
+                                        wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
+                                        wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
+                                        wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
+                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.geom_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.hist_view[cur_slot]) },
+                                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.geom_view[cur_slot]) },
+                                    ],
+                                })
+                            },
+                        );
+                        {
+                            let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("rt_glossy_temporal"),
+                                timestamp_writes: res.gpu_profiler.compute_writes("rt_glossy_temporal"),
+                            });
+                            cpass.set_pipeline(&rt_glossy_sys.temporal_pipeline);
+                            cpass.set_bind_group(0, temp_bg.as_ref(), &[]);
+                            cpass.dispatch_workgroups(gx, gy, 1);
+                        }
+
+                        // 3. 2-pass Roughness-Adaptive À-Trous filter: hist[cur] -> atrous_tmp -> out_view
+                        let a0_keys = [
+                            PhysicalBindingKey::buffer(rt_glossy_sys.u_pid, 1),
+                            PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                            PhysicalBindingKey::buffer(res.ids.temporal_buf, 0),
+                            PhysicalBindingKey::texture(rt_glossy_sys.output_pid, rt_glossy_sys.target_gen * 16 + (cur_slot as u64) * 2 + 5),
+                            ctx.resources.tex_binding_key(gbuf.depth),
+                            ctx.resources.tex_binding_key(gbuf.normal),
+                            ctx.resources.tex_binding_key(gbuf.pbr),
+                            ctx.resources.tex_binding_key(gbuf.velocity),
+                        ];
+                        let a0_bg = ctx.bind_cache.get_or_create(
+                            rt_glossy_sys.denoise_layout_key,
+                            &a0_keys,
+                            || {
+                                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("rt_glossy_atrous0_bg"),
+                                    layout: &rt_glossy_sys.denoise_bgl,
+                                    entries: &[
+                                        wgpu::BindGroupEntry { binding: 0, resource: rt_glossy_sys.atrous_u_bufs[0].as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 1, resource: res.cam_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 2, resource: res.temporal_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.hist_view[cur_slot]) },
+                                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.hist_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
+                                        wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
+                                        wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
+                                        wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
+                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.geom_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.atrous_tmp_view) },
+                                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.raw_view) },
+                                    ],
+                                })
+                            },
+                        );
+                        let a1_keys = [
+                            PhysicalBindingKey::buffer(rt_glossy_sys.u_pid, 2),
+                            PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                            PhysicalBindingKey::buffer(res.ids.temporal_buf, 0),
+                            PhysicalBindingKey::texture(rt_glossy_sys.output_pid, rt_glossy_sys.target_gen * 16 + (cur_slot as u64) * 2 + 9),
+                            ctx.resources.tex_binding_key(gbuf.depth),
+                            ctx.resources.tex_binding_key(gbuf.normal),
+                            ctx.resources.tex_binding_key(gbuf.pbr),
+                            ctx.resources.tex_binding_key(gbuf.velocity),
+                        ];
+                        let a1_bg = ctx.bind_cache.get_or_create(
+                            rt_glossy_sys.denoise_layout_key,
+                            &a1_keys,
+                            || {
+                                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("rt_glossy_atrous1_bg"),
+                                    layout: &rt_glossy_sys.denoise_bgl,
+                                    entries: &[
+                                        wgpu::BindGroupEntry { binding: 0, resource: rt_glossy_sys.atrous_u_bufs[1].as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 1, resource: res.cam_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 2, resource: res.temporal_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.atrous_tmp_view) },
+                                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.hist_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
+                                        wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
+                                        wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
+                                        wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
+                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.geom_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.out_view) },
+                                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.raw_view) },
+                                    ],
+                                })
+                            },
+                        );
+                        {
+                            let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("rt_glossy_atrous_0"),
+                                timestamp_writes: res.gpu_profiler.compute_writes("rt_glossy_atrous_0"),
+                            });
+                            cpass.set_pipeline(&rt_glossy_sys.atrous_pipeline);
+                            cpass.set_bind_group(0, a0_bg.as_ref(), &[]);
+                            cpass.dispatch_workgroups(gx, gy, 1);
+                        }
+                        {
+                            let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("rt_glossy_atrous_1"),
+                                timestamp_writes: res.gpu_profiler.compute_writes("rt_glossy_atrous_1"),
+                            });
+                            cpass.set_pipeline(&rt_glossy_sys.atrous_pipeline);
+                            cpass.set_bind_group(0, a1_bg.as_ref(), &[]);
+                            cpass.dispatch_workgroups(gx, gy, 1);
+                        }
+                    },
+                );
+            }
+        }
+
         // ─── Pass 4C: Multi-Tier Indirect GI (Sky SH + Surfel Clipmap + World 3D RC) & Hi-Z SSR ─
         let gi_target = graph.create_texture(RgTextureDesc::d2(
             if use_bilateral_upsample {
@@ -11809,6 +13548,7 @@ impl SplatRenderer {
                     .sample_tex(ao_bent)
                     .sample_tex(gbuf.albedo)
                     .sample_tex(gbuf.normal)
+                    .sample_tex(gbuf.shade_normal)
                     .sample_tex(gbuf.depth)
                     .sample_tex(gbuf.pbr)
                     .sample_tex(gbuf.mat_kind)
@@ -11816,6 +13556,8 @@ impl SplatRenderer {
                     .sample_tex(surfel_active_rg)
                     .sample_tex(wrc_c1_sh_active_rg)
                     .sample_tex(wrc_far_sh_active_rg)
+                    .sample_tex(gbuf.shade_normal)
+                    .sample_tex(rt_glossy_out_rg)
                     .color_target(gi_target);
             },
             move |ctx| {
@@ -11838,6 +13580,9 @@ impl SplatRenderer {
                     ctx.resources.tex_binding_key(wrc_c1_sh_active_rg),
                     PhysicalBindingKey::buffer(res.world_rc.u_pids[0], 0),
                     ctx.resources.tex_binding_key(wrc_far_sh_active_rg),
+                    ctx.resources.tex_binding_key(gbuf.shade_normal),
+                    PhysicalBindingKey::texture(res.ids.env_pmrem_tex, res.env_ibl.generation()),
+                    ctx.resources.tex_binding_key(rt_glossy_out_rg),
                 ];
                 let bg = ctx.bind_cache.get_or_create(
                     res.gi_ssr_layout_key,
@@ -11866,6 +13611,9 @@ impl SplatRenderer {
                             &wrc_targets.c0_sh_buf,
                             &res.world_rc.u_bufs[0],
                             ctx.resources.texture_view(wrc_far_sh_active_rg),
+                            ctx.resources.texture_view(gbuf.shade_normal),
+                            res.env_ibl.view(),
+                            ctx.resources.texture_view(rt_glossy_out_rg),
                         )
                     },
                 );
@@ -12200,6 +13948,7 @@ impl SplatRenderer {
                         .read_buf(vol_shadow_slots_rg)
                         .sample_tex(gbuf.albedo)
                         .sample_tex(gbuf.normal)
+                        .sample_tex(gbuf.shade_normal)
                         .sample_tex(gbuf.depth)
                         .sample_tex(gbuf.pbr)
                         .sample_tex(gbuf.mat_kind)
@@ -12227,6 +13976,7 @@ impl SplatRenderer {
                         ctx.resources.tex_binding_key(ml_spec_rg),
                         PhysicalBindingKey::sampler(res.ids.linear_sampler),
                         dir_cookie_key,
+                        ctx.resources.tex_binding_key(gbuf.shade_normal),
                     ];
                     let bg = ctx.bind_cache.get_or_create(
                         res.deferred_pbr_layout_key,
@@ -12250,6 +14000,7 @@ impl SplatRenderer {
                                 ctx.resources.texture_view(ml_spec_rg),
                                 &res.linear_sampler,
                                 dir_cookie_view,
+                                ctx.resources.texture_view(gbuf.shade_normal),
                             )
                         },
                     );
@@ -12314,6 +14065,7 @@ impl SplatRenderer {
                         .sample_tex(ao_bent)
                         .sample_tex(gbuf.albedo)
                         .sample_tex(gbuf.normal)
+                        .sample_tex(gbuf.shade_normal)
                         .sample_tex(gbuf.depth)
                         .sample_tex(gbuf.pbr)
                         .sample_tex(gbuf.mat_kind)
@@ -12321,6 +14073,7 @@ impl SplatRenderer {
                         .sample_tex(surfel_active_rg)
                         .sample_tex(wrc_c1_sh_active_rg)
                         .sample_tex(wrc_far_sh_active_rg)
+                        .sample_tex(gbuf.shade_normal)
                         .color_target(split_gi);
                 },
                 move |ctx| {
@@ -12343,6 +14096,9 @@ impl SplatRenderer {
                         ctx.resources.tex_binding_key(wrc_c1_sh_active_rg),
                         PhysicalBindingKey::buffer(res.world_rc.u_pids[0], 0),
                         ctx.resources.tex_binding_key(wrc_far_sh_active_rg),
+                        ctx.resources.tex_binding_key(gbuf.shade_normal),
+                        PhysicalBindingKey::texture(res.ids.env_pmrem_tex, res.env_ibl.generation()),
+                        ctx.resources.tex_binding_key(rt_glossy_out_rg),
                     ];
                     let bg = ctx.bind_cache.get_or_create(
                         res.gi_ssr_layout_key,
@@ -12371,6 +14127,9 @@ impl SplatRenderer {
                                 &wrc_targets.c0_sh_buf,
                                 &res.world_rc.u_bufs[0],
                                 ctx.resources.texture_view(wrc_far_sh_active_rg),
+                                ctx.resources.texture_view(gbuf.shade_normal),
+                                res.env_ibl.view(),
+                                ctx.resources.texture_view(rt_glossy_out_rg),
                             )
                         },
                     );
@@ -16159,6 +17918,7 @@ impl SplatRenderer {
         let shadows = ShadowMapBundle {
             shadow_bvh: &self.shadow_bvh,
             megalights: &self.megalights,
+            rt_glossy: &self.rt_glossy,
         };
         let surfel_vol_a = &self.surfel_vol_a;
         let surfel_vol_b = &self.surfel_vol_b;
@@ -16188,6 +17948,9 @@ impl SplatRenderer {
             prep.cpu_draw_count,
             prep.sh_eval_active,
             prep.normal_filter_mode,
+            prep.split_shading_normal,
+            prep.raster_mode,
+            prep.compact_32b_active,
             prep.opaque_earlyz_active,
             prep.cluster_cull_active,
             Some((custom_graphs, dyn_tex)),
@@ -16427,6 +18190,9 @@ impl SplatRenderer {
         let saved_ml_ping = self.megalights.ping;
         let saved_ml_fc = self.megalights.frame_counter;
         let saved_ml_sig = self.megalights.last_light_sig;
+        let saved_rtg_hist = self.rt_glossy.history_valid;
+        let saved_rtg_ping = self.rt_glossy.ping;
+        let saved_rtg_fc = self.rt_glossy.frame_counter;
         let mut prep = self.prepare_frame_inputs(
             device,
             queue,
@@ -16465,6 +18231,9 @@ impl SplatRenderer {
         self.megalights.ping = saved_ml_ping;
         self.megalights.frame_counter = saved_ml_fc;
         self.megalights.last_light_sig = saved_ml_sig;
+        self.rt_glossy.history_valid = saved_rtg_hist;
+        self.rt_glossy.ping = saved_rtg_ping;
+        self.rt_glossy.frame_counter = saved_rtg_fc;
         prep.run_world_rc = false;
         prep.wrc_ping = saved_wrc_ping;
         prep.wrc_far_ping = saved_wrc_far_ping;
@@ -16481,6 +18250,7 @@ impl SplatRenderer {
         let shadows = ShadowMapBundle {
             shadow_bvh: &self.shadow_bvh,
             megalights: &self.megalights,
+            rt_glossy: &self.rt_glossy,
         };
         let surfel_vol_a = &self.surfel_vol_a;
         let surfel_vol_b = &self.surfel_vol_b;
@@ -16508,6 +18278,9 @@ impl SplatRenderer {
             prep.cpu_draw_count,
             prep.sh_eval_active,
             prep.normal_filter_mode,
+            prep.split_shading_normal,
+            prep.raster_mode,
+            prep.compact_32b_active,
             prep.opaque_earlyz_active,
             prep.cluster_cull_active,
             None,
@@ -16650,6 +18423,7 @@ impl SplatRenderer {
         let shadows = ShadowMapBundle {
             shadow_bvh: &self.shadow_bvh,
             megalights: &self.megalights,
+            rt_glossy: &self.rt_glossy,
         };
         let surfel_vol_a = &self.surfel_vol_a;
         let surfel_vol_b = &self.surfel_vol_b;
@@ -16677,6 +18451,9 @@ impl SplatRenderer {
             prep.cpu_draw_count,
             prep.sh_eval_active,
             prep.normal_filter_mode,
+            prep.split_shading_normal,
+            prep.raster_mode,
+            prep.compact_32b_active,
             prep.opaque_earlyz_active,
             prep.cluster_cull_active,
             Some((custom_graphs, dyn_tex)),
@@ -16964,6 +18741,7 @@ impl SplatRenderer {
         let shadows = ShadowMapBundle {
             shadow_bvh: &self.shadow_bvh,
             megalights: &self.megalights,
+            rt_glossy: &self.rt_glossy,
         };
         let surfel_vol_a = &self.surfel_vol_a;
         let surfel_vol_b = &self.surfel_vol_b;
@@ -16980,6 +18758,9 @@ impl SplatRenderer {
             ml_cur_slot: self.megalights.ping,
             ml_prev_slot: 1 - self.megalights.ping,
             ml_is_crisp: false,
+            run_rt_glossy: false,
+            rt_glossy_cur_slot: self.rt_glossy.ping,
+            rt_glossy_prev_slot: 1 - self.rt_glossy.ping,
             has_active_cluster_lights: !self.scene_lighting.local_lights.is_empty()
                 || !self.scene_lighting.area_lights.is_empty(),
             has_visible_area_lights: false,
@@ -17021,6 +18802,9 @@ impl SplatRenderer {
             compare_mode: DebugCompareMode::Single,
             pipeline_mode: self.last_pipeline_mode,
             normal_filter_mode: NormalFilterMode::ScreenBilateral,
+            split_shading_normal: false,
+            raster_mode: SplatRasterMode::LegacyEarlyZ,
+            compact_32b_active: false,
             opaque_earlyz_active: false,
             cluster_cull_active: false,
             glyph_ascii_atlas_slot: String::new(),
@@ -17040,9 +18824,11 @@ impl SplatRenderer {
         };
 
         let mut graph = RenderGraphBuilder::new();
+        let retained_normal = graph.import_texture("retained_normal", ExternalTexture::retained(&rt_n));
         let gbuf = SceneGBuffer {
             albedo: graph.import_texture("retained_albedo", ExternalTexture::retained(&rt_alb)),
-            normal: graph.import_texture("retained_normal", ExternalTexture::retained(&rt_n)),
+            normal: retained_normal,
+            shade_normal: retained_normal,
             depth: graph.import_texture("retained_depth", ExternalTexture::retained(&rt_d)),
             pbr: graph.import_texture("retained_pbr", ExternalTexture::retained(&rt_pbr)),
             mat_kind: graph.import_texture("retained_mat_kind", ExternalTexture::retained(&rt_mk)),
@@ -18144,6 +19930,9 @@ fn make_gi_ssr_bg(
     wrc_c0_sh: &wgpu::Buffer,
     wrc_u: &wgpu::Buffer,
     wrc_far_sh: &wgpu::TextureView,
+    shade_normal: &wgpu::TextureView,
+    env_pmrem: &wgpu::TextureView,
+    rt_glossy: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("gi_ssr_bg"),
@@ -18169,6 +19958,9 @@ fn make_gi_ssr_bg(
             wgpu::BindGroupEntry { binding: 17, resource: wrc_c0_sh.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 18, resource: wrc_u.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(wrc_far_sh) },
+            wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(shade_normal) },
+            wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(env_pmrem) },
+            wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(rt_glossy) },
         ],
     })
 }
@@ -18403,6 +20195,7 @@ fn make_deferred_pbr_bg(
     ml_spec: &wgpu::TextureView,
     linear_sampler: &wgpu::Sampler,
     dir_cookie: &wgpu::TextureView,
+    shade_normal: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("deferred_pbr_bg"),
@@ -18423,6 +20216,7 @@ fn make_deferred_pbr_bg(
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(ml_spec) },
             wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::Sampler(linear_sampler) },
             wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(dir_cookie) },
+            wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(shade_normal) },
         ],
     })
 }
@@ -25711,5 +27505,432 @@ mod tests {
             renderer.last_graph_stats().live_pass_names.contains(&"water_underwater_pass"),
             "Submerged/near-surface camera must trigger water_underwater_pass"
         );
+    }
+
+    #[test]
+    fn p1_visbuffer_2dgs_gstex_and_stochastic_alpha_render_cleanly() {
+        use engine_splat::types::{
+            GSTEX_FLAG_HAS_ALBEDO, GSTEX_FLAG_HAS_ORM, GpuInstance, GstexInstanceMetaGpu,
+            GstexMaterialLayer, INSTANCE_FLAG_HAS_GSTEX, MaterialGpu, SplatGstexUvGpu,
+            canonical_splat_onb, covariance_from_basis,
+        };
+
+        let gpu = engine_gpu::context::GpuContext::new_headless().expect("headless gpu");
+        let palettes = engine_core::palette::builtin_palettes();
+
+        // Single large flat horizontal splat at origin with GStex 2x2 red/blue checkerboard texture
+        let n = glam::Vec3::Y;
+        let (b1, b2) = canonical_splat_onb(n);
+        let cov = covariance_from_basis(b1, b2, n, 1.4, 1.4, 0.02);
+        let splat_opaque = SplatGpu::new(
+            glam::Vec3::ZERO,
+            0.995,
+            cov,
+            [128, 128, 128], // neutral flat fallback color
+            0,
+            1,
+            engine_core::render_settings::FootprintShape::SoftGaussian,
+            0,
+            n,
+            engine_core::render_settings::AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        );
+        // Translucent overlapping splat off to one corner to exercise StochasticSplats + TAA
+        // without blocking the entire GStex splat below it when stochastic_alpha is disabled.
+        let splat_trans = SplatGpu::new(
+            glam::Vec3::new(0.85, 0.25, 0.85),
+            0.50,
+            covariance_from_basis(b1, b2, n, 0.22, 0.22, 0.02),
+            [40, 230, 80],
+            0,
+            1,
+            engine_core::render_settings::FootprintShape::SoftGaussian,
+            0,
+            n,
+            engine_core::render_settings::AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let splats = vec![splat_opaque, splat_trans];
+        let splat_inst_ids = vec![0u32, 1u32];
+
+        let mut inst0 = GpuInstance::from_transform(1, glam::Mat4::IDENTITY, true);
+        inst0.entity_id_flags[2] |= INSTANCE_FLAG_HAS_GSTEX;
+        let inst1 = GpuInstance::from_transform(2, glam::Mat4::IDENTITY, true);
+        let instances = vec![inst0, inst1];
+
+        let mut pool = GpuSplatPool::new(&gpu.device, 16);
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &splat_inst_ids, &instances);
+        pool.upload_materials(&gpu.device, &gpu.queue, &[MaterialGpu::default()]);
+
+        // Build 64x64 high-contrast red vs blue half-and-half GStex layer (min supported atlas dim = 64)
+        let dim = 64u32;
+        let mut alb = Vec::with_capacity((dim * dim * 4) as usize);
+        let mut orm = Vec::with_capacity((dim * dim * 4) as usize);
+        for _y in 0..dim {
+            for x in 0..dim {
+                if x < dim / 2 {
+                    alb.extend_from_slice(&[240, 30, 30, 255]);
+                    orm.extend_from_slice(&[40, 0, 255, 255]);
+                } else {
+                    alb.extend_from_slice(&[30, 40, 240, 255]);
+                    orm.extend_from_slice(&[230, 220, 255, 255]);
+                }
+            }
+        }
+        let layer = GstexMaterialLayer {
+            albedo_srgba: alb,
+            normal_rgba: Vec::new(),
+            orm_rgba: orm,
+            flags: GSTEX_FLAG_HAS_ALBEDO | GSTEX_FLAG_HAS_ORM,
+            normal_scale: 1.0,
+        };
+        let guv = SplatGstexUvGpu::new(
+            [0.5, 0.5],
+            [0.45, 0.0],
+            [0.0, 0.45],
+            0,
+            GSTEX_FLAG_HAS_ALBEDO | GSTEX_FLAG_HAS_ORM,
+            1.0,
+        );
+        let gmeta = vec![
+            GstexInstanceMetaGpu {
+                uv_offset: 0,
+                splat_count: 1,
+                base_splat: 0,
+                layer_flags: 0x10000,
+            },
+            GstexInstanceMetaGpu::default(),
+        ];
+        pool.upload_gstex_sideband(&gpu.device, &gpu.queue, &[guv], &gmeta, dim, &[layer], 1);
+
+        let mut settings = RenderSettings::default();
+        settings.pipeline_mode = StylizationPipelineMode::None;
+        settings.raster_mode = SplatRasterMode::VisBuffer2dgs;
+        settings.stochastic_alpha = false;
+        settings.pixel_scale = 1;
+        settings.lighting.gi_tier = GiTier::SkyShOnly;
+        settings.debug_view = DebugView::RawSplats;
+
+        let mut camera = OrbitCamera::new_isometric();
+        camera.projection = engine_core::camera::ProjectionMode::Perspective;
+        camera.target = glam::Vec3::ZERO;
+        camera.distance = 3.2;
+        camera.yaw = 0.0;
+        camera.pitch = 1.45; // top-down looking right at the GStex splat
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            128,
+            128,
+            1,
+            &palettes[0],
+            &settings,
+        );
+
+        let (_, _, rgba_albedo) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let center_px = &rgba_albedo[((64 * 128 + 64) * 4)..((64 * 128 + 64) * 4 + 4)];
+        let left_px = &rgba_albedo[((64 * 128 + 48) * 4)..((64 * 128 + 48) * 4 + 4)];
+        let right_px = &rgba_albedo[((64 * 128 + 80) * 4)..((64 * 128 + 80) * 4 + 4)];
+        let mut red_px = 0usize;
+        let mut blue_px = 0usize;
+        let mut non_bg_px = 0usize;
+        for px in rgba_albedo.chunks_exact(4) {
+            if px[0] > 20 || px[1] > 20 || px[2] > 20 {
+                non_bg_px += 1;
+            }
+            if px[0] > 180 && px[2] < 80 {
+                red_px += 1;
+            }
+            if px[2] > 180 && px[0] < 80 {
+                blue_px += 1;
+            }
+        }
+        assert!(
+            red_px > 50 && blue_px > 50,
+            "Single GStex splat must resolve BOTH red ({red_px}) and blue ({blue_px}) regions (non_bg={non_bg_px}, left={left_px:?}, center={center_px:?}, right={right_px:?})!"
+        );
+
+        // Now verify StochasticSplats + TAA temporal convergence over 8 frames
+        settings.debug_view = DebugView::Final;
+        settings.stochastic_alpha = true;
+        settings.post.upscaler_mode = UpscalerMode::Taa;
+        let mut prev_frame = Vec::new();
+        for f in 0..8u32 {
+            let (_, _, rgba) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &splats,
+                &camera,
+                &settings,
+                f as f32 * 0.016,
+                1,
+            );
+            assert!(
+                rgba.iter().any(|&v| v > 10),
+                "StochasticSplats + TAA frame {f} must produce non-black output"
+            );
+            prev_frame = rgba;
+        }
+        assert_eq!(prev_frame.len(), 128 * 128 * 4);
+    }
+
+    #[test]
+    fn p2_rt_glossy_bvh_reflections_restir_di_and_compact32_verify_on_gpu() {
+        use engine_core::lighting::{LocalLightKind, SceneLightingInput, SceneLocalLight};
+        use engine_splat::types::{GpuInstance, MaterialGpu, covariance_from_basis};
+
+        let gpu = engine_gpu::context::GpuContext::new_headless().expect("headless gpu");
+        let palettes = engine_core::palette::builtin_palettes();
+
+        // Build a smooth metallic floor at y=0 (instance 0, mat 0: rough=0.06, metal=0.95)
+        // plus a vivid red overhead ceiling slab at y=2.6 (instance 1, mat 1) positioned OFF-SCREEN
+        // so Hi-Z SSR cannot see it, proving Cluster-BVH Glossy RT Reflections hit off-screen geometry!
+        let mut splats = Vec::new();
+        let mut inst_ids = Vec::new();
+        let floor_cov = covariance_from_basis(glam::Vec3::X, glam::Vec3::Z, glam::Vec3::Y, 0.45, 0.45, 0.03);
+        for gz in -4i32..=4i32 {
+            for gx in -4i32..=4i32 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(gx as f32 * 0.6, 0.0, gz as f32 * 0.6),
+                    0.99,
+                    floor_cov,
+                    [220, 220, 225],
+                    0,
+                    0,
+                    engine_core::render_settings::FootprintShape::HardDisc,
+                    0,
+                    glam::Vec3::Y,
+                    engine_core::render_settings::AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                inst_ids.push(0u32);
+            }
+        }
+        // Large vivid red overhead ceiling (y = 2.6, facing downward)
+        let ceil_cov = covariance_from_basis(glam::Vec3::X, glam::Vec3::Z, -glam::Vec3::Y, 0.65, 0.65, 0.05);
+        for gz in -5i32..=5i32 {
+            for gx in -5i32..=5i32 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(gx as f32 * 0.8, 2.6, gz as f32 * 0.8),
+                    0.99,
+                    ceil_cov,
+                    [255, 25, 20],
+                    0,
+                    0,
+                    engine_core::render_settings::FootprintShape::HardDisc,
+                    0,
+                    -glam::Vec3::Y,
+                    engine_core::render_settings::AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                inst_ids.push(1u32);
+            }
+        }
+
+        let instances = vec![
+            GpuInstance::from_transform(1, glam::Mat4::IDENTITY, true).with_material_id(0, false),
+            GpuInstance::from_transform(2, glam::Mat4::IDENTITY, true).with_material_id(1, false),
+        ];
+        let mats = vec![
+            MaterialGpu::from_params(
+                [220, 220, 225],
+                1.0,
+                0.95, // metallic mirror
+                0.06, // smooth glossy
+                1.0,
+                1.0,
+                [0.0; 3],
+                0.0,
+                1, // SHADING_DEFAULT_LIT
+                0.0,
+                0.1,
+                [0; 3],
+                0.0,
+                engine_core::render_settings::FootprintShape::HardDisc,
+                0,
+                0,
+                0,
+                false,
+                false,
+                true,
+            ),
+            MaterialGpu::from_params(
+                [255, 25, 20],
+                1.0,
+                0.0,
+                0.85,
+                0.5,
+                1.0,
+                [0.0; 3],
+                0.0,
+                1, // SHADING_DEFAULT_LIT
+                0.0,
+                0.1,
+                [0; 3],
+                0.0,
+                engine_core::render_settings::FootprintShape::HardDisc,
+                0,
+                0,
+                0,
+                false,
+                false,
+                false,
+            ),
+        ];
+
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &instances);
+        pool.upload_materials(&gpu.device, &gpu.queue, &mats);
+        pool.upload_compact_32b_from_rest(&gpu.device, &gpu.queue, &splats, &inst_ids, &instances);
+        assert!(pool.compact_32b_ready());
+        assert_eq!(
+            pool.compact_splats_buf.size() * 2,
+            (pool.compact_splat_cap as u64) * 64
+        );
+
+        let mut settings = RenderSettings::default();
+        settings.pipeline_mode = StylizationPipelineMode::None;
+        settings.pixel_scale = 1;
+        settings.lighting.gi_tier = GiTier::WorldRcVctSsr;
+        settings.lighting.rt_glossy_reflections = true;
+        settings.lighting.rt_glossy_max_roughness = 0.45;
+        settings.lighting.restir_di_enabled = true;
+        settings.sun_elevation_deg = 70.0;
+        settings.sun_intensity = 2.0;
+
+        // Look down at the metallic floor so the red ceiling at y=2.6 is completely OFF-SCREEN
+        let mut camera = OrbitCamera::new_isometric();
+        camera.projection = engine_core::camera::ProjectionMode::Perspective;
+        camera.target = glam::Vec3::new(0.0, 0.0, 0.0);
+        camera.distance = 3.2;
+        camera.yaw = 0.0;
+        camera.pitch = 0.72;
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            160,
+            120,
+            1,
+            &palettes[0],
+            &settings,
+        );
+
+        // Add 16 dynamic point lights to exercise MegaLights ReSTIR DI temporal + spatial reuse!
+        let mut scene_l = SceneLightingInput::default();
+        for i in 0..16u32 {
+            let ang = (i as f32) * std::f32::consts::TAU / 16.0;
+            scene_l.local_lights.push(SceneLocalLight {
+                kind: LocalLightKind::Point,
+                position: [ang.cos() * 2.4, 1.4, ang.sin() * 2.4],
+                direction: [0.0, -1.0, 0.0],
+                color_srgb: [1.0, 0.85, 0.65],
+                intensity: 1.5,
+                radius: 8.0,
+                source_radius: 0.15,
+                cast_shadows: true,
+                ..Default::default()
+            });
+        }
+        renderer.set_scene_lighting(scene_l);
+
+        // 1. Render 4 frames with RT Glossy + ReSTIR DI active
+        let mut rgba_rt = Vec::new();
+        for f in 0..4u32 {
+            let (_, _, rgba) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &splats,
+                &camera,
+                &settings,
+                f as f32 * 0.016,
+                1,
+            );
+            rgba_rt = rgba;
+        }
+        assert!(
+            renderer
+                .last_graph_stats()
+                .live_pass_names
+                .contains(&"rt_glossy_reflections_pass"),
+            "rt_glossy_reflections_pass must execute when rt_glossy_reflections is enabled"
+        );
+
+        // Check Reflections debug view: center mirror floor must reflect the OFF-SCREEN RED ceiling!
+        settings.debug_view = DebugView::Reflections;
+        let (_, _, refl_on) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &camera,
+            &settings,
+            0.08,
+            1,
+        );
+        let center_on = &refl_on[((60 * 160 + 80) * 4)..((60 * 160 + 80) * 4 + 4)];
+        assert!(
+            center_on[0] > center_on[2].saturating_add(25),
+            "Off-screen red ceiling must appear in metallic floor RT glossy reflection, got {center_on:?}"
+        );
+
+        // 2. Verify 32B static compact splat projection (`project_splats_compact32.wgsl`) parity
+        settings.debug_view = DebugView::RawSplats;
+        settings.sort_mode = SortMode::CpuCounting;
+        settings.use_compact_32b_static = false;
+        let (_, _, rgba_64b) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &camera,
+            &settings,
+            0.1,
+            1,
+        );
+        settings.use_compact_32b_static = true;
+        let (_, _, rgba_32b) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &camera,
+            &settings,
+            0.1,
+            1,
+        );
+        let mean_diff: f32 = rgba_64b
+            .iter()
+            .zip(rgba_32b.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs() as f32)
+            .sum::<f32>()
+            / (rgba_64b.len() as f32);
+        assert!(
+            mean_diff < 6.0,
+            "32B compact static splat projection must match 64B SplatGpu closely (mean_diff={mean_diff:.2})"
+        );
+        assert!(rgba_rt.iter().any(|&v| v > 10));
     }
 }

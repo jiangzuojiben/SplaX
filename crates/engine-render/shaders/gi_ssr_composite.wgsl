@@ -73,6 +73,9 @@ struct LightingUniform {
 @group(0) @binding(17) var<storage, read> wrc_c0_sh: array<vec4<f32>>;
 @group(0) @binding(18) var<uniform> wrc_u: WorldRcUniform;
 @group(0) @binding(19) var wrc_far_sh: texture_3d<f32>;
+@group(0) @binding(20) var gbuf_shade_normal: texture_2d<f32>;
+@group(0) @binding(21) var env_pmrem_tex: texture_2d<f32>;
+@group(0) @binding(22) var rt_glossy_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -142,11 +145,36 @@ fn eval_sky_sh_diffuse(n: vec3<f32>) -> vec3<f32> {
     return max(rgb, vec3<f32>(0.0));
 }
 
-// Procedural Split-Sum Sky Specular Radiance (roughness-convolved zenith/horizon/ground + sun lobe)
+fn oct_encode_env_uv(n_in: vec3<f32>) -> vec2<f32> {
+    let n = normalize(n_in);
+    var p = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    if (n.z <= 0.0) {
+        let s = vec2<f32>(select(-1.0, 1.0, p.x >= 0.0), select(-1.0, 1.0, p.y >= 0.0));
+        p = (vec2<f32>(1.0) - abs(p.yx)) * s;
+    }
+    return clamp(p * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+// Split-Sum Sky / HDRI Octahedral PMREM Specular Radiance
 fn eval_sky_specular(r_dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     let sky_i = light_u.sky_zenith.w;
     if (sky_i <= 1e-4) {
         return vec3<f32>(0.0);
+    }
+    // P0: Active HDRI Octahedral PMREM IBL (`gi_weights.y = env_hdri_active_intensity > 0`)
+    if (light_u.gi_weights.y > 1e-4) {
+        let yaw = light_u.rc_gi_params.w;
+        let cy = cos(yaw);
+        let sy = sin(yaw);
+        let env_d = vec3<f32>(
+            r_dir.x * cy - r_dir.z * sy,
+            r_dir.y,
+            r_dir.x * sy + r_dir.z * cy
+        );
+        let oct_uv = oct_encode_env_uv(env_d);
+        let mip = clamp(roughness, 0.0, 1.0) * 5.0;
+        let hdri_col = textureSampleLevel(env_pmrem_tex, linear_sampler, oct_uv, mip).rgb;
+        return max(hdri_col, vec3<f32>(0.0)) * (sky_i * light_u.gi_weights.y);
     }
     let y = clamp(r_dir.y, -1.0, 1.0);
     let blur = clamp(roughness * roughness, 0.0, 1.0);
@@ -316,6 +344,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let lpx = clamp(vec2<i32>(floor(in.uv * vec2<f32>(ldims))), vec2<i32>(0), ldims - vec2<i32>(1));
 
     let alb_a = textureLoad(gbuf_albedo, px, 0);
+    // P0: Compute high-frequency ShadingNormal + Kaplanyan screen-space derivative in uniform control flow
+    let depth_raw = textureLoad(gbuf_depth, px, 0).r;
+    let n_shade_raw = decode_octahedral_normal(textureLoad(gbuf_shade_normal, px, 0).xy);
+    let dndx = dpdx(n_shade_raw);
+    let dndy = dpdy(n_shade_raw);
+    let dalpha = max(abs(dpdx(alb_a.a)), abs(dpdy(alb_a.a)));
+    let ddepth_rel = max(abs(dpdx(depth_raw)), abs(dpdy(depth_raw))) / max(depth_raw, 0.25);
+    let spec_aa_edge_guard = select(1.0, 0.0, dalpha > 0.25 || ddepth_rel > 0.08);
+    let spec_aa_kernel_var = min(dot(dndx, dndx) + dot(dndy, dndy), 0.18) * spec_aa_edge_guard;
+
     let direct_s = textureLoad(direct_hdr, lpx, 0);
     let debug_mode = style.counts_debug.z;
 
@@ -378,7 +416,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let n = decode_octahedral_normal(textureLoad(gbuf_normal, px, 0).xy);
-    let depth = textureLoad(gbuf_depth, px, 0).r;
+    let n_shade = n_shade_raw;
+    let depth = depth_raw;
     var rough = select(f32(pbr_u.r) / 255.0, 0.72, is_clay || is_lighting_only);
     var metal = select(f32(pbr_u.g) / 255.0, 0.0, is_clay || is_lighting_only);
     if ((ovr_mask & 2u) != 0u) {
@@ -439,9 +478,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rough = mix(rough, min(rough, 0.08), wet);
     }
 
+    // P0: Kaplanyan & Hill (SIGGRAPH 2016) screen-space Geometric Specular AA in GGX alpha^2 space
+    let spec_aa_k = clamp(light_u.rc_gi_params.z, 0.0, 2.0);
+    if (spec_aa_k > 1e-4 && !is_clay && !is_lighting_only && (ovr_mask & 2u) == 0u) {
+        let alpha = rough * rough;
+        let alpha2_filt = clamp(
+            alpha * alpha + min(spec_aa_kernel_var * (0.35 * spec_aa_k), 0.18),
+            0.000016,
+            1.0
+        );
+        rough = sqrt(sqrt(alpha2_filt));
+    }
+
     let surf = build_surface_pbr(albedo, rough, metal, combined_ao, shading_model, mat);
-    let NoV = clamp(abs(dot(n, v)) + 1e-5, 1e-5, 1.0);
-    let r_vec = reflect(-v, n);
+    let NoV = clamp(abs(dot(n_shade, v)) + 1e-5, 1e-5, 1.0);
+    var r_vec = reflect(-v, n_shade);
+    let r_dot_g = dot(r_vec, n);
+    if (r_dot_g < 0.02) {
+        r_vec = normalize(r_vec + n * (0.02 - r_dot_g));
+    }
 
     let gi_tier = light_u.gi_flags.y; // 0 = SkyOnly, 1 = SurfelVct, 2 = WorldRcVctSsr (World 3D RC + VCT + SSR)
 
@@ -509,10 +564,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         indirect_diff = vct_combined_diff;
     }
 
-    // ─── 3-Band Specular Reflections: Evaluate Hi-Z SSR FIRST -> Skip 12-Step VCT Spec when ssr_blend >= 0.98 ─
+    // ─── 4-Band Specular Reflections: Hi-Z SSR -> Cluster-BVH RT Glossy -> Aniso VCT -> World RC / HDRI PMREM ─
     let eff_rough = select(surf.roughness, min(surf.roughness, surf.clear_coat_roughness), surf.shading_model == SHADING_CLEAR_COAT);
     let ssr_max_rough = clamp(light_u.rc_gi_params.x, 0.05, 0.75);
+    let rt_glossy_on = (light_u.gi_flags.w & 2u) != 0u && show_ssr;
+    let rt_glossy_max_rough = clamp(f32((light_u.gi_flags.w >> 8u) & 0xFFu) / 255.0, 0.05, 0.75);
     let wrc_sky_occ = select(0.0, (1.0 - wrc_sample.sky_t) * wrc_cov, wrc_valid);
+
+    var rt_glossy_rad = vec3<f32>(0.0);
+    var rt_glossy_blend = 0.0;
+    if (rt_glossy_on && eff_rough < rt_glossy_max_rough) {
+        let gs = textureSampleLevel(rt_glossy_tex, linear_sampler, in.uv, 0.0);
+        if (gs.a > 0.01) {
+            let rough_fade_rt = clamp((rt_glossy_max_rough - eff_rough) / max(min(0.10, rt_glossy_max_rough * 0.35), 1e-4), 0.0, 1.0);
+            rt_glossy_rad = karis_clamp(max(gs.rgb, vec3<f32>(0.0)), 10.0);
+            rt_glossy_blend = clamp(gs.a * rough_fade_rt, 0.0, 1.0);
+        }
+    }
 
     var ssr_hit_rad = vec3<f32>(0.0);
     var ssr_blend = 0.0;
@@ -545,7 +613,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (ssr_blend >= 0.90 && debug_mode != 25u) {
-        indirect_spec = mix(sky_spec * (1.0 - wrc_sky_occ), ssr_hit_rad, ssr_blend);
+        let base_spec = select(sky_spec * (1.0 - wrc_sky_occ), mix(sky_spec * (1.0 - wrc_sky_occ), rt_glossy_rad, rt_glossy_blend), rt_glossy_blend > 0.0);
+        indirect_spec = mix(base_spec, ssr_hit_rad, ssr_blend);
+    } else if (rt_glossy_blend >= 0.95 && debug_mode != 25u) {
+        indirect_spec = mix(rt_glossy_rad, ssr_hit_rad, ssr_blend);
     } else {
         let use_rough_rc_spec = eff_rough >= 0.60 || (eff_rough >= 0.48 && surf.metallic < 0.15);
         if (wrc_valid && wrc_cov > 0.98 && use_rough_rc_spec) {
@@ -569,6 +640,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             indirect_spec = sky_spec * (1.0 - wrc_sky_occ);
         }
 
+        if (rt_glossy_blend > 0.0) {
+            indirect_spec = mix(indirect_spec, rt_glossy_rad, rt_glossy_blend);
+        }
         if (ssr_blend > 0.0) {
             indirect_spec = mix(indirect_spec, ssr_hit_rad, ssr_blend);
         }

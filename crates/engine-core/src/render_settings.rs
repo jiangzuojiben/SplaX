@@ -262,6 +262,31 @@ pub enum SortMode {
     GpuRadix,
 }
 
+/// Primary splat rasterization architecture.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SplatRasterMode {
+    /// Existing 2-pass Early-Z + Sorted Translucent (Pixel/HD-2D/Painterly default, 100% compatible).
+    #[default]
+    LegacyEarlyZ,
+    /// P1: 2DGS homogeneous ray-disk exact intersection + single-pass Visibility Buffer + zero-overdraw fullscreen G-Buffer Resolve.
+    VisBuffer2dgs,
+}
+
+impl SplatRasterMode {
+    pub const ALL: [SplatRasterMode; 2] = [
+        SplatRasterMode::LegacyEarlyZ,
+        SplatRasterMode::VisBuffer2dgs,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LegacyEarlyZ => "Legacy Early-Z (2-Pass)",
+            Self::VisBuffer2dgs => "2DGS Visibility Buffer (P1)",
+        }
+    }
+}
+
 /// Normal-filtering strategy applied after splat G-Buffer rasterization.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1276,6 +1301,21 @@ fn default_ao_intensity() -> f32 {
 fn default_ao_min_floor() -> f32 {
     0.28
 }
+fn default_env_hdri_intensity() -> f32 {
+    1.0
+}
+fn default_specular_aa_strength() -> f32 {
+    0.5
+}
+fn default_split_shading_normal() -> bool {
+    true
+}
+fn default_rt_glossy_max_roughness() -> f32 {
+    0.42
+}
+fn default_restir_di_enabled() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1323,6 +1363,30 @@ pub struct LightingSettings {
     pub gi_diffuse_color_boost: f32,
     #[serde(default = "default_ssr_max_roughness")]
     pub ssr_max_roughness: f32,
+    /// Optional equirectangular HDRI / environment texture URI (VFS path or file path) for Octahedral PMREM IBL.
+    #[serde(default)]
+    pub env_hdri_uri: String,
+    /// Azimuthal yaw rotation (degrees) applied to `env_hdri_uri` IBL lookups.
+    #[serde(default)]
+    pub env_hdri_rotation_deg: f32,
+    /// Exposure/radiance multiplier for `env_hdri_uri` specular & diffuse IBL.
+    #[serde(default = "default_env_hdri_intensity")]
+    pub env_hdri_intensity: f32,
+    /// Kaplanyan / Toksvig specular normal-variance anti-aliasing strength (`0.0 = off`, default `0.5`).
+    #[serde(default = "default_specular_aa_strength")]
+    pub specular_aa_strength: f32,
+    /// Separate crisp micro-detail Shading Normal (GGX specular) from bilateral-smoothed Geometric Normal (shadows/AO/GI).
+    #[serde(default = "default_split_shading_normal")]
+    pub split_shading_normal: bool,
+    /// P2: Enable Cluster-BVH 1-spp Ray-Gaussian Glossy Reflections for smooth/metallic surfaces (`eff_rough < rt_glossy_max_roughness`).
+    #[serde(default)]
+    pub rt_glossy_reflections: bool,
+    /// P2: Maximum effective roughness threshold for Ray-Gaussian Glossy Reflections (`0.05..=0.75`, default `0.42`).
+    #[serde(default = "default_rt_glossy_max_roughness")]
+    pub rt_glossy_max_roughness: f32,
+    /// P2: Enable MegaLights ReSTIR DI (Temporal + 1-pass Spatial Reservoir Reuse) for low-variance multi-light shadows.
+    #[serde(default = "default_restir_di_enabled")]
+    pub restir_di_enabled: bool,
 }
 
 impl Default for LightingSettings {
@@ -1355,6 +1419,14 @@ impl Default for LightingSettings {
             sky_intensity: 1.0,
             gi_diffuse_color_boost: default_gi_diffuse_color_boost(),
             ssr_max_roughness: default_ssr_max_roughness(),
+            env_hdri_uri: String::new(),
+            env_hdri_rotation_deg: 0.0,
+            env_hdri_intensity: default_env_hdri_intensity(),
+            specular_aa_strength: default_specular_aa_strength(),
+            split_shading_normal: default_split_shading_normal(),
+            rt_glossy_reflections: false,
+            rt_glossy_max_roughness: default_rt_glossy_max_roughness(),
+            restir_di_enabled: default_restir_di_enabled(),
         }
     }
 }
@@ -2627,6 +2699,13 @@ pub struct RenderSettings {
     pub pixel_scale: u32,
     pub sort_mode: SortMode,
     #[serde(default)]
+    pub raster_mode: SplatRasterMode,
+    #[serde(default)]
+    pub stochastic_alpha: bool,
+    /// P2: Use 32-byte compact static splat storage (`SplatCompact32B`, 50% VRAM) during GPU projection when available.
+    #[serde(default)]
+    pub use_compact_32b_static: bool,
+    #[serde(default)]
     pub normal_filter_mode: NormalFilterMode,
     pub splat_scale: f32,
     #[serde(default = "default_sh_max_degree")]
@@ -2682,6 +2761,9 @@ impl Default for RenderSettings {
         Self {
             pixel_scale: 3,
             sort_mode: SortMode::GpuRadix,
+            raster_mode: SplatRasterMode::LegacyEarlyZ,
+            stochastic_alpha: false,
+            use_compact_32b_static: false,
             normal_filter_mode: NormalFilterMode::ScreenBilateral,
             splat_scale: 1.0,
             sh_max_degree: default_sh_max_degree(),
@@ -2799,7 +2881,13 @@ impl RenderSettings {
                 total_splats,
                 padded_splats,
                 self.debug_view as u32,
-                if self.animate { 1 } else { 0 },
+                (if self.animate { 1u32 } else { 0u32 })
+                    | (if self.stochastic_alpha { 1u32 << 2 } else { 0u32 })
+                    | (if self.raster_mode == SplatRasterMode::VisBuffer2dgs {
+                        1u32 << 3
+                    } else {
+                        0u32
+                    }),
             ],
             sun_color: [
                 srgb_f32_to_linear(self.sun_color_srgb[0]),
@@ -2810,7 +2898,8 @@ impl RenderSettings {
         }
     }
 
-    /// Preset 0: Raw HDR PBR (`None`, zero stylization, native 1:1 resolution, ACES Filmic).
+    /// Preset 0: Desktop Realistic PBR (`None`, zero stylization, native 1:1 resolution, ACES Filmic,
+    /// Cluster-BVH Glossy RT Reflections enabled with `max_roughness = 0.38`, ReSTIR DI enabled).
     pub fn apply_none_pbr_preset(&mut self) {
         self.pipeline_mode = StylizationPipelineMode::None;
         self.pixel_scale = 1;
@@ -2818,7 +2907,12 @@ impl RenderSettings {
         self.outline_enabled = false;
         self.dither_mode = DitherMode::None;
         self.dither_strength = 0.0;
+        self.use_compact_32b_static = false;
         self.lighting.shadow_filter = ShadowFilterMode::SmoothPcf;
+        self.lighting.split_shading_normal = true;
+        self.lighting.rt_glossy_reflections = true;
+        self.lighting.rt_glossy_max_roughness = 0.38;
+        self.lighting.restir_di_enabled = true;
         self.color.tonemapper = TonemapperKind::AcesFilmic;
         self.post.bloom_enabled = true;
         self.post.bloom_space = BloomSpace::FullRes;
@@ -2826,7 +2920,8 @@ impl RenderSettings {
         self.post.vignette_intensity = 0.0;
     }
 
-    /// Preset 1: Stylized PBR Pixel Art (`StylizedHdrToPixel`, crisp Bayer/OKLab/Ramp quantization).
+    /// Preset 1: Stylized PBR Pixel Art (`StylizedHdrToPixel`, crisp Bayer/OKLab/Ramp quantization;
+    /// keeps `rt_glossy_reflections = false` for free Hi-Z SSR + VCT + HDRI PMREM).
     pub fn apply_stylized_pbr_pixel_preset(&mut self) {
         self.pipeline_mode = StylizationPipelineMode::StylizedHdrToPixel;
         self.pixel_scale = 3;
@@ -2835,7 +2930,9 @@ impl RenderSettings {
         self.dither_mode = DitherMode::Bayer4x4;
         self.dither_strength = 0.72;
         self.use_color_ramps = true;
+        self.use_compact_32b_static = false;
         self.lighting.shadow_filter = ShadowFilterMode::BayerDithered;
+        self.lighting.rt_glossy_reflections = false;
         self.color.tonemapper = TonemapperKind::PbrNeutral;
         self.post.bloom_enabled = true;
         self.post.bloom_space = BloomSpace::PixelGrid;
@@ -2843,7 +2940,8 @@ impl RenderSettings {
         self.post.vignette_intensity = 0.0;
     }
 
-    /// Preset 2: Painterly Oil Painting (3DGS layered procedural brushstrokes + balanced impasto relief).
+    /// Preset 2: Painterly Oil Painting (3DGS layered procedural brushstrokes + balanced impasto relief;
+    /// keeps `rt_glossy_reflections = false` for free Hi-Z SSR + VCT + HDRI PMREM).
     pub fn apply_painterly_oil_preset(&mut self) {
         self.pipeline_mode = StylizationPipelineMode::PainterlyImpasto;
         self.pixel_scale = 1;
@@ -2851,7 +2949,9 @@ impl RenderSettings {
         self.outline_enabled = false;
         self.dither_mode = DitherMode::None;
         self.dither_strength = 0.0;
+        self.use_compact_32b_static = false;
         self.lighting.shadow_filter = ShadowFilterMode::SmoothPcf;
+        self.lighting.rt_glossy_reflections = false;
         self.color.tonemapper = TonemapperKind::AgX;
         self.post.bloom_enabled = true;
         self.post.bloom_space = BloomSpace::FullRes;
@@ -2874,6 +2974,36 @@ impl RenderSettings {
         self.post.bloom_intensity = 0.12;
         self.post.vignette_intensity = 0.04;
         self.painterly = PainterlySettings::watercolor_default();
+    }
+
+    /// Preset 5: WebGPU / Mobile Balanced Profile (disables RT Glossy ray-tracing in favor of
+    /// free Hi-Z SSR + Surfel VCT + HDRI PMREM; keeps ReSTIR DI enabled and 32B compact static off).
+    pub fn apply_web_mobile_preset(&mut self) {
+        self.use_compact_32b_static = false;
+        self.lighting.rt_glossy_reflections = false;
+        self.lighting.restir_di_enabled = true;
+    }
+
+    /// Apply platform/GPU quality tier guardrails (`High` Desktop Realistic enables RT Glossy at
+    /// `max_roughness = 0.38`; `Medium` WebGPU & `Mobile` keep RT Glossy off for free SSR+VCT+PMREM).
+    pub fn apply_quality_tier(&mut self, tier: crate::platform::RenderQualityTier) {
+        self.use_compact_32b_static = false;
+        match tier {
+            crate::platform::RenderQualityTier::High => {
+                if self.pipeline_mode == StylizationPipelineMode::None {
+                    self.lighting.rt_glossy_reflections = true;
+                    self.lighting.rt_glossy_max_roughness = 0.38;
+                } else {
+                    self.lighting.rt_glossy_reflections = false;
+                }
+                self.lighting.restir_di_enabled = true;
+            }
+            crate::platform::RenderQualityTier::Medium
+            | crate::platform::RenderQualityTier::Mobile => {
+                self.lighting.rt_glossy_reflections = false;
+                self.lighting.restir_di_enabled = true;
+            }
+        }
     }
 }
 
@@ -2970,6 +3100,28 @@ mod tests {
         s_none.apply_none_pbr_preset();
         assert_eq!(s_none.pipeline_mode, StylizationPipelineMode::None);
         assert_eq!(s_none.color.tonemapper, TonemapperKind::AcesFilmic);
+        assert!(s_none.lighting.rt_glossy_reflections);
+        assert!(
+            (0.35..=0.42).contains(&s_none.lighting.rt_glossy_max_roughness),
+            "Desktop realistic preset rt_glossy_max_roughness must be within 0.35..=0.42"
+        );
+        assert!(s_none.lighting.restir_di_enabled);
+        assert!(!s_none.use_compact_32b_static);
+        // Stylized & Web/Mobile presets must keep rt_glossy_reflections = false & compact32 = false
+        assert!(!s_pixel.lighting.rt_glossy_reflections);
+        assert!(!s_oil.lighting.rt_glossy_reflections);
+        assert!(!s_impasto.lighting.rt_glossy_reflections);
+        assert!(!s_wc.lighting.rt_glossy_reflections);
+        s_none.apply_web_mobile_preset();
+        assert!(!s_none.lighting.rt_glossy_reflections);
+        assert!(s_none.lighting.restir_di_enabled);
+        assert!(!s_none.use_compact_32b_static);
+        s_none.apply_quality_tier(crate::platform::RenderQualityTier::High);
+        assert!(s_none.lighting.rt_glossy_reflections);
+        s_none.apply_quality_tier(crate::platform::RenderQualityTier::Medium);
+        assert!(!s_none.lighting.rt_glossy_reflections);
+        s_none.apply_quality_tier(crate::platform::RenderQualityTier::Mobile);
+        assert!(!s_none.lighting.rt_glossy_reflections);
         assert_eq!(
             serde_json::from_str::<StylizationPipelineMode>("\"none\"").unwrap(),
             StylizationPipelineMode::None

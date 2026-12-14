@@ -138,7 +138,7 @@ pub struct LightingUniform {
     pub shadow_tint_voxel: [f32; 4],
     /// `[ao_radius, ao_intensity, ao_min_floor, gi_bounce_saturation]`
     pub ao_gi_params: [f32; 4],
-    /// `[surfel_gi_intensity, reserved_unused, ssr_intensity, sky_intensity]`
+    /// `[surfel_gi_intensity, env_hdri_active_intensity, ssr_intensity, sky_intensity]`
     pub gi_weights: [f32; 4],
     /// `[ao_enabled, gi_tier, local_light_count, active_shadow_slots]`
     pub gi_flags: [u32; 4],
@@ -174,7 +174,7 @@ pub struct LightingUniform {
     pub surfel_prev_cascades: [[f32; 4]; 4],
     /// `[stride, reset_flag, cascade_update_mask (bits 0..3), inject_phase]`
     pub surfel_meta: [u32; 4],
-    /// `[ssr_max_roughness, gi_diffuse_color_boost, 0.0, 0.0]`
+    /// `[ssr_max_roughness, gi_diffuse_color_boost, specular_aa_strength, env_hdri_rotation_rad]`
     pub rc_gi_params: [f32; 4],
 }
 
@@ -839,7 +839,7 @@ pub fn prepare_frame_lighting_full(
         ],
         gi_weights: [
             settings.lighting.surfel_gi_intensity.clamp(0.0, 3.0),
-            0.0,
+            0.0, // Filled by pipeline.rs with env_hdri_active_intensity when HDRI PMREM is active
             settings.lighting.ssr_intensity.clamp(0.0, 2.0),
             settings.lighting.sky_intensity.clamp(0.0, 3.0),
         ],
@@ -851,7 +851,14 @@ pub fn prepare_frame_lighting_full(
             },
             settings.lighting.gi_tier as u32,
             local_light_count,
-            0,
+            if settings.lighting.rt_glossy_reflections {
+                let max_r_q = (settings.lighting.rt_glossy_max_roughness.clamp(0.05, 0.75) * 255.0)
+                    .round()
+                    .clamp(1.0, 255.0) as u32;
+                2 | ((max_r_q & 0xFF) << 8)
+            } else {
+                0
+            },
         ],
         cluster_dims: [CLUSTER_X, CLUSTER_Y, CLUSTER_Z, MAX_LIGHTS_PER_CLUSTER],
         surfel_bounds: [surfel_min.x, surfel_min.y, surfel_min.z, surfel_size],
@@ -883,8 +890,8 @@ pub fn prepare_frame_lighting_full(
         rc_gi_params: [
             settings.lighting.ssr_max_roughness.clamp(0.05, 0.75),
             settings.lighting.gi_diffuse_color_boost.clamp(0.5, 2.0),
-            0.0,
-            0.0,
+            settings.lighting.specular_aa_strength.clamp(0.0, 2.0),
+            settings.lighting.env_hdri_rotation_deg.to_radians(),
         ],
     };
 

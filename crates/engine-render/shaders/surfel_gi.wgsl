@@ -100,6 +100,22 @@ fn unpack_snorm8_gi(byte_val: u32) -> f32 {
     return clamp(f32(signed_val) / 127.0, -1.0, 1.0);
 }
 
+fn unpack_oct12_normal_gi(bits: u32) -> vec3<f32> {
+    let qx = clamp((f32(bits & 0xFFFu) - 2047.0) * (1.0 / 2047.0), -1.0, 1.0);
+    let qy = clamp((f32((bits >> 12u) & 0xFFFu) - 2047.0) * (1.0 / 2047.0), -1.0, 1.0);
+    var vx = qx;
+    var vy = qy;
+    let vz = 1.0 - abs(vx) - abs(vy);
+    if (vz < 0.0) {
+        let fx = (1.0 - abs(vy)) * select(-1.0, 1.0, vx >= 0.0);
+        let fy = (1.0 - abs(vx)) * select(-1.0, 1.0, vy >= 0.0);
+        vx = fx;
+        vy = fy;
+    }
+    let n = vec3<f32>(vx, vy, vz);
+    return select(vec3<f32>(0.0, 1.0, 0.0), normalize(n), dot(n, n) > 1e-6);
+}
+
 fn surfel_hash_u32(x_in: u32) -> u32 {
     var x = x_in;
     x = x ^ (x >> 16u);
@@ -392,15 +408,20 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         world_pos = evaluate_splat_animation(world_pos, s.anim_extra, anim_mode, light_u.dir_cookie_offset.w);
     }
 
-    var n = vec3<f32>(
-        unpack_snorm8_gi(na_bits & 0xFFu),
-        unpack_snorm8_gi((na_bits >> 8u) & 0xFFu),
-        unpack_snorm8_gi((na_bits >> 16u) & 0xFFu)
-    );
-    if (dot(n, n) < 1e-4) {
-        n = vec3<f32>(0.0, 1.0, 0.0);
+    var n: vec3<f32>;
+    if ((inst_flags & 256u) != 0u) {
+        n = unpack_oct12_normal_gi(na_bits);
     } else {
-        n = normalize(n);
+        n = vec3<f32>(
+            unpack_snorm8_gi(na_bits & 0xFFu),
+            unpack_snorm8_gi((na_bits >> 8u) & 0xFFu),
+            unpack_snorm8_gi((na_bits >> 16u) & 0xFFu)
+        );
+        if (dot(n, n) < 1e-4) {
+            n = vec3<f32>(0.0, 1.0, 0.0);
+        } else {
+            n = normalize(n);
+        }
     }
     if (!is_world_live) {
         let c0 = cross(a_mat[1], a_mat[2]);

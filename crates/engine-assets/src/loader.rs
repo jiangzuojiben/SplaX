@@ -4,7 +4,9 @@ use crate::codecs::{
 };
 use engine_splat::baker::bake_scene_script;
 use engine_splat::scene_script::SceneScript;
-use engine_splat::types::{MaterialGpu, SplatGpu, SplatShData, WorldBuffer, compute_bounds, morton_code_3d};
+use engine_splat::types::{
+    MaterialGpu, SplatGpu, SplatPbrData, SplatShData, WorldBuffer, compute_bounds, morton_code_3d,
+};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use glam::Vec3;
 use std::io::{Read, Write};
@@ -65,6 +67,8 @@ pub fn load_dot_splat(path: &Path) -> Result<WorldBuffer, String> {
 const SPXG_MAGIC: [u8; 4] = *b"SPXG";
 const SPXG_VERSION_1: u32 = 1;
 const SPXG_FLAG_MORTON_SORTED: u32 = 1 << 0;
+const SPXG_FLAG_OCT12_NORMALS: u32 = 1 << 1;
+const SPXG_FLAG_HAS_PBR_SIDEBAND: u32 = 1 << 2;
 const MAX_SPXG_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SPXG_MATERIALS: usize = 4096;
 
@@ -127,12 +131,26 @@ pub fn encode_spxg_bundle(world: &WorldBuffer, morton_sort: bool) -> Result<Vec<
         0
     };
 
+    let pbr_active = (!world.pbr.is_empty() && world.pbr.splat_count() == world.splats.len())
+        .then_some(&world.pbr);
+    let pbr_bytes_len = if pbr_active.is_some() {
+        world.splats.len() * 4
+    } else {
+        0
+    };
+
     let mut raw = Vec::with_capacity(
-        32 + world.splats.len() * 64 + world.materials.len() * 64 + sh_bytes_len,
+        32 + world.splats.len() * 64 + world.materials.len() * 64 + sh_bytes_len + pbr_bytes_len,
     );
     raw.extend_from_slice(&SPXG_MAGIC);
     raw.extend_from_slice(&SPXG_VERSION_1.to_le_bytes());
-    let flags = if do_morton { SPXG_FLAG_MORTON_SORTED } else { 0 };
+    let mut flags = if do_morton { SPXG_FLAG_MORTON_SORTED } else { 0 };
+    if world.oct12_normals {
+        flags |= SPXG_FLAG_OCT12_NORMALS;
+    }
+    if pbr_active.is_some() {
+        flags |= SPXG_FLAG_HAS_PBR_SIDEBAND;
+    }
     raw.extend_from_slice(&flags.to_le_bytes());
     raw.extend_from_slice(&(world.splats.len() as u32).to_le_bytes());
     raw.extend_from_slice(&(world.materials.len() as u32).to_le_bytes());
@@ -161,6 +179,15 @@ pub fn encode_spxg_bundle(world: &WorldBuffer, morton_sort: bool) -> Result<Vec<
             raw.extend_from_slice(&sh.coeffs_u8[..sh_bytes_len]);
         }
     }
+    if let Some(pbr) = pbr_active {
+        if do_morton {
+            for &src_idx in &order {
+                raw.extend_from_slice(&pbr.packed_u32[src_idx].to_le_bytes());
+            }
+        } else {
+            raw.extend_from_slice(bytemuck::cast_slice(&pbr.packed_u32));
+        }
+    }
 
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
     gz.write_all(&raw)
@@ -177,7 +204,9 @@ fn parse_spxg_payload(name: impl Into<String>, payload: &[u8]) -> Result<WorldBu
     if version != SPXG_VERSION_1 {
         return Err(format!("Unsupported SPXG version {version}"));
     }
-    let _flags = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+    let flags = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+    let oct12_normals = (flags & SPXG_FLAG_OCT12_NORMALS) != 0;
+    let has_pbr_sideband = (flags & SPXG_FLAG_HAS_PBR_SIDEBAND) != 0;
     let splat_count = u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
     let mat_count = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
     let sh_degree = payload[20];
@@ -215,10 +244,18 @@ fn parse_spxg_payload(name: impl Into<String>, payload: &[u8]) -> Result<WorldBu
     let mat_bytes = mat_count
         .checked_mul(std::mem::size_of::<MaterialGpu>())
         .ok_or("SPXG material byte count overflow")?;
+    let pbr_bytes = if has_pbr_sideband {
+        splat_count
+            .checked_mul(4)
+            .ok_or("SPXG PBR sideband byte count overflow")?
+    } else {
+        0
+    };
     let total_needed = 32usize
         .checked_add(splat_bytes)
         .and_then(|n| n.checked_add(mat_bytes))
         .and_then(|n| n.checked_add(sh_bytes_len))
+        .and_then(|n| n.checked_add(pbr_bytes))
         .ok_or("SPXG total payload overflow")?;
     if payload.len() < total_needed {
         return Err(format!(
@@ -259,9 +296,23 @@ fn parse_spxg_payload(name: impl Into<String>, payload: &[u8]) -> Result<WorldBu
         SplatShData::default()
     };
 
+    cur += sh_bytes_len;
+
+    let pbr = if has_pbr_sideband && pbr_bytes > 0 {
+        let mut packed_u32 = Vec::with_capacity(splat_count);
+        for ch in payload[cur..cur + pbr_bytes].chunks_exact(4) {
+            packed_u32.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+        }
+        SplatPbrData { packed_u32 }
+    } else {
+        SplatPbrData::default()
+    };
+
     let mut wb = WorldBuffer::from_splats(name, splats);
     wb.materials = materials;
     wb.sh = sh;
+    wb.pbr = pbr;
+    wb.oct12_normals = oct12_normals;
     Ok(wb)
 }
 
@@ -325,7 +376,11 @@ pub fn load_ink_raw_buffer(path: &Path) -> Result<WorldBuffer, String> {
 }
 
 pub fn save_ink_raw_buffer(path: &Path, world: &WorldBuffer) -> Result<(), String> {
-    if !world.materials.is_empty() || world.sh.degree > 0 {
+    if !world.materials.is_empty()
+        || world.sh.degree > 0
+        || world.oct12_normals
+        || !world.pbr.is_empty()
+    {
         let bytes = encode_spxg_bundle(world, true)?;
         return std::fs::write(path, bytes)
             .map_err(|e| format!("Failed to write SPXG bundle: {e}"));

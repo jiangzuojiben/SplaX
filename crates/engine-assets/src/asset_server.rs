@@ -2,8 +2,8 @@ use crate::codecs::AssetImportOptions;
 use crate::loader::load_asset_from_path_with_options;
 use engine_core::render_settings::AssetId;
 use engine_splat::types::{
-    ImportedAnimClip, ImportedSkeleton, MaterialGpu, SplatGpu, SplatShData, WorldBuffer,
-    compute_bounds, pack_kind_footprint_mat, unpack_kind_footprint,
+    ImportedAnimClip, ImportedSkeleton, MaterialGpu, SplatGpu, SplatPbrData, SplatShData,
+    WorldBuffer, compute_bounds, pack_kind_footprint_mat, unpack_kind_footprint,
 };
 use engine_volume::{VolumeAsset, VolumeBakeConfig, VolumePresetKind, bake_preset_volume};
 use glam::Vec3;
@@ -34,6 +34,12 @@ pub struct SplatAsset {
     pub extra_meta: Vec<u8>,
     /// Optional sideband quantized SH1-3 view-dependent color coefficients.
     pub sh: SplatShData,
+    /// P0: Optional sideband continuous per-splat `(roughness, metallic, ao)` overrides.
+    pub pbr: SplatPbrData,
+    /// P0: When true, `splats[*].anim_extra[3]` low 24 bits store 12+12-bit octahedral normals.
+    pub oct12_normals: bool,
+    /// P1: Optional GStex per-splat local UV derivatives & PBR texture layers.
+    pub gstex: engine_splat::types::SplatGstexData,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     pub content_hash: u64,
@@ -404,6 +410,9 @@ impl AssetServer {
                 import_warnings: Vec::new(),
                 extra_meta: Vec::new(),
                 sh: SplatShData::default(),
+                pbr: SplatPbrData::default(),
+                oct12_normals: false,
+                gstex: engine_splat::types::SplatGstexData::default(),
                 bounds_min,
                 bounds_max,
                 content_hash: id.0,
@@ -440,6 +449,9 @@ impl AssetServer {
                 import_warnings: wb.import_warnings,
                 extra_meta: Vec::new(),
                 sh: wb.sh,
+                pbr: wb.pbr,
+                oct12_normals: wb.oct12_normals,
+                gstex: wb.gstex,
                 bounds_min,
                 bounds_max,
                 content_hash: id.0,
@@ -506,6 +518,9 @@ impl AssetServer {
                 import_warnings: wb.import_warnings,
                 extra_meta: Vec::new(),
                 sh: wb.sh,
+                pbr: wb.pbr,
+                oct12_normals: wb.oct12_normals,
+                gstex: wb.gstex,
                 bounds_min,
                 bounds_max,
                 content_hash: opts_hash ^ id.0,
@@ -658,6 +673,9 @@ impl AssetServer {
                         import_warnings: wb.import_warnings,
                         extra_meta: Vec::new(),
                         sh: wb.sh,
+                        pbr: wb.pbr,
+                        oct12_normals: wb.oct12_normals,
+                        gstex: wb.gstex,
                         bounds_min,
                         bounds_max,
                         content_hash: opts_hash ^ id.0,
@@ -757,6 +775,9 @@ impl AssetServer {
                 import_warnings: Vec::new(),
                 extra_meta,
                 sh: SplatShData::default(),
+                pbr: SplatPbrData::default(),
+                oct12_normals: false,
+                gstex: engine_splat::types::SplatGstexData::default(),
                 bounds_min,
                 bounds_max,
                 content_hash,

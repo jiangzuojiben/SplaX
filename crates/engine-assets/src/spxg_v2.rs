@@ -14,9 +14,12 @@
 
 use bytemuck::{Pod, Zeroable};
 use engine_splat::chunk_lod::{
-    ChunkLodConfig, ChunkLodTree, build_boundary_aware_chunk_lod,
+    ChunkLodConfig, ChunkLodTree, build_boundary_aware_chunk_lod_with_pbr,
 };
-use engine_splat::types::{MaterialGpu, SplatGpu, SplatShData, WorldBuffer};
+use engine_splat::types::{
+    GstexMaterialLayer, MaterialGpu, SplatGpu, SplatGstexData, SplatGstexUvGpu, SplatPbrData,
+    SplatShData, WorldBuffer,
+};
 use glam::Vec3;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -34,6 +37,9 @@ pub const SPXG_V2_FLAG_BOUNDARY_ORDERED: u32 = 1 << 1;
 pub const SPXG_V2_FLAG_LZ4_PAGES: u32 = 1 << 2;
 pub const SPXG_V2_FLAG_HAS_SH: u32 = 1 << 3;
 pub const SPXG_V2_FLAG_HAS_SKIN: u32 = 1 << 4;
+pub const SPXG_V2_FLAG_OCT12_NORMALS: u32 = 1 << 5;
+pub const SPXG_V2_FLAG_HAS_PBR_SIDEBAND: u32 = 1 << 6;
+pub const SPXG_V2_FLAG_HAS_GSTEX: u32 = 1 << 7;
 pub const SPXG_V2_CHUNKS_PER_PAGE: usize = 16;
 
 const MAX_SPXG_V2_MATERIALS: usize = 4096;
@@ -209,7 +215,11 @@ pub fn encode_spxg_v2_from_world(
     }
 
     let t_lod = Instant::now();
-    let tree = build_boundary_aware_chunk_lod(&world.splats, config);
+    let mut cfg = config;
+    cfg.oct12_normals = world.oct12_normals;
+    let pbr_opt = (!world.pbr.is_empty() && world.pbr.splat_count() == world.splats.len())
+        .then_some(world.pbr.packed_u32.as_slice());
+    let tree = build_boundary_aware_chunk_lod_with_pbr(world.splats.clone(), pbr_opt, cfg);
     let build_lod_ms = t_lod.elapsed().as_secs_f32() * 1000.0;
 
     let t_comp = Instant::now();
@@ -220,8 +230,16 @@ pub fn encode_spxg_v2_from_world(
     let skin_opt = (world.skin_weights.len() == world.splats.len()
         && !world.skin_weights.is_empty())
     .then_some(world.skin_weights.as_slice());
-    let (bytes, mut stats) =
-        encode_spxg_v2_from_tree_with_sidebands(&tree, &world.materials, sh_opt, skin_opt)?;
+    let gstex_opt = (!world.gstex.is_empty() && world.gstex.splat_count() == world.splats.len())
+        .then_some(&world.gstex);
+    let (bytes, mut stats) = encode_spxg_v2_from_tree_with_gstex(
+        &tree,
+        &world.materials,
+        sh_opt,
+        skin_opt,
+        world.oct12_normals,
+        gstex_opt,
+    )?;
     stats.build_lod_ms = build_lod_ms;
     stats.compress_ms = t_comp.elapsed().as_secs_f32() * 1000.0;
     Ok((bytes, stats))
@@ -241,6 +259,31 @@ pub fn encode_spxg_v2_from_tree_with_sidebands(
     materials: &[MaterialGpu],
     sh: Option<&SplatShData>,
     skin_weights: Option<&[([u16; 4], [f32; 4])]>,
+) -> Result<(Vec<u8>, SpxgV2WriteStats), String> {
+    encode_spxg_v2_from_tree_with_all_sidebands(tree, materials, sh, skin_weights, false)
+}
+
+/// P0: Encode a pre-built `ChunkLodTree` + `MaterialGpu` table + SH1-3, `skin_weights`, `oct12_normals`,
+/// and `tree.pbr_packed` continuous PBR sidebands.
+pub fn encode_spxg_v2_from_tree_with_all_sidebands(
+    tree: &ChunkLodTree,
+    materials: &[MaterialGpu],
+    sh: Option<&SplatShData>,
+    skin_weights: Option<&[([u16; 4], [f32; 4])]>,
+    oct12_normals: bool,
+) -> Result<(Vec<u8>, SpxgV2WriteStats), String> {
+    encode_spxg_v2_from_tree_with_gstex(tree, materials, sh, skin_weights, oct12_normals, None)
+}
+
+/// P1: Encode a pre-built `ChunkLodTree` + `MaterialGpu` table + optional SH1-3, `skin_weights`,
+/// `oct12_normals`, `tree.pbr_packed`, and GStex UV + texture layer sidebands.
+pub fn encode_spxg_v2_from_tree_with_gstex(
+    tree: &ChunkLodTree,
+    materials: &[MaterialGpu],
+    sh: Option<&SplatShData>,
+    skin_weights: Option<&[([u16; 4], [f32; 4])]>,
+    oct12_normals: bool,
+    gstex: Option<&SplatGstexData>,
 ) -> Result<(Vec<u8>, SpxgV2WriteStats), String> {
     if tree.chunks.is_empty() {
         return Err("Cannot encode empty ChunkLodTree".to_string());
@@ -348,10 +391,15 @@ pub fn encode_spxg_v2_from_tree_with_sidebands(
 
     // Optional trailing LZ4-compressed sidebands for LOD 0 leaf SH1-3 & skin_weights (reordered to match leaf order!).
     let mut flags = SPXG_V2_FLAG_MORTON_SORTED | SPXG_V2_FLAG_BOUNDARY_ORDERED | SPXG_V2_FLAG_LZ4_PAGES;
+    if oct12_normals {
+        flags |= SPXG_V2_FLAG_OCT12_NORMALS;
+    }
     let mut sh_degree: u32 = 0;
     let mut sh_scale: f32 = 1.0;
     let mut sh_comp: Vec<u8> = Vec::new();
     let mut skin_comp: Vec<u8> = Vec::new();
+    let mut pbr_comp: Vec<u8> = Vec::new();
+    let mut gstex_blob: Vec<u8> = Vec::new();
     let leaf_n = tree.leaf_splat_count as usize;
     let has_leaf_perm = tree.leaf_source_indices.len() == leaf_n;
 
@@ -396,6 +444,33 @@ pub fn encode_spxg_v2_from_tree_with_sidebands(
         }
     }
 
+    if tree.pbr_packed.len() == tree.splats.len() && !tree.pbr_packed.is_empty() {
+        // Store full-tree PBR sideband (coarse Toksvig LODs + fine leaves) so streaming gets PBR from Frame 0!
+        pbr_comp = lz4_flex::block::compress_prepend_size(bytemuck::cast_slice(&tree.pbr_packed));
+        flags |= SPXG_V2_FLAG_HAS_PBR_SIDEBAND;
+    }
+
+    if let Some(gx) = gstex {
+        if !gx.is_empty() && tree.leaf_source_indices.len() == leaf_n && leaf_n > 0 {
+            let total_n = tree.splats.len();
+            let leaf_start = tree
+                .chunks
+                .get(tree.leaf_chunk_start as usize)
+                .map(|c| c.splat_offset as usize)
+                .unwrap_or(0);
+            if leaf_start + leaf_n <= total_n {
+                let mut all_uvs = vec![SplatGstexUvGpu::default(); total_n];
+                for (i, &src_idx) in tree.leaf_source_indices.iter().enumerate() {
+                    if let Some(&uv) = gx.uvs.get(src_idx as usize) {
+                        all_uvs[leaf_start + i] = uv;
+                    }
+                }
+                gstex_blob = encode_spxg_v2_gstex_blob(gx.atlas_dim, &gx.layers, &all_uvs);
+                flags |= SPXG_V2_FLAG_HAS_GSTEX;
+            }
+        }
+    }
+
     let header = SpxgV2Header {
         magic: SPXG_MAGIC,
         version: SPXG_VERSION_2,
@@ -420,7 +495,9 @@ pub fn encode_spxg_v2_from_tree_with_sidebands(
     };
 
     let sideband_bytes = (if !sh_comp.is_empty() { 4 + sh_comp.len() } else { 0 })
-        + (if !skin_comp.is_empty() { 4 + skin_comp.len() } else { 0 });
+        + (if !skin_comp.is_empty() { 4 + skin_comp.len() } else { 0 })
+        + (if !pbr_comp.is_empty() { 4 + pbr_comp.len() } else { 0 })
+        + (if !gstex_blob.is_empty() { 4 + gstex_blob.len() } else { 0 });
     let total_file_bytes = cur_offset as usize + sideband_bytes;
     let mut out = Vec::with_capacity(total_file_bytes);
     out.extend_from_slice(bytemuck::bytes_of(&header));
@@ -439,6 +516,14 @@ pub fn encode_spxg_v2_from_tree_with_sidebands(
     if !skin_comp.is_empty() {
         out.extend_from_slice(&(skin_comp.len() as u32).to_le_bytes());
         out.extend_from_slice(&skin_comp);
+    }
+    if !pbr_comp.is_empty() {
+        out.extend_from_slice(&(pbr_comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pbr_comp);
+    }
+    if !gstex_blob.is_empty() {
+        out.extend_from_slice(&(gstex_blob.len() as u32).to_le_bytes());
+        out.extend_from_slice(&gstex_blob);
     }
 
     let stats = SpxgV2WriteStats {
@@ -678,6 +763,7 @@ pub fn decode_spxg_v2_full_leaf_world(
 
     let mut wb = WorldBuffer::from_splats(name, splats);
     wb.materials = meta.materials;
+    wb.oct12_normals = (meta.header.flags & SPXG_V2_FLAG_OCT12_NORMALS) != 0;
 
     // Decode optional trailing LZ4 sidebands (SH1-3 & skin_weights) appended after the last page.
     let mut tail_off = meta
@@ -737,9 +823,302 @@ pub fn decode_spxg_v2_full_leaf_world(
                     wb.skin_weights = sw;
                 }
             }
+            tail_off += comp_len;
+        }
+    }
+    if (meta.header.flags & SPXG_V2_FLAG_HAS_PBR_SIDEBAND) != 0 && tail_off + 4 <= bytes.len() {
+        let comp_len = u32::from_le_bytes(bytes[tail_off..tail_off + 4].try_into().unwrap()) as usize;
+        tail_off += 4;
+        if tail_off + comp_len <= bytes.len() {
+            if let Ok(raw_pbr) =
+                lz4_flex::block::decompress_size_prepended(&bytes[tail_off..tail_off + comp_len])
+            {
+                let total_n = meta.header.total_splats as usize;
+                let leaf_n = wb.splats.len();
+                if raw_pbr.len() == total_n * 4 {
+                    let leaf_start: usize = meta
+                        .chunks
+                        .iter()
+                        .take(meta.header.leaf_chunk_start as usize)
+                        .map(|c| c.splat_count() as usize)
+                        .sum();
+                    if leaf_start + leaf_n <= total_n {
+                        let byte_start = leaf_start * 4;
+                        let byte_end = (leaf_start + leaf_n) * 4;
+                        let mut packed_u32 = Vec::with_capacity(leaf_n);
+                        for ch in raw_pbr[byte_start..byte_end].chunks_exact(4) {
+                            packed_u32.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                        }
+                        wb.pbr = SplatPbrData { packed_u32 };
+                    }
+                } else if raw_pbr.len() == leaf_n * 4 {
+                    let mut packed_u32 = Vec::with_capacity(leaf_n);
+                    for ch in raw_pbr.chunks_exact(4) {
+                        packed_u32.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                    }
+                    wb.pbr = SplatPbrData { packed_u32 };
+                }
+            }
+            tail_off += comp_len;
+        }
+    }
+    if (meta.header.flags & SPXG_V2_FLAG_HAS_GSTEX) != 0 && tail_off + 4 <= bytes.len() {
+        let blob_len = u32::from_le_bytes(bytes[tail_off..tail_off + 4].try_into().unwrap()) as usize;
+        tail_off += 4;
+        if tail_off + blob_len <= bytes.len() {
+            if let Some(full_gx) = decode_spxg_v2_gstex_blob(&bytes[tail_off..tail_off + blob_len]) {
+                let total_n = meta.header.total_splats as usize;
+                let leaf_n = wb.splats.len();
+                if full_gx.uvs.len() == total_n {
+                    let leaf_start: usize = meta
+                        .chunks
+                        .iter()
+                        .take(meta.header.leaf_chunk_start as usize)
+                        .map(|c| c.splat_count() as usize)
+                        .sum();
+                    if leaf_start + leaf_n <= total_n {
+                        wb.gstex = SplatGstexData {
+                            atlas_dim: full_gx.atlas_dim,
+                            layers: full_gx.layers,
+                            uvs: full_gx.uvs[leaf_start..leaf_start + leaf_n].to_vec(),
+                        };
+                    }
+                } else if full_gx.uvs.len() == leaf_n {
+                    wb.gstex = full_gx;
+                }
+            }
         }
     }
     Ok(wb)
+}
+
+fn encode_spxg_v2_gstex_blob(
+    atlas_dim: u32,
+    layers: &[GstexMaterialLayer],
+    all_uvs: &[SplatGstexUvGpu],
+) -> Vec<u8> {
+    let uv_comp = lz4_flex::block::compress_prepend_size(bytemuck::cast_slice(all_uvs));
+    let mut blob = Vec::with_capacity(16 + uv_comp.len() + layers.len() * 64);
+    blob.extend_from_slice(&atlas_dim.to_le_bytes());
+    blob.extend_from_slice(&(layers.len() as u32).to_le_bytes());
+    blob.extend_from_slice(&(all_uvs.len() as u32).to_le_bytes());
+    blob.extend_from_slice(&(uv_comp.len() as u32).to_le_bytes());
+    blob.extend_from_slice(&uv_comp);
+    for layer in layers {
+        blob.extend_from_slice(&layer.flags.to_le_bytes());
+        blob.extend_from_slice(&layer.normal_scale.to_le_bytes());
+        for buf in [&layer.albedo_srgba, &layer.normal_rgba, &layer.orm_rgba] {
+            if buf.is_empty() {
+                blob.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                let comp = lz4_flex::block::compress_prepend_size(buf);
+                blob.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                blob.extend_from_slice(&comp);
+            }
+        }
+    }
+    blob
+}
+
+fn decode_spxg_v2_gstex_blob(blob: &[u8]) -> Option<SplatGstexData> {
+    if blob.len() < 16 {
+        return None;
+    }
+    let atlas_dim = u32::from_le_bytes(blob[0..4].try_into().ok()?);
+    let layer_count = u32::from_le_bytes(blob[4..8].try_into().ok()?) as usize;
+    let uv_count = u32::from_le_bytes(blob[8..12].try_into().ok()?) as usize;
+    let uv_comp_len = u32::from_le_bytes(blob[12..16].try_into().ok()?) as usize;
+    if atlas_dim == 0 || atlas_dim > 4096 || layer_count == 0 || layer_count > 256 {
+        return None;
+    }
+    let mut off = 16usize;
+    if off.checked_add(uv_comp_len)? > blob.len() {
+        return None;
+    }
+    let uv_raw = lz4_flex::block::decompress_size_prepended(&blob[off..off + uv_comp_len]).ok()?;
+    off += uv_comp_len;
+    let uv_stride = std::mem::size_of::<SplatGstexUvGpu>();
+    if uv_raw.len() != uv_count.checked_mul(uv_stride)? {
+        return None;
+    }
+    let mut uvs = vec![SplatGstexUvGpu::default(); uv_count];
+    bytemuck::cast_slice_mut::<SplatGstexUvGpu, u8>(&mut uvs).copy_from_slice(&uv_raw);
+
+    let mut layers = Vec::with_capacity(layer_count);
+    for _ in 0..layer_count {
+        if off + 8 > blob.len() {
+            return None;
+        }
+        let flags = u32::from_le_bytes(blob[off..off + 4].try_into().ok()?);
+        let normal_scale = f32::from_le_bytes(blob[off + 4..off + 8].try_into().ok()?);
+        off += 8;
+        let mut planes: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for plane in &mut planes {
+            if off + 4 > blob.len() {
+                return None;
+            }
+            let clen = u32::from_le_bytes(blob[off..off + 4].try_into().ok()?) as usize;
+            off += 4;
+            if clen > 0 {
+                if off.checked_add(clen)? > blob.len() {
+                    return None;
+                }
+                *plane = lz4_flex::block::decompress_size_prepended(&blob[off..off + clen]).ok()?;
+                off += clen;
+            }
+        }
+        let [albedo_srgba, normal_rgba, orm_rgba] = planes;
+        layers.push(GstexMaterialLayer {
+            albedo_srgba,
+            normal_rgba,
+            orm_rgba,
+            flags,
+            normal_scale,
+        });
+    }
+    Some(SplatGstexData {
+        atlas_dim,
+        layers,
+        uvs,
+    })
+}
+
+fn read_spxg_v2_pbr_and_gstex_from_file(
+    file: &mut std::fs::File,
+    meta: &SpxgV2Metadata,
+) -> (Vec<u32>, SplatGstexData) {
+    let want_pbr = (meta.header.flags & SPXG_V2_FLAG_HAS_PBR_SIDEBAND) != 0;
+    let want_gx = (meta.header.flags & SPXG_V2_FLAG_HAS_GSTEX) != 0;
+    if (!want_pbr && !want_gx) || meta.pages.is_empty() {
+        return (Vec::new(), SplatGstexData::default());
+    }
+    let last_p = &meta.pages[meta.pages.len() - 1];
+    let mut off = last_p.file_offset() + last_p.compressed_len as u64;
+    let skip_blob = |f: &mut std::fs::File, cur: &mut u64| -> bool {
+        if f.seek(SeekFrom::Start(*cur)).is_err() {
+            return false;
+        }
+        let mut len_b = [0u8; 4];
+        if f.read_exact(&mut len_b).is_err() {
+            return false;
+        }
+        let comp_len = u32::from_le_bytes(len_b) as u64;
+        *cur += 4 + comp_len;
+        true
+    };
+    if (meta.header.flags & SPXG_V2_FLAG_HAS_SH) != 0 && meta.header.sh_degree > 0 {
+        if !skip_blob(file, &mut off) {
+            return (Vec::new(), SplatGstexData::default());
+        }
+    }
+    if (meta.header.flags & SPXG_V2_FLAG_HAS_SKIN) != 0 {
+        if !skip_blob(file, &mut off) {
+            return (Vec::new(), SplatGstexData::default());
+        }
+    }
+    let mut pbr_out = Vec::new();
+    if want_pbr {
+        if file.seek(SeekFrom::Start(off)).is_err() {
+            return (pbr_out, SplatGstexData::default());
+        }
+        let mut len_b = [0u8; 4];
+        if file.read_exact(&mut len_b).is_err() {
+            return (pbr_out, SplatGstexData::default());
+        }
+        let comp_len = u32::from_le_bytes(len_b) as usize;
+        off += 4 + comp_len as u64;
+        if comp_len > 0 && comp_len <= 256 * 1024 * 1024 {
+            let mut comp = vec![0u8; comp_len];
+            if file.read_exact(&mut comp).is_ok() {
+                if let Ok(raw) = lz4_flex::block::decompress_size_prepended(&comp) {
+                    if raw.len() == (meta.header.total_splats as usize) * 4 {
+                        pbr_out.reserve(meta.header.total_splats as usize);
+                        for ch in raw.chunks_exact(4) {
+                            pbr_out.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut gx_out = SplatGstexData::default();
+    if want_gx {
+        if file.seek(SeekFrom::Start(off)).is_ok() {
+            let mut len_b = [0u8; 4];
+            if file.read_exact(&mut len_b).is_ok() {
+                let blob_len = u32::from_le_bytes(len_b) as usize;
+                if blob_len > 0 && blob_len <= 512 * 1024 * 1024 {
+                    let mut blob = vec![0u8; blob_len];
+                    if file.read_exact(&mut blob).is_ok() {
+                        if let Some(gx) = decode_spxg_v2_gstex_blob(&blob) {
+                            if gx.uvs.len() == meta.header.total_splats as usize {
+                                gx_out = gx;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (pbr_out, gx_out)
+}
+
+fn parse_spxg_v2_pbr_and_gstex_from_bytes(
+    bytes: &[u8],
+    meta: &SpxgV2Metadata,
+) -> (Vec<u32>, SplatGstexData) {
+    let want_pbr = (meta.header.flags & SPXG_V2_FLAG_HAS_PBR_SIDEBAND) != 0;
+    let want_gx = (meta.header.flags & SPXG_V2_FLAG_HAS_GSTEX) != 0;
+    if (!want_pbr && !want_gx) || meta.pages.is_empty() {
+        return (Vec::new(), SplatGstexData::default());
+    }
+    let last_p = &meta.pages[meta.pages.len() - 1];
+    let mut off = (last_p.file_offset() + last_p.compressed_len as u64) as usize;
+    if (meta.header.flags & SPXG_V2_FLAG_HAS_SH) != 0 && meta.header.sh_degree > 0 {
+        if off + 4 > bytes.len() {
+            return (Vec::new(), SplatGstexData::default());
+        }
+        let comp_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off = off.saturating_add(4 + comp_len);
+    }
+    if (meta.header.flags & SPXG_V2_FLAG_HAS_SKIN) != 0 {
+        if off + 4 > bytes.len() {
+            return (Vec::new(), SplatGstexData::default());
+        }
+        let comp_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off = off.saturating_add(4 + comp_len);
+    }
+    let mut pbr_out = Vec::new();
+    if want_pbr && off + 4 <= bytes.len() {
+        let comp_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + comp_len <= bytes.len() {
+            if let Ok(raw) =
+                lz4_flex::block::decompress_size_prepended(&bytes[off..off + comp_len])
+            {
+                if raw.len() == (meta.header.total_splats as usize) * 4 {
+                    pbr_out.reserve(meta.header.total_splats as usize);
+                    for ch in raw.chunks_exact(4) {
+                        pbr_out.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                    }
+                }
+            }
+            off = off.saturating_add(comp_len);
+        }
+    }
+    let mut gx_out = SplatGstexData::default();
+    if want_gx && off + 4 <= bytes.len() {
+        let blob_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + blob_len <= bytes.len() {
+            if let Some(gx) = decode_spxg_v2_gstex_blob(&bytes[off..off + blob_len]) {
+                if gx.uvs.len() == meta.header.total_splats as usize {
+                    gx_out = gx;
+                }
+            }
+        }
+    }
+    (pbr_out, gx_out)
 }
 
 fn decompress_page_indices_parallel(
@@ -837,6 +1216,12 @@ struct WorkerDecodedPage {
 pub struct SpxgV2Streamer {
     pub meta: SpxgV2Metadata,
     pub coarse_splats: Vec<SplatGpu>,
+    /// Optional P0 continuous per-splat PBR sideband for all LODs (`total_splats` u32s when present).
+    pub pbr_sideband: Vec<u32>,
+    /// Optional P1 GStex UV sideband (`total_splats` entries) & PBR material atlas layers.
+    pub gstex: SplatGstexData,
+    /// Prefix-sum splat offset of each chunk into `pbr_sideband` / `gstex.uvs` (`total_chunks` entries).
+    pub chunk_splat_offsets: Vec<u32>,
     pub ttff_ms: f32,
     resident_pages: Vec<bool>,
     resident_chunks: Vec<bool>,
@@ -886,9 +1271,18 @@ impl SpxgV2Streamer {
             let decoded = decompress_spxg_v2_page(&coarse_buf[rel..rel + p.compressed_len as usize], p)?;
             coarse_splats.extend_from_slice(&decoded);
         }
+        let (pbr_sideband, gstex) = read_spxg_v2_pbr_and_gstex_from_file(&mut file, &meta);
         let ttff_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
-        Self::finish_init(meta, coarse_splats, ttff_ms, StreamSource::File(path.to_path_buf()), initial_camera_pos)
+        Self::finish_init(
+            meta,
+            coarse_splats,
+            pbr_sideband,
+            gstex,
+            ttff_ms,
+            StreamSource::File(path.to_path_buf()),
+            initial_camera_pos,
+        )
     }
 
     /// Open an `SPXG v2` archive from an in-memory `Arc<[u8]>` (VFS / `.splaxpak` / WASM).
@@ -908,14 +1302,25 @@ impl SpxgV2Streamer {
             let decoded = decompress_spxg_v2_page(&bytes[off..end], p)?;
             coarse_splats.extend_from_slice(&decoded);
         }
+        let (pbr_sideband, gstex) = parse_spxg_v2_pbr_and_gstex_from_bytes(&bytes, &meta);
         let ttff_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
-        Self::finish_init(meta, coarse_splats, ttff_ms, StreamSource::Bytes(bytes), initial_camera_pos)
+        Self::finish_init(
+            meta,
+            coarse_splats,
+            pbr_sideband,
+            gstex,
+            ttff_ms,
+            StreamSource::Bytes(bytes),
+            initial_camera_pos,
+        )
     }
 
     fn finish_init(
         meta: SpxgV2Metadata,
         coarse_splats: Vec<SplatGpu>,
+        pbr_sideband: Vec<u32>,
+        gstex: SplatGstexData,
         ttff_ms: f32,
         source: StreamSource,
         initial_camera_pos: Vec3,
@@ -935,6 +1340,12 @@ impl SpxgV2Streamer {
         }
         let resident_child_counts = vec![0u16; total_chunks];
         let resident_splat_count = coarse_splats.len() as u32;
+        let mut chunk_splat_offsets = Vec::with_capacity(total_chunks);
+        let mut acc_off = 0u32;
+        for c in &meta.chunks {
+            chunk_splat_offsets.push(acc_off);
+            acc_off = acc_off.saturating_add(c.splat_count() as u32);
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -980,6 +1391,9 @@ impl SpxgV2Streamer {
             Ok(Self {
                 meta,
                 coarse_splats,
+                pbr_sideband,
+                gstex,
+                chunk_splat_offsets,
                 ttff_ms,
                 resident_pages,
                 resident_chunks,
@@ -1003,6 +1417,9 @@ impl SpxgV2Streamer {
             Ok(Self {
                 meta,
                 coarse_splats,
+                pbr_sideband,
+                gstex,
+                chunk_splat_offsets,
                 ttff_ms,
                 resident_pages,
                 resident_chunks,
@@ -1373,6 +1790,199 @@ mod tests {
         assert_eq!(
             total_subdivided, non_leaf_chunks,
             "every parent chunk must subdivide exactly once when all its children arrive"
+        );
+    }
+
+    #[test]
+    fn spxg_v1_and_v2_pbr_sideband_and_oct12_roundtrip() {
+        use engine_splat::types::{
+            AnimMode, FootprintShape, MaterialGpu, SplatPbrData, SPLAT_PBR_FLAG_VALID,
+            pack_normal_oct12_anim, unpack_normal_oct12_anim,
+        };
+
+        let n = 64usize;
+        let mut splats = Vec::with_capacity(n);
+        let mut pbr_packed = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 / (n as f32);
+            let dir = Vec3::new(
+                (t * 6.28318).cos(),
+                0.4 + 0.5 * (t * 3.14159).sin(),
+                (t * 6.28318).sin(),
+            )
+            .normalize();
+            let mut sp = SplatGpu::new(
+                Vec3::new(t * 4.0 - 2.0, (t * 3.0).sin() * 0.5, (i % 8) as f32 * 0.25),
+                1.0,
+                [0.01, 0.0, 0.0, 0.01, 0.0, 0.01],
+                [180, 140, 100],
+                0,
+                1,
+                FootprintShape::HardDisc,
+                0,
+                dir,
+                AnimMode::Static,
+                0.0,
+                0.0,
+                0.0,
+            );
+            sp.anim_extra[0] = pack_normal_oct12_anim(dir, AnimMode::Static);
+            splats.push(sp);
+            let rough = ((i * 3) % 255) as f32 / 255.0;
+            let metal = ((i * 7) % 255) as f32 / 255.0;
+            let ao = (128 + (i % 127)) as f32 / 255.0;
+            pbr_packed.push(SplatPbrData::pack(rough, metal, ao, 1.0));
+        }
+        let mut wb = WorldBuffer::from_splats("pbr_oct12_rt", splats);
+        wb.materials.push(MaterialGpu::default());
+        wb.oct12_normals = true;
+        wb.pbr = SplatPbrData {
+            packed_u32: pbr_packed,
+        };
+
+        // 1. SPXG v1 roundtrip
+        let v1_bytes = crate::loader::encode_spxg_bundle(&wb, false).expect("encode v1");
+        let v1_dec = crate::loader::parse_ink_raw_bytes("v1_rt", &v1_bytes).expect("decode v1");
+        assert!(v1_dec.oct12_normals, "v1 must preserve oct12_normals flag");
+        assert_eq!(v1_dec.pbr.packed_u32.len(), n, "v1 must preserve PBR sideband length");
+        assert_eq!(v1_dec.pbr.packed_u32[17], wb.pbr.packed_u32[17]);
+        let (dec_n, _) = unpack_normal_oct12_anim(v1_dec.splats[17].anim_extra[0]);
+        let (orig_n, _) = unpack_normal_oct12_anim(wb.splats[17].anim_extra[0]);
+        assert!(dec_n.dot(orig_n) > 0.9999);
+
+        // 2. SPXG v2 roundtrip
+        let (v2_bytes, _stats) = encode_spxg_v2_from_world(
+            &wb,
+            ChunkLodConfig {
+                oct12_normals: true,
+                ..Default::default()
+            },
+        )
+        .expect("encode v2");
+        let v2_dec = decode_spxg_v2_full_leaf_world("pbr_oct12_rt", &v2_bytes).expect("decode v2");
+        assert!(v2_dec.oct12_normals, "v2 must preserve oct12_normals flag");
+        assert_eq!(v2_dec.splats.len(), n);
+        assert_eq!(v2_dec.pbr.packed_u32.len(), n, "v2 must preserve leaf PBR sideband");
+        assert!(
+            v2_dec
+                .pbr
+                .packed_u32
+                .iter()
+                .all(|&p| ((p >> 24) & SPLAT_PBR_FLAG_VALID as u32) != 0),
+            "all decoded v2 PBR entries must retain VALID flag"
+        );
+    }
+
+    #[test]
+    fn spxg_v2_gstex_bake_and_streaming_roundtrip() {
+        use crate::codecs::AssetImportOptions;
+        use crate::codecs::mesh_to_splats::{
+            MeshPrimitive, TextureBinding, TextureImage, bake_mesh_primitives_to_splats,
+        };
+        use glam::Vec2;
+        use std::sync::Arc;
+
+        // Build a 16x16 high-contrast checkerboard Albedo + Normal + ORM texture
+        let dim = 16u32;
+        let mut alb = Vec::with_capacity((dim * dim * 4) as usize);
+        let mut nrm = Vec::with_capacity((dim * dim * 4) as usize);
+        let mut mr = Vec::with_capacity((dim * dim * 4) as usize);
+        for y in 0..dim {
+            for x in 0..dim {
+                let odd = ((x / 4) ^ (y / 4)) & 1 == 1;
+                if odd {
+                    alb.extend_from_slice(&[235, 60, 45, 255]);
+                    nrm.extend_from_slice(&[180, 128, 220, 255]);
+                    mr.extend_from_slice(&[255, 60, 20, 255]); // rough=0.235, metal=0.08
+                } else {
+                    alb.extend_from_slice(&[40, 140, 230, 255]);
+                    nrm.extend_from_slice(&[80, 128, 220, 255]);
+                    mr.extend_from_slice(&[255, 220, 200, 255]); // rough=0.86, metal=0.78
+                }
+            }
+        }
+        let mut prim = MeshPrimitive::default();
+        prim.positions = vec![
+            Vec3::new(-1.0, 0.0, -1.0),
+            Vec3::new(1.0, 0.0, -1.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(-1.0, 0.0, 1.0),
+        ];
+        prim.normals = vec![Vec3::Y; 4];
+        prim.uvs = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        prim.indices = vec![0, 1, 2, 0, 2, 3];
+        prim.base_color = [1.0, 1.0, 1.0, 1.0];
+        prim.roughness_factor = 1.0;
+        prim.metallic_factor = 1.0;
+        prim.normal_scale = 1.0;
+        prim.texture = Some(TextureBinding::from_arc(Arc::new(TextureImage {
+            width: dim,
+            height: dim,
+            rgba: alb,
+        })));
+        prim.normal_texture = Some(TextureBinding::from_arc(Arc::new(TextureImage {
+            width: dim,
+            height: dim,
+            rgba: nrm,
+        })));
+        prim.metallic_roughness_texture = Some(TextureBinding::from_arc(Arc::new(TextureImage {
+            width: dim,
+            height: dim,
+            rgba: mr,
+        })));
+
+        let mut opts = AssetImportOptions::default();
+        opts.max_splats = 512;
+        opts.stylize_pixel = false;
+        opts.oct12_normals = true;
+        opts.bake_gstex = true;
+        opts.gstex_atlas_dim = 64;
+
+        let wb = bake_mesh_primitives_to_splats("gstex_rt", &[prim], &opts).expect("bake gstex");
+        assert!(!wb.splats.is_empty());
+        assert_eq!(wb.gstex.atlas_dim, 64);
+        assert_eq!(wb.gstex.layers.len(), 1);
+        assert_eq!(wb.gstex.uvs.len(), wb.splats.len());
+        assert!(
+            wb.gstex.uvs.iter().any(|u| {
+                let d1 = u.uv_du[2].abs() + u.uv_du[3].abs();
+                let d2 = u.dv_meta[0].abs() + u.dv_meta[1].abs();
+                d1 > 0.1 && d2 > 0.1
+            }),
+            "baked GStex UVs must contain non-zero tangent-plane UV derivatives"
+        );
+
+        let (v2_bytes, _stats) = encode_spxg_v2_from_world(
+            &wb,
+            ChunkLodConfig {
+                oct12_normals: true,
+                ..Default::default()
+            },
+        )
+        .expect("encode v2 with gstex");
+        let meta = parse_spxg_v2_metadata_from_bytes(&v2_bytes).expect("metadata");
+        assert!(
+            (meta.header.flags & SPXG_V2_FLAG_HAS_GSTEX) != 0,
+            "SPXG v2 header must set SPXG_V2_FLAG_HAS_GSTEX"
+        );
+
+        let dec = decode_spxg_v2_full_leaf_world("gstex_rt", &v2_bytes).expect("decode leaf");
+        assert_eq!(dec.gstex.atlas_dim, 64);
+        assert_eq!(dec.gstex.layers.len(), 1);
+        assert_eq!(dec.gstex.uvs.len(), dec.splats.len());
+
+        let streamer = SpxgV2Streamer::open_bytes(Arc::from(v2_bytes), Vec3::ZERO).expect("streamer");
+        assert_eq!(streamer.gstex.atlas_dim, 64);
+        assert_eq!(streamer.gstex.layers.len(), 1);
+        assert_eq!(
+            streamer.gstex.uvs.len(),
+            streamer.meta.header.total_splats as usize,
+            "streaming GStex UVs must cover full coarse+leaf tree"
         );
     }
 }

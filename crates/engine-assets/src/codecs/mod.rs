@@ -262,6 +262,15 @@ pub struct AssetImportOptions {
     /// Ignore material `normalTexture` perturbation during mesh sampling (default `false`).
     #[serde(default)]
     pub ignore_normal_map: bool,
+    /// P0: Encode baked splat normals using 12+12-bit octahedral coordinates (~10x higher precision than snorm8x3).
+    #[serde(default)]
+    pub oct12_normals: bool,
+    /// P1: Bake GStex per-splat local UV derivatives and PBR texture atlas layers (default `false`).
+    #[serde(default)]
+    pub bake_gstex: bool,
+    /// P1: Uniform square resolution for GStex PBR texture array layers (default `512`, range `64..=1024`).
+    #[serde(default = "default_gstex_atlas_dim")]
+    pub gstex_atlas_dim: u32,
     /// For MagicaVoxel `.vox` destructible import: preserve original 255-color palette & MATL/SPXM (default `true`).
     #[serde(default = "default_true")]
     pub vox_preserve_palette: bool,
@@ -299,6 +308,9 @@ impl std::fmt::Debug for AssetImportOptions {
             .field("fix_winding", &self.fix_winding)
             .field("recompute_normals", &self.recompute_normals)
             .field("ignore_normal_map", &self.ignore_normal_map)
+            .field("oct12_normals", &self.oct12_normals)
+            .field("bake_gstex", &self.bake_gstex)
+            .field("gstex_atlas_dim", &self.gstex_atlas_dim)
             .field("vox_preserve_palette", &self.vox_preserve_palette)
             .field("vox_link_asset", &self.vox_link_asset)
             .field("base_dir", &self.base_dir)
@@ -326,6 +338,9 @@ impl PartialEq for AssetImportOptions {
             && self.fix_winding == other.fix_winding
             && self.recompute_normals == other.recompute_normals
             && self.ignore_normal_map == other.ignore_normal_map
+            && self.oct12_normals == other.oct12_normals
+            && self.bake_gstex == other.bake_gstex
+            && self.gstex_atlas_dim == other.gstex_atlas_dim
             && self.vox_preserve_palette == other.vox_preserve_palette
             && self.vox_link_asset == other.vox_link_asset
             && self.base_dir == other.base_dir
@@ -348,6 +363,9 @@ fn default_unit_scale() -> f32 {
 fn default_true() -> bool {
     true
 }
+fn default_gstex_atlas_dim() -> u32 {
+    512
+}
 
 impl Default for AssetImportOptions {
     fn default() -> Self {
@@ -368,6 +386,9 @@ impl Default for AssetImportOptions {
             fix_winding: false,
             recompute_normals: false,
             ignore_normal_map: false,
+            oct12_normals: false,
+            bake_gstex: false,
+            gstex_atlas_dim: default_gstex_atlas_dim(),
             vox_preserve_palette: true,
             vox_link_asset: false,
             base_dir: None,
@@ -416,6 +437,9 @@ impl AssetImportOptions {
             fix_winding: self.fix_winding,
             recompute_normals: self.recompute_normals,
             ignore_normal_map: self.ignore_normal_map,
+            oct12_normals: self.oct12_normals,
+            bake_gstex: self.bake_gstex,
+            gstex_atlas_dim: self.gstex_atlas_dim.clamp(64, 1024).next_power_of_two().min(1024),
             vox_preserve_palette: self.vox_preserve_palette,
             vox_link_asset: self.vox_link_asset,
             base_dir: self.base_dir.clone(),
@@ -509,6 +533,9 @@ impl AssetImportOptions {
         mix(&mut h, u64::from(s.fix_winding));
         mix(&mut h, u64::from(s.recompute_normals));
         mix(&mut h, u64::from(s.ignore_normal_map));
+        mix(&mut h, u64::from(s.oct12_normals));
+        mix(&mut h, u64::from(s.bake_gstex));
+        mix(&mut h, s.gstex_atlas_dim as u64);
         h
     }
 }
@@ -830,8 +857,36 @@ pub fn apply_import_normalization(wb: &mut WorldBuffer, opts: &AssetImportOption
     }
 
     let total_xf = Mat4::from_translation(shift) * pre_xf;
-    for sp in &mut wb.splats {
-        *sp = sp.transformed(total_xf);
+    let lin3 = glam::Mat3::from_mat4(total_xf);
+    let inv_t_lin3 = lin3.inverse().transpose();
+    let has_gstex = wb.gstex.uvs.len() == wb.splats.len() && !wb.gstex.is_empty();
+    for (i, sp) in wb.splats.iter_mut().enumerate() {
+        let old_n = if wb.oct12_normals {
+            engine_splat::types::unpack_normal_oct12_anim(sp.anim_extra[3]).0
+        } else {
+            engine_splat::types::unpack_normal_anim(sp.anim_extra[3]).0
+        };
+        *sp = sp.transformed_ex(total_xf, wb.oct12_normals);
+        if has_gstex {
+            let new_n = if wb.oct12_normals {
+                engine_splat::types::unpack_normal_oct12_anim(sp.anim_extra[3]).0
+            } else {
+                engine_splat::types::unpack_normal_anim(sp.anim_extra[3]).0
+            };
+            let uv = &mut wb.gstex.uvs[i];
+            if uv.flags() != 0 {
+                let (ob1, ob2) = engine_splat::types::canonical_splat_onb(old_n);
+                let (nb1, nb2) = engine_splat::types::canonical_splat_onb(new_n);
+                let grad_u_old = ob1 * uv.uv_du[2] + ob2 * uv.dv_meta[0];
+                let grad_v_old = ob1 * uv.uv_du[3] + ob2 * uv.dv_meta[1];
+                let grad_u_new = inv_t_lin3 * grad_u_old;
+                let grad_v_new = inv_t_lin3 * grad_v_old;
+                uv.uv_du[2] = grad_u_new.dot(nb1);
+                uv.uv_du[3] = grad_v_new.dot(nb1);
+                uv.dv_meta[0] = grad_u_new.dot(nb2);
+                uv.dv_meta[1] = grad_v_new.dot(nb2);
+            }
+        }
     }
     if let Some(ref mut skel) = wb.skeleton {
         let inv_xf = total_xf.inverse();

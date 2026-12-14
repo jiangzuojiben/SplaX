@@ -132,6 +132,135 @@ pub fn build_cluster_tlas_sah(
     instances: &[GpuInstance],
     splat_scale: f32,
 ) -> Vec<ShadowBvhNodeGpu> {
+    build_cluster_tlas_sah_with_topology(clusters, instances, splat_scale).0
+}
+
+/// P2: Build SAH-Binned BVH2 TLAS together with parent pointers (`u32::MAX` for root) and
+/// `cluster_to_leaf` index map (`u32::MAX` if culled/inactive) for O(D log N) incremental dynamic refit.
+pub fn build_cluster_tlas_sah_with_topology(
+    clusters: &[SplatClusterGpu],
+    instances: &[GpuInstance],
+    splat_scale: f32,
+) -> (Vec<ShadowBvhNodeGpu>, Vec<u32>, Vec<u32>) {
+    let nodes = build_cluster_tlas_sah_inner(clusters, instances, splat_scale);
+    let mut parents = vec![u32::MAX; nodes.len()];
+    let mut cluster_to_leaf = vec![u32::MAX; clusters.len()];
+    for (ni, node) in nodes.iter().enumerate() {
+        if node.is_leaf() {
+            let cid = node.left_or_cluster as usize;
+            if cid < cluster_to_leaf.len() {
+                cluster_to_leaf[cid] = ni as u32;
+            }
+        } else {
+            let l = node.left_or_cluster as usize;
+            let r = l + 1;
+            if l < parents.len() {
+                parents[l] = ni as u32;
+            }
+            if r < parents.len() {
+                parents[r] = ni as u32;
+            }
+        }
+    }
+    (nodes, parents, cluster_to_leaf)
+}
+
+/// P2: O(D log N) Bottom-Up TLAS AABB refit for moving/deforming dynamic clusters without full SAH rebuild.
+/// Returns `false` if any dirty cluster changed active/culled topology (caller should fall back to full SAH build).
+pub fn refit_cluster_tlas_bottom_up(
+    nodes: &mut [ShadowBvhNodeGpu],
+    parents: &[u32],
+    cluster_to_leaf: &[u32],
+    dirty_clusters: &[u32],
+    clusters: &[SplatClusterGpu],
+    instances: &[GpuInstance],
+    splat_scale: f32,
+) -> bool {
+    let s_mult = splat_scale.max(0.2);
+    let extra_scale = (s_mult - 1.0).max(0.0);
+
+    for &cid_u32 in dirty_clusters {
+        let cid = cid_u32 as usize;
+        let Some(c) = clusters.get(cid) else {
+            return false;
+        };
+        let Some(&leaf_idx_u32) = cluster_to_leaf.get(cid) else {
+            return false;
+        };
+        if leaf_idx_u32 == u32::MAX || (leaf_idx_u32 as usize) >= nodes.len() {
+            return false;
+        }
+        let count = c.count();
+        let cflags = c.flags();
+        if count == 0 || (cflags & CLUSTER_FLAG_SUBDIVIDED) != 0 {
+            return false;
+        }
+        let Some(inst) = instances.get(c.instance_idx as usize) else {
+            return false;
+        };
+        let inst_flags = inst.entity_id_flags[2];
+        if (inst_flags & INSTANCE_FLAG_ACTIVE) == 0
+            || (inst_flags & (INSTANCE_FLAG_VOLUMETRIC_MEDIA | INSTANCE_FLAG_NO_SHADOW)) != 0
+        {
+            return false;
+        }
+        let pad = Vec3::splat(extra_scale * 3.0 * c.max_scale.max(0.0));
+        let lmin = Vec3::from(c.aabb_min) - pad;
+        let lmax = Vec3::from(c.aabb_max) + pad;
+        if !lmin.is_finite() || !lmax.is_finite() || lmin.x > lmax.x {
+            return false;
+        }
+        let is_world_live = (inst_flags & INSTANCE_FLAG_WORLD_SPACE_LIVE) != 0;
+        let (wmin, wmax) = if is_world_live {
+            (lmin, lmax)
+        } else {
+            transform_aabb_arvo(&inst.model, lmin, lmax)
+        };
+        if !wmin.is_finite() || !wmax.is_finite() {
+            return false;
+        }
+
+        let mut leaf_flags = 0u32;
+        if is_world_live {
+            leaf_flags |= 1 << 0;
+        }
+        if (cflags & CLUSTER_FLAG_DYNAMIC) != 0 {
+            leaf_flags |= 1 << 1;
+        }
+        if (cflags & CLUSTER_FLAG_OPAQUE_ONLY) != 0 {
+            leaf_flags |= 1 << 2;
+        }
+        let leaf_idx = leaf_idx_u32 as usize;
+        nodes[leaf_idx].aabb_min = wmin.to_array();
+        nodes[leaf_idx].aabb_max = wmax.to_array();
+        nodes[leaf_idx].meta = ShadowBvhNodeGpu::pack_leaf_meta(c.max_opacity_u8(), leaf_flags, count);
+
+        // Propagate tightened/expanded bounds up to the root
+        let mut cur = parents[leaf_idx];
+        while cur != u32::MAX {
+            let p_idx = cur as usize;
+            let l_idx = nodes[p_idx].left_or_cluster as usize;
+            let r_idx = l_idx + 1;
+            let nmin = Vec3::from(nodes[l_idx].aabb_min).min(Vec3::from(nodes[r_idx].aabb_min));
+            let nmax = Vec3::from(nodes[l_idx].aabb_max).max(Vec3::from(nodes[r_idx].aabb_max));
+            let new_min = nmin.to_array();
+            let new_max = nmax.to_array();
+            if nodes[p_idx].aabb_min == new_min && nodes[p_idx].aabb_max == new_max {
+                break;
+            }
+            nodes[p_idx].aabb_min = new_min;
+            nodes[p_idx].aabb_max = new_max;
+            cur = parents[p_idx];
+        }
+    }
+    true
+}
+
+fn build_cluster_tlas_sah_inner(
+    clusters: &[SplatClusterGpu],
+    instances: &[GpuInstance],
+    splat_scale: f32,
+) -> Vec<ShadowBvhNodeGpu> {
     let s_mult = splat_scale.max(0.2);
     let extra_scale = (s_mult - 1.0).max(0.0);
 
@@ -490,6 +619,16 @@ pub struct ShadowBvhSystem {
     pub sub_perm_buf: wgpu::Buffer,
     pub sub_cluster_cap: u32,
     pub sub_buffers_gen: u64,
+    /// P2: Dirty dynamic cluster index list for incremental O(D) GPU subcluster micro-BVH refit.
+    pub dirty_clusters_buf: wgpu::Buffer,
+    pub dirty_clusters_cap: u32,
+    pub dirty_clusters_pid: PhysicalId,
+    pub dirty_clusters_gen: u64,
+    pub subcluster_dispatch_count: u32,
+    tlas_nodes: Vec<ShadowBvhNodeGpu>,
+    tlas_parents: Vec<u32>,
+    cluster_to_leaf: Vec<u32>,
+    last_static_topo_sig: u64,
 
     // Half-resolution RT shadow & denoiser ping-pong textures
     pub half_w: u32,
@@ -542,6 +681,7 @@ impl ShadowBvhSystem {
                 storage_entry(4, true),
                 storage_entry(5, false),
                 storage_entry(6, false),
+                storage_entry(7, true),
             ],
         });
         let subcluster_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -679,6 +819,12 @@ impl ShadowBvhSystem {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let dirty_clusters_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow_dirty_clusters"),
+            size: (init_clusters as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let (raw_tex, raw_view) = create_half_rgba16f(device, "rt_shadow_raw", 64, 64);
         let (h0, h0v) = create_half_rgba16f(device, "rt_shadow_hist_0", 64, 64);
@@ -707,6 +853,15 @@ impl ShadowBvhSystem {
             sub_perm_buf,
             sub_cluster_cap: init_clusters,
             sub_buffers_gen: 1,
+            dirty_clusters_buf,
+            dirty_clusters_cap: init_clusters,
+            dirty_clusters_pid: PhysicalId::next(),
+            dirty_clusters_gen: 1,
+            subcluster_dispatch_count: 0,
+            tlas_nodes: Vec::new(),
+            tlas_parents: Vec::new(),
+            cluster_to_leaf: Vec::new(),
+            last_static_topo_sig: 0,
             half_w: 64,
             half_h: 64,
             target_gen: 1,
@@ -831,56 +986,117 @@ impl ShadowBvhSystem {
         let cluster_count = clusters.len() as u32;
         self.ensure_subcluster_capacity(device, cluster_count);
 
+        let mut static_th = DefaultHasher::new();
+        pool_gen.hash(&mut static_th);
+        static_ver.hash(&mut static_th);
+        cluster_count.hash(&mut static_th);
+        splat_scale.to_bits().hash(&mut static_th);
+        alpha_cutoff.to_bits().hash(&mut static_th);
+        footprint_override.hash(&mut static_th);
+        let static_topo_sig = static_th.finish();
+
         let mut th = DefaultHasher::new();
-        pool_gen.hash(&mut th);
-        static_ver.hash(&mut th);
+        static_topo_sig.hash(&mut th);
         dynamic_ver.hash(&mut th);
-        cluster_count.hash(&mut th);
-        splat_scale.to_bits().hash(&mut th);
         let tlas_sig = th.finish();
 
+        // P2: Fast O(D log N) incremental dynamic refit when static topology is unchanged & only dynamic clusters moved!
+        let mut used_incremental_refit = false;
+        let mut dirty_list: Vec<u32> = Vec::new();
         if tlas_sig != self.last_tlas_sig {
-            let nodes = build_cluster_tlas_sah(clusters, instances, splat_scale);
-            self.bvh_node_count = nodes.len() as u32;
-            if !nodes.is_empty() {
-                if self.bvh_node_count > self.bvh_nodes_cap {
-                    let cap = self.bvh_node_count.next_power_of_two().max(64);
-                    self.bvh_nodes_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("shadow_bvh_nodes"),
-                        size: (cap as u64) * (std::mem::size_of::<ShadowBvhNodeGpu>() as u64),
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    self.bvh_nodes_cap = cap;
-                    self.bvh_nodes_gen = self.bvh_nodes_gen.wrapping_add(1).max(1);
+            if static_topo_sig == self.last_static_topo_sig
+                && !self.tlas_nodes.is_empty()
+                && self.cluster_to_leaf.len() == clusters.len()
+            {
+                for (cid, c) in clusters.iter().enumerate() {
+                    if (c.flags() & CLUSTER_FLAG_DYNAMIC) != 0 && (c.flags() & CLUSTER_FLAG_SUBDIVIDED) == 0 && c.count() > 0 {
+                        dirty_list.push(cid as u32);
+                    }
                 }
-                queue.write_buffer(&self.bvh_nodes_buf, 0, bytemuck::cast_slice(&nodes));
+                if !dirty_list.is_empty()
+                    && dirty_list.len() * 4 < clusters.len().max(1)
+                    && refit_cluster_tlas_bottom_up(
+                        &mut self.tlas_nodes,
+                        &self.tlas_parents,
+                        &self.cluster_to_leaf,
+                        &dirty_list,
+                        clusters,
+                        instances,
+                        splat_scale,
+                    )
+                {
+                    queue.write_buffer(&self.bvh_nodes_buf, 0, bytemuck::cast_slice(&self.tlas_nodes));
+                    used_incremental_refit = true;
+                }
+            }
+
+            if !used_incremental_refit {
+                let (nodes, parents, c2l) =
+                    build_cluster_tlas_sah_with_topology(clusters, instances, splat_scale);
+                self.bvh_node_count = nodes.len() as u32;
+                if !nodes.is_empty() {
+                    if self.bvh_node_count > self.bvh_nodes_cap {
+                        let cap = self.bvh_node_count.next_power_of_two().max(64);
+                        self.bvh_nodes_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("shadow_bvh_nodes"),
+                            size: (cap as u64) * (std::mem::size_of::<ShadowBvhNodeGpu>() as u64),
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        self.bvh_nodes_cap = cap;
+                        self.bvh_nodes_gen = self.bvh_nodes_gen.wrapping_add(1).max(1);
+                    }
+                    queue.write_buffer(&self.bvh_nodes_buf, 0, bytemuck::cast_slice(&nodes));
+                }
+                self.tlas_nodes = nodes;
+                self.tlas_parents = parents;
+                self.cluster_to_leaf = c2l;
+                self.last_static_topo_sig = static_topo_sig;
             }
             self.last_tlas_sig = tlas_sig;
         }
 
-        let mut sh = DefaultHasher::new();
-        pool_gen.hash(&mut sh);
-        static_ver.hash(&mut sh);
-        dynamic_ver.hash(&mut sh);
-        cluster_count.hash(&mut sh);
-        splat_scale.to_bits().hash(&mut sh);
-        alpha_cutoff.to_bits().hash(&mut sh);
-        footprint_override.hash(&mut sh);
-        let sub_sig = sh.finish();
-
+        let sub_sig = tlas_sig;
         let need_subcluster_build = cluster_count > 0 && sub_sig != self.last_subcluster_sig;
         if need_subcluster_build {
-            let u = SubClusterBuildUniform {
-                counts_flags: [
-                    cluster_count,
-                    total_splats,
-                    if anim_enabled { 1 } else { 0 },
-                    footprint_override,
-                ],
-                params: [splat_scale, alpha_cutoff, sim_time, 0.0],
-            };
-            queue.write_buffer(&self.subcluster_u_buf, 0, bytemuck::bytes_of(&u));
+            if used_incremental_refit && !dirty_list.is_empty() {
+                let needed_dirty = dirty_list.len() as u32;
+                if needed_dirty > self.dirty_clusters_cap {
+                    let cap = needed_dirty.next_power_of_two().max(64);
+                    self.dirty_clusters_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("shadow_dirty_clusters"),
+                        size: (cap as u64) * 4,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.dirty_clusters_cap = cap;
+                    self.dirty_clusters_gen = self.dirty_clusters_gen.wrapping_add(1).max(1);
+                }
+                queue.write_buffer(&self.dirty_clusters_buf, 0, bytemuck::cast_slice(&dirty_list));
+                let u = SubClusterBuildUniform {
+                    counts_flags: [
+                        needed_dirty,
+                        total_splats,
+                        (if anim_enabled { 1 } else { 0 }) | 2, // bit 1 = incremental dirty list
+                        footprint_override,
+                    ],
+                    params: [splat_scale, alpha_cutoff, sim_time, 0.0],
+                };
+                queue.write_buffer(&self.subcluster_u_buf, 0, bytemuck::bytes_of(&u));
+                self.subcluster_dispatch_count = needed_dirty;
+            } else {
+                let u = SubClusterBuildUniform {
+                    counts_flags: [
+                        cluster_count,
+                        total_splats,
+                        if anim_enabled { 1 } else { 0 },
+                        footprint_override,
+                    ],
+                    params: [splat_scale, alpha_cutoff, sim_time, 0.0],
+                };
+                queue.write_buffer(&self.subcluster_u_buf, 0, bytemuck::bytes_of(&u));
+                self.subcluster_dispatch_count = cluster_count;
+            }
             self.last_subcluster_sig = sub_sig;
         }
 
@@ -1233,5 +1449,81 @@ mod tests {
         // Crisp mode -> always 1 spp
         assert_eq!(select_dir_shadow_spp(true, false, true), 1);
         assert_eq!(select_dir_shadow_spp(true, false, false), 1);
+    }
+
+    #[test]
+    fn incremental_tlas_refit_matches_full_rebuild_bounds_for_dynamic_clusters() {
+        let mut instances = vec![
+            GpuInstance {
+                model: Mat4::IDENTITY.to_cols_array_2d(),
+                entity_id_flags: [1, 0, INSTANCE_FLAG_ACTIVE, 0],
+                tint_material: [1.0; 4],
+            },
+            GpuInstance {
+                model: Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)).to_cols_array_2d(),
+                entity_id_flags: [2, 0, INSTANCE_FLAG_ACTIVE, 0],
+                tint_material: [1.0; 4],
+            },
+        ];
+        let mut clusters = Vec::new();
+        for i in 0..32u32 {
+            let is_dyn = i == 3 || i == 27;
+            let flags = if is_dyn { CLUSTER_FLAG_DYNAMIC } else { 0 };
+            clusters.push(SplatClusterGpu {
+                aabb_min: [(i as f32) * 2.0 - 0.5, -0.5, -0.5],
+                max_scale: 0.1,
+                aabb_max: [(i as f32) * 2.0 + 0.5, 0.5, 0.5],
+                instance_idx: if is_dyn { 1 } else { 0 },
+                first_splat: i * 256,
+                count_opacity_flags: SplatClusterGpu::pack_meta(256, 255, flags),
+                sphere_radius: 0.9,
+                lod_budget: 256.0,
+            });
+        }
+        let (mut nodes, parents, c2l) =
+            build_cluster_tlas_sah_with_topology(&clusters, &instances, 1.0);
+
+        // Move dynamic instance by +15m on Y and +8m on Z
+        instances[1].model = Mat4::from_translation(Vec3::new(0.0, 16.0, 8.0)).to_cols_array_2d();
+        let ok = refit_cluster_tlas_bottom_up(
+            &mut nodes,
+            &parents,
+            &c2l,
+            &[3, 27],
+            &clusters,
+            &instances,
+            1.0,
+        );
+        assert!(ok, "incremental refit must succeed for active dynamic clusters");
+
+        let full = build_cluster_tlas_sah(&clusters, &instances, 1.0);
+        // Root AABB of refitted tree must match full SAH rebuild root AABB identically!
+        for k in 0..3 {
+            assert!(
+                (nodes[0].aabb_min[k] - full[0].aabb_min[k]).abs() < 1e-4,
+                "root min[{k}] mismatch: {} vs {}",
+                nodes[0].aabb_min[k],
+                full[0].aabb_min[k]
+            );
+            assert!(
+                (nodes[0].aabb_max[k] - full[0].aabb_max[k]).abs() < 1e-4,
+                "root max[{k}] mismatch: {} vs {}",
+                nodes[0].aabb_max[k],
+                full[0].aabb_max[k]
+            );
+        }
+        // Every parent in refitted tree must conservatively enclose both children
+        for node in &nodes {
+            if !node.is_leaf() {
+                let l = &nodes[node.left_or_cluster as usize];
+                let r = &nodes[(node.left_or_cluster + 1) as usize];
+                for k in 0..3 {
+                    assert!(node.aabb_min[k] <= l.aabb_min[k] + 1e-4);
+                    assert!(node.aabb_min[k] <= r.aabb_min[k] + 1e-4);
+                    assert!(node.aabb_max[k] >= l.aabb_max[k] - 1e-4);
+                    assert!(node.aabb_max[k] >= r.aabb_max[k] - 1e-4);
+                }
+            }
+        }
     }
 }

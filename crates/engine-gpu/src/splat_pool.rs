@@ -1,8 +1,10 @@
 use bytemuck::{Pod, Zeroable};
 pub use engine_splat::types::{
-    GpuInstance, INSTANCE_FLAG_ACTIVE, INSTANCE_FLAG_MAT_OVERRIDE, INSTANCE_FLAG_NO_SHADOW,
-    INSTANCE_FLAG_PER_SPLAT_MAT, INSTANCE_FLAG_TINT_OVERRIDE, INSTANCE_FLAG_VOLUMETRIC_MEDIA,
-    INSTANCE_FLAG_WORLD_SPACE_LIVE, MaterialGpu, SPLAT_KIND_VOLUMETRIC_MEDIA,
+    GpuInstance, GstexInstanceMetaGpu, GstexMaterialLayer, INSTANCE_FLAG_ACTIVE,
+    INSTANCE_FLAG_HAS_GSTEX, INSTANCE_FLAG_HAS_PBR_SIDEBAND, INSTANCE_FLAG_MAT_OVERRIDE,
+    INSTANCE_FLAG_NO_SHADOW, INSTANCE_FLAG_OCT12_NORMALS, INSTANCE_FLAG_PER_SPLAT_MAT,
+    INSTANCE_FLAG_TINT_OVERRIDE, INSTANCE_FLAG_VOLUMETRIC_MEDIA, INSTANCE_FLAG_WORLD_SPACE_LIVE,
+    MaterialGpu, PbrInstanceMetaGpu, SPLAT_KIND_VOLUMETRIC_MEDIA, SplatCompact32B, SplatGstexUvGpu,
 };
 use engine_splat::types::{ProjectedSplat, ShInstanceMetaGpu, SplatGpu, SplatSliceHandle};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -152,6 +154,36 @@ pub struct GpuSplatPool {
     pub sh_splat_count: u32,
     pub sh_coeffs_word_cap: u32,
     pub sh_meta_cap: u32,
+    /// P0: Sideband continuous per-splat PBR `(rough_u8 | metal_u8<<8 | ao_u8<<16 | flags<<24)`.
+    /// Dummy 4B buffer when empty (zero overhead for non-PBR/legacy assets).
+    pub pbr_sideband_buf: wgpu::Buffer,
+    /// Per-instance 16B `PbrInstanceMetaGpu` descriptors (`word_offset`, `splat_count`, `base_splat`, `flags`).
+    pub pbr_instance_meta_buf: wgpu::Buffer,
+    pub pbr_sideband_count: u32,
+    pub pbr_word_cap: u32,
+    pub pbr_meta_cap: u32,
+    /// P1: Optional GStex per-splat local UV derivatives (`array<SplatGstexUvGpu>`, 32B/splat).
+    pub gstex_uv_buf: wgpu::Buffer,
+    /// P1: Per-instance 16B `GstexInstanceMetaGpu` descriptors (`uv_offset`, `splat_count`, `base_splat`, `layer_flags`).
+    pub gstex_instance_meta_buf: wgpu::Buffer,
+    pub gstex_splat_count: u32,
+    pub gstex_uv_cap: u32,
+    pub gstex_meta_cap: u32,
+    /// P1: Mipmapped 2D Texture Arrays for GStex PBR materials (1x1x1 dummy when empty).
+    _gstex_albedo_tex: wgpu::Texture,
+    pub gstex_albedo_view: wgpu::TextureView,
+    _gstex_normal_tex: wgpu::Texture,
+    pub gstex_normal_view: wgpu::TextureView,
+    _gstex_orm_tex: wgpu::Texture,
+    pub gstex_orm_view: wgpu::TextureView,
+    pub gstex_atlas_dim: u32,
+    pub gstex_layer_count: u32,
+    pub gstex_atlas_gen: u64,
+
+    /// P2: Optional 32-byte compact static splat storage (`SplatCompact32B`, 50% VRAM & bandwidth vs 64B `SplatGpu`).
+    pub compact_splats_buf: wgpu::Buffer,
+    pub compact_splat_cap: u32,
+    pub compact_splat_count: u32,
 
     pub splat_count: u32,
     pub padded_count: u32,
@@ -269,6 +301,57 @@ impl GpuSplatPool {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let pbr_word_cap = 1u32;
+        let pbr_sideband_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_pbr_sideband"),
+            size: (pbr_word_cap as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let pbr_meta_cap = 4u32;
+        let pbr_instance_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_pbr_instance_meta"),
+            size: (pbr_meta_cap as u64) * std::mem::size_of::<PbrInstanceMetaGpu>() as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let gstex_uv_cap = 1u32;
+        let gstex_uv_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_gstex_uv"),
+            size: (gstex_uv_cap as u64) * std::mem::size_of::<SplatGstexUvGpu>() as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let gstex_meta_cap = 4u32;
+        let gstex_instance_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_gstex_instance_meta"),
+            size: (gstex_meta_cap as u64) * std::mem::size_of::<GstexInstanceMetaGpu>() as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let (gstex_albedo_tex, gstex_albedo_view) = create_dummy_gstex_array(
+            device,
+            "gstex_albedo_dummy",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let (gstex_normal_tex, gstex_normal_view) = create_dummy_gstex_array(
+            device,
+            "gstex_normal_dummy",
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let (gstex_orm_tex, gstex_orm_view) = create_dummy_gstex_array(
+            device,
+            "gstex_orm_dummy",
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
 
         Self {
             rest_splats_buf: rest,
@@ -297,6 +380,33 @@ impl GpuSplatPool {
             sh_splat_count: 0,
             sh_coeffs_word_cap,
             sh_meta_cap,
+            pbr_sideband_buf,
+            pbr_instance_meta_buf,
+            pbr_sideband_count: 0,
+            pbr_word_cap,
+            pbr_meta_cap,
+            gstex_uv_buf,
+            gstex_instance_meta_buf,
+            gstex_splat_count: 0,
+            gstex_uv_cap,
+            gstex_meta_cap,
+            _gstex_albedo_tex: gstex_albedo_tex,
+            gstex_albedo_view,
+            _gstex_normal_tex: gstex_normal_tex,
+            gstex_normal_view,
+            _gstex_orm_tex: gstex_orm_tex,
+            gstex_orm_view,
+            gstex_atlas_dim: 0,
+            gstex_layer_count: 0,
+            gstex_atlas_gen: 1,
+            compact_splats_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_compact_splats_32b"),
+                size: std::mem::size_of::<SplatCompact32B>() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            compact_splat_cap: 1,
+            compact_splat_count: 0,
             splat_count: initial_count as u32,
             padded_count: padded,
             capacity_padded: padded,
@@ -805,6 +915,58 @@ impl GpuSplatPool {
             + self.clusters_buf.size()
             + self.sh_coeffs_buf.size()
             + self.sh_instance_meta_buf.size()
+            + self.pbr_sideband_buf.size()
+            + self.pbr_instance_meta_buf.size()
+            + self.gstex_uv_buf.size()
+            + self.gstex_instance_meta_buf.size()
+            + self.compact_splats_buf.size()
+    }
+
+    /// P2: True when `compact_splats_buf` is populated for all active splats and the pool is in
+    /// static rest mode with no shader-animated or dynamic live splats.
+    #[inline]
+    pub fn compact_32b_ready(&self) -> bool {
+        !self.use_live
+            && !self.has_shader_anim_splats
+            && self.splat_count > 0
+            && self.compact_splat_count == self.splat_count
+    }
+
+    /// P2: Compress & upload a static `SplatGpu` slice into `compact_splats_buf` (32B/splat, 50% bandwidth).
+    pub fn upload_compact_32b_from_rest(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        splats: &[SplatGpu],
+        splat_instance_ids: &[u32],
+        instances: &[GpuInstance],
+    ) {
+        if splats.is_empty() {
+            self.compact_splat_count = 0;
+            return;
+        }
+        let needed = splats.len() as u32;
+        if needed > self.compact_splat_cap {
+            let cap = needed.next_power_of_two().max(64);
+            self.compact_splats_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_compact_splats_32b"),
+                size: (cap as u64) * (std::mem::size_of::<SplatCompact32B>() as u64),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.compact_splat_cap = cap;
+            self.generation = next_generation();
+        }
+        let mut packed: Vec<SplatCompact32B> = Vec::with_capacity(splats.len());
+        for (i, s) in splats.iter().enumerate() {
+            let inst_idx = splat_instance_ids.get(i).copied().unwrap_or(0) as usize;
+            let oct12 = instances
+                .get(inst_idx)
+                .is_some_and(|inst| (inst.entity_id_flags[2] & INSTANCE_FLAG_OCT12_NORMALS) != 0);
+            packed.push(SplatCompact32B::from_splat_gpu(s, oct12));
+        }
+        queue.write_buffer(&self.compact_splats_buf, 0, bytemuck::cast_slice(&packed));
+        self.compact_splat_count = needed;
     }
 
     /// Switch whether the renderer reads `live_splats_buf` (Play mode) or `rest_splats_buf` (Edit mode).
@@ -1131,6 +1293,361 @@ impl GpuSplatPool {
             0,
             bytemuck::cast_slice(instance_meta),
         );
+    }
+
+    /// P0: Upload sideband continuous per-splat PBR buffers (`pbr_splat_count == 0` skips any GPU write/realloc).
+    pub fn upload_pbr_sideband(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pbr_u32: &[u32],
+        instance_meta: &[PbrInstanceMetaGpu],
+        pbr_splat_count: u32,
+    ) {
+        self.pbr_sideband_count = pbr_splat_count;
+        if pbr_splat_count == 0 || pbr_u32.is_empty() || instance_meta.is_empty() {
+            return;
+        }
+        let needed_words = (pbr_u32.len() as u32).max(1);
+        let mut realloc = false;
+        if needed_words > self.pbr_word_cap {
+            let cap = needed_words.next_power_of_two().max(64);
+            self.pbr_sideband_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_pbr_sideband"),
+                size: (cap as u64) * 4,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.pbr_word_cap = cap;
+            realloc = true;
+        }
+        let needed_meta = (instance_meta.len() as u32).max(1);
+        if needed_meta > self.pbr_meta_cap {
+            let cap = needed_meta.next_power_of_two().max(16);
+            self.pbr_instance_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_pbr_instance_meta"),
+                size: (cap as u64) * std::mem::size_of::<PbrInstanceMetaGpu>() as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.pbr_meta_cap = cap;
+            realloc = true;
+        }
+        if realloc {
+            self.generation = next_generation();
+        }
+        queue.write_buffer(&self.pbr_sideband_buf, 0, bytemuck::cast_slice(pbr_u32));
+        queue.write_buffer(
+            &self.pbr_instance_meta_buf,
+            0,
+            bytemuck::cast_slice(instance_meta),
+        );
+    }
+
+    /// P0: Initialize streaming PBR sideband buffer with capacity `total_splat_cap` (1-to-1 with pool splat index).
+    /// Zero-initializes all slots (`VALID=0`) so non-PBR streamed instances remain untouched.
+    pub fn init_streaming_pbr_sideband(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        total_splat_cap: u32,
+        initial_pbr_words: &[u32],
+        instance_meta: &[PbrInstanceMetaGpu],
+    ) {
+        if total_splat_cap == 0 || instance_meta.is_empty() {
+            self.pbr_sideband_count = 0;
+            return;
+        }
+        let cap = total_splat_cap.next_power_of_two().max(64);
+        self.pbr_sideband_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_pbr_sideband"),
+            size: (cap as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.pbr_word_cap = cap;
+
+        let needed_meta = (instance_meta.len() as u32).max(1);
+        if needed_meta > self.pbr_meta_cap {
+            let mcap = needed_meta.next_power_of_two().max(16);
+            self.pbr_instance_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_pbr_instance_meta"),
+                size: (mcap as u64) * std::mem::size_of::<PbrInstanceMetaGpu>() as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.pbr_meta_cap = mcap;
+        }
+        self.generation = next_generation();
+        if !initial_pbr_words.is_empty() {
+            queue.write_buffer(
+                &self.pbr_sideband_buf,
+                0,
+                bytemuck::cast_slice(initial_pbr_words),
+            );
+        }
+        queue.write_buffer(
+            &self.pbr_instance_meta_buf,
+            0,
+            bytemuck::cast_slice(instance_meta),
+        );
+        self.pbr_sideband_count = (initial_pbr_words.len() as u32).max(1);
+    }
+
+    /// P0: Write a streamed fine-LOD page's PBR sideband words at `dst_splat_offset`.
+    pub fn write_streamed_pbr_slice(
+        &mut self,
+        queue: &wgpu::Queue,
+        dst_splat_offset: u32,
+        pbr_words: &[u32],
+    ) {
+        if pbr_words.is_empty() || self.pbr_sideband_count == 0 {
+            return;
+        }
+        let end_word = dst_splat_offset.saturating_add(pbr_words.len() as u32);
+        if end_word > self.pbr_word_cap {
+            return;
+        }
+        queue.write_buffer(
+            &self.pbr_sideband_buf,
+            (dst_splat_offset as u64) * 4,
+            bytemuck::cast_slice(pbr_words),
+        );
+        self.pbr_sideband_count = self.pbr_sideband_count.max(end_word);
+    }
+
+    /// P1: Upload GStex per-splat UV sideband + mipmapped Albedo/Normal/ORM 2D texture arrays.
+    /// Zero GPU allocation when `gstex_splat_count == 0` or `layers.is_empty()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_gstex_sideband(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        uvs: &[SplatGstexUvGpu],
+        instance_meta: &[GstexInstanceMetaGpu],
+        atlas_dim: u32,
+        layers: &[GstexMaterialLayer],
+        gstex_splat_count: u32,
+    ) {
+        self.gstex_splat_count = gstex_splat_count;
+        if gstex_splat_count == 0
+            || uvs.is_empty()
+            || instance_meta.is_empty()
+            || atlas_dim == 0
+            || layers.is_empty()
+        {
+            self.gstex_splat_count = 0;
+            return;
+        }
+        let needed_uvs = (uvs.len() as u32).max(1);
+        let mut realloc = false;
+        if needed_uvs > self.gstex_uv_cap {
+            let cap = needed_uvs.next_power_of_two().max(64);
+            self.gstex_uv_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_gstex_uv"),
+                size: (cap as u64) * std::mem::size_of::<SplatGstexUvGpu>() as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.gstex_uv_cap = cap;
+            realloc = true;
+        }
+        let needed_meta = (instance_meta.len() as u32).max(1);
+        if needed_meta > self.gstex_meta_cap {
+            let cap = needed_meta.next_power_of_two().max(16);
+            self.gstex_instance_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_gstex_instance_meta"),
+                size: (cap as u64) * std::mem::size_of::<GstexInstanceMetaGpu>() as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.gstex_meta_cap = cap;
+            realloc = true;
+        }
+        queue.write_buffer(&self.gstex_uv_buf, 0, bytemuck::cast_slice(uvs));
+        queue.write_buffer(
+            &self.gstex_instance_meta_buf,
+            0,
+            bytemuck::cast_slice(instance_meta),
+        );
+        self.upload_gstex_texture_arrays(device, queue, atlas_dim, layers);
+        let _ = realloc;
+        self.generation = next_generation();
+    }
+
+    /// P1: Initialize streaming GStex UV sideband buffer (1-to-1 with pool splat index) + texture arrays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_streaming_gstex_sideband(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        total_splat_cap: u32,
+        initial_uvs: &[SplatGstexUvGpu],
+        instance_meta: &[GstexInstanceMetaGpu],
+        atlas_dim: u32,
+        layers: &[GstexMaterialLayer],
+    ) {
+        if total_splat_cap == 0 || instance_meta.is_empty() || atlas_dim == 0 || layers.is_empty() {
+            self.gstex_splat_count = 0;
+            return;
+        }
+        let cap = total_splat_cap.next_power_of_two().max(64);
+        self.gstex_uv_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_gstex_uv"),
+            size: (cap as u64) * std::mem::size_of::<SplatGstexUvGpu>() as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.gstex_uv_cap = cap;
+
+        let needed_meta = (instance_meta.len() as u32).max(1);
+        if needed_meta > self.gstex_meta_cap {
+            let mcap = needed_meta.next_power_of_two().max(16);
+            self.gstex_instance_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_gstex_instance_meta"),
+                size: (mcap as u64) * std::mem::size_of::<GstexInstanceMetaGpu>() as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.gstex_meta_cap = mcap;
+        }
+        if !initial_uvs.is_empty() {
+            queue.write_buffer(&self.gstex_uv_buf, 0, bytemuck::cast_slice(initial_uvs));
+        }
+        queue.write_buffer(
+            &self.gstex_instance_meta_buf,
+            0,
+            bytemuck::cast_slice(instance_meta),
+        );
+        self.upload_gstex_texture_arrays(device, queue, atlas_dim, layers);
+        self.gstex_splat_count = (initial_uvs.len() as u32).max(1);
+        self.generation = next_generation();
+    }
+
+    /// P1: Write a streamed fine-LOD page's GStex UV records at `dst_splat_offset`.
+    pub fn write_streamed_gstex_slice(
+        &mut self,
+        queue: &wgpu::Queue,
+        dst_splat_offset: u32,
+        uvs: &[SplatGstexUvGpu],
+    ) {
+        if uvs.is_empty() || self.gstex_splat_count == 0 {
+            return;
+        }
+        let end = dst_splat_offset.saturating_add(uvs.len() as u32);
+        if end > self.gstex_uv_cap {
+            return;
+        }
+        let stride = std::mem::size_of::<SplatGstexUvGpu>() as u64;
+        queue.write_buffer(
+            &self.gstex_uv_buf,
+            (dst_splat_offset as u64) * stride,
+            bytemuck::cast_slice(uvs),
+        );
+        self.gstex_splat_count = self.gstex_splat_count.max(end);
+    }
+
+    fn upload_gstex_texture_arrays(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        atlas_dim: u32,
+        layers: &[GstexMaterialLayer],
+    ) {
+        let dim = atlas_dim.clamp(64, 1024).next_power_of_two().min(1024);
+        let layer_count = (layers.len() as u32).min(128).max(1);
+        let mips = (32 - dim.leading_zeros()).max(1);
+
+        let make_arr = |label: &str, format: wgpu::TextureFormat| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: dim,
+                    height: dim,
+                    depth_or_array_layers: layer_count,
+                },
+                mip_level_count: mips,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some(label),
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            (tex, view)
+        };
+
+        let (alb_tex, alb_view) = make_arr("gstex_albedo_arr", wgpu::TextureFormat::Rgba8UnormSrgb);
+        let (nrm_tex, nrm_view) = make_arr("gstex_normal_arr", wgpu::TextureFormat::Rgba8Unorm);
+        let (orm_tex, orm_view) = make_arr("gstex_orm_arr", wgpu::TextureFormat::Rgba8Unorm);
+
+        let expected_len = (dim as usize) * (dim as usize) * 4;
+        let neutral_alb = vec![255u8; expected_len];
+        let mut neutral_nrm = vec![0u8; expected_len];
+        for px in neutral_nrm.chunks_exact_mut(4) {
+            px[0] = 128;
+            px[1] = 128;
+            px[2] = 255;
+            px[3] = 128;
+        }
+        let mut neutral_orm = vec![255u8; expected_len];
+        for px in neutral_orm.chunks_exact_mut(4) {
+            px[0] = 128; // rough 0.5
+            px[1] = 0;   // metal 0.0
+            px[2] = 255; // ao 1.0
+            px[3] = 255;
+        }
+
+        for (li, layer) in layers.iter().take(layer_count as usize).enumerate() {
+            let alb_src = if layer.albedo_srgba.len() == expected_len {
+                layer.albedo_srgba.as_slice()
+            } else {
+                neutral_alb.as_slice()
+            };
+            let nrm_src = if layer.normal_rgba.len() == expected_len {
+                layer.normal_rgba.as_slice()
+            } else {
+                neutral_nrm.as_slice()
+            };
+            let orm_src = if layer.orm_rgba.len() == expected_len {
+                layer.orm_rgba.as_slice()
+            } else {
+                neutral_orm.as_slice()
+            };
+            upload_gstex_layer_mips(queue, &alb_tex, li as u32, dim, mips, alb_src, GstexMipKind::SrgbAlbedo);
+            upload_gstex_layer_mips(queue, &nrm_tex, li as u32, dim, mips, nrm_src, GstexMipKind::Normal);
+            upload_gstex_layer_mips(queue, &orm_tex, li as u32, dim, mips, orm_src, GstexMipKind::LinearOrm);
+        }
+
+        self._gstex_albedo_tex = alb_tex;
+        self.gstex_albedo_view = alb_view;
+        self._gstex_normal_tex = nrm_tex;
+        self.gstex_normal_view = nrm_view;
+        self._gstex_orm_tex = orm_tex;
+        self.gstex_orm_view = orm_view;
+        self.gstex_atlas_dim = dim;
+        self.gstex_layer_count = layer_count;
+        self.gstex_atlas_gen = self.gstex_atlas_gen.wrapping_add(1);
     }
 
     /// Upload the full GPU instance table (reallocating only if instance count exceeds capacity).
@@ -2658,6 +3175,175 @@ fn allocate_buffers(
         mapped_at_creation: false,
     });
     (rest, live, motion_delta, inst_ids, proj, keys, vals)
+}
+
+#[derive(Copy, Clone)]
+enum GstexMipKind {
+    SrgbAlbedo,
+    Normal,
+    LinearOrm,
+}
+
+fn create_dummy_gstex_array(
+    device: &wgpu::Device,
+    label: &str,
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some(label),
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    (tex, view)
+}
+
+#[inline]
+fn srgb_u8_to_lin(v: u8) -> f32 {
+    let s = (v as f32) * (1.0 / 255.0);
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn lin_to_srgb_u8(l: f32) -> u8 {
+    let c = l.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn upload_gstex_layer_mips(
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    layer: u32,
+    dim: u32,
+    mips: u32,
+    mip0_rgba: &[u8],
+    kind: GstexMipKind,
+) {
+    let mut cur_dim = dim;
+    let mut cur_buf = mip0_rgba.to_vec();
+    for mip in 0..mips {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: mip,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &cur_buf,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cur_dim * 4),
+                rows_per_image: Some(cur_dim),
+            },
+            wgpu::Extent3d {
+                width: cur_dim,
+                height: cur_dim,
+                depth_or_array_layers: 1,
+            },
+        );
+        if cur_dim <= 1 || mip + 1 >= mips {
+            break;
+        }
+        let next_dim = (cur_dim / 2).max(1);
+        let mut next_buf = vec![0u8; (next_dim as usize) * (next_dim as usize) * 4];
+        let stride = cur_dim as usize;
+        for ny in 0..(next_dim as usize) {
+            let sy0 = ny * 2;
+            let sy1 = (sy0 + 1).min(stride - 1);
+            for nx in 0..(next_dim as usize) {
+                let sx0 = nx * 2;
+                let sx1 = (sx0 + 1).min(stride - 1);
+                let i00 = (sy0 * stride + sx0) * 4;
+                let i10 = (sy0 * stride + sx1) * 4;
+                let i01 = (sy1 * stride + sx0) * 4;
+                let i11 = (sy1 * stride + sx1) * 4;
+                let dst = (ny * (next_dim as usize) + nx) * 4;
+                match kind {
+                    GstexMipKind::SrgbAlbedo => {
+                        for ch in 0..3 {
+                            let avg = 0.25
+                                * (srgb_u8_to_lin(cur_buf[i00 + ch])
+                                    + srgb_u8_to_lin(cur_buf[i10 + ch])
+                                    + srgb_u8_to_lin(cur_buf[i01 + ch])
+                                    + srgb_u8_to_lin(cur_buf[i11 + ch]));
+                            next_buf[dst + ch] = lin_to_srgb_u8(avg);
+                        }
+                        let a = ((cur_buf[i00 + 3] as u32
+                            + cur_buf[i10 + 3] as u32
+                            + cur_buf[i01 + 3] as u32
+                            + cur_buf[i11 + 3] as u32
+                            + 2)
+                            / 4) as u8;
+                        next_buf[dst + 3] = a;
+                    }
+                    GstexMipKind::Normal => {
+                        let mut vx = 0.0f32;
+                        let mut vy = 0.0f32;
+                        let mut vz = 0.0f32;
+                        let mut sa = 0u32;
+                        for idx in [i00, i10, i01, i11] {
+                            vx += (cur_buf[idx] as f32) * (2.0 / 255.0) - 1.0;
+                            vy += (cur_buf[idx + 1] as f32) * (2.0 / 255.0) - 1.0;
+                            vz += (cur_buf[idx + 2] as f32) * (2.0 / 255.0) - 1.0;
+                            sa += cur_buf[idx + 3] as u32;
+                        }
+                        let len = (vx * vx + vy * vy + vz * vz).sqrt();
+                        if len > 1e-5 {
+                            vx /= len;
+                            vy /= len;
+                            vz /= len;
+                        } else {
+                            vx = 0.0;
+                            vy = 0.0;
+                            vz = 1.0;
+                        }
+                        next_buf[dst] = ((vx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        next_buf[dst + 1] = ((vy * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        next_buf[dst + 2] = ((vz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        next_buf[dst + 3] = ((sa + 2) / 4) as u8;
+                    }
+                    GstexMipKind::LinearOrm => {
+                        for ch in 0..4 {
+                            next_buf[dst + ch] = ((cur_buf[i00 + ch] as u32
+                                + cur_buf[i10 + ch] as u32
+                                + cur_buf[i01 + ch] as u32
+                                + cur_buf[i11 + ch] as u32
+                                + 2)
+                                / 4) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        cur_dim = next_dim;
+        cur_buf = next_buf;
+    }
 }
 
 #[cfg(test)]
