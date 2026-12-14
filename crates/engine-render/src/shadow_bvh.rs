@@ -11,7 +11,7 @@
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::splat_pool::{
     CLUSTER_FLAG_DYNAMIC, CLUSTER_FLAG_HAS_VOL, CLUSTER_FLAG_OPAQUE_ONLY, CLUSTER_FLAG_SUBDIVIDED,
-    GpuInstance, INSTANCE_FLAG_ACTIVE, INSTANCE_FLAG_VOLUMETRIC_MEDIA,
+    GpuInstance, INSTANCE_FLAG_ACTIVE, INSTANCE_FLAG_NO_SHADOW, INSTANCE_FLAG_VOLUMETRIC_MEDIA,
     INSTANCE_FLAG_WORLD_SPACE_LIVE, SplatClusterGpu,
 };
 use glam::{Mat4, Vec3};
@@ -153,7 +153,7 @@ pub fn build_cluster_tlas_sah(
         if (inst_flags & INSTANCE_FLAG_ACTIVE) == 0 {
             continue;
         }
-        if (inst_flags & INSTANCE_FLAG_VOLUMETRIC_MEDIA) != 0 {
+        if (inst_flags & (INSTANCE_FLAG_VOLUMETRIC_MEDIA | INSTANCE_FLAG_NO_SHADOW)) != 0 {
             continue;
         }
         if (cflags & CLUSTER_FLAG_HAS_VOL) != 0 && (cflags & CLUSTER_FLAG_OPAQUE_ONLY) == 0 && c.max_opacity_u8() == 0 {

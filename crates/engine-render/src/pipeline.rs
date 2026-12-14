@@ -2069,6 +2069,7 @@ struct StaticPipelines {
     area_light_vis_bgl: wgpu::BindGroupLayout,
     area_light_vis_layout_key: LayoutKey,
     area_light_vis_pipeline: wgpu::RenderPipeline,
+    water: crate::water::WaterRenderer,
     world_rc: WorldRcPipelines,
     gpu_profiler: GpuTimestampProfiler,
 
@@ -6062,6 +6063,7 @@ impl SplatRenderer {
                 area_light_vis_bgl,
                 area_light_vis_layout_key: LayoutKey::next(),
                 area_light_vis_pipeline,
+                water: crate::water::WaterRenderer::new(device),
                 world_rc,
                 gpu_profiler: GpuTimestampProfiler::new(device),
                 combine_lut_bgl,
@@ -6455,6 +6457,28 @@ impl SplatRenderer {
             self.gi_static_frames = 0;
         }
         self.scene_lighting = input;
+    }
+
+    /// Synchronize active water bodies, GPU Ocean FFT, Wave Particles, and shared TerrainField
+    /// into `WaterRenderer` prior to `encode_frame` / `render_frame_to_rgba8`.
+    #[allow(clippy::too_many_arguments)]
+    /// Synchronize active water bodies for wet-shoreline modulation & fullscreen underwater meniscus pass.
+    pub fn sync_water_frame(
+        &mut self,
+        queue: &wgpu::Queue,
+        draws: Vec<crate::water::WaterBodyDrawSpec>,
+        camera_pos: glam::Vec3,
+        sun_dir: glam::Vec3,
+        sun_color: glam::Vec3,
+    ) {
+        self.res
+            .water
+            .sync_frame(queue, draws, camera_pos, sun_dir, sun_color);
+    }
+
+    /// Clear all active water draws (causes RenderGraph to completely cull water passes).
+    pub fn clear_water_frame(&mut self) {
+        self.res.water.clear_frame();
     }
 
     /// Wake up multi-rate Surfel GI & Far World RC (e.g. as streamed SPXG v2 LOD pages arrive).
@@ -7347,11 +7371,13 @@ impl SplatRenderer {
             self.shadow_bvh.last_quad_offset[1] as f32,
             self.shadow_bvh.last_max_trace_dist,
         ];
+        let (wet_water_y, wet_band_h) =
+            crate::water::WaterRenderer::primary_wet_shoreline(self.res.water.active_draws());
         prepared.uniform.dir_shadow_depth_scale = [
             self.megalights.last_quad_offset[0] as f32,
             self.megalights.last_quad_offset[1] as f32,
-            0.0,
-            0.0,
+            wet_water_y,
+            wet_band_h,
         ];
 
         self.last_static_shadow_ver = static_shadow_ver;
@@ -12042,6 +12068,111 @@ impl SplatRenderer {
                     rpass.set_pipeline(&res.area_light_vis_pipeline);
                     rpass.set_bind_group(0, bg.as_ref(), &[]);
                     rpass.draw(0..6, 0..vis_area_count);
+                },
+            );
+        }
+
+        // ── Conditional Fullscreen Underwater & Split-Line Meniscus Pass ──
+        // All water surfaces & waterfalls render via 3DGS (`GpuWaterSplats` + `MpmSolver`);
+        // this pass triggers only when the camera is submerged or within ±2.2m of water level.
+        if res.water.has_underwater() {
+            let uw_src = graph.create_texture(RgTextureDesc::d2(
+                "water_underwater_src",
+                virtual_w,
+                virtual_h,
+                VirtualTargets::SCENE_HDR_FORMAT,
+            ));
+            graph.add_pass(
+                "water_underwater_copy_pass",
+                RgPassFlags::NONE,
+                |pb| {
+                    pb.copy_src_tex(scene_hdr).copy_dst_tex(uw_src);
+                },
+                move |ctx| {
+                    if let (Some(src_t), Some(dst_t)) = (
+                        ctx.resources.texture(scene_hdr),
+                        ctx.resources.texture(uw_src),
+                    ) {
+                        ctx.encoder.copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: src_t,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyTextureInfo {
+                                texture: dst_t,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::Extent3d {
+                                width: virtual_w,
+                                height: virtual_h,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                },
+            );
+            graph.add_pass(
+                "water_underwater_pass",
+                RgPassFlags::NONE,
+                |pb| {
+                    pb.sample_tex(uw_src)
+                        .sample_tex(gbuf.depth)
+                        .color_target(scene_hdr);
+                },
+                move |ctx| {
+                    let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("water_underwater_bg"),
+                        layout: &res.water.underwater_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: res.cam_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: res.water.underwater_uniform_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(
+                                    ctx.resources.texture_view(uw_src),
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(
+                                    ctx.resources.texture_view(gbuf.depth),
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::Sampler(
+                                    &res.water.linear_clamp_sampler,
+                                ),
+                            },
+                        ],
+                    });
+                    let mut rpass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("water_underwater_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: ctx.resources.texture_view(scene_hdr),
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: res.gpu_profiler.render_writes("water_underwater"),
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(&res.water.underwater_pipeline);
+                    rpass.set_bind_group(0, &bg, &[]);
+                    rpass.draw(0..3, 0..1);
                 },
             );
         }
@@ -25305,5 +25436,280 @@ mod tests {
             1,
         );
         assert!(rgba_fog.len() == (rw * 120 * 4) as usize);
+    }
+
+    #[test]
+    fn water_splat_wet_shoreline_underwater_and_four_styles_gpu_test() {
+        use crate::water::WaterBodyDrawSpec;
+        use bytemuck::Zeroable;
+        use engine_gpu::ocean_fft::{GpuOceanFft, OceanFftParams};
+        use engine_gpu::splat_pool::{
+            GpuInstance, INSTANCE_FLAG_NO_SHADOW, MaterialGpu,
+        };
+        use engine_gpu::terrain_field::GpuTerrainField;
+        use engine_gpu::water_splats::{
+            GpuWaterSplats, WaterSplatBodyDispatch, WaterSplatMode, WaterSplatsFrameContext,
+        };
+        use engine_water::{WaterBodyComp, WaterMaterialPreset};
+
+        let gpu = engine_gpu::context::GpuContext::new_headless().expect("headless gpu");
+        let palettes = engine_core::palette::builtin_palettes();
+
+        // Build seabed/island splats + reserved dynamic Ocean Splat slot
+        let mut splats = Vec::new();
+        for gz in -6i32..=6i32 {
+            for gx in -6i32..=6i32 {
+                let x = gx as f32 * 0.8;
+                let z = gz as f32 * 0.8;
+                let y = if gx.abs() <= 2 && gz.abs() <= 2 { 0.4 } else { -1.2 };
+                let cov = engine_splat::types::covariance_from_basis(
+                    glam::Vec3::X,
+                    glam::Vec3::Z,
+                    glam::Vec3::Y,
+                    0.55,
+                    0.55,
+                    0.12,
+                );
+                splats.push(engine_splat::types::SplatGpu::new(
+                    glam::Vec3::new(x, y, z),
+                    0.98,
+                    cov,
+                    [165, 148, 122],
+                    0,
+                    1,
+                    engine_core::render_settings::FootprintShape::Square,
+                    0,
+                    glam::Vec3::Y,
+                    engine_core::render_settings::AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+            }
+        }
+        let land_len = splats.len();
+        let ocean_cap = 4usize * 16 * 16;
+        splats.extend(std::iter::repeat_n(
+            engine_splat::types::SplatGpu::zeroed(),
+            ocean_cap,
+        ));
+        let mut splat_inst_ids = vec![0u32; land_len];
+        splat_inst_ids.resize(splats.len(), 1u32);
+
+        let mut water_inst = GpuInstance::identity_live(2).with_material_id(1, false);
+        water_inst.entity_id_flags[2] |= INSTANCE_FLAG_NO_SHADOW;
+        let instances = vec![
+            GpuInstance::from_transform(1, glam::Mat4::IDENTITY, true),
+            water_inst,
+        ];
+
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        let mats = vec![
+            MaterialGpu::default(),
+            MaterialGpu::from_params(
+                [42, 188, 192],
+                1.0,
+                0.0,
+                0.06,
+                0.9,
+                1.0,
+                [0.0; 3],
+                0.0,
+                4, // SHADING_CLEAR_COAT
+                1.0,
+                0.04,
+                [0; 3],
+                0.0,
+                engine_core::render_settings::FootprintShape::SoftGaussian,
+                0,
+                0,
+                0,
+                false,
+                false,
+                false,
+            ),
+        ];
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &splat_inst_ids, &instances);
+        pool.upload_materials(&gpu.device, &gpu.queue, &mats);
+        pool.mark_instance_dynamic_shadow(1);
+        pool.flush_dirty_clusters(&gpu.queue);
+        pool.ensure_live_allocated(&gpu.device, &gpu.queue);
+        pool.set_use_live(true);
+
+        let mut settings = RenderSettings::default();
+        settings.pipeline_mode = StylizationPipelineMode::None;
+        settings.pixel_scale = 1;
+        settings.lighting.gi_tier = GiTier::SkyShOnly;
+
+        let mut camera = OrbitCamera::new_isometric();
+        camera.projection = engine_core::camera::ProjectionMode::Perspective;
+        camera.target = glam::Vec3::new(0.0, 0.0, 0.0);
+        camera.distance = 10.0;
+        camera.yaw = 0.6;
+        camera.pitch = 0.55;
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            160,
+            120,
+            1,
+            &palettes[0],
+            &settings,
+        );
+
+        let (_, _, rgba_no_water) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        assert!(
+            !renderer.last_graph_stats().live_pass_names.contains(&"water_surface_pass"),
+            "Legacy mesh water_surface_pass must not exist in RenderGraph"
+        );
+        assert!(
+            !renderer.last_graph_stats().live_pass_names.contains(&"water_underwater_pass"),
+            "Zero-water scene must cull water_underwater_pass"
+        );
+
+        // Emit Ocean Splats via GpuOceanFft + GpuWaterSplats directly into live_splats_buf
+        let terrain_field = GpuTerrainField::new(&gpu.device);
+        let mut fft = GpuOceanFft::new(&gpu.device, 64, 3);
+        let mut water_splats = GpuWaterSplats::new(&gpu.device);
+        {
+            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("water_splat_test_sim"),
+            });
+            fft.dispatch(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &OceanFftParams {
+                    resolution: 64,
+                    cascades: 3,
+                    ..Default::default()
+                },
+                1.2,
+                1.0 / 60.0,
+            );
+            water_splats.dispatch_all(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &pool,
+                &fft,
+                &terrain_field,
+                &WaterSplatsFrameContext {
+                    camera_pos: camera.eye_position().to_array(),
+                    elapsed_time: 1.2,
+                    use_fft: true,
+                },
+                &[WaterSplatBodyDispatch {
+                    mode: WaterSplatMode::Ocean,
+                    slice_offset: land_len as u32,
+                    slice_capacity: ocean_cap as u32,
+                    center_xz: [0.0, 0.0],
+                    water_y: 0.0,
+                    default_depth: 5.0,
+                    size_xz: [100.0, 100.0],
+                    inner_step: 0.5,
+                    flow_speed: 0.0,
+                    grid_primary: 16,
+                    grid_secondary: 4,
+                    circular: false,
+                    cull_under_terrain: false,
+                    enable_foam: true,
+                    shallow_rgb_255: [42.0, 188.0, 192.0],
+                    deep_rgb_255: [10.0, 44.0, 92.0],
+                    foam_rgb_255: [242.0, 248.0, 255.0],
+                    absorption_rgb: [0.35, 0.14, 0.09],
+                    clarity: 1.0,
+                    foam_strength: 1.0,
+                    wave_scale: 1.0,
+                    ripple_strength: 0.8,
+                    splat_scale: 1.0,
+                    fft_cascade_lengths: [250.0, 45.0, 7.0],
+                    kind_id: 2,
+                    footprint: 0,
+                    mat_slot: 0,
+                    river_lut: Vec::new(),
+                }],
+            );
+            gpu.queue.submit(Some(enc.finish()));
+            fft.post_submit_mips_and_readback(&gpu.device, &gpu.queue);
+            gpu.device.poll(wgpu::Maintain::Wait);
+        }
+
+        let draws = vec![WaterBodyDrawSpec {
+            entity_id: 100,
+            model: glam::Mat4::IDENTITY,
+            comp: WaterBodyComp::ocean(WaterMaterialPreset::ClearTropical),
+        }];
+
+        for mode in StylizationPipelineMode::ALL {
+            settings.pipeline_mode = mode;
+            settings.debug_view = DebugView::Final;
+            renderer.sync_water_frame(
+                &gpu.queue,
+                draws.clone(),
+                camera.eye_position(),
+                glam::Vec3::new(0.4, 0.8, 0.4).normalize(),
+                glam::Vec3::ONE,
+            );
+            let (_, _, rgba_w) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &splats,
+                &camera,
+                &settings,
+                1.2,
+                1,
+            );
+            assert!(
+                !renderer.last_graph_stats().live_pass_names.contains(&"water_surface_pass"),
+                "Legacy mesh water_surface_pass must stay deleted in mode {:?}",
+                mode
+            );
+            if mode == StylizationPipelineMode::None {
+                assert_ne!(
+                    rgba_w, rgba_no_water,
+                    "Ocean GpuWaterSplats must visibly modify rendered image"
+                );
+            }
+        }
+
+        // Verify Underwater Split-Line pass activates when camera drops below water surface!
+        camera.target = glam::Vec3::new(0.0, -0.5, 0.0);
+        camera.distance = 1.2;
+        camera.pitch = 0.05;
+        settings.pipeline_mode = StylizationPipelineMode::None;
+        renderer.sync_water_frame(
+            &gpu.queue,
+            draws,
+            camera.eye_position(),
+            glam::Vec3::new(0.4, 0.8, 0.4).normalize(),
+            glam::Vec3::ONE,
+        );
+        let _ = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &camera,
+            &settings,
+            1.5,
+            1,
+        );
+        assert!(
+            renderer.last_graph_stats().live_pass_names.contains(&"water_underwater_pass"),
+            "Submerged/near-surface camera must trigger water_underwater_pass"
+        );
     }
 }

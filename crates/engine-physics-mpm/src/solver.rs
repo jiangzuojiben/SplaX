@@ -1,5 +1,6 @@
 use crate::builder::{
-    ForceFieldGpu, MAX_COLLIDERS, MAX_FORCE_FIELDS, MpmSimPayload, MpmTerrainField, SdfColliderGpu,
+    FluidEmitterGpu, FluidImpulseGpu, ForceFieldGpu, MAX_COLLIDERS, MAX_FLUID_EMITTERS,
+    MAX_FLUID_IMPULSES, MAX_FORCE_FIELDS, MpmSimPayload, MpmTerrainField, SdfColliderGpu,
 };
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::splat_pool::GpuSplatPool;
@@ -39,6 +40,8 @@ struct MpmUniform {
     wind_global_dir_spd: [f32; 4],
     fields: [ForceFieldGpu; MAX_FORCE_FIELDS],
     colliders: [SdfColliderGpu; MAX_COLLIDERS],
+    fluid_emitters: [FluidEmitterGpu; MAX_FLUID_EMITTERS],
+    fluid_impulses: [FluidImpulseGpu; MAX_FLUID_IMPULSES],
 }
 
 #[repr(C)]
@@ -101,7 +104,10 @@ pub struct MpmSolver {
     colliders: [SdfColliderGpu; MAX_COLLIDERS],
     base_collider_count: u32,
     num_colliders: u32,
+    fluid_emitters: [FluidEmitterGpu; MAX_FLUID_EMITTERS],
+    num_fluid_emitters: u32,
     pending_impulse: Option<([f32; 3], [f32; 3], f32)>,
+    pending_fluid_impulses: Vec<([f32; 3], [f32; 3], f32)>,
 
     // Cached CPU rest-state for instant reset on Enter Play
     rest_data: Option<MpmSimPayload>,
@@ -356,7 +362,10 @@ impl MpmSolver {
             colliders: [SdfColliderGpu::default(); MAX_COLLIDERS],
             base_collider_count: 0,
             num_colliders: 0,
+            fluid_emitters: [FluidEmitterGpu::default(); MAX_FLUID_EMITTERS],
+            num_fluid_emitters: 0,
             pending_impulse: None,
+            pending_fluid_impulses: Vec::new(),
             rest_data: None,
             mpm_uniform_buf: mk_u("mpm_u", std::mem::size_of::<MpmUniform>()),
             rigid_uniform_buf: mk_u("rigid_u", std::mem::size_of::<RigidUniform>()),
@@ -515,7 +524,10 @@ impl MpmSolver {
         self.num_force_fields = 0;
         self.base_collider_count = 0;
         self.num_colliders = 0;
+        self.fluid_emitters = [FluidEmitterGpu::default(); MAX_FLUID_EMITTERS];
+        self.num_fluid_emitters = 0;
         self.pending_impulse = None;
+        self.pending_fluid_impulses.clear();
         self.terrain_dims_params[3] = 0.0;
         self.terrain_water_flow = [0.0; 4];
         self.rest_data = None;
@@ -533,8 +545,20 @@ impl MpmSolver {
         self.pending_impulse = Some((pos, impulse, radius.max(0.1)));
     }
 
+    pub fn queue_fluid_impulse(&mut self, pos: [f32; 3], vel: [f32; 3], radius: f32) {
+        if self.pending_fluid_impulses.len() < MAX_FLUID_IMPULSES {
+            self.pending_fluid_impulses
+                .push((pos, vel, radius.clamp(0.1, 16.0)));
+        }
+    }
+
+    pub fn fluid_emitter_count(&self) -> u32 {
+        self.num_fluid_emitters
+    }
+
     pub fn clear_pending_impulse(&mut self) {
         self.pending_impulse = None;
+        self.pending_fluid_impulses.clear();
     }
 
     /// Upload a scene-agnostic `MpmSimPayload` directly into GPU buffers and bind it to `pool`.
@@ -563,6 +587,11 @@ impl MpmSolver {
         self.num_colliders = self.base_collider_count;
         for (i, c) in built.colliders.iter().take(MAX_COLLIDERS).enumerate() {
             self.colliders[i] = *c;
+        }
+        self.fluid_emitters = [FluidEmitterGpu::default(); MAX_FLUID_EMITTERS];
+        self.num_fluid_emitters = built.fluid_emitters.len().min(MAX_FLUID_EMITTERS) as u32;
+        for (i, em) in built.fluid_emitters.iter().take(MAX_FLUID_EMITTERS).enumerate() {
+            self.fluid_emitters[i] = *em;
         }
 
         let init_storage = |label: &str, bytes: &[u8]| {
@@ -848,6 +877,16 @@ impl MpmSolver {
                 (p, [v[0] * s, v[1] * s, v[2] * s], r)
             };
 
+            let mut fluid_impulses = [FluidImpulseGpu::default(); MAX_FLUID_IMPULSES];
+            let num_fluid_imp = self.pending_fluid_impulses.len().min(MAX_FLUID_IMPULSES) as u32;
+            let inv_sub = 1.0 / (total_substeps as f32);
+            for (i, (fp, fv, fr)) in self.pending_fluid_impulses.drain(..).take(MAX_FLUID_IMPULSES).enumerate() {
+                fluid_impulses[i] = FluidImpulseGpu {
+                    pos_rad: [fp[0], fp[1], fp[2], fr],
+                    vel_pad: [fv[0] * inv_sub, fv[1] * inv_sub, fv[2] * inv_sub, 0.0],
+                };
+            }
+
             let mpm_u = MpmUniform {
                 domain_min_dx: [self.domain_min[0], self.domain_min[1], self.domain_min[2], dx],
                 step_params: [inv_dx, sub_dt, sim_time, self.damping],
@@ -860,7 +899,7 @@ impl MpmSolver {
                     self.num_cloth_sheets,
                     self.num_force_fields,
                 ],
-                counts2: [self.num_colliders, substeps, 0, 0],
+                counts2: [self.num_colliders, substeps, self.num_fluid_emitters, num_fluid_imp],
                 terrain_bounds: self.terrain_bounds,
                 terrain_dims_params: self.terrain_dims_params,
                 terrain_water_flow: self.terrain_water_flow,
@@ -869,6 +908,8 @@ impl MpmSolver {
                 wind_global_dir_spd: self.wind_global_dir_spd,
                 fields: self.force_fields,
                 colliders: self.colliders,
+                fluid_emitters: self.fluid_emitters,
+                fluid_impulses,
             };
             queue.write_buffer(&self.mpm_uniform_buf, 0, bytemuck::bytes_of(&mpm_u));
 
@@ -1621,5 +1662,85 @@ mod tests {
             "reset_to_rest must zero velocities (avg_speed={})",
             rest_stats.avg_speed
         );
+    }
+
+    #[test]
+    fn mpm_waterfall_continuous_stream_and_recycling() {
+        let gpu = GpuContext::new_headless().expect("headless gpu");
+        let mut splats = Vec::new();
+        let mut payload = MpmSimPayload {
+            domain_min: [-8.0, -2.0, -8.0],
+            domain_size: 16.0,
+            floor_y: 0.0,
+            ..Default::default()
+        };
+
+        let count = 256u32;
+        for i in 0..count {
+            let u = ((i % 16) as f32 / 15.0) * 2.0 - 1.0;
+            let t = (i / 16) as f32 / 15.0;
+            let y = 5.0 - t * 4.5;
+            let z = t * 1.4;
+            push_synthetic_particle(
+                &mut splats,
+                &mut payload,
+                [u * 1.5, y, z],
+                [0.0, -1.5, 2.2],
+                1, // MAT_FLUID
+                0,
+                false,
+                0.08,
+                800.0,
+                0.0,
+                0.0,
+                0.02,
+                0.0,
+                0.0,
+                None,
+            );
+        }
+        payload.fluid_emitters.push(FluidEmitterGpu {
+            lip_center_hw: [0.0, 5.2, 0.0, 1.5],
+            outflow_vel_thick: [0.0, -0.5, 2.4, 0.25],
+            recycle_dir_jitter: [0.35, 1.0, 0.0, 0.35],
+            range_enabled: [0, count, 1, 0],
+        });
+
+        let mut pool = GpuSplatPool::new(&gpu.device, count as usize);
+        pool.upload_rest(&gpu.device, &gpu.queue, &splats);
+        let mut solver = MpmSolver::new(&gpu.device);
+        solver.upload_payload(&gpu.device, &gpu.queue, payload, &pool);
+        assert_eq!(solver.fluid_emitter_count(), 1);
+
+        pool.set_use_live(true);
+        let mut init_enc = gpu.device.create_command_encoder(&Default::default());
+        pool.copy_rest_to_live(&mut init_enc);
+        gpu.queue.submit(Some(init_enc.finish()));
+
+        for frame in 0..45 {
+            solver.queue_fluid_impulse([0.0, 0.5, 1.5], [1.2, 0.8, 0.0], 1.5);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            solver.encode_step(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &pool,
+                1,
+                1.0 / 60.0,
+                frame as f32 / 60.0,
+                0,
+            );
+            gpu.queue.submit(Some(enc.finish()));
+        }
+        gpu.device.poll(wgpu::Maintain::Wait);
+
+        let stats = solver.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(stats.nan_count, 0, "waterfall MPM must have 0 NaNs");
+        assert!(
+            stats.max_y > 4.6,
+            "continuous waterfall recycling must keep particles replenished near lip (max_y={})",
+            stats.max_y
+        );
+        assert!(stats.avg_speed > 0.5, "waterfall stream must maintain kinetic energy");
     }
 }

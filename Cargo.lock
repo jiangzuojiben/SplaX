@@ -1334,6 +1334,7 @@ dependencies = [
  "engine-vfs",
  "engine-vfx",
  "engine-volume",
+ "engine-water",
  "engine-wind",
  "glam 0.29.3",
  "image",
@@ -1452,6 +1453,7 @@ dependencies = [
  "engine-splat",
  "engine-ui",
  "engine-volume",
+ "engine-water",
  "glam 0.29.3",
  "image",
  "log",
@@ -1497,6 +1499,7 @@ dependencies = [
  "engine-vfs",
  "engine-vfx",
  "engine-volume",
+ "engine-water",
  "engine-wind",
  "glam 0.29.3",
  "image",
@@ -1535,6 +1538,7 @@ dependencies = [
  "engine-vfs",
  "engine-vfx",
  "engine-volume",
+ "engine-water",
  "engine-wind",
  "glam 0.29.3",
  "ron",
@@ -1564,6 +1568,7 @@ dependencies = [
  "engine-vfs",
  "engine-vfx",
  "engine-volume",
+ "engine-water",
  "engine-wind",
  "glam 0.29.3",
  "ron",
@@ -1629,6 +1634,7 @@ dependencies = [
  "engine-curve",
  "engine-splat",
  "glam 0.29.3",
+ "lz4_flex",
  "ron",
  "schemars",
  "serde",
@@ -1685,6 +1691,19 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "engine-water"
+version = "0.6.4"
+dependencies = [
+ "bytemuck",
+ "engine-core",
+ "engine-curve",
+ "glam 0.29.3",
+ "ron",
+ "schemars",
+ "serde",
 ]
 
 [[package]]
@@ -4067,6 +4086,7 @@ dependencies = [
  "engine-vfs",
  "engine-vfx",
  "engine-volume",
+ "engine-water",
  "engine-wind",
  "env_logger",
  "flate2",

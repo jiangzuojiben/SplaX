@@ -427,6 +427,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let px_uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(dims);
     let world_pos = reconstruct_world_pos_gi(px_uv, depth);
     let v = compute_view_dir_gi(world_pos);
+
+    // Dynamic Wet Shoreline Modulation matching `deferred_pbr.wgsl` -> glossy wet shoreline rocks get real Hi-Z SSR!
+    let wet_band_h = light_u.dir_shadow_depth_scale.w;
+    if (wet_band_h > 1e-4 && !is_clay && !is_lighting_only) {
+        let water_y = light_u.dir_shadow_depth_scale.z;
+        let shore_wave = sin(world_pos.x * 1.4 + cam.eye_time.w * 1.6) * cos(world_pos.z * 1.2 - cam.eye_time.w * 1.3) * 0.05;
+        let dy = world_pos.y - (water_y + shore_wave);
+        let wet = smoothstep(wet_band_h, -0.04, dy) * smoothstep(-3.0, -0.15, dy);
+        albedo = albedo * mix(1.0, 0.44, wet);
+        rough = mix(rough, min(rough, 0.08), wet);
+    }
+
     let surf = build_surface_pbr(albedo, rough, metal, combined_ao, shading_model, mat);
     let NoV = clamp(abs(dot(n, v)) + 1e-5, 1e-5, 1.0);
     let r_vec = reflect(-v, n);

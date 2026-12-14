@@ -20,3 +20,4 @@ pub mod targets;
 pub mod ui_overlay;
 pub mod volume;
 pub mod volume_sim;
+pub mod water;

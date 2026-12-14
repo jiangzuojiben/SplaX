@@ -1,0 +1,15 @@
+[package]
+name = "engine-water"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-curve.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+serde.workspace = true
+schemars.workspace = true
+
+[dev-dependencies]
+ron.workspace = true

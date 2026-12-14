@@ -181,6 +181,8 @@ pub const INSTANCE_FLAG_VOLUMETRIC_MEDIA: u32 = 1 << 5;
 /// When set, `gbuf_instance` carries bit 30 (`0x40000000`) so `normal_bilateral.wgsl` passes through
 /// authored custom normal maps untouched (preserving sharp relief & planar cross-section normals).
 pub const INSTANCE_FLAG_CRISP_NORMALS: u32 = 1 << 6;
+/// When set, this instance never casts opaque/RT shadows (used by Track A water surfaces so seabed stays lit).
+pub const INSTANCE_FLAG_NO_SHADOW: u32 = 1 << 7;
 
 /// Bit flags packed into `MaterialGpu::packed_ext[0]` bits 30..31.
 pub const MAT_FLAG_PIXEL_OVERRIDE: u32 = 1 << 0;

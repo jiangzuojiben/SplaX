@@ -10,6 +10,7 @@ members = [
     "crates/engine-volume",
     "crates/engine-wind",
     "crates/engine-terrain",
+    "crates/engine-water",
     "crates/engine-pcg",
     "crates/engine-chemistry",
     "crates/engine-anim",
@@ -111,6 +112,7 @@ engine-splat = { path = "crates/engine-splat" }
 engine-volume = { path = "crates/engine-volume" }
 engine-wind = { path = "crates/engine-wind" }
 engine-terrain = { path = "crates/engine-terrain" }
+engine-water = { path = "crates/engine-water" }
 engine-pcg = { path = "crates/engine-pcg" }
 engine-chemistry = { path = "crates/engine-chemistry" }
 engine-anim = { path = "crates/engine-anim" }

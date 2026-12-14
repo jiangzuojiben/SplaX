@@ -222,6 +222,19 @@ fn cs_sync_splats(@builtin(global_invocation_id) gid: vec3<u32>) {
         let strain = select(abs(det_f - 1.0) * 3.0, abs(jp - 1.0) * 3.0, mat_kind == MAT_FLUID || mat_kind == MAT_SMOKE);
         let hm = heatmap_color(strain);
         color_word = pack_rgb_keep_ramp(hm, bitcast<u32>(orig.cov0_color.w));
+    } else if (mat_kind == MAT_FLUID && is_vol_splat) {
+        // Aerated whitewater foam on fast waterfall free-fall streaks & turbulent plunge compression
+        let spd = length(vel);
+        let foam = clamp((spd - 3.0) * 0.14 + max(abs(jp - 1.0) - 0.08, 0.0) * 1.6, 0.0, 0.88);
+        let cbits = bitcast<u32>(orig.cov0_color.w);
+        let base_rgb = vec3<f32>(
+            f32(cbits & 0xFFu) / 255.0,
+            f32((cbits >> 8u) & 0xFFu) / 255.0,
+            f32((cbits >> 16u) & 0xFFu) / 255.0
+        );
+        let aerated_rgb = mix(base_rgb, vec3<f32>(0.94, 0.98, 1.0), foam);
+        color_word = pack_rgb_keep_ramp(aerated_rgb, cbits);
+        eff_density = eff_density * mix(0.92, 1.25, foam);
     }
 
     let kind_out = select(orig.cov1_kind.w, bitcast<f32>(orig_kind_bits | SPLAT_KIND_VOLUMETRIC_MEDIA_BIT), mat_kind == MAT_SMOKE);

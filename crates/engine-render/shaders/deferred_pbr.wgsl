@@ -440,6 +440,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let v = compute_view_dir(world_pos);
     let sun_dir = normalize(style.sun_relight.xyz);
 
+    // Dynamic Wet Shoreline Modulation (`dir_shadow_depth_scale.z = water_y`, `.w = wet_band_height`).
+    // Darkens wet rocks/sand/piers & drops roughness right above water line so wet shores get real PBR + SSR!
+    let wet_band_h = light_u.dir_shadow_depth_scale.w;
+    if (wet_band_h > 1e-4 && !is_clay && !is_lighting_only && !force_neutral_albedo) {
+        let water_y = light_u.dir_shadow_depth_scale.z;
+        let shore_wave = sin(world_pos.x * 1.4 + cam.eye_time.w * 1.6) * cos(world_pos.z * 1.2 - cam.eye_time.w * 1.3) * 0.05;
+        let dy = world_pos.y - (water_y + shore_wave);
+        let wet = smoothstep(wet_band_h, -0.04, dy) * smoothstep(-3.0, -0.15, dy);
+        albedo = albedo * mix(1.0, 0.44, wet);
+        rough = mix(rough, min(rough, 0.08), wet);
+    }
+
     let surf = build_surface_pbr(albedo, rough, metal, ao, shading_model, mat);
     let view_cache = prepare_surface_view_cache(surf, n, v);
     let needs_backface_trans = (shading_model == SHADING_SUBSURFACE) || (shading_model == SHADING_TWOSIDED_FOLIAGE);

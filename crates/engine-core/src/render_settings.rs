@@ -419,10 +419,16 @@ pub enum DebugView {
     NanInfDetector = 41,
     #[serde(alias = "ssrc", alias = "ssgi")]
     WorldRc = 42,
+
+    // ── Water Diagnostics (43..=46) ──
+    WaterDepth = 43,
+    WaterNormals = 44,
+    WaterRefraction = 45,
+    WaterReflection = 46,
 }
 
 impl DebugView {
-    pub const ALL: [DebugView; 42] = [
+    pub const ALL: [DebugView; 46] = [
         DebugView::Final,
         DebugView::RawSplats,
         DebugView::PreTonemapHdr,
@@ -465,6 +471,10 @@ impl DebugView {
         DebugView::VolumeDensity,
         DebugView::VolSplatTransmittance,
         DebugView::VolSplatOverdraw,
+        DebugView::WaterDepth,
+        DebugView::WaterNormals,
+        DebugView::WaterRefraction,
+        DebugView::WaterReflection,
     ];
 
     pub fn category(self) -> DebugViewCategory {
@@ -507,7 +517,11 @@ impl DebugView {
             | Self::VolumeAdaptiveGroups
             | Self::VolumeDensity
             | Self::VolSplatTransmittance
-            | Self::VolSplatOverdraw => DebugViewCategory::DiagnosticsAndVolume,
+            | Self::VolSplatOverdraw
+            | Self::WaterDepth
+            | Self::WaterNormals
+            | Self::WaterRefraction
+            | Self::WaterReflection => DebugViewCategory::DiagnosticsAndVolume,
         }
     }
 
@@ -555,6 +569,10 @@ impl DebugView {
             Self::VolumeDensity => "Volume Integrated Density",
             Self::VolSplatTransmittance => "Volumetric Gaussian Transmittance",
             Self::VolSplatOverdraw => "Volumetric Gaussian Overdraw",
+            Self::WaterDepth => "Water Optical Depth & Shoreline",
+            Self::WaterNormals => "Water Wave Normals (FFT + Ripples)",
+            Self::WaterRefraction => "Water Refraction & Caustics",
+            Self::WaterReflection => "Water Reflections (SSR + Surfel + Sky)",
         }
     }
 
@@ -602,6 +620,10 @@ impl DebugView {
             Self::VolumeDensity => "Vol Density",
             Self::VolSplatTransmittance => "Vol Trans",
             Self::VolSplatOverdraw => "Vol Overdraw",
+            Self::WaterDepth => "Water Depth",
+            Self::WaterNormals => "Water Norm",
+            Self::WaterRefraction => "Water Refr",
+            Self::WaterReflection => "Water Refl",
         }
     }
 
@@ -653,6 +675,10 @@ impl DebugView {
             "volume_density" => Some(Self::VolumeDensity),
             "vol_splat_transmittance" | "vol_trans" => Some(Self::VolSplatTransmittance),
             "vol_splat_overdraw" | "vol_overdraw" => Some(Self::VolSplatOverdraw),
+            "water_depth" => Some(Self::WaterDepth),
+            "water_normals" | "water_normal" => Some(Self::WaterNormals),
+            "water_refraction" | "water_caustics" => Some(Self::WaterRefraction),
+            "water_reflection" | "water_ssr" => Some(Self::WaterReflection),
             _ => None,
         }
     }
@@ -694,6 +720,17 @@ impl DebugView {
     /// True if this view needs ONLY `hybrid_ao` (`ao_bent`) and can cull Direct / GI / Bloom!
     pub fn is_ao_only(self) -> bool {
         matches!(self, Self::Ao | Self::BentNormals)
+    }
+
+    /// True if this view visualizes water optical channels.
+    pub fn is_water_debug(self) -> bool {
+        matches!(
+            self,
+            Self::WaterDepth
+                | Self::WaterNormals
+                | Self::WaterRefraction
+                | Self::WaterReflection
+        )
     }
 
     /// True if this view reads the Smolder / Volumetric debug texture.
@@ -3029,9 +3066,9 @@ mod tests {
     #[test]
     fn extended_debug_view_and_render_debug_config_roundtrip_and_uniform_packing() {
         use std::collections::HashSet;
-        assert_eq!(DebugView::ALL.len(), 42);
+        assert_eq!(DebugView::ALL.len(), 46);
         let ids: HashSet<u32> = DebugView::ALL.iter().map(|v| *v as u32).collect();
-        assert_eq!(ids.len(), 42, "all DebugView discriminants must be unique");
+        assert_eq!(ids.len(), 46, "all DebugView discriminants must be unique");
 
         for &dv in &DebugView::ALL {
             assert!(!dv.label().is_empty());

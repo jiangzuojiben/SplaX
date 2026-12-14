@@ -35,6 +35,18 @@ struct SdfColliderGpu {
     vel_pad: vec4<f32>,
 };
 
+struct FluidEmitterGpu {
+    lip_center_hw: vec4<f32>,
+    outflow_vel_thick: vec4<f32>,
+    recycle_dir_jitter: vec4<f32>,
+    range_enabled: vec4<u32>,
+};
+
+struct FluidImpulseGpu {
+    pos_rad: vec4<f32>,
+    vel_pad: vec4<f32>,
+};
+
 struct MpmUniform {
     // xyz = domain_min, w = dx
     domain_min_dx: vec4<f32>,
@@ -64,6 +76,8 @@ struct MpmUniform {
     wind_global_dir_spd: vec4<f32>,
     fields: array<ForceFieldGpu, 8>,
     colliders: array<SdfColliderGpu, 16>,
+    fluid_emitters: array<FluidEmitterGpu, 4>,
+    fluid_impulses: array<FluidImpulseGpu, 8>,
 };
 
 struct GridNodeAtomic {
@@ -465,6 +479,19 @@ fn cs_grid_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    // Multi-point Boat Wake / Wading / Script Fluid Impulses
+    let n_fi = min(u.counts2.w, 8u);
+    for (var fi_i = 0u; fi_i < n_fi; fi_i = fi_i + 1u) {
+        let fi = u.fluid_impulses[fi_i];
+        if (fi.pos_rad.w > 0.0) {
+            let d_fi = length(world_p - fi.pos_rad.xyz);
+            if (d_fi < fi.pos_rad.w) {
+                let fall = 1.0 - d_fi / fi.pos_rad.w;
+                v += fi.vel_pad.xyz * fall;
+            }
+        }
+    }
+
     // Sculpted Heightfield Terrain Collision + River Flow Map Advection (zero extra storage buffers!)
     if (u.terrain_dims_params.w > 0.5) {
         let uv = vec2<f32>(
@@ -624,19 +651,52 @@ fn cs_g2p(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let c_scale = 4.0 * inv_dx * inv_dx;
-    let new_C = mat3x3<f32>(c0 * c_scale, c1 * c_scale, c2 * c_scale);
+    var new_C = mat3x3<f32>(c0 * c_scale, c1 * c_scale, c2 * c_scale);
 
     // Clamp advected position strictly inside the 3-cell padded domain
     let pad = 3.05 * dx;
     let lo = u.domain_min_dx.xyz + vec3<f32>(pad);
     let hi = u.domain_min_dx.xyz + vec3<f32>(GRID_RES_F * dx - pad);
-    let new_pos = clamp(pos + dt * new_v, lo, hi);
+    var new_pos = clamp(pos + dt * new_v, lo, hi);
+    var new_jp = vel_jp[p].w;
+
+    // Continuous MPM Waterfall Stream Emitter: recycle settled plunge-pool particles seamlessly to lip
+    if (mat_kind == MAT_FLUID && u.counts2.z > 0u) {
+        let ne = min(u.counts2.z, 4u);
+        for (var ei = 0u; ei < ne; ei = ei + 1u) {
+            let em = u.fluid_emitters[ei];
+            if (em.range_enabled.z != 0u && p >= em.range_enabled.x && p < (em.range_enabled.x + em.range_enabled.y)) {
+                if (new_pos.y <= em.recycle_dir_jitter.x || new_pos.y <= lo.y + 0.06) {
+                    let h0 = fract(sin(f32(p) * 12.9898 + u.step_params.z * 37.21) * 43758.5453);
+                    let h1 = fract(sin(f32(p) * 78.233 - u.step_params.z * 19.73) * 28461.9137);
+                    let h2 = fract(sin(f32(p) * 41.137 + u.step_params.z * 53.17) * 19283.4712);
+                    let u_across = h0 * 2.0 - 1.0;
+                    let u_thick = h1 - 0.5;
+                    let jitter = h2 * 2.0 - 1.0;
+                    let right = vec3<f32>(em.recycle_dir_jitter.y, 0.0, em.recycle_dir_jitter.z);
+                    let fwd_xz = vec2<f32>(em.outflow_vel_thick.x, em.outflow_vel_thick.z);
+                    let fwd_len = length(fwd_xz);
+                    let fwd = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(fwd_xz.x / fwd_len, 0.0, fwd_xz.y / fwd_len), fwd_len > 1e-4);
+                    new_pos = clamp(
+                        em.lip_center_hw.xyz + right * (u_across * em.lip_center_hw.w)
+                            + vec3<f32>(0.0, u_thick * em.outflow_vel_thick.w, 0.0)
+                            + fwd * (abs(u_thick) * 0.25),
+                        lo,
+                        hi
+                    );
+                    new_v = em.outflow_vel_thick.xyz + right * (jitter * em.recycle_dir_jitter.w) + vec3<f32>(0.0, -0.35 * abs(u_thick), 0.0);
+                    new_jp = 1.0;
+                    new_C = mat3x3<f32>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+                }
+                break;
+            }
+        }
+    }
 
     pos_mass[p] = vec4<f32>(new_pos, mass);
     write_C(p, new_C);
 
     let I3 = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
-    var new_jp = vel_jp[p].w;
 
     if (mat_kind == MAT_FLUID || mat_kind == MAT_SMOKE) {
         let tr_c = new_C[0].x + new_C[1].y + new_C[2].z;

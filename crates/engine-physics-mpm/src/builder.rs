@@ -4,6 +4,31 @@ use glam::{Mat4, Vec3};
 
 pub const MAX_FORCE_FIELDS: usize = 8;
 pub const MAX_COLLIDERS: usize = 16;
+pub const MAX_FLUID_EMITTERS: usize = 4;
+pub const MAX_FLUID_IMPULSES: usize = 8;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct FluidEmitterGpu {
+    /// `xyz = waterfall lip center in world space`, `w = half_width`
+    pub lip_center_hw: [f32; 4],
+    /// `xyz = initial outflow velocity (m/s)`, `w = lip_thickness`
+    pub outflow_vel_thick: [f32; 4],
+    /// `x = recycle_y` (particles below this Y recycle to lip),
+    /// `y = lip_right_x`, `z = lip_right_z`, `w = turbulent_spread`
+    pub recycle_dir_jitter: [f32; 4],
+    /// `x = start_particle`, `y = particle_count`, `z = enabled (0/1)`, `w = pad`
+    pub range_enabled: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct FluidImpulseGpu {
+    /// `xyz = world pos`, `w = radius` (`<= 0` inactive)
+    pub pos_rad: [f32; 4],
+    /// `xyz = velocity delta (m/s)`, `w = pad`
+    pub vel_pad: [f32; 4],
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
@@ -79,6 +104,7 @@ pub struct MpmSimPayload {
     pub cloth_sheets: Vec<ClothSheetGpu>,
     pub force_fields: Vec<ForceFieldGpu>,
     pub colliders: Vec<SdfColliderGpu>,
+    pub fluid_emitters: Vec<FluidEmitterGpu>,
     pub domain_min: [f32; 3],
     pub domain_size: f32,
     pub floor_y: f32,

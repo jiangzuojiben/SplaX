@@ -118,7 +118,7 @@ fn cs_subcluster_build(
     let inst_valid = c.instance_idx < inst_len;
     let inst = instances[select(0u, c.instance_idx, inst_valid)];
     let inst_flags = inst.entity_id_flags.z;
-    let inst_vol = (inst_flags & INSTANCE_FLAG_VOLUMETRIC_MEDIA) != 0u;
+    let inst_vol = (inst_flags & (INSTANCE_FLAG_VOLUMETRIC_MEDIA | INSTANCE_FLAG_NO_SHADOW)) != 0u;
     let mat_len = arrayLength(&materials);
 
     var sort_key = 0xFFFFFFFFu;
