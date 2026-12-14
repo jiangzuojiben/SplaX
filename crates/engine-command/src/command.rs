@@ -4,7 +4,7 @@ use engine_core::dirty::DirtyFlags;
 use engine_core::render_settings::{
     ColorManagementSettings, DebugView, DitherMode, EdgeSupersampleMode, FootprintShape,
     GlyphAsciiSettings, LightingSettings, NormalFilterMode, PainterlySettings, PostProcessSettings,
-    RenderSettings, SortMode, StylizationPipelineMode,
+    RenderSettings, SortMode, SplatRasterMode, StylizationPipelineMode,
 };
 use engine_chemistry::ElementKind;
 use engine_ecs::components::EntityId;
@@ -106,6 +106,12 @@ pub struct RenderSettingsPatch {
     pub pixel_scale: Option<u32>,
     pub sort_mode: Option<SortMode>,
     #[serde(default)]
+    pub raster_mode: Option<SplatRasterMode>,
+    #[serde(default)]
+    pub stochastic_alpha: Option<bool>,
+    #[serde(default)]
+    pub use_compact_32b_static: Option<bool>,
+    #[serde(default)]
     pub normal_filter_mode: Option<NormalFilterMode>,
     pub splat_scale: Option<f32>,
     pub footprint_override: Option<Option<FootprintShape>>,
@@ -153,9 +159,12 @@ impl RenderSettingsPatch {
         let mut dirty = DirtyFlags::NONE;
         if let Some(ref preset) = self.style_preset {
             match preset.trim().to_ascii_lowercase().as_str() {
-                "none" | "none_pbr" | "pbr" | "raw" | "off" => {
+                "none" | "none_pbr" | "pbr" | "raw" | "off" | "desktop_realistic" | "realistic" => {
                     s.apply_none_pbr_preset();
                     dirty |= DirtyFlags::VIRTUAL_SIZE | DirtyFlags::UPDATE_PALETTE;
+                }
+                "web_mobile" | "web" | "mobile" => {
+                    s.apply_web_mobile_preset();
                 }
                 "stylized_pbr_pixel" | "stylized" | "pixel" => {
                     s.apply_stylized_pbr_pixel_preset();
@@ -186,6 +195,15 @@ impl RenderSettingsPatch {
         }
         if let Some(v) = self.sort_mode {
             s.sort_mode = v;
+        }
+        if let Some(v) = self.raster_mode {
+            s.raster_mode = v;
+        }
+        if let Some(v) = self.stochastic_alpha {
+            s.stochastic_alpha = v;
+        }
+        if let Some(v) = self.use_compact_32b_static {
+            s.use_compact_32b_static = v;
         }
         if let Some(v) = self.normal_filter_mode {
             s.normal_filter_mode = v;

@@ -16,6 +16,7 @@ pub enum EditorTab {
     Inspector,
     PlaceActors,
     StyleAndPalette,
+    GraphicsSettings,
     WorldSettings,
     #[serde(alias = "EnvLightMixer", alias = "Environment")]
     EnvironmentLighting,
@@ -45,6 +46,7 @@ impl EditorTab {
         EditorTab::EnvironmentLighting,
         EditorTab::PostProcess,
         EditorTab::StyleAndPalette,
+        EditorTab::GraphicsSettings,
         EditorTab::ConsoleAndHistory,
         EditorTab::Profiler,
         EditorTab::RenderDebugger,
@@ -71,6 +73,7 @@ impl EditorTab {
             EditorTab::Inspector => "Details",
             EditorTab::PlaceActors => "Place Actors",
             EditorTab::StyleAndPalette => "Style & Palette",
+            EditorTab::GraphicsSettings => "Graphics Settings",
             EditorTab::WorldSettings => "World Settings",
             EditorTab::EnvironmentLighting => "Env & Light",
             EditorTab::PostProcess => "Post Process",
@@ -101,7 +104,8 @@ impl EditorTab {
             EditorTab::WorldSettings
             | EditorTab::EnvironmentLighting
             | EditorTab::PostProcess
-            | EditorTab::StyleAndPalette => "Scene & Lookdev",
+            | EditorTab::StyleAndPalette
+            | EditorTab::GraphicsSettings => "Scene & Lookdev",
             EditorTab::Sequencer | EditorTab::Timeline => "Cinematics & Animation",
             EditorTab::AudioMixer | EditorTab::InputDebugger => "Audio & Input",
             EditorTab::ConsoleAndHistory
@@ -182,6 +186,7 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
                     EditorTab::EnvironmentLighting,
                     EditorTab::PostProcess,
                     EditorTab::StyleAndPalette,
+                    EditorTab::GraphicsSettings,
                 ],
             );
         }
@@ -195,6 +200,7 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
                     EditorTab::EnvironmentLighting,
                     EditorTab::PostProcess,
                     EditorTab::StyleAndPalette,
+                    EditorTab::GraphicsSettings,
                 ],
             );
             let [center_left, _left] =
@@ -291,6 +297,7 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
         | EditorTab::EnvironmentLighting
         | EditorTab::PostProcess
         | EditorTab::StyleAndPalette
+        | EditorTab::GraphicsSettings
         | EditorTab::RenderDebugger
         | EditorTab::AgentPipeline => &[
             EditorTab::Inspector,
@@ -298,6 +305,7 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
             EditorTab::EnvironmentLighting,
             EditorTab::PostProcess,
             EditorTab::StyleAndPalette,
+            EditorTab::GraphicsSettings,
             EditorTab::RenderDebugger,
             EditorTab::AgentPipeline,
         ],
@@ -347,6 +355,7 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
         | EditorTab::EnvironmentLighting
         | EditorTab::PostProcess
         | EditorTab::StyleAndPalette
+        | EditorTab::GraphicsSettings
         | EditorTab::RenderDebugger
         | EditorTab::AgentPipeline => {
             surface.split_right(anchor, 0.74, vec![tab]);
@@ -444,6 +453,7 @@ mod tests {
         assert!(is_tab_open(&default_dock, EditorTab::EnvironmentLighting));
         assert!(is_tab_open(&default_dock, EditorTab::PostProcess));
         assert!(is_tab_open(&default_dock, EditorTab::StyleAndPalette));
+        assert!(is_tab_open(&default_dock, EditorTab::GraphicsSettings));
         assert!(!is_tab_open(&default_dock, EditorTab::ContentBrowser));
         save_layout_ron(&default_dock, &tmp).expect("save_layout_ron");
         let loaded = load_layout_ron(&tmp).expect("load_layout_ron");
@@ -451,6 +461,7 @@ mod tests {
         assert!(is_tab_open(&loaded, EditorTab::Hierarchy));
         assert!(is_tab_open(&loaded, EditorTab::EnvironmentLighting));
         assert!(is_tab_open(&loaded, EditorTab::PostProcess));
+        assert!(is_tab_open(&loaded, EditorTab::GraphicsSettings));
         assert!(!EditorTab::ALL.contains(&EditorTab::AgentPipeline));
 
         // Legacy layout containing embedded `AgentPipeline` must load cleanly and strip it

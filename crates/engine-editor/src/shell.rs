@@ -12,6 +12,7 @@ use crate::environment_panel::{EnvironmentPanelState, draw_environment_panel};
 use crate::gizmos::{GizmoMode, GizmoSystem, GizmoVisibility};
 use crate::icons::{self, IconKind};
 use crate::input_panel::{InputPanelUiState, draw_input_panel};
+use crate::graphics_settings_panel::draw_graphics_settings_panel;
 use crate::inspector::{InspectorUiState, draw_entity_inspector};
 pub use crate::layout::{EditorTab, WorkspacePreset};
 use crate::layout::{
@@ -2091,6 +2092,9 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::Inspector => self.ui_inspector(ui),
             EditorTab::StyleAndPalette => {
                 draw_style_panel(ui, self.host, &mut self.out.commands);
+            }
+            EditorTab::GraphicsSettings => {
+                draw_graphics_settings_panel(ui, self.host, &mut self.out.commands);
             }
             EditorTab::WorldSettings => {
                 let ws_out = draw_world_settings_panel(ui, self.host, &mut self.out.commands);

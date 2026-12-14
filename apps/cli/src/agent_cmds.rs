@@ -524,6 +524,29 @@ pub(crate) fn build_offline_gpu_bundle(
         &assembled.instances,
     );
     pool.upload_materials(&gpu.device, &gpu.queue, &assembled.materials);
+    pool.upload_sh_sideband(
+        &gpu.device,
+        &gpu.queue,
+        &assembled.sh_coeffs_u32,
+        &assembled.sh_instance_meta,
+        assembled.sh_splat_count,
+    );
+    pool.upload_pbr_sideband(
+        &gpu.device,
+        &gpu.queue,
+        &assembled.pbr_sideband_u32,
+        &assembled.pbr_instance_meta,
+        assembled.pbr_splat_count,
+    );
+    pool.upload_gstex_sideband(
+        &gpu.device,
+        &gpu.queue,
+        &assembled.gstex_uvs,
+        &assembled.gstex_instance_meta,
+        assembled.gstex_atlas_dim,
+        &assembled.gstex_layers,
+        assembled.gstex_splat_count,
+    );
     state.set_scene_metrics(
         assembled.bounds_min,
         assembled.bounds_max,

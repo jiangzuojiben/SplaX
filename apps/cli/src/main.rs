@@ -1840,6 +1840,15 @@ enum AssetAction {
         /// Ignore material normalTexture perturbation during mesh sampling.
         #[arg(long)]
         ignore_normal_map: bool,
+        /// Encode per-splat normals using 12+12-bit Octahedral encoding (<0.06 deg error, P0 PBR).
+        #[arg(long)]
+        oct12_normals: bool,
+        /// P1: Bake GStex per-splat tangent-plane UV derivatives and PBR texture atlas layers into `.spxg2`.
+        #[arg(long)]
+        bake_gstex: bool,
+        /// P1: GStex PBR texture array layer resolution (default: 512, range: 64..=1024).
+        #[arg(long, default_value_t = 512)]
+        gstex_dim: u32,
     },
     /// Batch-convert all supported 3D / 3DGS files in a directory into a target format (e.g. .spxg2 or .spz).
     BatchConvert {
@@ -1887,6 +1896,15 @@ enum AssetAction {
         /// Ignore material normalTexture perturbation during mesh sampling.
         #[arg(long)]
         ignore_normal_map: bool,
+        /// Encode per-splat normals using 12+12-bit Octahedral encoding (<0.06 deg error, P0 PBR).
+        #[arg(long)]
+        oct12_normals: bool,
+        /// P1: Bake GStex per-splat tangent-plane UV derivatives and PBR texture atlas layers into `.spxg2`.
+        #[arg(long)]
+        bake_gstex: bool,
+        /// P1: GStex PBR texture array layer resolution (default: 512, range: 64..=1024).
+        #[arg(long, default_value_t = 512)]
+        gstex_dim: u32,
     },
     /// Import an external 3D / 3DGS asset into a scene (offline --scene/--out or live --attach auto).
     Import {
@@ -5326,6 +5344,9 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                 fix_winding,
                 recompute_normals,
                 ignore_normal_map,
+                oct12_normals,
+                bake_gstex,
+                gstex_dim,
             } => {
                 if !input.exists() {
                     return Err(CliErr::not_found(format!(
@@ -5385,6 +5406,9 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     imp_opts.fix_winding = *fix_winding;
                     imp_opts.recompute_normals = *recompute_normals;
                     imp_opts.ignore_normal_map = *ignore_normal_map;
+                    imp_opts.oct12_normals = *oct12_normals;
+                    imp_opts.bake_gstex = *bake_gstex;
+                    imp_opts.gstex_atlas_dim = *gstex_dim;
                     let (wb, fmt) =
                         import_splats_from_path(input, &imp_opts).map_err(CliErr::validation)?;
                     (wb, Some(fmt))
@@ -5435,6 +5459,9 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                 fix_winding,
                 recompute_normals,
                 ignore_normal_map,
+                oct12_normals,
+                bake_gstex,
+                gstex_dim,
             } => {
                 if !input_dir.is_dir() {
                     return Err(CliErr::not_found(format!(
@@ -5502,6 +5529,9 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                 imp_opts.fix_winding = *fix_winding;
                 imp_opts.recompute_normals = *recompute_normals;
                 imp_opts.ignore_normal_map = *ignore_normal_map;
+                imp_opts.oct12_normals = *oct12_normals;
+                imp_opts.bake_gstex = *bake_gstex;
+                imp_opts.gstex_atlas_dim = *gstex_dim;
                 let exp_opts = AssetExportOptions {
                     format: out_fmt,
                     ..AssetExportOptions::default()
@@ -6724,6 +6754,29 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                         &assembled.instances,
                     );
                     pool.upload_materials(&gpu.device, &gpu.queue, &assembled.materials);
+                    pool.upload_sh_sideband(
+                        &gpu.device,
+                        &gpu.queue,
+                        &assembled.sh_coeffs_u32,
+                        &assembled.sh_instance_meta,
+                        assembled.sh_splat_count,
+                    );
+                    pool.upload_pbr_sideband(
+                        &gpu.device,
+                        &gpu.queue,
+                        &assembled.pbr_sideband_u32,
+                        &assembled.pbr_instance_meta,
+                        assembled.pbr_splat_count,
+                    );
+                    pool.upload_gstex_sideband(
+                        &gpu.device,
+                        &gpu.queue,
+                        &assembled.gstex_uvs,
+                        &assembled.gstex_instance_meta,
+                        assembled.gstex_atlas_dim,
+                        &assembled.gstex_layers,
+                        assembled.gstex_splat_count,
+                    );
 
                     let mut settings = state.settings.clone();
                     settings.pixel_scale = sc;
@@ -6846,6 +6899,29 @@ fn dispatch_offline_part2(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     &assembled.instances,
                 );
                 pool.upload_materials(&gpu.device, &gpu.queue, &assembled.materials);
+                pool.upload_sh_sideband(
+                    &gpu.device,
+                    &gpu.queue,
+                    &assembled.sh_coeffs_u32,
+                    &assembled.sh_instance_meta,
+                    assembled.sh_splat_count,
+                );
+                pool.upload_pbr_sideband(
+                    &gpu.device,
+                    &gpu.queue,
+                    &assembled.pbr_sideband_u32,
+                    &assembled.pbr_instance_meta,
+                    assembled.pbr_splat_count,
+                );
+                pool.upload_gstex_sideband(
+                    &gpu.device,
+                    &gpu.queue,
+                    &assembled.gstex_uvs,
+                    &assembled.gstex_instance_meta,
+                    assembled.gstex_atlas_dim,
+                    &assembled.gstex_layers,
+                    assembled.gstex_splat_count,
+                );
                 (
                     assembled.local_splats,
                     assembled.bounds_min,

@@ -21,7 +21,8 @@ use engine_assets::codecs::{
 };
 use engine_assets::hot_reload::SceneHotReloader;
 use engine_assets::spxg_v2::{
-    SPXG_V2_FLAG_BOUNDARY_ORDERED, SpxgV2Streamer, is_spxg_v2_bytes, is_spxg_v2_file,
+    SPXG_V2_FLAG_BOUNDARY_ORDERED, SPXG_V2_FLAG_HAS_GSTEX, SPXG_V2_FLAG_HAS_PBR_SIDEBAND,
+    SPXG_V2_FLAG_OCT12_NORMALS, SpxgV2Streamer, is_spxg_v2_bytes, is_spxg_v2_file,
 };
 use engine_audio::{
     AudioBackendKind, AudioDriverMode, AudioEngine, AudioTransform3D, VoiceSpatialParams,
@@ -57,7 +58,11 @@ use engine_gpu::chemistry_surface::{
 };
 use engine_gpu::ocean_fft::GpuOceanFft;
 use engine_gpu::skinning::{GpuSplatSkinner, SkinnedEntitySlice, SplatSkinWeightGpu};
-use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool, INSTANCE_FLAG_ACTIVE};
+use engine_gpu::splat_pool::{
+    GpuInstance, GpuSplatPool, GstexInstanceMetaGpu, GstexMaterialLayer, INSTANCE_FLAG_ACTIVE,
+    INSTANCE_FLAG_HAS_GSTEX, INSTANCE_FLAG_HAS_PBR_SIDEBAND, INSTANCE_FLAG_OCT12_NORMALS,
+    PbrInstanceMetaGpu, SplatGstexUvGpu,
+};
 use engine_gpu::terrain_clipmap::GpuTerrainClipmap;
 use engine_gpu::terrain_field::GpuTerrainField;
 use engine_gpu::terrain_trails::{
@@ -827,7 +832,12 @@ impl EngineHost {
     }
 
     /// Update live platform metrics (scale factor, mobile notch safe area, quality tier).
+    /// On WebGPU (`Medium`) and `Mobile` tiers, automatically disables RT Glossy ray-tracing so
+    /// those targets stay on the free Hi-Z SSR + Surfel VCT + HDRI PMREM path.
     pub fn set_platform_metrics(&mut self, metrics: engine_core::platform::PlatformMetrics) {
+        if metrics.quality_tier != engine_core::platform::RenderQualityTier::High {
+            self.state.settings.lighting.rt_glossy_reflections = false;
+        }
         self.platform_metrics = metrics;
     }
 
@@ -1563,6 +1573,22 @@ impl EngineHost {
                     &assembled.sh_instance_meta,
                     assembled.sh_splat_count,
                 );
+                self.pool.upload_pbr_sideband(
+                    device,
+                    queue,
+                    &assembled.pbr_sideband_u32,
+                    &assembled.pbr_instance_meta,
+                    assembled.pbr_splat_count,
+                );
+                self.pool.upload_gstex_sideband(
+                    device,
+                    queue,
+                    &assembled.gstex_uvs,
+                    &assembled.gstex_instance_meta,
+                    assembled.gstex_atlas_dim,
+                    &assembled.gstex_layers,
+                    assembled.gstex_splat_count,
+                );
                 self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
                 self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
                 self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
@@ -1740,8 +1766,24 @@ impl EngineHost {
         let mut entity_to_material = HashMap::with_capacity(opened.len());
 
         let coarse_total_splats: usize = opened.iter().map(|(_, _, s)| s.coarse_splats.len()).sum();
+        let any_stream_has_pbr = opened.iter().any(|(_, _, s)| !s.pbr_sideband.is_empty());
+        let any_stream_has_gstex = opened.iter().any(|(_, _, s)| !s.gstex.is_empty());
         let mut coarse_splats = Vec::with_capacity(coarse_total_splats);
         let mut coarse_inst_ids = Vec::with_capacity(coarse_total_splats);
+        let mut coarse_pbr_words: Vec<u32> = if any_stream_has_pbr {
+            Vec::with_capacity(coarse_total_splats)
+        } else {
+            Vec::new()
+        };
+        let mut coarse_gstex_uvs: Vec<SplatGstexUvGpu> = if any_stream_has_gstex {
+            Vec::with_capacity(coarse_total_splats)
+        } else {
+            Vec::new()
+        };
+        let mut gstex_atlas_dim: u32 = 0;
+        let mut gstex_layers: Vec<GstexMaterialLayer> = Vec::new();
+        let mut pbr_instance_meta: Vec<PbrInstanceMetaGpu> = Vec::with_capacity(opened.len());
+        let mut gstex_instance_meta: Vec<GstexInstanceMetaGpu> = Vec::with_capacity(opened.len());
         let mut coarse_chunk_specs: Vec<(u32, u16)> = Vec::new();
         let mut active_streams: Vec<ActiveSpxgV2Stream> = Vec::with_capacity(opened.len());
 
@@ -1764,13 +1806,53 @@ impl EngineHost {
                 (base, false)
             };
 
-            let Some(inst) =
+            let Some(mut inst) =
                 build_entity_gpu_instance_with_mat(&self.state.world, eid, mat_base, per_splat_mat)
             else {
                 continue;
             };
+            let has_pbr = !streamer.pbr_sideband.is_empty()
+                && (hdr.flags & SPXG_V2_FLAG_HAS_PBR_SIDEBAND) != 0;
+            let has_gstex = !streamer.gstex.is_empty()
+                && (hdr.flags & SPXG_V2_FLAG_HAS_GSTEX) != 0
+                && (gstex_atlas_dim == 0 || gstex_atlas_dim == streamer.gstex.atlas_dim)
+                && gstex_layers.len() + streamer.gstex.layers.len() <= 128;
+            if (hdr.flags & SPXG_V2_FLAG_OCT12_NORMALS) != 0 {
+                inst.entity_id_flags[2] |= INSTANCE_FLAG_OCT12_NORMALS;
+            }
+            if has_pbr {
+                inst.entity_id_flags[2] |= INSTANCE_FLAG_HAS_PBR_SIDEBAND;
+            }
+            if has_gstex {
+                inst.entity_id_flags[2] |= INSTANCE_FLAG_HAS_GSTEX;
+            }
             let inst_idx = instances.len() as u32;
             instances.push(inst);
+            pbr_instance_meta.push(if has_pbr {
+                PbrInstanceMetaGpu {
+                    word_offset: 0,
+                    splat_count: total_all_splats as u32,
+                    base_splat: 0,
+                    flags: 1,
+                }
+            } else {
+                PbrInstanceMetaGpu::default()
+            });
+            gstex_instance_meta.push(if has_gstex {
+                let layer_offset = gstex_layers.len() as u32;
+                if gstex_atlas_dim == 0 {
+                    gstex_atlas_dim = streamer.gstex.atlas_dim;
+                }
+                gstex_layers.extend(streamer.gstex.layers.iter().cloned());
+                GstexInstanceMetaGpu {
+                    uv_offset: 0,
+                    splat_count: total_all_splats as u32,
+                    base_splat: 0,
+                    layer_flags: (layer_offset & 0xFFFF) | (1u32 << 16),
+                }
+            } else {
+                GstexInstanceMetaGpu::default()
+            });
             instance_local_bounds.push((Vec3::from(hdr.bounds_min), Vec3::from(hdr.bounds_max)));
             entity_to_instance.insert(eid, inst_idx);
 
@@ -1788,6 +1870,22 @@ impl EngineHost {
             }
             coarse_splats.extend_from_slice(&streamer.coarse_splats);
             coarse_inst_ids.resize(coarse_splats.len(), inst_idx);
+            if any_stream_has_pbr {
+                if has_pbr && streamer.pbr_sideband.len() >= streamer.coarse_splats.len() {
+                    coarse_pbr_words
+                        .extend_from_slice(&streamer.pbr_sideband[..streamer.coarse_splats.len()]);
+                } else {
+                    coarse_pbr_words.resize(coarse_splats.len(), 0);
+                }
+            }
+            if any_stream_has_gstex {
+                if has_gstex && streamer.gstex.uvs.len() >= streamer.coarse_splats.len() {
+                    coarse_gstex_uvs
+                        .extend_from_slice(&streamer.gstex.uvs[..streamer.coarse_splats.len()]);
+                } else {
+                    coarse_gstex_uvs.resize(coarse_splats.len(), SplatGstexUvGpu::default());
+                }
+            }
 
             total_leaf_splats = total_leaf_splats.saturating_add(hdr.leaf_splat_count);
             total_coarse_chunks = total_coarse_chunks.saturating_add(hdr.coarse_chunk_count);
@@ -1826,6 +1924,31 @@ impl EngineHost {
             all_boundary_ordered,
         );
         self.pool.upload_sh_sideband(device, queue, &[], &[], 0);
+        if any_stream_has_pbr {
+            self.pool.init_streaming_pbr_sideband(
+                device,
+                queue,
+                total_all_splats as u32,
+                &coarse_pbr_words,
+                &pbr_instance_meta,
+            );
+        } else {
+            self.pool.upload_pbr_sideband(device, queue, &[], &[], 0);
+        }
+        if any_stream_has_gstex && !gstex_layers.is_empty() {
+            self.pool.init_streaming_gstex_sideband(
+                device,
+                queue,
+                total_all_splats as u32,
+                &coarse_gstex_uvs,
+                &gstex_instance_meta,
+                gstex_atlas_dim,
+                &gstex_layers,
+            );
+        } else {
+            self.pool
+                .upload_gstex_sideband(device, queue, &[], &[], 0, &[], 0);
+        }
         self.skinner.clear();
         self.terrain_trails.clear();
         self.upload_chemistry_surface_bindings(device, &[]);
@@ -1950,6 +2073,7 @@ impl EngineHost {
                             }
                         }
                     }
+                    let dst_splat_offset = self.pool.splat_count;
                     let (added_splats, first_new_gpu_cid) =
                         self.pool.append_streamed_chunks_with_bounds(
                             device,
@@ -1962,6 +2086,34 @@ impl EngineHost {
                             stream.boundary_ordered,
                         );
                     if added_splats > 0 {
+                        if !stream.streamer.pbr_sideband.is_empty() {
+                            let mut page_pbr = Vec::with_capacity(added_splats);
+                            for ci in first_c..(first_c + c_count) {
+                                let ce = &stream.streamer.meta.chunks[ci];
+                                let s0 = stream.streamer.chunk_splat_offsets[ci] as usize;
+                                let s1 = s0 + ce.splat_count() as usize;
+                                if s1 <= stream.streamer.pbr_sideband.len() {
+                                    page_pbr.extend_from_slice(&stream.streamer.pbr_sideband[s0..s1]);
+                                }
+                            }
+                            if page_pbr.len() == added_splats {
+                                self.pool.write_streamed_pbr_slice(queue, dst_splat_offset, &page_pbr);
+                            }
+                        }
+                        if !stream.streamer.gstex.uvs.is_empty() {
+                            let mut page_uvs = Vec::with_capacity(added_splats);
+                            for ci in first_c..(first_c + c_count) {
+                                let ce = &stream.streamer.meta.chunks[ci];
+                                let s0 = stream.streamer.chunk_splat_offsets[ci] as usize;
+                                let s1 = s0 + ce.splat_count() as usize;
+                                if s1 <= stream.streamer.gstex.uvs.len() {
+                                    page_uvs.extend_from_slice(&stream.streamer.gstex.uvs[s0..s1]);
+                                }
+                            }
+                            if page_uvs.len() == added_splats {
+                                self.pool.write_streamed_gstex_slice(queue, dst_splat_offset, &page_uvs);
+                            }
+                        }
                         for k in 0..c_count {
                             let local_c = first_c + k;
                             if local_c < stream.chunk_to_gpu_cluster.len() {
@@ -4731,8 +4883,11 @@ impl EngineHost {
                 "r.style_preset" => {
                     if let Some(s) = self.debug_cvars.get_string("r.style_preset") {
                         match s.trim().to_ascii_lowercase().as_str() {
-                            "none" | "none_pbr" | "pbr" | "raw" | "off" => {
+                            "none" | "none_pbr" | "pbr" | "raw" | "off" | "desktop_realistic" | "realistic" => {
                                 self.state.settings.apply_none_pbr_preset();
+                            }
+                            "web_mobile" | "web" | "mobile" => {
+                                self.state.settings.apply_web_mobile_preset();
                             }
                             "stylized" | "stylized_pbr_pixel" | "pixel" => {
                                 self.state.settings.apply_stylized_pbr_pixel_preset();
@@ -5375,6 +5530,22 @@ impl EngineHost {
                 &assembled.sh_coeffs_u32,
                 &assembled.sh_instance_meta,
                 assembled.sh_splat_count,
+            );
+            self.pool.upload_pbr_sideband(
+                device,
+                queue,
+                &assembled.pbr_sideband_u32,
+                &assembled.pbr_instance_meta,
+                assembled.pbr_splat_count,
+            );
+            self.pool.upload_gstex_sideband(
+                device,
+                queue,
+                &assembled.gstex_uvs,
+                &assembled.gstex_instance_meta,
+                assembled.gstex_atlas_dim,
+                &assembled.gstex_layers,
+                assembled.gstex_splat_count,
             );
             self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
             for (eid, mats) in live_skin_palettes {
@@ -6249,6 +6420,22 @@ impl EngineHost {
                 &assembled.sh_coeffs_u32,
                 &assembled.sh_instance_meta,
                 assembled.sh_splat_count,
+            );
+            self.pool.upload_pbr_sideband(
+                device,
+                queue,
+                &assembled.pbr_sideband_u32,
+                &assembled.pbr_instance_meta,
+                assembled.pbr_splat_count,
+            );
+            self.pool.upload_gstex_sideband(
+                device,
+                queue,
+                &assembled.gstex_uvs,
+                &assembled.gstex_instance_meta,
+                assembled.gstex_atlas_dim,
+                &assembled.gstex_layers,
+                assembled.gstex_splat_count,
             );
             self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
             for (eid, mats) in live_skin_palettes {
@@ -7255,6 +7442,22 @@ impl EngineHost {
                 &assembled.sh_coeffs_u32,
                 &assembled.sh_instance_meta,
                 assembled.sh_splat_count,
+            );
+            self.pool.upload_pbr_sideband(
+                device,
+                queue,
+                &assembled.pbr_sideband_u32,
+                &assembled.pbr_instance_meta,
+                assembled.pbr_splat_count,
+            );
+            self.pool.upload_gstex_sideband(
+                device,
+                queue,
+                &assembled.gstex_uvs,
+                &assembled.gstex_instance_meta,
+                assembled.gstex_atlas_dim,
+                &assembled.gstex_layers,
+                assembled.gstex_splat_count,
             );
             self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
             for (eid, mats) in live_skin_palettes {

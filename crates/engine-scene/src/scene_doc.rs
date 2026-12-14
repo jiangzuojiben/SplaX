@@ -23,7 +23,9 @@ use engine_splat::proc_generators::{
 };
 use engine_splat::sprite_extrude::{SpriteExtrudeComp, SpriteExtrudeProfile};
 use engine_splat::types::{
-    GpuInstance, INSTANCE_FLAG_NO_SHADOW, MaterialGpu, ShInstanceMetaGpu, SplatGpu, WorldBuffer,
+    GpuInstance, GstexInstanceMetaGpu, GstexMaterialLayer, INSTANCE_FLAG_HAS_GSTEX,
+    INSTANCE_FLAG_HAS_PBR_SIDEBAND, INSTANCE_FLAG_NO_SHADOW, INSTANCE_FLAG_OCT12_NORMALS,
+    MaterialGpu, PbrInstanceMetaGpu, ShInstanceMetaGpu, SplatGpu, SplatGstexUvGpu, WorldBuffer,
     compute_bounds, covariance_from_basis, pack_kind_footprint, pack_rgb_ramp, tangent_basis,
     unpack_kind_footprint, unpack_rgb_ramp,
 };
@@ -2315,6 +2317,14 @@ pub struct AssembledScene {
     pub sh_coeffs_u32: Vec<u32>,
     pub sh_instance_meta: Vec<ShInstanceMetaGpu>,
     pub sh_splat_count: u32,
+    pub pbr_sideband_u32: Vec<u32>,
+    pub pbr_instance_meta: Vec<PbrInstanceMetaGpu>,
+    pub pbr_splat_count: u32,
+    pub gstex_uvs: Vec<SplatGstexUvGpu>,
+    pub gstex_instance_meta: Vec<GstexInstanceMetaGpu>,
+    pub gstex_atlas_dim: u32,
+    pub gstex_layers: Vec<GstexMaterialLayer>,
+    pub gstex_splat_count: u32,
     pub instance_local_bounds: Vec<(Vec3, Vec3)>,
     pub entity_to_instance: HashMap<EntityId, u32>,
     pub entity_to_material: HashMap<EntityId, u32>,
@@ -2623,6 +2633,14 @@ pub fn assemble_scene_instances(
     let mut sh_coeffs_bytes: Vec<u8> = Vec::new();
     let mut sh_instance_meta: Vec<ShInstanceMetaGpu> = Vec::new();
     let mut sh_splat_count: u32 = 0;
+    let mut pbr_sideband_u32: Vec<u32> = Vec::new();
+    let mut pbr_instance_meta: Vec<PbrInstanceMetaGpu> = Vec::new();
+    let mut pbr_splat_count: u32 = 0;
+    let mut gstex_uvs: Vec<SplatGstexUvGpu> = Vec::new();
+    let mut gstex_instance_meta: Vec<GstexInstanceMetaGpu> = Vec::new();
+    let mut gstex_atlas_dim: u32 = 0;
+    let mut gstex_layers: Vec<GstexMaterialLayer> = Vec::new();
+    let mut gstex_splat_count: u32 = 0;
     let mut instance_local_bounds = Vec::new();
     let mut entity_to_instance = HashMap::new();
     let mut entity_to_material = HashMap::new();
@@ -2671,6 +2689,13 @@ pub fn assemble_scene_instances(
                         scale: 1.0,
                         base_splat: splat_offset,
                     });
+                    pbr_instance_meta.push(PbrInstanceMetaGpu {
+                        word_offset: 0,
+                        splat_count: 0,
+                        base_splat: splat_offset,
+                        flags: 0,
+                    });
+                    gstex_instance_meta.push(GstexInstanceMetaGpu::default());
                     instance_local_bounds.push(resolved_t.local_bounds);
                     entity_to_instance.insert(id, inst_idx);
                     splat_instance_ids.resize(local_splats.len(), inst_idx);
@@ -2732,6 +2757,13 @@ pub fn assemble_scene_instances(
                         scale: 1.0,
                         base_splat: splat_offset,
                     });
+                    pbr_instance_meta.push(PbrInstanceMetaGpu {
+                        word_offset: 0,
+                        splat_count: 0,
+                        base_splat: splat_offset,
+                        flags: 0,
+                    });
+                    gstex_instance_meta.push(GstexInstanceMetaGpu::default());
                     instance_local_bounds.push(resolved_v.local_bounds);
                     entity_to_instance.insert(id, inst_idx);
                     splat_instance_ids.resize(local_splats.len(), inst_idx);
@@ -2777,6 +2809,13 @@ pub fn assemble_scene_instances(
                                 scale: 1.0,
                                 base_splat: splat_offset,
                             });
+                            pbr_instance_meta.push(PbrInstanceMetaGpu {
+                                word_offset: 0,
+                                splat_count: 0,
+                                base_splat: splat_offset,
+                                flags: 0,
+                            });
+                            gstex_instance_meta.push(GstexInstanceMetaGpu::default());
                             let init_splats: Vec<SplatGpu> = dsc
                                 .initial_uri
                                 .as_deref()
@@ -2842,6 +2881,13 @@ pub fn assemble_scene_instances(
                                 scale: 1.0,
                                 base_splat: splat_offset,
                             });
+                            pbr_instance_meta.push(PbrInstanceMetaGpu {
+                                word_offset: 0,
+                                splat_count: 0,
+                                base_splat: splat_offset,
+                                flags: 0,
+                            });
+                            gstex_instance_meta.push(GstexInstanceMetaGpu::default());
                             let zero = SplatGpu {
                                 pos_density: [0.0; 4],
                                 cov0_color: [0.0; 4],
@@ -2883,9 +2929,23 @@ pub fn assemble_scene_instances(
             )
         };
 
-        let Some(inst) = build_entity_gpu_instance_with_mat(world, id, mat_base, per_splat_mat) else {
+        let Some(mut inst) = build_entity_gpu_instance_with_mat(world, id, mat_base, per_splat_mat) else {
             continue;
         };
+        if asset.oct12_normals {
+            inst.entity_id_flags[2] |= INSTANCE_FLAG_OCT12_NORMALS;
+        }
+        let has_asset_pbr = !asset.pbr.is_empty() && asset.pbr.splat_count() == asset.splats.len();
+        if has_asset_pbr {
+            inst.entity_id_flags[2] |= INSTANCE_FLAG_HAS_PBR_SIDEBAND;
+        }
+        let can_add_gstex = !asset.gstex.is_empty()
+            && asset.gstex.splat_count() == asset.splats.len()
+            && (gstex_atlas_dim == 0 || gstex_atlas_dim == asset.gstex.atlas_dim)
+            && gstex_layers.len() + asset.gstex.layers.len() <= 128;
+        if can_add_gstex {
+            inst.entity_id_flags[2] |= INSTANCE_FLAG_HAS_GSTEX;
+        }
         let inst_idx = instances.len() as u32;
         instances.push(inst);
         instance_local_bounds.push((asset.bounds_min, asset.bounds_max));
@@ -2912,6 +2972,42 @@ pub fn assemble_scene_instances(
                 scale: 1.0,
                 base_splat: splat_offset,
             });
+        }
+        if has_asset_pbr {
+            let word_offset = pbr_sideband_u32.len() as u32;
+            pbr_sideband_u32.extend_from_slice(&asset.pbr.packed_u32);
+            pbr_splat_count = pbr_splat_count.saturating_add(asset.splats.len() as u32);
+            pbr_instance_meta.push(PbrInstanceMetaGpu {
+                word_offset,
+                splat_count: asset.splats.len() as u32,
+                base_splat: splat_offset,
+                flags: 1,
+            });
+        } else {
+            pbr_instance_meta.push(PbrInstanceMetaGpu {
+                word_offset: 0,
+                splat_count: 0,
+                base_splat: splat_offset,
+                flags: 0,
+            });
+        }
+        if can_add_gstex {
+            let uv_offset = gstex_uvs.len() as u32;
+            let layer_offset = gstex_layers.len() as u32;
+            if gstex_atlas_dim == 0 {
+                gstex_atlas_dim = asset.gstex.atlas_dim;
+            }
+            gstex_layers.extend(asset.gstex.layers.iter().cloned());
+            gstex_uvs.extend_from_slice(&asset.gstex.uvs);
+            gstex_splat_count = gstex_splat_count.saturating_add(asset.splats.len() as u32);
+            gstex_instance_meta.push(GstexInstanceMetaGpu {
+                uv_offset,
+                splat_count: asset.splats.len() as u32,
+                base_splat: splat_offset,
+                layer_flags: (layer_offset & 0xFFFF) | (1u32 << 16),
+            });
+        } else {
+            gstex_instance_meta.push(GstexInstanceMetaGpu::default());
         }
         local_splats.extend_from_slice(&asset.splats);
         splat_instance_ids.resize(local_splats.len(), inst_idx);
@@ -2992,6 +3088,14 @@ pub fn assemble_scene_instances(
         sh_coeffs_u32,
         sh_instance_meta,
         sh_splat_count,
+        pbr_sideband_u32,
+        pbr_instance_meta,
+        pbr_splat_count,
+        gstex_uvs,
+        gstex_instance_meta,
+        gstex_atlas_dim,
+        gstex_layers,
+        gstex_splat_count,
         instance_local_bounds,
         entity_to_instance,
         entity_to_material,
