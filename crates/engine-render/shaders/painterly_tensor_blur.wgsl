@@ -33,6 +33,7 @@ struct PainterlyUniform {
     medium_params: vec4<f32>,
     anime_a: vec4<f32>,
     anime_b: vec4<f32>,
+    seed_tiles: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;

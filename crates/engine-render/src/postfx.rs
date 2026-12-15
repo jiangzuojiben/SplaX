@@ -413,7 +413,7 @@ fn srgb_to_linear_f32(c: f32) -> f32 {
     srgb_to_linear_hdr(c, 1.0)
 }
 
-/// 368-byte GPU uniform driving all passes of the 3DGS-Native Painterly 3.0 pipeline.
+/// 384-byte GPU uniform driving all passes of the 3DGS-Native Painterly 4.0 pipeline.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct PainterlyUniform {
@@ -451,6 +451,8 @@ pub struct PainterlyUniform {
     pub anime_a: [f32; 4],
     /// `[anime_shadow_tint_r_lin, anime_shadow_tint_g_lin, anime_shadow_tint_b_lin, 0.0]`
     pub anime_b: [f32; 4],
+    /// `[tile_l0, tile_l1, tile_l2, 0]` per-medium tile pyramid sizes in virtual pixels.
+    pub seed_tiles: [u32; 4],
 }
 
 impl PainterlyUniform {
@@ -502,6 +504,7 @@ impl PainterlyUniform {
                 [0.0, 1.0, 1.0, 1.0]
             };
         }
+        let [tile_l0, tile_l1, tile_l2] = p.medium.tile_sizes();
         Self {
             brush_a: [
                 p.brush_size.clamp(0.4, 3.5),
@@ -603,6 +606,7 @@ impl PainterlyUniform {
                 srgb_to_linear_f32(p.anime_shadow_tint_srgb[2]),
                 0.0,
             ],
+            seed_tiles: [tile_l0, tile_l1, tile_l2, 0],
         }
     }
 }
@@ -766,7 +770,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ExposureUniform>(), 48);
         assert_eq!(std::mem::size_of::<ConvolutionBloomUniform>(), 80);
         assert_eq!(std::mem::size_of::<FinalCompositeUniform>(), 80);
-        assert_eq!(std::mem::size_of::<PainterlyUniform>(), 368);
+        assert_eq!(std::mem::size_of::<PainterlyUniform>(), 384);
         assert_eq!(std::mem::size_of::<TemporalUniform>(), 160);
         assert_eq!(std::mem::size_of::<UpscalerUniform>(), 144);
         assert_eq!(std::mem::size_of::<DofUniform>(), 80);

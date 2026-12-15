@@ -1,4 +1,8 @@
 use crate::bloom_kernel::{BloomKernelData, default_embedded_kernel};
+use crate::brush_atlas::{
+    BRUSH_ATLAS_LAYERS, BRUSH_ATLAS_MIPS, BRUSH_ATLAS_SIZE, PAPER_ATLAS_LAYERS, PAPER_ATLAS_MIPS,
+    PAPER_ATLAS_SIZE, generate_brush_atlas_mips, generate_paper_atlas_mips,
+};
 use crate::cluster_cull::{GpuClusterCuller, OcclusionHiZ};
 use crate::custom_graph::{CustomRenderGraphRuntime, HookTexSlots};
 use crate::dynamic_textures::DynamicTexturePool;
@@ -53,7 +57,7 @@ use engine_core::palette::{
     PALETTE_SHORTLIST_DIM, PalettePreset, PaletteUniform, generate_blue_noise_64,
 };
 use engine_core::render_settings::{
-    DofMode, DofStage, StylizationPipelineMode, UpscalerMode,
+    BloomSpace, DofMode, DofStage, PainterlyMedium, StylizationPipelineMode, UpscalerMode,
     VolSplatBlendMode,
 };
 use engine_gpu::splat_pool::GpuSplatPool;
@@ -499,7 +503,10 @@ struct StaticPhysicalIds {
     footprint_tex: PhysicalId,
     atlas_sampler: PhysicalId,
     blue_noise_tex: PhysicalId,
-    paper_tex: PhysicalId,
+    paper_atlas_tex: PhysicalId,
+    brush_atlas_tex: PhysicalId,
+    paper_repeat_sampler: PhysicalId,
+    brush_clamp_sampler: PhysicalId,
     linear_sampler: PhysicalId,
     gstex_sampler: PhysicalId,
     env_pmrem_tex: PhysicalId,
@@ -588,7 +595,10 @@ impl StaticPhysicalIds {
             footprint_tex: PhysicalId::next(),
             atlas_sampler: PhysicalId::next(),
             blue_noise_tex: PhysicalId::next(),
-            paper_tex: PhysicalId::next(),
+            paper_atlas_tex: PhysicalId::next(),
+            brush_atlas_tex: PhysicalId::next(),
+            paper_repeat_sampler: PhysicalId::next(),
+            brush_clamp_sampler: PhysicalId::next(),
             linear_sampler: PhysicalId::next(),
             gstex_sampler: PhysicalId::next(),
             env_pmrem_tex: PhysicalId::next(),
@@ -1547,6 +1557,7 @@ struct FramePrep {
     bloom_active: bool,
     bloom_kernel_dirty: bool,
     bloom_roi: BloomRoi,
+    bloom_space: BloomSpace,
     volumes_active: bool,
     volume_count: u32,
     fog_active: bool,
@@ -1566,6 +1577,7 @@ struct FramePrep {
     vol_shadow_slot_rects: Vec<[u32; 4]>,
     compare_mode: DebugCompareMode,
     pipeline_mode: StylizationPipelineMode,
+    painterly_medium: PainterlyMedium,
     split_shading_normal: bool,
     compact_32b_active: bool,
     opaque_earlyz_active: bool,
@@ -2024,8 +2036,12 @@ struct StaticPipelines {
     atlas_sampler: wgpu::Sampler,
     _blue_noise_tex: wgpu::Texture,
     blue_noise_view: wgpu::TextureView,
-    _paper_tex: wgpu::Texture,
-    paper_view: wgpu::TextureView,
+    _paper_atlas_tex: wgpu::Texture,
+    paper_atlas_view: wgpu::TextureView,
+    _brush_atlas_tex: wgpu::Texture,
+    brush_atlas_view: wgpu::TextureView,
+    paper_repeat_sampler: wgpu::Sampler,
+    brush_clamp_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
     gstex_sampler: wgpu::Sampler,
     _color_lut_tex: wgpu::Texture,
@@ -2162,7 +2178,7 @@ struct StaticPipelines {
     pixel_stylize_pipeline: wgpu::RenderPipeline,
     edge_ssaa: EdgeSsaaPipelines,
 
-    // 3DGS-Native Painterly 3.0 pipelines (ETF Tensor + Blur, Underpainting/Wet-Wash, 3-Layer Seeder, Brushstrokes, Resolve)
+    // 3DGS-Native Painterly 4.0 pipelines (ETF Tensor + Blur, 4-Medium Underpainting, 3-Layer Seeder, 4-Medium Brushstrokes & Resolve)
     painterly_tensor_bgl: wgpu::BindGroupLayout,
     painterly_tensor_layout_key: LayoutKey,
     painterly_tensor_pipeline: wgpu::ComputePipeline,
@@ -2174,7 +2190,7 @@ struct StaticPipelines {
 
     painterly_bg_bgl: wgpu::BindGroupLayout,
     painterly_bg_layout_key: LayoutKey,
-    painterly_bg_pipeline: wgpu::RenderPipeline,
+    painterly_bg_pipelines: [wgpu::RenderPipeline; 4],
 
     painterly_seed_prep_bgl: wgpu::BindGroupLayout,
     painterly_seed_prep_layout_key: LayoutKey,
@@ -2188,11 +2204,11 @@ struct StaticPipelines {
 
     painterly_splat_bgl: wgpu::BindGroupLayout,
     painterly_splat_layout_key: LayoutKey,
-    painterly_splat_pipeline: wgpu::RenderPipeline,
+    painterly_splat_pipelines: [wgpu::RenderPipeline; 4],
 
     painterly_resolve_bgl: wgpu::BindGroupLayout,
     painterly_resolve_layout_key: LayoutKey,
-    painterly_resolve_pipeline: wgpu::RenderPipeline,
+    painterly_resolve_pipelines: [wgpu::RenderPipeline; 4],
 
     painterly_history_blend_bgl: wgpu::BindGroupLayout,
     painterly_history_blend_layout_key: LayoutKey,
@@ -2378,6 +2394,7 @@ pub struct SplatRenderer {
     last_elapsed_time: f32,
     last_bloom_active: bool,
     last_bloom_roi: BloomRoi,
+    last_bloom_space: BloomSpace,
     bloom_kernel_src_buf: wgpu::Buffer,
     bloom_kernel_src_dims: (u32, u32),
     bloom_kernel_src_sig: u64,
@@ -2395,6 +2412,7 @@ pub struct SplatRenderer {
     vol_pool: GpuVolumePool,
     last_volumes_active: bool,
     last_pipeline_mode: StylizationPipelineMode,
+    last_painterly_medium: PainterlyMedium,
     last_fog_active: bool,
     vol_shadows_never_rendered: bool,
     last_vol_shadow_signature: u64,
@@ -3053,42 +3071,120 @@ impl SplatRenderer {
         );
         let blue_noise_view = blue_noise_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // 256x256 Deterministic Tileable Cold-Press Watercolor / Canvas Paper Tooth LUT (R8Unorm)
-        let paper_bytes = generate_cold_press_paper_256();
-        let paper_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("cold_press_paper_256"),
+        // Painterly 4.0 Multi-Medium Tileable Substrate Array (256x256x4 Rgba8Unorm, 5 mips, D2Array)
+        // Layers: 0=FineLinen(Oil), 1=CoarseLinen(Impasto), 2=ColdPressRag(Watercolor), 3=AnimeBristol(AnimeCel)
+        let paper_mips = generate_paper_atlas_mips();
+        let paper_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("painterly_paper_atlas_256x4"),
             size: wgpu::Extent3d {
-                width: 256,
-                height: 256,
-                depth_or_array_layers: 1,
+                width: PAPER_ATLAS_SIZE,
+                height: PAPER_ATLAS_SIZE,
+                depth_or_array_layers: PAPER_ATLAS_LAYERS,
             },
-            mip_level_count: 1,
+            mip_level_count: PAPER_ATLAS_MIPS,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &paper_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
+        for (mip, mip_bytes) in paper_mips.iter().enumerate() {
+            let mip_size = (PAPER_ATLAS_SIZE >> mip).max(1);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &paper_atlas_tex,
+                    mip_level: mip as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                mip_bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mip_size * 4),
+                    rows_per_image: Some(mip_size),
+                },
+                wgpu::Extent3d {
+                    width: mip_size,
+                    height: mip_size,
+                    depth_or_array_layers: PAPER_ATLAS_LAYERS,
+                },
+            );
+        }
+        let paper_atlas_view = paper_atlas_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("painterly_paper_atlas_view"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(PAPER_ATLAS_LAYERS),
+            ..Default::default()
+        });
+
+        // Painterly 4.0 Multi-Medium 2D Brush Stamp Array (128x128x32 Rgba8Unorm, 5 mips, D2Array)
+        // Layers: 0..8 Oil, 8..16 Impasto, 16..24 Watercolor, 24..32 AnimeCel
+        let brush_mips = generate_brush_atlas_mips();
+        let brush_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("painterly_brush_atlas_128x32"),
+            size: wgpu::Extent3d {
+                width: BRUSH_ATLAS_SIZE,
+                height: BRUSH_ATLAS_SIZE,
+                depth_or_array_layers: BRUSH_ATLAS_LAYERS,
             },
-            &paper_bytes,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(256),
-                rows_per_image: Some(256),
-            },
-            wgpu::Extent3d {
-                width: 256,
-                height: 256,
-                depth_or_array_layers: 1,
-            },
-        );
-        let paper_view = paper_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            mip_level_count: BRUSH_ATLAS_MIPS,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (mip, mip_bytes) in brush_mips.iter().enumerate() {
+            let mip_size = (BRUSH_ATLAS_SIZE >> mip).max(1);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &brush_atlas_tex,
+                    mip_level: mip as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                mip_bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mip_size * 4),
+                    rows_per_image: Some(mip_size),
+                },
+                wgpu::Extent3d {
+                    width: mip_size,
+                    height: mip_size,
+                    depth_or_array_layers: BRUSH_ATLAS_LAYERS,
+                },
+            );
+        }
+        let brush_atlas_view = brush_atlas_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("painterly_brush_atlas_view"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(BRUSH_ATLAS_LAYERS),
+            ..Default::default()
+        });
+
+        let paper_repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("painterly_paper_repeat_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let brush_clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("painterly_brush_clamp_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
 
         // Pass 1: Compute Projection (8/8 storage buffers: includes `materials[]`)
         let project_src = compose_wgsl(include_str!("../shaders/project_splats.wgsl"));
@@ -4225,7 +4321,7 @@ impl SplatRenderer {
             VirtualTargets::SCENE_HDR_FORMAT,
         );
 
-        // ─── Phase 4D-B: 3DGS-Native Painterly 3.0 Pipelines ────────────────────
+        // ─── Phase 4D-B: 3DGS-Native Painterly 4.0 Pipelines ────────────────────
         let tex_unfilt_stage = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -4242,6 +4338,16 @@ impl SplatRenderer {
             ty: wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Uint,
                 view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let tex_2d_array_filt = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
                 multisampled: false,
             },
             count: None,
@@ -4351,7 +4457,13 @@ impl SplatRenderer {
                 tex_unfilterable_entry(6),
                 tex_uint_entry(7),
                 tex_unfilterable_entry(8),
-                tex_unfilterable_entry(9),
+                tex_2d_array_filt(9, wgpu::ShaderStages::FRAGMENT),
+                uniform_entry(10, wgpu::ShaderStages::FRAGMENT),
+                tex_uint_entry(11),
+                tex_2d_filterable_entry(12, wgpu::ShaderStages::FRAGMENT),
+                tex_2d_filterable_entry(13, wgpu::ShaderStages::FRAGMENT),
+                sampler_filter_entry(14, wgpu::ShaderStages::FRAGMENT),
+                sampler_filter_entry(15, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let painterly_bg_layout =
@@ -4360,9 +4472,9 @@ impl SplatRenderer {
                 bind_group_layouts: &[&painterly_bg_bgl],
                 push_constant_ranges: &[],
             });
-        let painterly_bg_pipeline =
+        let make_painterly_bg_pipe = |label: &str, fs_entry: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("painterly_bg_pipeline"),
+                label: Some(label),
                 layout: Some(&painterly_bg_layout),
                 vertex: wgpu::VertexState {
                     module: &painterly_bg_shader,
@@ -4372,7 +4484,7 @@ impl SplatRenderer {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &painterly_bg_shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(fs_entry),
                     targets: &[
                         Some(wgpu::ColorTargetState {
                             format: VirtualTargets::SCENE_HDR_FORMAT,
@@ -4392,7 +4504,14 @@ impl SplatRenderer {
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
                 cache: None,
-            });
+            })
+        };
+        let painterly_bg_pipelines = [
+            make_painterly_bg_pipe("painterly_bg_oil_pipeline", "fs_oil"),
+            make_painterly_bg_pipe("painterly_bg_impasto_pipeline", "fs_impasto"),
+            make_painterly_bg_pipe("painterly_bg_watercolor_pipeline", "fs_watercolor"),
+            make_painterly_bg_pipe("painterly_bg_anime_cel_pipeline", "fs_anime_cel"),
+        ];
 
         let painterly_seed_prep_shader =
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -4438,12 +4557,11 @@ impl SplatRenderer {
                 cache: None,
             });
 
+        let painterly_seed_run_src = compose_wgsl(include_str!("../shaders/painterly_seed.wgsl"));
         let painterly_seed_run_shader =
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("painterly_seed_wgsl"),
-                source: wgpu::ShaderSource::Wgsl(
-                    include_str!("../shaders/painterly_seed.wgsl").into(),
-                ),
+                source: wgpu::ShaderSource::Wgsl(painterly_seed_run_src.into()),
             });
         let painterly_seed_run_bgl =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -4462,6 +4580,10 @@ impl SplatRenderer {
                     tex_unfilt_stage(10, wgpu::ShaderStages::COMPUTE),
                     tex_unfilt_stage(11, wgpu::ShaderStages::COMPUTE),
                     tex_unfilt_stage(12, wgpu::ShaderStages::COMPUTE),
+                    uniform_entry(13, wgpu::ShaderStages::COMPUTE),
+                    tex_uint_stage(14, wgpu::ShaderStages::COMPUTE),
+                    tex_unfilt_stage(15, wgpu::ShaderStages::COMPUTE),
+                    tex_unfilt_stage(16, wgpu::ShaderStages::COMPUTE),
                 ],
             });
         let painterly_seed_run_layout =
@@ -4511,7 +4633,12 @@ impl SplatRenderer {
                     tex_unfilt_stage(9, vs_fs),
                     tex_uint_stage(10, vs_fs),
                     tex_unfilt_stage(11, wgpu::ShaderStages::VERTEX),
-                    tex_unfilterable_entry(12),
+                    tex_2d_array_filt(12, wgpu::ShaderStages::FRAGMENT),
+                    tex_2d_array_filt(13, wgpu::ShaderStages::FRAGMENT),
+                    tex_uint_stage(14, wgpu::ShaderStages::VERTEX),
+                    tex_unfilt_stage(15, wgpu::ShaderStages::VERTEX),
+                    sampler_filter_entry(16, wgpu::ShaderStages::FRAGMENT),
+                    sampler_filter_entry(17, wgpu::ShaderStages::FRAGMENT),
                 ],
             });
         let painterly_splat_layout =
@@ -4520,39 +4647,104 @@ impl SplatRenderer {
                 bind_group_layouts: &[&painterly_splat_bgl],
                 push_constant_ranges: &[],
             });
-        let painterly_splat_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("painterly_splat_pipeline"),
-                layout: Some(&painterly_splat_layout),
-                vertex: wgpu::VertexState {
-                    module: &painterly_splat_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &painterly_splat_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[
-                        Some(wgpu::ColorTargetState {
-                            format: VirtualTargets::SCENE_HDR_FORMAT,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        }),
-                        Some(wgpu::ColorTargetState {
-                            format: VirtualTargets::SCENE_HDR_FORMAT,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        }),
-                    ],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            });
+        let make_painterly_splat_pipe =
+            |label: &str, fs_entry: &str, blend_rt0: wgpu::BlendState, blend_rt1: wgpu::BlendState| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&painterly_splat_layout),
+                    vertex: wgpu::VertexState {
+                        module: &painterly_splat_shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &painterly_splat_shader,
+                        entry_point: Some(fs_entry),
+                        targets: &[
+                            Some(wgpu::ColorTargetState {
+                                format: VirtualTargets::SCENE_HDR_FORMAT,
+                                blend: Some(blend_rt0),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            }),
+                            Some(wgpu::ColorTargetState {
+                                format: VirtualTargets::SCENE_HDR_FORMAT,
+                                blend: Some(blend_rt1),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            }),
+                        ],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                    cache: None,
+                })
+            };
+        let impasto_rt1_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let watercolor_rt0_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::Src,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        // WebGPU Core validation strictly requires BlendFactor::One for both src and dst with BlendOperation::Max!
+        let watercolor_rt1_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+        };
+        let painterly_splat_pipelines = [
+            make_painterly_splat_pipe(
+                "painterly_splat_oil_pipeline",
+                "fs_oil",
+                wgpu::BlendState::ALPHA_BLENDING,
+                wgpu::BlendState::ALPHA_BLENDING,
+            ),
+            make_painterly_splat_pipe(
+                "painterly_splat_impasto_pipeline",
+                "fs_impasto",
+                wgpu::BlendState::ALPHA_BLENDING,
+                impasto_rt1_blend,
+            ),
+            make_painterly_splat_pipe(
+                "painterly_splat_watercolor_pipeline",
+                "fs_watercolor",
+                watercolor_rt0_blend,
+                watercolor_rt1_blend,
+            ),
+            make_painterly_splat_pipe(
+                "painterly_splat_anime_cel_pipeline",
+                "fs_anime_cel",
+                wgpu::BlendState::ALPHA_BLENDING,
+                wgpu::BlendState::ALPHA_BLENDING,
+            ),
+        ];
 
         let painterly_resolve_src = compose_wgsl(include_str!("../shaders/painterly_resolve.wgsl"));
         let painterly_resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -4571,8 +4763,16 @@ impl SplatRenderer {
                     tex_unfilterable_entry(5),
                     tex_unfilterable_entry(6),
                     tex_uint_entry(7),
-                    tex_unfilterable_entry(8),
+                    tex_2d_array_filt(8, wgpu::ShaderStages::FRAGMENT),
                     storage_entry(9, wgpu::ShaderStages::FRAGMENT, true),
+                    tex_unfilterable_entry(10),
+                    tex_uint_entry(11),
+                    tex_uint_entry(12),
+                    tex_2d_filterable_entry(13, wgpu::ShaderStages::FRAGMENT),
+                    tex_2d_filterable_entry(14, wgpu::ShaderStages::FRAGMENT),
+                    tex_unfilterable_entry(15),
+                    sampler_filter_entry(16, wgpu::ShaderStages::FRAGMENT),
+                    sampler_filter_entry(17, wgpu::ShaderStages::FRAGMENT),
                 ],
             });
         let painterly_resolve_layout =
@@ -4581,12 +4781,36 @@ impl SplatRenderer {
                 bind_group_layouts: &[&painterly_resolve_bgl],
                 push_constant_ranges: &[],
             });
-        let painterly_resolve_pipeline = make_resolve_pipe(
-            "painterly_resolve_pipeline",
-            &painterly_resolve_layout,
-            &painterly_resolve_shader,
-            VirtualTargets::SCENE_HDR_FORMAT,
-        );
+        let painterly_resolve_pipelines = [
+            make_resolve_pipe_entry(
+                "painterly_resolve_oil_pipeline",
+                &painterly_resolve_layout,
+                &painterly_resolve_shader,
+                VirtualTargets::SCENE_HDR_FORMAT,
+                "fs_oil",
+            ),
+            make_resolve_pipe_entry(
+                "painterly_resolve_impasto_pipeline",
+                &painterly_resolve_layout,
+                &painterly_resolve_shader,
+                VirtualTargets::SCENE_HDR_FORMAT,
+                "fs_impasto",
+            ),
+            make_resolve_pipe_entry(
+                "painterly_resolve_watercolor_pipeline",
+                &painterly_resolve_layout,
+                &painterly_resolve_shader,
+                VirtualTargets::SCENE_HDR_FORMAT,
+                "fs_watercolor",
+            ),
+            make_resolve_pipe_entry(
+                "painterly_resolve_anime_cel_pipeline",
+                &painterly_resolve_layout,
+                &painterly_resolve_shader,
+                VirtualTargets::SCENE_HDR_FORMAT,
+                "fs_anime_cel",
+            ),
+        ];
 
         let painterly_hist_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("painterly_history_blend_wgsl"),
@@ -5915,8 +6139,12 @@ impl SplatRenderer {
                 atlas_sampler,
                 _blue_noise_tex: blue_noise_tex,
                 blue_noise_view,
-                _paper_tex: paper_tex,
-                paper_view,
+                _paper_atlas_tex: paper_atlas_tex,
+                paper_atlas_view,
+                _brush_atlas_tex: brush_atlas_tex,
+                brush_atlas_view,
+                paper_repeat_sampler,
+                brush_clamp_sampler,
                 linear_sampler,
                 gstex_sampler,
                 _color_lut_tex: color_lut_tex,
@@ -6035,7 +6263,7 @@ impl SplatRenderer {
                 painterly_tensor_blur_v_pipeline,
                 painterly_bg_bgl,
                 painterly_bg_layout_key: LayoutKey::next(),
-                painterly_bg_pipeline,
+                painterly_bg_pipelines,
                 painterly_seed_prep_bgl,
                 painterly_seed_prep_layout_key: LayoutKey::next(),
                 painterly_seed_prep_pipeline,
@@ -6046,10 +6274,10 @@ impl SplatRenderer {
                 painterly_seed_emit_pipeline,
                 painterly_splat_bgl,
                 painterly_splat_layout_key: LayoutKey::next(),
-                painterly_splat_pipeline,
+                painterly_splat_pipelines,
                 painterly_resolve_bgl,
                 painterly_resolve_layout_key: LayoutKey::next(),
-                painterly_resolve_pipeline,
+                painterly_resolve_pipelines,
                 painterly_history_blend_bgl,
                 painterly_history_blend_layout_key: LayoutKey::next(),
                 painterly_history_blend_pipeline,
@@ -6185,6 +6413,7 @@ impl SplatRenderer {
             last_elapsed_time: 0.0,
             last_bloom_active: false,
             last_bloom_roi: compute_bloom_roi(virtual_w, virtual_h, init_fft_n),
+            last_bloom_space: settings.post.bloom_space,
             bloom_kernel_src_buf,
             bloom_kernel_src_dims,
             bloom_kernel_src_sig,
@@ -6200,6 +6429,7 @@ impl SplatRenderer {
             vol_pool,
             last_volumes_active: false,
             last_pipeline_mode: StylizationPipelineMode::StylizedHdrToPixel,
+            last_painterly_medium: settings.painterly.medium,
             last_fog_active: false,
             vol_shadows_never_rendered: true,
             last_vol_shadow_signature: 0,
@@ -7661,6 +7891,7 @@ impl SplatRenderer {
             && settings.post.bloom_intensity > 1e-4)
             || settings.debug_view == DebugView::Bloom;
         self.last_bloom_active = bloom_active;
+        self.last_bloom_space = settings.post.bloom_space;
 
         let fft_n = settings.post.bloom_fft_size.dim();
         if self.bloom_kernel_freq_n != fft_n {
@@ -7717,6 +7948,7 @@ impl SplatRenderer {
         };
         self.last_volumes_active = volumes_active || vol_splats_active;
         self.last_pipeline_mode = settings.pipeline_mode;
+        self.last_painterly_medium = settings.painterly.medium;
         self.last_fog_active = fog_active;
 
         let vol_splat_bounds = if vol_splats_active {
@@ -8133,6 +8365,7 @@ impl SplatRenderer {
             bloom_active,
             bloom_kernel_dirty,
             bloom_roi,
+            bloom_space: settings.post.bloom_space,
             volumes_active,
             volume_count: self.vol_pool.volume_count,
             fog_active,
@@ -8152,6 +8385,7 @@ impl SplatRenderer {
             vol_shadow_slot_rects,
             compare_mode: effective_compare,
             pipeline_mode: settings.pipeline_mode,
+            painterly_medium: settings.painterly.medium,
             split_shading_normal: settings.lighting.split_shading_normal,
             compact_32b_active: settings.use_compact_32b_static && pool.compact_32b_ready(),
             opaque_earlyz_active,
@@ -14584,248 +14818,268 @@ impl SplatRenderer {
                 );
 
                 // ─── Pass 5C: UE 5.9-Style GPU FFT Convolution Bloom (auto-culled when bloom disabled!) ─
+                // For Painterly 4.0 + FullRes bloom (RC8 fix), run Painterly BEFORE FFT Bloom and feed
+                // `stylized_virtual` into Bloom so watercolor/cel aren't washed by pre-painterly HDR glare
+                // and transient painterly targets can alias with Bloom's transient allocations.
                 let bloom_roi = prep.bloom_roi;
                 let fft_n = bloom_roi.fft_n;
                 let fft_half = fft_n / 2;
-                let bloom_kernel_freq_rg = graph.import_buffer(
-                    "bloom_kernel_freq_buf",
-                    bloom_kernel.freq_buf,
-                    res.ids.bloom_kernel_freq_buf,
-                    bloom_kernel.freq_gen,
-                );
-                if prep.bloom_kernel_dirty {
-                    graph.add_pass(
-                        "bloom_kernel_bake_pass",
-                        RgPassFlags::NONE,
-                        |pb| {
-                            pb.read_write_buf(bloom_kernel_freq_rg);
-                        },
-                        move |ctx| {
-                            let tier = res.bloom_fft.tier(fft_n);
+                let bloom_active_flag = prep.bloom_active;
+                let bloom_kernel_dirty = prep.bloom_kernel_dirty;
+                let post_painterly_bloom =
+                    prep.pipeline_mode == StylizationPipelineMode::PainterlyImpasto
+                        && bloom_active_flag
+                        && prep.bloom_space == BloomSpace::FullRes;
 
-                            // K1: Resample + fftshift + Horizontal Two-for-One R2C FFT
-                            let k1_keys = [
-                                PhysicalBindingKey::buffer(res.ids.bloom_buf, 0),
-                                PhysicalBindingKey::buffer(
-                                    res.ids.bloom_kernel_src_buf,
-                                    bloom_kernel.src_gen,
-                                ),
-                                ctx.resources.buf_binding_key(bloom_kernel_freq_rg),
-                            ];
-                            let k1_bg = ctx.bind_cache.get_or_create(
-                                res.bloom_fft.kernel_resample_layout_key,
-                                &k1_keys,
-                                || {
-                                    make_bloom_kernel_resample_bg(
-                                        ctx.device,
-                                        &res.bloom_fft.kernel_resample_bgl,
-                                        &res.bloom_buf,
-                                        bloom_kernel.src_buf,
-                                        ctx.resources.buffer(bloom_kernel_freq_rg),
-                                    )
+                let add_fft_bloom =
+                    |graph: &mut RenderGraphBuilder<'a>, bloom_src: RgTextureId| -> RgTextureId {
+                        let bloom_kernel_freq_rg = graph.import_buffer(
+                            "bloom_kernel_freq_buf",
+                            bloom_kernel.freq_buf,
+                            res.ids.bloom_kernel_freq_buf,
+                            bloom_kernel.freq_gen,
+                        );
+                        if bloom_kernel_dirty {
+                            graph.add_pass(
+                                "bloom_kernel_bake_pass",
+                                RgPassFlags::NONE,
+                                |pb| {
+                                    pb.read_write_buf(bloom_kernel_freq_rg);
+                                },
+                                move |ctx| {
+                                    let tier = res.bloom_fft.tier(fft_n);
+
+                                    // K1: Resample + fftshift + Horizontal Two-for-One R2C FFT
+                                    let k1_keys = [
+                                        PhysicalBindingKey::buffer(res.ids.bloom_buf, 0),
+                                        PhysicalBindingKey::buffer(
+                                            res.ids.bloom_kernel_src_buf,
+                                            bloom_kernel.src_gen,
+                                        ),
+                                        ctx.resources.buf_binding_key(bloom_kernel_freq_rg),
+                                    ];
+                                    let k1_bg = ctx.bind_cache.get_or_create(
+                                        res.bloom_fft.kernel_resample_layout_key,
+                                        &k1_keys,
+                                        || {
+                                            make_bloom_kernel_resample_bg(
+                                                ctx.device,
+                                                &res.bloom_fft.kernel_resample_bgl,
+                                                &res.bloom_buf,
+                                                bloom_kernel.src_buf,
+                                                ctx.resources.buffer(bloom_kernel_freq_rg),
+                                            )
+                                        },
+                                    );
+                                    {
+                                        let mut cpass =
+                                            ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                                label: Some("bloom_kernel_resample_hfft"),
+                                                timestamp_writes: res.gpu_profiler.compute_writes("bloom_kernel_resample_hfft"),
+                                            });
+                                        cpass.set_pipeline(&tier.kernel_resample_hfft);
+                                        cpass.set_bind_group(0, k1_bg.as_ref(), &[]);
+                                        cpass.dispatch_workgroups(1, fft_n, 1);
+                                    }
+
+                                    // K2: Exact Global Luminance Energy Reduce from Horizontal DC Column
+                                    let k2_keys = [
+                                        PhysicalBindingKey::buffer(res.ids.bloom_buf, 0),
+                                        ctx.resources.buf_binding_key(bloom_kernel_freq_rg),
+                                        PhysicalBindingKey::buffer(res.ids.bloom_kernel_energy_buf, 0),
+                                    ];
+                                    let k2_bg = ctx.bind_cache.get_or_create(
+                                        res.bloom_fft.kernel_energy_layout_key,
+                                        &k2_keys,
+                                        || {
+                                            make_bloom_kernel_energy_bg(
+                                                ctx.device,
+                                                &res.bloom_fft.kernel_energy_bgl,
+                                                &res.bloom_buf,
+                                                ctx.resources.buffer(bloom_kernel_freq_rg),
+                                                bloom_kernel.energy_buf,
+                                            )
+                                        },
+                                    );
+                                    {
+                                        let mut cpass =
+                                            ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                                label: Some("bloom_kernel_energy_reduce"),
+                                                timestamp_writes: res.gpu_profiler.compute_writes("bloom_kernel_energy_reduce"),
+                                            });
+                                        cpass.set_pipeline(&tier.kernel_energy_reduce);
+                                        cpass.set_bind_group(0, k2_bg.as_ref(), &[]);
+                                        cpass.dispatch_workgroups(1, 1, 1);
+                                    }
+
+                                    // K3: Vertical C2C Forward FFT + Scalar Luminance Normalization
+                                    let k3_keys = [
+                                        PhysicalBindingKey::buffer(res.ids.bloom_buf, 0),
+                                        ctx.resources.buf_binding_key(bloom_kernel_freq_rg),
+                                        PhysicalBindingKey::buffer(res.ids.bloom_kernel_energy_buf, 0),
+                                    ];
+                                    let k3_bg = ctx.bind_cache.get_or_create(
+                                        res.bloom_fft.kernel_vfft_layout_key,
+                                        &k3_keys,
+                                        || {
+                                            make_bloom_kernel_vfft_bg(
+                                                ctx.device,
+                                                &res.bloom_fft.kernel_vfft_bgl,
+                                                &res.bloom_buf,
+                                                ctx.resources.buffer(bloom_kernel_freq_rg),
+                                                bloom_kernel.energy_buf,
+                                            )
+                                        },
+                                    );
+                                    {
+                                        let mut cpass =
+                                            ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                                label: Some("bloom_kernel_vfft_normalize"),
+                                                timestamp_writes: res.gpu_profiler.compute_writes("bloom_kernel_vfft_normalize"),
+                                            });
+                                        cpass.set_pipeline(&tier.kernel_vfft_normalize);
+                                        cpass.set_bind_group(0, k3_bg.as_ref(), &[]);
+                                        cpass.dispatch_workgroups(fft_half, 3, 1);
+                                    }
                                 },
                             );
-                            {
-                                let mut cpass =
-                                    ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                        label: Some("bloom_kernel_resample_hfft"),
-                                        timestamp_writes: res.gpu_profiler.compute_writes("bloom_kernel_resample_hfft"),
-                                    });
-                                cpass.set_pipeline(&tier.kernel_resample_hfft);
-                                cpass.set_bind_group(0, k1_bg.as_ref(), &[]);
-                                cpass.dispatch_workgroups(1, fft_n, 1);
-                            }
-
-                            // K2: Exact Global Luminance Energy Reduce from Horizontal DC Column
-                            let k2_keys = [
-                                PhysicalBindingKey::buffer(res.ids.bloom_buf, 0),
-                                ctx.resources.buf_binding_key(bloom_kernel_freq_rg),
-                                PhysicalBindingKey::buffer(res.ids.bloom_kernel_energy_buf, 0),
-                            ];
-                            let k2_bg = ctx.bind_cache.get_or_create(
-                                res.bloom_fft.kernel_energy_layout_key,
-                                &k2_keys,
-                                || {
-                                    make_bloom_kernel_energy_bg(
-                                        ctx.device,
-                                        &res.bloom_fft.kernel_energy_bgl,
-                                        &res.bloom_buf,
-                                        ctx.resources.buffer(bloom_kernel_freq_rg),
-                                        bloom_kernel.energy_buf,
-                                    )
-                                },
-                            );
-                            {
-                                let mut cpass =
-                                    ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                        label: Some("bloom_kernel_energy_reduce"),
-                                        timestamp_writes: res.gpu_profiler.compute_writes("bloom_kernel_energy_reduce"),
-                                    });
-                                cpass.set_pipeline(&tier.kernel_energy_reduce);
-                                cpass.set_bind_group(0, k2_bg.as_ref(), &[]);
-                                cpass.dispatch_workgroups(1, 1, 1);
-                            }
-
-                            // K3: Vertical C2C Forward FFT + Scalar Luminance Normalization
-                            let k3_keys = [
-                                PhysicalBindingKey::buffer(res.ids.bloom_buf, 0),
-                                ctx.resources.buf_binding_key(bloom_kernel_freq_rg),
-                                PhysicalBindingKey::buffer(res.ids.bloom_kernel_energy_buf, 0),
-                            ];
-                            let k3_bg = ctx.bind_cache.get_or_create(
-                                res.bloom_fft.kernel_vfft_layout_key,
-                                &k3_keys,
-                                || {
-                                    make_bloom_kernel_vfft_bg(
-                                        ctx.device,
-                                        &res.bloom_fft.kernel_vfft_bgl,
-                                        &res.bloom_buf,
-                                        ctx.resources.buffer(bloom_kernel_freq_rg),
-                                        bloom_kernel.energy_buf,
-                                    )
-                                },
-                            );
-                            {
-                                let mut cpass =
-                                    ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                        label: Some("bloom_kernel_vfft_normalize"),
-                                        timestamp_writes: res.gpu_profiler.compute_writes("bloom_kernel_vfft_normalize"),
-                                    });
-                                cpass.set_pipeline(&tier.kernel_vfft_normalize);
-                                cpass.set_bind_group(0, k3_bg.as_ref(), &[]);
-                                cpass.dispatch_workgroups(fft_half, 3, 1);
-                            }
-                        },
-                    );
-                }
-
-                let bloom_freq_buf = graph.create_buffer(RgBufferDesc::new(
-                    "bloom_fft_freq_buf",
-                    bloom_freq_buf_size(fft_n),
-                ));
-                let mut bloom_pyramid = graph.create_texture(
-                    RgTextureDesc::d2(
-                        "bloom_convolution_out",
-                        bloom_roi.roi_w,
-                        bloom_roi.roi_h,
-                        VirtualTargets::SCENE_HDR_FORMAT,
-                    )
-                    .with_usage(
-                        wgpu::TextureUsages::STORAGE_BINDING
-                            | wgpu::TextureUsages::TEXTURE_BINDING,
-                    ),
-                );
-                if allow_extract && prep.bloom_active {
-                    graph.extract_texture(bloom_pyramid, EXTRACTION_BLOOM);
-                }
-                graph.add_pass(
-                    "bloom_pass",
-                    RgPassFlags::NONE,
-                    |pb| {
-                        pb.sample_tex(scene_hdr)
-                            .read_buf(exposure_state_rg)
-                            .read_buf(bloom_kernel_freq_rg)
-                            .read_write_buf(bloom_freq_buf)
-                            .storage_tex_write(bloom_pyramid);
-                    },
-                    move |ctx| {
-                        let tier = res.bloom_fft.tier(fft_n);
-
-                        // P1: Karis 4-Tap Prefilter + Threshold/Boost + Zero-Pad + Horiz R2C FFT
-                        let p1_keys = [
-                            PhysicalBindingKey::buffer(res.ids.bloom_buf, 0),
-                            ctx.resources.buf_binding_key(exposure_state_rg),
-                            ctx.resources.tex_binding_key(scene_hdr),
-                            PhysicalBindingKey::sampler(res.ids.linear_sampler),
-                            ctx.resources.buf_binding_key(bloom_freq_buf),
-                        ];
-                        let p1_bg = ctx.bind_cache.get_or_create(
-                            res.bloom_fft.prefilter_layout_key,
-                            &p1_keys,
-                            || {
-                                make_bloom_prefilter_bg(
-                                    ctx.device,
-                                    &res.bloom_fft.prefilter_bgl,
-                                    &res.bloom_buf,
-                                    ctx.resources.buffer(exposure_state_rg),
-                                    ctx.resources.texture_view(scene_hdr),
-                                    &res.linear_sampler,
-                                    ctx.resources.buffer(bloom_freq_buf),
-                                )
-                            },
-                        );
-                        {
-                            let mut cpass =
-                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                    label: Some("bloom_prefilter_hfft"),
-                                    timestamp_writes: res.gpu_profiler.compute_writes("bloom_prefilter_hfft"),
-                                });
-                            cpass.set_pipeline(&tier.prefilter_hfft);
-                            cpass.set_bind_group(0, p1_bg.as_ref(), &[]);
-                            cpass.dispatch_workgroups(1, bloom_roi.roi_h, 1);
                         }
 
-                        // P2: Fused Vertical Forward FFT + Spectral Kernel Multiply + Vertical IFFT
-                        let p2_keys = [
-                            PhysicalBindingKey::buffer(res.ids.bloom_buf, 0),
-                            ctx.resources.buf_binding_key(bloom_freq_buf),
-                            ctx.resources.buf_binding_key(bloom_kernel_freq_rg),
-                        ];
-                        let p2_bg = ctx.bind_cache.get_or_create(
-                            res.bloom_fft.convolve_layout_key,
-                            &p2_keys,
-                            || {
-                                make_bloom_convolve_bg(
-                                    ctx.device,
-                                    &res.bloom_fft.convolve_bgl,
-                                    &res.bloom_buf,
-                                    ctx.resources.buffer(bloom_freq_buf),
-                                    ctx.resources.buffer(bloom_kernel_freq_rg),
-                                )
-                            },
+                        let bloom_freq_buf = graph.create_buffer(RgBufferDesc::new(
+                            "bloom_fft_freq_buf",
+                            bloom_freq_buf_size(fft_n),
+                        ));
+                        let bloom_out = graph.create_texture(
+                            RgTextureDesc::d2(
+                                "bloom_convolution_out",
+                                bloom_roi.roi_w,
+                                bloom_roi.roi_h,
+                                VirtualTargets::SCENE_HDR_FORMAT,
+                            )
+                            .with_usage(
+                                wgpu::TextureUsages::STORAGE_BINDING
+                                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                            ),
                         );
-                        {
-                            let mut cpass =
-                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                    label: Some("bloom_vfft_convolve_vifft"),
-                                    timestamp_writes: res.gpu_profiler.compute_writes("bloom_vfft_convolve_vifft"),
-                                });
-                            cpass.set_pipeline(&tier.vfft_convolve_vifft);
-                            cpass.set_bind_group(0, p2_bg.as_ref(), &[]);
-                            cpass.dispatch_workgroups(fft_half, 3, 1);
+                        if allow_extract && bloom_active_flag {
+                            graph.extract_texture(bloom_out, EXTRACTION_BLOOM);
                         }
+                        graph.add_pass(
+                            "bloom_pass",
+                            RgPassFlags::NONE,
+                            |pb| {
+                                pb.sample_tex(bloom_src)
+                                    .read_buf(exposure_state_rg)
+                                    .read_buf(bloom_kernel_freq_rg)
+                                    .read_write_buf(bloom_freq_buf)
+                                    .storage_tex_write(bloom_out);
+                            },
+                            move |ctx| {
+                                let tier = res.bloom_fft.tier(fft_n);
 
-                        // P3: Horizontal Two-for-One C2R IFFT + Crop Active ROI -> bloom_out
-                        let p3_keys = [
-                            PhysicalBindingKey::buffer(res.ids.bloom_buf, 0),
-                            ctx.resources.buf_binding_key(bloom_freq_buf),
-                            ctx.resources.tex_binding_key(bloom_pyramid),
-                        ];
-                        let p3_bg = ctx.bind_cache.get_or_create(
-                            res.bloom_fft.hifft_layout_key,
-                            &p3_keys,
-                            || {
-                                make_bloom_hifft_bg(
-                                    ctx.device,
-                                    &res.bloom_fft.hifft_bgl,
-                                    &res.bloom_buf,
-                                    ctx.resources.buffer(bloom_freq_buf),
-                                    ctx.resources.texture_view(bloom_pyramid),
-                                )
+                                // P1: Karis 4-Tap Prefilter + Threshold/Boost + Zero-Pad + Horiz R2C FFT
+                                let p1_keys = [
+                                    PhysicalBindingKey::buffer(res.ids.bloom_buf, 0),
+                                    ctx.resources.buf_binding_key(exposure_state_rg),
+                                    ctx.resources.tex_binding_key(bloom_src),
+                                    PhysicalBindingKey::sampler(res.ids.linear_sampler),
+                                    ctx.resources.buf_binding_key(bloom_freq_buf),
+                                ];
+                                let p1_bg = ctx.bind_cache.get_or_create(
+                                    res.bloom_fft.prefilter_layout_key,
+                                    &p1_keys,
+                                    || {
+                                        make_bloom_prefilter_bg(
+                                            ctx.device,
+                                            &res.bloom_fft.prefilter_bgl,
+                                            &res.bloom_buf,
+                                            ctx.resources.buffer(exposure_state_rg),
+                                            ctx.resources.texture_view(bloom_src),
+                                            &res.linear_sampler,
+                                            ctx.resources.buffer(bloom_freq_buf),
+                                        )
+                                    },
+                                );
+                                {
+                                    let mut cpass =
+                                        ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                            label: Some("bloom_prefilter_hfft"),
+                                            timestamp_writes: res.gpu_profiler.compute_writes("bloom_prefilter_hfft"),
+                                        });
+                                    cpass.set_pipeline(&tier.prefilter_hfft);
+                                    cpass.set_bind_group(0, p1_bg.as_ref(), &[]);
+                                    cpass.dispatch_workgroups(1, bloom_roi.roi_h, 1);
+                                }
+
+                                // P2: Fused Vertical Forward FFT + Spectral Kernel Multiply + Vertical IFFT
+                                let p2_keys = [
+                                    PhysicalBindingKey::buffer(res.ids.bloom_buf, 0),
+                                    ctx.resources.buf_binding_key(bloom_freq_buf),
+                                    ctx.resources.buf_binding_key(bloom_kernel_freq_rg),
+                                ];
+                                let p2_bg = ctx.bind_cache.get_or_create(
+                                    res.bloom_fft.convolve_layout_key,
+                                    &p2_keys,
+                                    || {
+                                        make_bloom_convolve_bg(
+                                            ctx.device,
+                                            &res.bloom_fft.convolve_bgl,
+                                            &res.bloom_buf,
+                                            ctx.resources.buffer(bloom_freq_buf),
+                                            ctx.resources.buffer(bloom_kernel_freq_rg),
+                                        )
+                                    },
+                                );
+                                {
+                                    let mut cpass =
+                                        ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                            label: Some("bloom_vfft_convolve_vifft"),
+                                            timestamp_writes: res.gpu_profiler.compute_writes("bloom_vfft_convolve_vifft"),
+                                        });
+                                    cpass.set_pipeline(&tier.vfft_convolve_vifft);
+                                    cpass.set_bind_group(0, p2_bg.as_ref(), &[]);
+                                    cpass.dispatch_workgroups(fft_half, 3, 1);
+                                }
+
+                                // P3: Horizontal Two-for-One C2R IFFT + Crop Active ROI -> bloom_out
+                                let p3_keys = [
+                                    PhysicalBindingKey::buffer(res.ids.bloom_buf, 0),
+                                    ctx.resources.buf_binding_key(bloom_freq_buf),
+                                    ctx.resources.tex_binding_key(bloom_out),
+                                ];
+                                let p3_bg = ctx.bind_cache.get_or_create(
+                                    res.bloom_fft.hifft_layout_key,
+                                    &p3_keys,
+                                    || {
+                                        make_bloom_hifft_bg(
+                                            ctx.device,
+                                            &res.bloom_fft.hifft_bgl,
+                                            &res.bloom_buf,
+                                            ctx.resources.buffer(bloom_freq_buf),
+                                            ctx.resources.texture_view(bloom_out),
+                                        )
+                                    },
+                                );
+                                {
+                                    let mut cpass =
+                                        ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                            label: Some("bloom_hifft_crop"),
+                                            timestamp_writes: res.gpu_profiler.compute_writes("bloom_hifft_crop"),
+                                        });
+                                    cpass.set_pipeline(&tier.hifft_crop);
+                                    cpass.set_bind_group(0, p3_bg.as_ref(), &[]);
+                                    cpass.dispatch_workgroups(1, bloom_roi.roi_h, 1);
+                                }
                             },
                         );
-                        {
-                            let mut cpass =
-                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                    label: Some("bloom_hifft_crop"),
-                                    timestamp_writes: res.gpu_profiler.compute_writes("bloom_hifft_crop"),
-                                });
-                            cpass.set_pipeline(&tier.hifft_crop);
-                            cpass.set_bind_group(0, p3_bg.as_ref(), &[]);
-                            cpass.dispatch_workgroups(1, bloom_roi.roi_h, 1);
-                        }
-                    },
-                );
+                        bloom_out
+                    };
+
+                let bloom_pyramid_pre = if !post_painterly_bloom {
+                    Some(add_fft_bloom(graph, scene_hdr))
+                } else {
+                    None
+                };
 
                 // ─── Pass 5D: Stylization (`StylizedHdrToPixel` OR 4-Pass `PainterlyImpasto`) ─
                 let mut stylized_virtual = graph.create_texture(RgTextureDesc::d2(
@@ -15019,8 +15273,13 @@ impl SplatRenderer {
                         },
                     );
 
-                    // Pass P2: Medium-Aware Depth/Instance-Guarded Underpainting
-                    // (Oil/Impasto: Anisotropic Kuwahara planar block-in | Watercolor: Physical Wet-Wash)
+                    // Pass P2: Medium-Specialized Depth/Instance-Guarded Underpainting
+                    // (Oil: 8-sector Kuwahara | Impasto: Raw Linen Imprimatura | Watercolor: Beer-Lambert Transmittance | AnimeCel: Decoupled Albedo×Irradiance Cel)
+                    let painterly_medium = prep.painterly_medium;
+                    let painterly_medium_idx = painterly_medium as usize;
+                    let has_direct_hdr = lighting.direct_hdr.0 != u32::MAX;
+                    let has_ao_bent = lighting.ao_bent.0 != u32::MAX;
+
                     let paint_color = graph.create_texture(RgTextureDesc::d2(
                         "paint_color",
                         virtual_w,
@@ -15044,10 +15303,49 @@ impl SplatRenderer {
                                 .sample_tex(gbuf.normal)
                                 .sample_tex(gbuf.instance_id)
                                 .sample_tex(paint_tensor)
+                                .sample_tex(gbuf.pbr)
                                 .color_target(paint_color)
                                 .color_target(paint_height);
+                            if has_direct_hdr {
+                                pb.sample_tex(lighting.direct_hdr);
+                            }
+                            if has_ao_bent {
+                                pb.sample_tex(lighting.ao_bent);
+                            }
                         },
                         move |ctx| {
+                            let stylize_style_id = if compare_active {
+                                res.ids.style_final_buf
+                            } else {
+                                res.ids.style_buf
+                            };
+                            let stylize_style_buf = if compare_active {
+                                &res.style_final_buf
+                            } else {
+                                &res.style_buf
+                            };
+                            let (direct_hdr_key, direct_hdr_view) = if has_direct_hdr {
+                                (
+                                    ctx.resources.tex_binding_key(lighting.direct_hdr),
+                                    ctx.resources.texture_view(lighting.direct_hdr),
+                                )
+                            } else {
+                                (
+                                    PhysicalBindingKey::texture(res.ids.white_dummy_tex, 0),
+                                    &res.white_dummy_view,
+                                )
+                            };
+                            let (ao_bent_key, ao_bent_view) = if has_ao_bent {
+                                (
+                                    ctx.resources.tex_binding_key(lighting.ao_bent),
+                                    ctx.resources.texture_view(lighting.ao_bent),
+                                )
+                            } else {
+                                (
+                                    PhysicalBindingKey::texture(res.ids.white_dummy_tex, 0),
+                                    &res.white_dummy_view,
+                                )
+                            };
                             let keys = [
                                 PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                                 PhysicalBindingKey::buffer(res.ids.painterly_buf, 0),
@@ -15058,7 +15356,13 @@ impl SplatRenderer {
                                 ctx.resources.tex_binding_key(gbuf.normal),
                                 ctx.resources.tex_binding_key(gbuf.instance_id),
                                 ctx.resources.tex_binding_key(paint_tensor),
-                                PhysicalBindingKey::texture(res.ids.paper_tex, 0),
+                                PhysicalBindingKey::texture(res.ids.paper_atlas_tex, 0),
+                                PhysicalBindingKey::buffer(stylize_style_id, 0),
+                                ctx.resources.tex_binding_key(gbuf.pbr),
+                                direct_hdr_key,
+                                ao_bent_key,
+                                PhysicalBindingKey::sampler(res.ids.paper_repeat_sampler),
+                                PhysicalBindingKey::sampler(res.ids.linear_sampler),
                             ];
                             let bg = ctx.bind_cache.get_or_create(
                                 res.painterly_bg_layout_key,
@@ -15077,7 +15381,13 @@ impl SplatRenderer {
                                             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
                                             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.instance_id)) },
                                             wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(paint_tensor)) },
-                                            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&res.paper_view) },
+                                            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&res.paper_atlas_view) },
+                                            wgpu::BindGroupEntry { binding: 10, resource: stylize_style_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
+                                            wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(direct_hdr_view) },
+                                            wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(ao_bent_view) },
+                                            wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::Sampler(&res.paper_repeat_sampler) },
+                                            wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::Sampler(&res.linear_sampler) },
                                         ],
                                     })
                                 },
@@ -15106,7 +15416,7 @@ impl SplatRenderer {
                                 timestamp_writes: res.gpu_profiler.render_writes("painterly_bg_pass"),
                                 occlusion_query_set: None,
                             });
-                            rpass.set_pipeline(&res.painterly_bg_pipeline);
+                            rpass.set_pipeline(&res.painterly_bg_pipelines[painterly_medium_idx]);
                             rpass.set_bind_group(0, bg.as_ref(), &[]);
                             rpass.draw(0..3, 0..1);
                         },
@@ -15115,9 +15425,10 @@ impl SplatRenderer {
                     // Pass P2.5 + P3: GPU Visible-Surface 3-Layer Coarse-to-Fine 3D-Anchored Brushstrokes
                     if let Some(imp) = imported {
                         if prep.splat_count > 0 {
-                            let cap0 = virtual_w.div_ceil(24) * virtual_h.div_ceil(24);
-                            let cap1 = virtual_w.div_ceil(12) * virtual_h.div_ceil(12);
-                            let cap2 = virtual_w.div_ceil(6) * virtual_h.div_ceil(6);
+                            let [t0, t1, t2] = painterly_medium.tile_sizes();
+                            let cap0 = virtual_w.div_ceil(t0) * virtual_h.div_ceil(t0);
+                            let cap1 = virtual_w.div_ceil(t1) * virtual_h.div_ceil(t1);
+                            let cap2 = virtual_w.div_ceil(t2) * virtual_h.div_ceil(t2);
                             let total_tiles = (cap0 + cap1 + cap2).max(1);
                             let clear_wgs = total_tiles.div_ceil(256).max(1);
 
@@ -15131,7 +15442,7 @@ impl SplatRenderer {
                             ));
                             let stroke_draw = graph.create_buffer(RgBufferDesc::new(
                                 "painterly_stroke_draw",
-                                112,
+                                128,
                             ));
                             let stroke_dispatch = graph.create_buffer(RgBufferDesc::new(
                                 "painterly_stroke_dispatch",
@@ -15212,9 +15523,35 @@ impl SplatRenderer {
                                         .sample_tex(scene_hdr)
                                         .sample_tex(gbuf.depth)
                                         .sample_tex(gbuf.albedo)
-                                        .sample_tex(paint_tensor);
+                                        .sample_tex(paint_tensor)
+                                        .sample_tex(gbuf.pbr)
+                                        .sample_tex(gbuf.normal);
+                                    if has_direct_hdr {
+                                        pb.sample_tex(lighting.direct_hdr);
+                                    }
                                 },
                                 move |ctx| {
+                                    let stylize_style_id = if compare_active {
+                                        res.ids.style_final_buf
+                                    } else {
+                                        res.ids.style_buf
+                                    };
+                                    let stylize_style_buf = if compare_active {
+                                        &res.style_final_buf
+                                    } else {
+                                        &res.style_buf
+                                    };
+                                    let (direct_hdr_key, direct_hdr_view) = if has_direct_hdr {
+                                        (
+                                            ctx.resources.tex_binding_key(lighting.direct_hdr),
+                                            ctx.resources.texture_view(lighting.direct_hdr),
+                                        )
+                                    } else {
+                                        (
+                                            PhysicalBindingKey::texture(res.ids.white_dummy_tex, 0),
+                                            &res.white_dummy_view,
+                                        )
+                                    };
                                     let keys = [
                                         PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                                         PhysicalBindingKey::buffer(res.ids.painterly_buf, 0),
@@ -15229,6 +15566,10 @@ impl SplatRenderer {
                                         ctx.resources.tex_binding_key(gbuf.depth),
                                         ctx.resources.tex_binding_key(gbuf.albedo),
                                         ctx.resources.tex_binding_key(paint_tensor),
+                                        PhysicalBindingKey::buffer(stylize_style_id, 0),
+                                        ctx.resources.tex_binding_key(gbuf.pbr),
+                                        ctx.resources.tex_binding_key(gbuf.normal),
+                                        direct_hdr_key,
                                     ];
                                     let bg = ctx.bind_cache.get_or_create(
                                         res.painterly_seed_run_layout_key,
@@ -15251,6 +15592,10 @@ impl SplatRenderer {
                                                     wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                                     wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.albedo)) },
                                                     wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(paint_tensor)) },
+                                                    wgpu::BindGroupEntry { binding: 13, resource: stylize_style_buf.as_entire_binding() },
+                                                    wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
+                                                    wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
+                                                    wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(direct_hdr_view) },
                                                 ],
                                             })
                                         },
@@ -15292,8 +15637,12 @@ impl SplatRenderer {
                                         .sample_tex(gbuf.normal)
                                         .sample_tex(gbuf.instance_id)
                                         .sample_tex(paint_tensor)
+                                        .sample_tex(gbuf.pbr)
                                         .color_target_blend(paint_color)
                                         .color_target_blend(paint_height);
+                                    if has_direct_hdr {
+                                        pb.sample_tex(lighting.direct_hdr);
+                                    }
                                 },
                                 move |ctx| {
                                     let stylize_style_id = if compare_active {
@@ -15305,6 +15654,17 @@ impl SplatRenderer {
                                         &res.style_final_buf
                                     } else {
                                         &res.style_buf
+                                    };
+                                    let (direct_hdr_key, direct_hdr_view) = if has_direct_hdr {
+                                        (
+                                            ctx.resources.tex_binding_key(lighting.direct_hdr),
+                                            ctx.resources.texture_view(lighting.direct_hdr),
+                                        )
+                                    } else {
+                                        (
+                                            PhysicalBindingKey::texture(res.ids.white_dummy_tex, 0),
+                                            &res.white_dummy_view,
+                                        )
                                     };
                                     let keys = [
                                         PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
@@ -15319,7 +15679,12 @@ impl SplatRenderer {
                                         ctx.resources.tex_binding_key(gbuf.normal),
                                         ctx.resources.tex_binding_key(gbuf.instance_id),
                                         ctx.resources.tex_binding_key(paint_tensor),
-                                        PhysicalBindingKey::texture(res.ids.paper_tex, 0),
+                                        PhysicalBindingKey::texture(res.ids.paper_atlas_tex, 0),
+                                        PhysicalBindingKey::texture(res.ids.brush_atlas_tex, 0),
+                                        ctx.resources.tex_binding_key(gbuf.pbr),
+                                        direct_hdr_key,
+                                        PhysicalBindingKey::sampler(res.ids.paper_repeat_sampler),
+                                        PhysicalBindingKey::sampler(res.ids.brush_clamp_sampler),
                                     ];
                                     let bg = ctx.bind_cache.get_or_create(
                                         res.painterly_splat_layout_key,
@@ -15341,7 +15706,12 @@ impl SplatRenderer {
                                                     wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
                                                     wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.instance_id)) },
                                                     wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(paint_tensor)) },
-                                                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&res.paper_view) },
+                                                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&res.paper_atlas_view) },
+                                                    wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&res.brush_atlas_view) },
+                                                    wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
+                                                    wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(direct_hdr_view) },
+                                                    wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::Sampler(&res.paper_repeat_sampler) },
+                                                    wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::Sampler(&res.brush_clamp_sampler) },
                                                 ],
                                             })
                                         },
@@ -15370,12 +15740,12 @@ impl SplatRenderer {
                                         timestamp_writes: res.gpu_profiler.render_writes("painterly_splat_pass"),
                                         occlusion_query_set: None,
                                     });
-                                    rpass.set_pipeline(&res.painterly_splat_pipeline);
+                                    rpass.set_pipeline(&res.painterly_splat_pipelines[painterly_medium_idx]);
                                     rpass.set_bind_group(0, bg.as_ref(), &[]);
                                     let draw_buf = ctx.resources.buffer(stroke_draw);
-                                    rpass.draw_indirect(draw_buf, 0);  // Layer 0 (24px broad)
-                                    rpass.draw_indirect(draw_buf, 16); // Layer 1 (12px form)
-                                    rpass.draw_indirect(draw_buf, 32); // Layer 2 ( 6px detail)
+                                    rpass.draw_indirect(draw_buf, 0);  // Layer 0 (broad)
+                                    rpass.draw_indirect(draw_buf, 16); // Layer 1 (form)
+                                    rpass.draw_indirect(draw_buf, 32); // Layer 2 (detail)
                                 },
                             );
                         }
@@ -15503,7 +15873,7 @@ impl SplatRenderer {
                             (paint_color, paint_height)
                         };
 
-                    // Pass P4: Medium-Aware Resolve (Exposure-Calibrated Impasto Relief / Matte Watercolor + Ink + Frame)
+                    // Pass P4: Medium-Specialized Resolve (Satin Oil / 3D Impasto Relief / Luminous Rag Watercolor / AnimeCel G-Pen + Rim)
                     graph.add_pass(
                         "painterly_resolve_pass",
                         RgPassFlags::NONE,
@@ -15514,7 +15884,16 @@ impl SplatRenderer {
                                 .sample_tex(gbuf.normal)
                                 .sample_tex(gbuf.mat_kind)
                                 .read_buf(exposure_state_rg)
+                                .sample_tex(gbuf.albedo)
+                                .sample_tex(gbuf.pbr)
+                                .sample_tex(gbuf.instance_id)
                                 .color_target(stylized_virtual);
+                            if has_direct_hdr {
+                                pb.sample_tex(lighting.direct_hdr);
+                            }
+                            if has_ao_bent {
+                                pb.sample_tex(lighting.ao_bent);
+                            }
                         },
                         move |ctx| {
                             let stylize_style_id = if compare_active {
@@ -15527,6 +15906,28 @@ impl SplatRenderer {
                             } else {
                                 &res.style_buf
                             };
+                            let (direct_hdr_key, direct_hdr_view) = if has_direct_hdr {
+                                (
+                                    ctx.resources.tex_binding_key(lighting.direct_hdr),
+                                    ctx.resources.texture_view(lighting.direct_hdr),
+                                )
+                            } else {
+                                (
+                                    PhysicalBindingKey::texture(res.ids.white_dummy_tex, 0),
+                                    &res.white_dummy_view,
+                                )
+                            };
+                            let (ao_bent_key, ao_bent_view) = if has_ao_bent {
+                                (
+                                    ctx.resources.tex_binding_key(lighting.ao_bent),
+                                    ctx.resources.texture_view(lighting.ao_bent),
+                                )
+                            } else {
+                                (
+                                    PhysicalBindingKey::texture(res.ids.white_dummy_tex, 0),
+                                    &res.white_dummy_view,
+                                )
+                            };
                             let keys = [
                                 PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                                 PhysicalBindingKey::buffer(stylize_style_id, 0),
@@ -15536,8 +15937,16 @@ impl SplatRenderer {
                                 ctx.resources.tex_binding_key(gbuf.depth),
                                 ctx.resources.tex_binding_key(gbuf.normal),
                                 ctx.resources.tex_binding_key(gbuf.mat_kind),
-                                PhysicalBindingKey::texture(res.ids.paper_tex, 0),
+                                PhysicalBindingKey::texture(res.ids.paper_atlas_tex, 0),
                                 ctx.resources.buf_binding_key(exposure_state_rg),
+                                ctx.resources.tex_binding_key(gbuf.albedo),
+                                ctx.resources.tex_binding_key(gbuf.pbr),
+                                ctx.resources.tex_binding_key(gbuf.instance_id),
+                                direct_hdr_key,
+                                ao_bent_key,
+                                PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
+                                PhysicalBindingKey::sampler(res.ids.paper_repeat_sampler),
+                                PhysicalBindingKey::sampler(res.ids.linear_sampler),
                             ];
                             let bg = ctx.bind_cache.get_or_create(
                                 res.painterly_resolve_layout_key,
@@ -15555,8 +15964,16 @@ impl SplatRenderer {
                                             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
                                             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.mat_kind)) },
-                                            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&res.paper_view) },
+                                            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&res.paper_atlas_view) },
                                             wgpu::BindGroupEntry { binding: 9, resource: ctx.resources.buffer(exposure_state_rg).as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.albedo)) },
+                                            wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
+                                            wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.instance_id)) },
+                                            wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(direct_hdr_view) },
+                                            wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(ao_bent_view) },
+                                            wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&res.blue_noise_view) },
+                                            wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::Sampler(&res.paper_repeat_sampler) },
+                                            wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::Sampler(&res.linear_sampler) },
                                         ],
                                     })
                                 },
@@ -15575,7 +15992,7 @@ impl SplatRenderer {
                                 timestamp_writes: res.gpu_profiler.render_writes("painterly_resolve_pass"),
                                 occlusion_query_set: None,
                             });
-                            rpass.set_pipeline(&res.painterly_resolve_pipeline);
+                            rpass.set_pipeline(&res.painterly_resolve_pipelines[painterly_medium_idx]);
                             rpass.set_bind_group(0, bg.as_ref(), &[]);
                             rpass.draw(0..3, 0..1);
                         },
@@ -15601,7 +16018,7 @@ impl SplatRenderer {
                                         d.get_view_or_white(Some(&atlas_slot))
                                     }
                                 })
-                                .unwrap_or((&res.paper_view, res.ids.paper_tex, 0));
+                                .unwrap_or((&res.white_dummy_view, res.ids.white_dummy_tex, 0));
                             let keys = [
                                 PhysicalBindingKey::buffer(res.ids.glyph_ascii_buf, 0),
                                 ctx.resources.tex_binding_key(scene_hdr),
@@ -16068,6 +16485,8 @@ impl SplatRenderer {
                         (None, None)
                     };
 
+                    let bloom_pyramid = bloom_pyramid_pre
+                        .expect("pre-stylize bloom pyramid must exist for non-painterly modes");
                     let has_gbuf_inst = gbuf.instance_id.0 != u32::MAX;
                     graph.add_pass(
                         "pixel_stylize_pass",
@@ -16226,6 +16645,9 @@ impl SplatRenderer {
                         },
                     );
                 }
+
+                let mut bloom_pyramid = bloom_pyramid_pre
+                    .unwrap_or_else(|| add_fft_bloom(graph, stylized_virtual));
 
                 if let Some((cg, dyn_tex)) = custom_ctx {
                     for hook in [CustomRenderHook::AfterStylize, CustomRenderHook::AfterBloom] {
@@ -17573,6 +17995,7 @@ impl SplatRenderer {
             bloom_kernel_dirty: self.bloom_kernel_never_baked
                 && (self.last_bloom_active || debug_view == DebugView::Bloom),
             bloom_roi: self.last_bloom_roi,
+            bloom_space: self.last_bloom_space,
             volumes_active: self.last_volumes_active,
             volume_count: self.vol_pool.volume_count,
             fog_active: self.last_fog_active,
@@ -17592,6 +18015,7 @@ impl SplatRenderer {
             vol_shadow_slot_rects: Vec::new(),
             compare_mode: DebugCompareMode::Single,
             pipeline_mode: self.last_pipeline_mode,
+            painterly_medium: self.last_painterly_medium,
             split_shading_normal: false,
             compact_32b_active: false,
             opaque_earlyz_active: false,
@@ -17643,9 +18067,17 @@ impl SplatRenderer {
             if let Some(ref hdr) = rt_hdr {
                 let scene_hdr =
                     graph.import_texture("retained_scene_hdr", ExternalTexture::retained(hdr));
+                let direct_hdr = rt_direct
+                    .as_ref()
+                    .map(|dh| graph.import_texture("retained_direct_hdr", ExternalTexture::retained(dh)))
+                    .unwrap_or(RgTextureId(u32::MAX));
+                let ao_bent = rt_ao
+                    .as_ref()
+                    .map(|ao| graph.import_texture("retained_ao_bent", ExternalTexture::retained(ao)))
+                    .unwrap_or(RgTextureId(u32::MAX));
                 Phase3LightingOutputs {
-                    direct_hdr: RgTextureId(u32::MAX),
-                    ao_bent: RgTextureId(u32::MAX),
+                    direct_hdr,
+                    ao_bent,
                     scene_hdr,
                     vol_debug: None,
                     debug_branch_src: None,
@@ -19251,64 +19683,6 @@ fn make_final_composite_bg(
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(gbuf_mat_kind) },
         ],
     })
-}
-
-/// Generate a deterministic, tileable 256x256 cold-press watercolor/canvas paper tooth LUT (R8Unorm).
-fn generate_cold_press_paper_256() -> Vec<u8> {
-    const DIM: usize = 256;
-    let hash2 = |ix: i32, iy: i32, period: i32, seed: u32| -> f32 {
-        let wx = ix.rem_euclid(period) as u32;
-        let wy = iy.rem_euclid(period) as u32;
-        let mut h = wx
-            .wrapping_mul(374_761_393)
-            .wrapping_add(wy.wrapping_mul(668_265_263))
-            .wrapping_add(seed.wrapping_mul(1_442_695_041));
-        h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-        h ^= h >> 16;
-        (h & 0xFFFF) as f32 / 65535.0
-    };
-    let periodic_noise = |u: f32, v: f32, period: i32, seed: u32| -> f32 {
-        let px = u * period as f32;
-        let py = v * period as f32;
-        let ix = px.floor() as i32;
-        let iy = py.floor() as i32;
-        let fx = px - ix as f32;
-        let fy = py - iy as f32;
-        let sx = fx * fx * (3.0 - 2.0 * fx);
-        let sy = fy * fy * (3.0 - 2.0 * fy);
-        let n00 = hash2(ix, iy, period, seed);
-        let n10 = hash2(ix + 1, iy, period, seed);
-        let n01 = hash2(ix, iy + 1, period, seed);
-        let n11 = hash2(ix + 1, iy + 1, period, seed);
-        let nx0 = n00 + (n10 - n00) * sx;
-        let nx1 = n01 + (n11 - n01) * sx;
-        nx0 + (nx1 - nx0) * sy
-    };
-
-    let mut out = vec![128u8; DIM * DIM];
-    for y in 0..DIM {
-        let v = y as f32 / DIM as f32;
-        for x in 0..DIM {
-            let u = x as f32 / DIM as f32;
-            // Multi-octave cold-press paper bumps + subtle horizontal/vertical linen canvas fiber weave
-            let n1 = periodic_noise(u, v, 16, 11);
-            let n2 = periodic_noise(u, v, 32, 23);
-            let n3 = periodic_noise(u, v, 64, 47);
-            let n4 = periodic_noise(u, v, 128, 89);
-            let fiber_h = periodic_noise(u * 0.25, v, 64, 131);
-            let fiber_v = periodic_noise(u, v * 0.25, 64, 173);
-            let weave = ((u * std::f32::consts::TAU * 64.0).sin() * 0.5 + 0.5)
-                * ((v * std::f32::consts::TAU * 64.0).cos() * 0.5 + 0.5);
-            let h = n1 * 0.22
-                + n2 * 0.28
-                + n3 * 0.24
-                + n4 * 0.14
-                + (fiber_h + fiber_v) * 0.04
-                + weave * 0.04;
-            out[y * DIM + x] = (h.clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-    }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -25150,10 +25524,65 @@ mod tests {
             0.048,
             1,
         );
+        let mean_abs_rgb_diff = |a: &[u8], b: &[u8]| -> f32 {
+            let n = (a.len().min(b.len()) / 4).max(1) as f32;
+            a.chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .map(|(p, q)| {
+                    ((p[0] as f32 - q[0] as f32).abs()
+                        + (p[1] as f32 - q[1] as f32).abs()
+                        + (p[2] as f32 - q[2] as f32).abs())
+                        / 3.0
+                })
+                .sum::<f32>()
+                / n
+        };
         assert!(avg_luma(&anime_rgba) > 25.0, "AnimeCel preset must render visible lit wall");
-        assert_ne!(oil_rgba, anime_rgba, "AnimeCel must visibly differ from Oil");
-        assert_ne!(impasto_rgba, anime_rgba, "AnimeCel must visibly differ from Impasto");
-        assert_ne!(wc_rgba, anime_rgba, "AnimeCel must visibly differ from Watercolor");
+        for (name_a, px_a, name_b, px_b) in [
+            ("Oil", &oil_rgba, "Impasto", &impasto_rgba),
+            ("Oil", &oil_rgba, "Watercolor", &wc_rgba),
+            ("Oil", &oil_rgba, "AnimeCel", &anime_rgba),
+            ("Impasto", &impasto_rgba, "Watercolor", &wc_rgba),
+            ("Impasto", &impasto_rgba, "AnimeCel", &anime_rgba),
+            ("Watercolor", &wc_rgba, "AnimeCel", &anime_rgba),
+        ] {
+            let diff = mean_abs_rgb_diff(px_a, px_b);
+            assert!(
+                diff > 3.0,
+                "Painterly 4.0 mediums {name_a} vs {name_b} must visibly diverge (mean RGB diff={diff:.2})"
+            );
+        }
+
+        // Verify RC8 fix: FullRes Bloom runs AFTER painterly_resolve_pass for PainterlyImpasto
+        settings.apply_painterly_oil_preset();
+        settings.sort_mode = SortMode::GpuRadix;
+        settings.lighting.gi_tier = GiTier::SkyShOnly;
+        settings.post.bloom_enabled = true;
+        settings.post.bloom_space = BloomSpace::FullRes;
+        let _ = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &cam,
+            &settings,
+            0.064,
+            1,
+        );
+        let live_bloom = renderer.last_graph_stats().live_pass_names.clone();
+        let resolve_pos = live_bloom
+            .iter()
+            .position(|&p| p == "painterly_resolve_pass")
+            .expect("painterly_resolve_pass must run");
+        let bloom_pos = live_bloom
+            .iter()
+            .position(|&p| p == "bloom_pass")
+            .expect("bloom_pass must run when FullRes bloom enabled");
+        assert!(
+            bloom_pos > resolve_pos,
+            "RC8 fix: bloom_pass ({bloom_pos}) must run AFTER painterly_resolve_pass ({resolve_pos}): {:?}",
+            live_bloom
+        );
     }
 
     #[test]

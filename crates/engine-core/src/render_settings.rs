@@ -1608,6 +1608,16 @@ impl PainterlyMedium {
             Self::AnimeCel => "Anime Cel (Hand-Painted)",
         }
     }
+
+    /// Per-medium coarse-to-fine brushstroke tile pyramid sizes `[L0, L1, L2]` in virtual pixels.
+    pub const fn tile_sizes(self) -> [u32; 3] {
+        match self {
+            Self::Oil => [28, 14, 7],
+            Self::Impasto => [24, 12, 6],
+            Self::Watercolor => [40, 20, 10],
+            Self::AnimeCel => [24, 12, 6],
+        }
+    }
 }
 
 /// Impasto relief lighting source mode for `PainterlyImpasto`.
@@ -1819,9 +1829,9 @@ impl PainterlySettings {
             detail_influence: 0.92,
             min_size_mult: 0.42,
             max_size_mult: 1.35,
-            relief_strength: 0.36,
-            impasto_specular: 0.16,
-            paper_strength: 0.14,
+            relief_strength: 0.25,
+            impasto_specular: 0.06,
+            paper_strength: 0.28,
             paper_scale: 1.0,
             light_offset_xy: [0.0, 0.0],
             light_height: 0.65,
@@ -1867,7 +1877,7 @@ impl PainterlySettings {
             bristle_density: 32.0,
             grain_strength: 0.85,
             streak_length: 1.85,
-            edge_paint_load: 0.65,
+            edge_paint_load: 0.85,
             paint_opacity: 0.92,
             hue_variation: 0.038,
             value_variation: 0.09,
@@ -1878,12 +1888,12 @@ impl PainterlySettings {
             detail_influence: 0.90,
             min_size_mult: 0.45,
             max_size_mult: 1.50,
-            relief_strength: 0.72,
-            impasto_specular: 0.28,
-            paper_strength: 0.12,
+            relief_strength: 1.05,
+            impasto_specular: 0.58,
+            paper_strength: 0.32,
             paper_scale: 1.0,
-            light_offset_xy: [0.18, 0.22],
-            light_height: 0.52,
+            light_offset_xy: [0.25, 0.28],
+            light_height: 0.32,
             ink_outline_enabled: false,
             ink_outline_color_srgb: [0.09, 0.08, 0.10],
             ink_outline_opacity: 0.78,
@@ -1902,7 +1912,7 @@ impl PainterlySettings {
             relief_point_uv: [0.5, 0.5],
             brush_zones: std::array::from_fn(|_| PainterlyBrushZone::default()),
             medium: PainterlyMedium::Impasto,
-            edge_overhang_px: 3.0,
+            edge_overhang_px: 3.5,
             watercolor_edge_darkening: 0.0,
             watercolor_granulation: 0.0,
             watercolor_paper_reserve: 0.0,
@@ -1927,7 +1937,7 @@ impl PainterlySettings {
             grain_strength: 0.20,
             streak_length: 1.15,
             edge_paint_load: 0.52,
-            paint_opacity: 0.48,
+            paint_opacity: 0.62,
             hue_variation: 0.022,
             value_variation: 0.055,
             saturation_boost: 1.12,
@@ -1939,7 +1949,7 @@ impl PainterlySettings {
             max_size_mult: 1.45,
             relief_strength: 0.0,
             impasto_specular: 0.0,
-            paper_strength: 0.55,
+            paper_strength: 0.72,
             paper_scale: 1.15,
             light_offset_xy: [0.0, 0.0],
             light_height: 0.85,
@@ -1961,10 +1971,10 @@ impl PainterlySettings {
             relief_point_uv: [0.5, 0.5],
             brush_zones: std::array::from_fn(|_| PainterlyBrushZone::default()),
             medium: PainterlyMedium::Watercolor,
-            edge_overhang_px: 2.0,
-            watercolor_edge_darkening: 0.65,
-            watercolor_granulation: 0.45,
-            watercolor_paper_reserve: 0.35,
+            edge_overhang_px: 6.0,
+            watercolor_edge_darkening: 0.78,
+            watercolor_granulation: 0.62,
+            watercolor_paper_reserve: 0.52,
             anime_cel_steps: 3,
             anime_cel_softness: 0.14,
             anime_rim_strength: 0.55,
@@ -1999,7 +2009,7 @@ impl PainterlySettings {
             max_size_mult: 1.35,
             relief_strength: 0.0,
             impasto_specular: 0.0,
-            paper_strength: 0.06,
+            paper_strength: 0.08,
             paper_scale: 1.20,
             light_offset_xy: [0.0, 0.0],
             light_height: 0.80,
@@ -2021,14 +2031,14 @@ impl PainterlySettings {
             relief_point_uv: [0.5, 0.5],
             brush_zones: std::array::from_fn(|_| PainterlyBrushZone::default()),
             medium: PainterlyMedium::AnimeCel,
-            edge_overhang_px: 1.2,
+            edge_overhang_px: 1.5,
             watercolor_edge_darkening: 0.0,
             watercolor_granulation: 0.0,
             watercolor_paper_reserve: 0.0,
             anime_cel_steps: 3,
-            anime_cel_softness: 0.14,
-            anime_rim_strength: 0.55,
-            anime_shadow_hatch: 0.25,
+            anime_cel_softness: 0.12,
+            anime_rim_strength: 0.65,
+            anime_shadow_hatch: 0.28,
             anime_shadow_tint_srgb: [0.56, 0.62, 0.88],
         }
     }
@@ -2986,7 +2996,7 @@ impl RenderSettings {
         self.color.tonemapper = TonemapperKind::AgX;
         self.post.bloom_enabled = true;
         self.post.bloom_space = BloomSpace::FullRes;
-        self.post.bloom_intensity = 0.18;
+        self.post.bloom_intensity = 0.10;
         self.post.vignette_intensity = 0.08;
         self.painterly = PainterlySettings::oil_default();
     }
@@ -2995,14 +3005,14 @@ impl RenderSettings {
     pub fn apply_painterly_impasto_preset(&mut self) {
         self.apply_painterly_oil_preset();
         self.painterly = PainterlySettings::impasto_default();
-        self.post.bloom_intensity = 0.22;
+        self.post.bloom_intensity = 0.14;
     }
 
     /// Preset 4: Watercolor Wash (translucent layered pigment, strong cold-press paper tooth & handmade ink lines).
     pub fn apply_painterly_watercolor_preset(&mut self) {
         self.apply_painterly_oil_preset();
         self.color.tonemapper = TonemapperKind::PbrNeutral;
-        self.post.bloom_intensity = 0.12;
+        self.post.bloom_intensity = 0.02;
         self.post.vignette_intensity = 0.04;
         self.painterly = PainterlySettings::watercolor_default();
     }
@@ -3014,7 +3024,7 @@ impl RenderSettings {
         self.color.tonemapper = TonemapperKind::PbrNeutral;
         self.post.bloom_enabled = true;
         self.post.bloom_space = BloomSpace::FullRes;
-        self.post.bloom_intensity = 0.20;
+        self.post.bloom_intensity = 0.14;
         self.post.vignette_intensity = 0.04;
         self.painterly = PainterlySettings::anime_cel_default();
     }
@@ -3115,6 +3125,12 @@ mod tests {
         assert!(s_anime.painterly.anime_rim_strength > 0.3);
         assert!(s_anime.painterly.ink_outline_enabled);
         assert_eq!(s_anime.painterly.relief_strength, 0.0);
+        assert_eq!(PainterlyMedium::Oil.tile_sizes(), [28, 14, 7]);
+        assert_eq!(PainterlyMedium::Impasto.tile_sizes(), [24, 12, 6]);
+        assert_eq!(PainterlyMedium::Watercolor.tile_sizes(), [40, 20, 10]);
+        assert_eq!(PainterlyMedium::AnimeCel.tile_sizes(), [24, 12, 6]);
+        assert!(s_impasto.painterly.impasto_specular > s_oil.painterly.impasto_specular * 4.0);
+        assert!(s_wc.post.bloom_intensity < s_oil.post.bloom_intensity);
 
         let legacy_paint: PainterlySettings = serde_json::from_str(r#"{"brush_size":1.2}"#).unwrap();
         assert_eq!(legacy_paint.medium, PainterlyMedium::Oil);

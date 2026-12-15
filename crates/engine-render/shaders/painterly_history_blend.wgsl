@@ -19,6 +19,7 @@ struct PainterlyUniform {
     medium_params: vec4<f32>,
     anime_a: vec4<f32>,
     anime_b: vec4<f32>,
+    seed_tiles: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> paint_u: PainterlyUniform;
@@ -103,15 +104,30 @@ fn fs_main(in: VsOut) -> FsOut {
     let repaint_w = smoothstep(thresh, thresh * 2.5 + 0.02, diff);
     let retain = clamp(paint_u.history_a.x * (1.0 - repaint_w * 0.88), 0.0, 0.98);
 
+    let medium = u32(paint_u.medium_params.x + 0.5);
     let lin_rgb = mix(cur_c.rgb, prev_c.rgb, retain);
     var blended_rgb = lin_rgb;
-    if (paint_u.history_a.z > 0.001) {
+    // Skip Kubelka-Munk Mixbox for Watercolor (spectral transmittance) and AnimeCel (clean cel bands)
+    if (medium < 2u && paint_u.history_a.z > 0.001) {
         let mb = mixbox_lerp_hdr(cur_c.rgb, prev_c.rgb, retain);
         blended_rgb = mix(lin_rgb, mb, paint_u.history_a.z);
     }
 
-    let out_a = mix(cur_c.a, max(cur_c.a, prev_c.a), retain);
-    let out_h = mix(cur_h, max(cur_h, prev_h), retain);
+    let out_a = select(
+        mix(cur_c.a, prev_c.a, retain),
+        mix(cur_c.a, max(cur_c.a, prev_c.a), retain),
+        medium < 2u
+    );
+    var out_h = mix(cur_h, prev_h, retain);
+    if (medium == 1u) {
+        // Impasto: preserve peak stacked height in .r while linearly blending gloss/ridge/flatten in .gba
+        out_h = vec4<f32>(
+            mix(cur_h.r, max(cur_h.r, prev_h.r), retain),
+            mix(cur_h.gba, prev_h.gba, retain)
+        );
+    } else if (medium == 0u) {
+        out_h = mix(cur_h, max(cur_h, prev_h), retain);
+    }
 
     out.out_color = vec4<f32>(max(blended_rgb, vec3<f32>(0.0)), out_a);
     out.out_height = out_h;

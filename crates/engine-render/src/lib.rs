@@ -1,4 +1,5 @@
 pub mod bloom_kernel;
+pub mod brush_atlas;
 pub mod cluster_cull;
 pub mod cube_lut;
 pub mod custom_graph;

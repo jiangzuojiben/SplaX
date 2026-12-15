@@ -28,6 +28,7 @@ struct PainterlyUniform {
     medium_params: vec4<f32>,
     anime_a: vec4<f32>,
     anime_b: vec4<f32>,
+    seed_tiles: vec4<u32>,
 };
 
 struct DrawIndirectArgsRead {
@@ -52,15 +53,16 @@ struct DrawIndirectArgsPlain {
     first_instance: u32,
 };
 
-// 112-byte buffer holding 3-layer DrawIndirectArgs (at byte offsets 0, 16, 32) + tile/count metadata.
+// 128-byte buffer holding 3-layer DrawIndirectArgs (at byte offsets 0, 16, 32) + tile/count metadata.
 struct StrokeDrawBuffer {
-    draw_l0: DrawIndirectArgsPlain, // byte offset 0  (Layer 0: Broad 24x24 block-in)
-    draw_l1: DrawIndirectArgsPlain, // byte offset 16 (Layer 1: Mid   12x12 structure)
-    draw_l2: DrawIndirectArgsPlain, // byte offset 32 (Layer 2: Fine   6x6  detail & highlights)
+    draw_l0: DrawIndirectArgsPlain, // byte offset 0  (Layer 0: Broad block-in)
+    draw_l1: DrawIndirectArgsPlain, // byte offset 16 (Layer 1: Mid structure)
+    draw_l2: DrawIndirectArgsPlain, // byte offset 32 (Layer 2: Fine detail & highlights)
     counts: vec4<u32>,              // [n_earlyz, n_sorted, total_tiles, 0]
     caps: vec4<u32>,                // [cap_l0, cap_l1, cap_l2, max_strokes]
     grid_l01: vec4<u32>,            // [cols0, rows0, cols1, rows1]
     grid_l2: vec4<u32>,             // [cols2, rows2, tile_off1, tile_off2]
+    tiles: vec4<u32>,               // [tile_l0, tile_l1, tile_l2, 0]
 };
 
 struct DispatchIndirectBuffer {
@@ -77,21 +79,21 @@ struct DispatchIndirectBuffer {
 @group(0) @binding(4) var<storage, read_write> stroke_draw: StrokeDrawBuffer;
 @group(0) @binding(5) var<storage, read_write> stroke_dispatch: DispatchIndirectBuffer;
 
-const TILE_L0: u32 = 24u;
-const TILE_L1: u32 = 12u;
-const TILE_L2: u32 = 6u;
-
 @compute @workgroup_size(1)
 fn cs_prep_seed() {
     let vw = max(u32(round(cam.viewport_focal.x)), 1u);
     let vh = max(u32(round(cam.viewport_focal.y)), 1u);
 
-    let cols0 = (vw + TILE_L0 - 1u) / TILE_L0;
-    let rows0 = (vh + TILE_L0 - 1u) / TILE_L0;
-    let cols1 = (vw + TILE_L1 - 1u) / TILE_L1;
-    let rows1 = (vh + TILE_L1 - 1u) / TILE_L1;
-    let cols2 = (vw + TILE_L2 - 1u) / TILE_L2;
-    let rows2 = (vh + TILE_L2 - 1u) / TILE_L2;
+    let tile_l0 = max(paint_u.seed_tiles.x, 4u);
+    let tile_l1 = max(paint_u.seed_tiles.y, 4u);
+    let tile_l2 = max(paint_u.seed_tiles.z, 4u);
+
+    let cols0 = (vw + tile_l0 - 1u) / tile_l0;
+    let rows0 = (vh + tile_l0 - 1u) / tile_l0;
+    let cols1 = (vw + tile_l1 - 1u) / tile_l1;
+    let rows1 = (vh + tile_l1 - 1u) / tile_l1;
+    let cols2 = (vw + tile_l2 - 1u) / tile_l2;
+    let rows2 = (vh + tile_l2 - 1u) / tile_l2;
 
     let cap0 = cols0 * rows0;
     let cap1 = cols1 * rows1;
@@ -124,6 +126,7 @@ fn cs_prep_seed() {
     stroke_draw.caps = vec4<u32>(cap0, cap1, cap2, cap0 + cap1 + cap2);
     stroke_draw.grid_l01 = vec4<u32>(cols0, rows0, cols1, rows1);
     stroke_draw.grid_l2 = vec4<u32>(cols2, rows2, cap0, cap0 + cap1);
+    stroke_draw.tiles = vec4<u32>(tile_l0, tile_l1, tile_l2, 0u);
 }
 
 @compute @workgroup_size(256)
