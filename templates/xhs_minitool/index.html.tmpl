@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>{{TITLE}}</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <main id="stage">
+    <canvas id="splax-canvas" tabindex="0"></canvas>
+    <header id="top-bar">
+      <div id="app-title">{{TITLE}}</div>
+      <div id="score-badge">SplaX Lite</div>
+    </header>
+    <nav id="controls" aria-label="Controls">
+      <button id="btn-interact" type="button">互动</button>
+      <button id="btn-pixel" type="button">像素 x{{PIXEL_SCALE}}</button>
+      <button id="btn-rotate" type="button">暂停旋转</button>
+      <button id="btn-reset" type="button">重置视角</button>
+    </nav>
+    <div id="status-toast" class="hidden"></div>
+  </main>
+  <script src="./boot_config.js"></script>
+  <script src="./scene_data.js"></script>
+  <script src="./luau_aot_bundle.js"></script>
+  <script src="./xhs_bridge.js"></script>
+  <script src="./splax_lite_webgl.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -42,6 +42,14 @@ splax --scene my_scene.ron --in-place asset import castle.vox --as-destructible 
 # Offline Deterministic Clip + Synchronized 48 kHz WAV Capture (v0.6.4)
 splax --scene my_scene.ron render record clip --play --fps 24 --frames 72 --audio-wav clip.wav --out clip.mp4
 
+# Asset Packaging Analysis, Tree-Shaking, Multi-Pak Chunking & Social Publishing (v0.7.4)
+splax --json pack analyze --target web --chunk-by-scene
+splax build --target web --dry-run --report dist/pack_report.json
+splax build --target web --chunk-by-scene --auto-bake-splats
+splax build --target xhs-minitool
+splax build --target bilibili-minigame
+splax build --target bilibili-h5
+
 # Live Attach Commands (Studio / Player)
 splax --json --attach auto render stats
 splax --json --attach auto debug cvar set r.debug_view indirect_lighting

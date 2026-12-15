@@ -1,0 +1,20 @@
+package {{APP_ID}};
+
+import android.os.Bundle;
+import com.google.androidgamesdk.GameActivity;
+
+public class SplaXGameActivity extends GameActivity {
+    static {
+        try {
+            System.loadLibrary("c++_shared");
+        } catch (UnsatisfiedLinkError ignored) {
+            // Optional when libc++_shared is preloaded or statically linked
+        }
+        System.loadLibrary("splax_player_mobile");
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+    }
+}

@@ -1,0 +1,36 @@
+name: {{EXEC_NAME}}
+options:
+  bundleIdPrefix: {{APP_ID}}
+  deploymentTarget:
+    iOS: "{{MIN_IOS}}"
+targets:
+  {{EXEC_NAME}}:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Resources/game.splaxpak
+        buildPhase: resources
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: {{APP_ID}}
+        PRODUCT_NAME: {{EXEC_NAME}}
+        MARKETING_VERSION: "{{VERSION}}"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: Info.plist
+        SWIFT_VERSION: "5.9"
+{{IOS_EXTRA_LINK_SETTINGS}}
+        CODE_SIGNING_ALLOWED: NO
+    dependencies:
+{{IOS_LIB_DEPENDENCY}}
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: UIKit.framework
+      - sdk: Foundation.framework
+      - sdk: CoreGraphics.framework
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreAudio.framework
+      - sdk: GameController.framework

@@ -61,6 +61,15 @@ enum Cmd {
         /// Output templates root directory
         #[arg(long, default_value = "dist/templates")]
         out_dir: PathBuf,
+        /// Optional explicit Rust target triple for desktop templates (e.g. `x86_64-unknown-linux-gnu`)
+        #[arg(long)]
+        rust_target: Option<String>,
+        /// Comma-separated Android ABIs for `android-arm64` (default: `arm64-v8a`; CI emulator: `arm64-v8a,x86_64`)
+        #[arg(long, default_value = "arm64-v8a")]
+        android_abis: String,
+        /// Also build `aarch64-apple-ios-sim` and package `libsplax_player_mobile.xcframework` (macOS only)
+        #[arg(long)]
+        include_ios_sim: bool,
     },
     /// Assemble a complete redistributable SplaX Engine SDK (`bin/`, `sdk/`, `templates/`)
     DistEngine {
@@ -195,7 +204,66 @@ fn write_template_manifest(dir: &Path, target: &str, profile: &str) -> Result<Te
     Ok(manifest)
 }
 
-fn build_template(target: TemplateTarget, profile_opt: Option<&str>, out_root: &Path) -> Result<(), String> {
+fn find_ndk_root() -> Option<PathBuf> {
+    for var in ["ANDROID_NDK_HOME", "NDK_HOME", "ANDROID_NDK_ROOT"] {
+        if let Ok(v) = std::env::var(var) {
+            let p = PathBuf::from(v);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    for sdk_var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Ok(sdk) = std::env::var(sdk_var) {
+            let ndk_parent = PathBuf::from(sdk).join("ndk");
+            if let Ok(rd) = std::fs::read_dir(&ndk_parent) {
+                let mut versions: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                versions.sort();
+                if let Some(latest) = versions.pop() {
+                    return Some(latest);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_ndk_libcxx_shared(abi: &str) -> Option<PathBuf> {
+    let triple = match abi {
+        "arm64-v8a" => "aarch64-linux-android",
+        "x86_64" => "x86_64-linux-android",
+        "armeabi-v7a" => "arm-linux-androideabi",
+        "x86" => "i686-linux-android",
+        _ => return None,
+    };
+    let ndk = find_ndk_root()?;
+    let prebuilt = ndk.join("toolchains/llvm/prebuilt");
+    let rd = std::fs::read_dir(prebuilt).ok()?;
+    for host_ent in rd.flatten() {
+        let cand = host_ent
+            .path()
+            .join("sysroot/usr/lib")
+            .join(triple)
+            .join("libc++_shared.so");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn build_template(
+    target: TemplateTarget,
+    profile_opt: Option<&str>,
+    out_root: &Path,
+    rust_target: Option<&str>,
+    android_abis: &str,
+    include_ios_sim: bool,
+) -> Result<(), String> {
     let root = repo_root();
     let dest = out_root.join(target.dir_name());
     std::fs::create_dir_all(&dest).map_err(|e| format!("Failed creating '{}': {e}", dest.display()))?;
@@ -210,11 +278,21 @@ fn build_template(target: TemplateTarget, profile_opt: Option<&str>, out_root: &
             let mut cmd = Command::new("cargo");
             cmd.current_dir(&root)
                 .args(["build", "-p", "splax-player", "--profile", profile]);
+            if let Some(rt) = rust_target {
+                cmd.args(["--target", rt]);
+            }
             run_checked(&mut cmd, &format!("cargo build -p splax-player --profile {profile}"))?;
-            let bin = root
-                .join("target")
-                .join(profile_output_dir(profile))
-                .join("splax-player.exe");
+            let bin = match rust_target {
+                Some(rt) => root
+                    .join("target")
+                    .join(rt)
+                    .join(profile_output_dir(profile))
+                    .join("splax-player.exe"),
+                None => root
+                    .join("target")
+                    .join(profile_output_dir(profile))
+                    .join("splax-player.exe"),
+            };
             std::fs::copy(&bin, dest.join("splax-player.exe"))
                 .map_err(|e| format!("Failed copying '{}': {e}", bin.display()))?;
         }
@@ -222,11 +300,21 @@ fn build_template(target: TemplateTarget, profile_opt: Option<&str>, out_root: &
             let mut cmd = Command::new("cargo");
             cmd.current_dir(&root)
                 .args(["build", "-p", "splax-player", "--profile", profile]);
+            if let Some(rt) = rust_target {
+                cmd.args(["--target", rt]);
+            }
             run_checked(&mut cmd, &format!("cargo build -p splax-player --profile {profile}"))?;
-            let bin = root
-                .join("target")
-                .join(profile_output_dir(profile))
-                .join("splax-player");
+            let bin = match rust_target {
+                Some(rt) => root
+                    .join("target")
+                    .join(rt)
+                    .join(profile_output_dir(profile))
+                    .join("splax-player"),
+                None => root
+                    .join("target")
+                    .join(profile_output_dir(profile))
+                    .join("splax-player"),
+            };
             std::fs::copy(&bin, dest.join("splax-player"))
                 .map_err(|e| format!("Failed copying '{}': {e}", bin.display()))?;
         }
@@ -284,14 +372,21 @@ fn build_template(target: TemplateTarget, profile_opt: Option<&str>, out_root: &
         }
         TemplateTarget::AndroidArm64 => {
             copy_dir_recursive(&root.join("templates/mobile/android"), &dest.join("gradle_shell"))?;
+            let abis: Vec<&str> = android_abis
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let abis = if abis.is_empty() { vec!["arm64-v8a"] } else { abis };
             if Command::new("cargo-ndk").arg("--version").output().is_ok() {
                 let jni_dir = dest.join("jniLibs");
                 std::fs::create_dir_all(&jni_dir).map_err(|e| e.to_string())?;
                 let mut ndk = Command::new("cargo");
-                ndk.current_dir(&root).args([
-                    "ndk",
-                    "-t",
-                    "arm64-v8a",
+                ndk.current_dir(&root).arg("ndk").arg("--link-libcxx-shared");
+                for abi in &abis {
+                    ndk.args(["-t", abi]);
+                }
+                ndk.args([
                     "-o",
                     &jni_dir.display().to_string(),
                     "build",
@@ -300,7 +395,21 @@ fn build_template(target: TemplateTarget, profile_opt: Option<&str>, out_root: &
                     "--profile",
                     profile,
                 ]);
-                run_checked(&mut ndk, "cargo ndk -t arm64-v8a build -p splax-player-mobile")?;
+                run_checked(
+                    &mut ndk,
+                    &format!("cargo ndk --link-libcxx-shared -t {} build -p splax-player-mobile", abis.join(",")),
+                )?;
+                for abi in &abis {
+                    if let Some(libcxx) = find_ndk_libcxx_shared(abi) {
+                        let dst = jni_dir.join(abi).join("libc++_shared.so");
+                        std::fs::copy(&libcxx, &dst).map_err(|e| {
+                            format!("Failed copying '{}' -> '{}': {e}", libcxx.display(), dst.display())
+                        })?;
+                        println!("[xtask] Bundled NDK libc++_shared.so for {abi}");
+                    } else {
+                        println!("[xtask] Warn: could not locate NDK libc++_shared.so for {abi}; ensure ANDROID_NDK_HOME is set.");
+                    }
+                }
             } else {
                 println!("[xtask] Note: `cargo-ndk` not installed; staged Android Gradle shell only.");
             }
@@ -319,14 +428,50 @@ fn build_template(target: TemplateTarget, profile_opt: Option<&str>, out_root: &
                     profile,
                 ]);
                 run_checked(&mut cmd, "cargo build --target aarch64-apple-ios -p splax-player-mobile")?;
-                let lib = root
+                let dev_lib = root
                     .join("target/aarch64-apple-ios")
                     .join(profile_output_dir(profile))
                     .join("libsplax_player_mobile.a");
-                std::fs::copy(&lib, dest.join("libsplax_player_mobile.a"))
+                std::fs::copy(&dev_lib, dest.join("libsplax_player_mobile.a"))
                     .map_err(|e| e.to_string())?;
+
+                if include_ios_sim {
+                    let mut sim_cmd = Command::new("cargo");
+                    sim_cmd.current_dir(&root).args([
+                        "build",
+                        "--target",
+                        "aarch64-apple-ios-sim",
+                        "-p",
+                        "splax-player-mobile",
+                        "--profile",
+                        profile,
+                    ]);
+                    run_checked(
+                        &mut sim_cmd,
+                        "cargo build --target aarch64-apple-ios-sim -p splax-player-mobile",
+                    )?;
+                    let sim_lib = root
+                        .join("target/aarch64-apple-ios-sim")
+                        .join(profile_output_dir(profile))
+                        .join("libsplax_player_mobile.a");
+                    let xcfw_out = dest.join("libsplax_player_mobile.xcframework");
+                    if xcfw_out.exists() {
+                        let _ = std::fs::remove_dir_all(&xcfw_out);
+                    }
+                    let mut xcb = Command::new("xcodebuild");
+                    xcb.args([
+                        "-create-xcframework",
+                        "-library",
+                        &dev_lib.display().to_string(),
+                        "-library",
+                        &sim_lib.display().to_string(),
+                        "-output",
+                        &xcfw_out.display().to_string(),
+                    ]);
+                    run_checked(&mut xcb, "xcodebuild -create-xcframework (ios-arm64 + ios-arm64-sim)")?;
+                }
             } else {
-                println!("[xtask] Note: iOS staticlib requires macOS/Xcode; staged iOS Xcode SwiftUI shell.");
+                println!("[xtask] Note: iOS staticlib requires macOS/Xcode; staged iOS XcodeGen/Swift shell.");
             }
         }
     }
@@ -398,12 +543,30 @@ fn dist_engine(version: &str, profile: &str, out_dir: &Path, skip_web: bool) -> 
     } else {
         TemplateTarget::LinuxX64
     };
-    build_template(host_target, Some(profile), &tpl_dir)?;
+    build_template(host_target, Some(profile), &tpl_dir, None, "arm64-v8a", false)?;
     if !skip_web {
-        build_template(TemplateTarget::WebWebgpu, Some("release"), &tpl_dir)?;
+        build_template(TemplateTarget::WebWebgpu, Some("release"), &tpl_dir, None, "arm64-v8a", false)?;
     }
-    build_template(TemplateTarget::AndroidArm64, Some(profile), &tpl_dir)?;
-    build_template(TemplateTarget::IosArm64, Some(profile), &tpl_dir)?;
+    build_template(TemplateTarget::AndroidArm64, Some(profile), &tpl_dir, None, "arm64-v8a", false)?;
+    build_template(TemplateTarget::IosArm64, Some(profile), &tpl_dir, None, "arm64-v8a", false)?;
+
+    // 3b. Stage SplaX Lite / Social Web publishing templates (Xiaohongshu MiniTool, Bilibili MiniGame & H5)
+    for social_tpl in ["web_lite", "xhs_minitool", "bilibili_minigame", "bilibili_h5"] {
+        let src = root.join("templates").join(social_tpl);
+        if src.is_dir() {
+            let dst = tpl_dir.join(social_tpl);
+            copy_dir_recursive(&src, &dst)?;
+            let manifest = write_template_manifest(&dst, social_tpl, profile)?;
+            let total_bytes: u64 = manifest.files.values().map(|f| f.bytes).sum();
+            println!(
+                "[xtask] Staged social template '{}' ({} files, {:.2} KiB) -> {}",
+                social_tpl,
+                manifest.files.len(),
+                (total_bytes as f64) / 1024.0,
+                dst.display()
+            );
+        }
+    }
 
     let sdk_manifest = serde_json::json!({
         "engine": "SplaX",
@@ -467,6 +630,33 @@ fn verify_templates(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn collect_cpp_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let rd = std::fs::read_dir(dir)
+        .map_err(|e| format!("Failed reading Luau source dir '{}': {e}", dir.display()))?;
+    for ent in rd {
+        let ent = ent.map_err(|e| e.to_string())?;
+        let p = ent.path();
+        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("cpp") {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+fn find_emxx_command() -> Option<&'static str> {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["em++.bat", "em++"]
+    } else {
+        &["em++"]
+    };
+    for &c in candidates {
+        if Command::new(c).arg("--version").output().is_ok() {
+            return Some(c);
+        }
+    }
+    None
+}
+
 fn build_luau_wasm(luau_src: &Path, out_dir: &Path) -> Result<(), String> {
     if !luau_src.is_dir() {
         return Err(format!(
@@ -474,24 +664,50 @@ fn build_luau_wasm(luau_src: &Path, out_dir: &Path) -> Result<(), String> {
             luau_src.display()
         ));
     }
-    if Command::new("em++").arg("--version").output().is_err() {
+    let Some(emxx) = find_emxx_command() else {
         return Err(
             "Emscripten (`em++`) was not found in PATH. Install emsdk, activate `emsdk_env`, and retry `cargo xtask build-luau-wasm`."
                 .to_string(),
         );
-    }
+    };
     let root = repo_root();
-    let script = root.join("native/luau_wasm_sidecar/build_luau_wasm.ps1");
-    let mut cmd = Command::new(if cfg!(windows) { "pwsh" } else { "pwsh" });
-    cmd.current_dir(&root).args([
-        "-File",
-        &script.display().to_string(),
-        "-LuauSrcDir",
-        &luau_src.display().to_string(),
-        "-OutDir",
-        &out_dir.display().to_string(),
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("Failed creating '{}': {e}", out_dir.display()))?;
+
+    let mut sources = vec![root.join("native/luau_wasm_sidecar/luau_sidecar.cpp")];
+    for sub in ["Ast/src", "Compiler/src", "VM/src"] {
+        collect_cpp_files(&luau_src.join(sub), &mut sources)?;
+    }
+    sources.sort();
+
+    let mut cmd = Command::new(emxx);
+    cmd.current_dir(&root)
+        .args(["-O3", "-std=c++20", "-fexceptions"]);
+    for inc in [
+        "Common/include",
+        "Ast/include",
+        "Compiler/include",
+        "VM/include",
+    ] {
+        cmd.arg(format!("-I{}", luau_src.join(inc).display()));
+    }
+    for src in &sources {
+        cmd.arg(src);
+    }
+    let out_js = out_dir.join("luau_vm.js");
+    cmd.args([
+        "-sMODULARIZE=1",
+        "-sEXPORT_ES6=1",
+        "-sALLOW_MEMORY_GROWTH=1",
+        "-sEXPORTED_FUNCTIONS=['_splax_luau_new','_splax_luau_free','_splax_luau_register','_splax_luau_reset','_splax_luau_step_json']",
+        "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap']",
+        "-o",
+        &out_js.display().to_string(),
     ]);
-    run_checked(&mut cmd, "build_luau_wasm.ps1")
+    run_checked(
+        &mut cmd,
+        &format!("em++ ({} C++ files) -> {}", sources.len(), out_js.display()),
+    )
 }
 
 fn main() {
@@ -501,7 +717,17 @@ fn main() {
             target,
             profile,
             out_dir,
-        } => build_template(target, profile.as_deref(), &out_dir),
+            rust_target,
+            android_abis,
+            include_ios_sim,
+        } => build_template(
+            target,
+            profile.as_deref(),
+            &out_dir,
+            rust_target.as_deref(),
+            &android_abis,
+            include_ios_sim,
+        ),
         Cmd::DistEngine {
             version,
             profile,

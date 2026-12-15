@@ -73,11 +73,55 @@ async function fetchWithProgress(url, onProgress) {
   return out;
 }
 
+function tryActivateLiteFallback(cfg, reason) {
+  if (!cfg.fallback_lite_preview || !window.SplaXLite || !window.__SPLAX_LITE_SCENE__) {
+    return false;
+  }
+  try {
+    const player = window.SplaXLite.createPlayer({
+      canvas,
+      scenePayload: window.__SPLAX_LITE_SCENE__,
+      backgroundHex: cfg.background_hex || "#0d1117",
+      pixelScale: cfg.fallback_pixel_scale || 2,
+      autoRotate: true,
+      onReady: (telemetry) => {
+        if (overlay) overlay.classList.add("hidden");
+        if (hudBadge) {
+          hudBadge.textContent = `SplaX Lite Fallback (${telemetry.backend}) · ${telemetry.splats} splats · 建议用 Chrome/Safari 打开完整 WebGPU`;
+        }
+        window.__splaxTelemetry = {
+          ready: true,
+          fallback: true,
+          reason,
+          ...telemetry,
+        };
+      },
+    });
+    window.__splaxLiteFallbackPlayer = player;
+    let dragging = false, lx = 0, ly = 0;
+    canvas.addEventListener("pointerdown", (e) => { dragging = true; lx = e.clientX; ly = e.clientY; });
+    canvas.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      player.orbit(e.clientX - lx, e.clientY - ly);
+      lx = e.clientX; ly = e.clientY;
+    });
+    canvas.addEventListener("pointerup", () => { dragging = false; });
+    canvas.addEventListener("wheel", (e) => { e.preventDefault(); player.zoom(e.deltaY > 0 ? 1.08 : 0.92); }, { passive: false });
+    return true;
+  } catch (err) {
+    console.warn("[SplaX] Lite fallback failed:", err);
+    return false;
+  }
+}
+
 async function boot() {
   const cfg = window.__SPLAX_BOOT_CONFIG || {};
   const pakName = cfg.pak_name || "game.splaxpak";
 
   if (!("gpu" in navigator)) {
+    if (tryActivateLiteFallback(cfg, "navigator.gpu unavailable")) {
+      return;
+    }
     showFatalError(
       "WebGPU Not Supported in This Browser",
       "SplaX requires WebGPU (Chrome 113+, Edge 113+, Safari 18+, or Firefox Nightly with WebGPU enabled) and a hardware GPU."
@@ -88,6 +132,9 @@ async function boot() {
   try {
     const adapter = await navigator.gpu.requestAdapter();
     if (!adapter) {
+      if (tryActivateLiteFallback(cfg, "WebGPU adapter unavailable")) {
+        return;
+      }
       showFatalError(
         "No WebGPU GPU Adapter Available",
         "Your browser supports WebGPU, but no compatible hardware adapter could be acquired. Check browser hardware acceleration settings."

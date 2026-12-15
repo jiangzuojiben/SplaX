@@ -1,0 +1,39 @@
+// Bilibili Mini Game Entry (`game.js`) — SplaX Lite WebGL2 + AOT Luau (zero eval / zero DOM)
+"use strict";
+
+if (typeof require === "function") {
+  require("./boot_config.js");
+  require("./scene_data.js");
+  require("./luau_aot_bundle.js");
+  require("./bl_adapter.js");
+  require("./splax_lite_webgl.js");
+}
+
+(function (root) {
+  "use strict";
+  var cfg = root.__SPLAX_BOOT_CONFIG || {};
+  var adapter = root.SplaXBilibiliAdapter;
+  var canvas = adapter.createMainCanvas();
+  var storage = adapter.createStorage();
+
+  var player = root.SplaXLite.createPlayer({
+    canvas: canvas,
+    scenePayload: root.__SPLAX_LITE_SCENE__,
+    backgroundHex: cfg.background_hex || "#0d1117",
+    pixelScale: cfg.pixel_scale || 2,
+    autoRotate: true,
+    storage: storage,
+    getViewportSize: function () {
+      return adapter.getViewportSize(canvas);
+    },
+    onReady: function (telemetry) {
+      root.__splaxBiliMiniReady = true;
+      if (typeof console !== "undefined" && console.log) {
+        console.log("[SplaX Bilibili MiniGame] ready:", JSON.stringify(telemetry));
+      }
+    }
+  });
+
+  adapter.bindTouch(player);
+  root.__splaxBiliPlayer = player;
+})(typeof globalThis !== "undefined" ? globalThis : (typeof window !== "undefined" ? window : this));

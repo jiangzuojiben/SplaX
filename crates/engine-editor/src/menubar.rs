@@ -541,11 +541,16 @@ pub fn draw_menu_bar(
                     .color(theme::TEXT_MUTED),
             );
             for (label, target) in [
-                ("Export WebGPU (Browser)   --target web", "web"),
-                ("Export Windows Desktop    --target windows", "windows"),
-                ("Export Windows Single-Exe --target windows-single", "windows-single"),
-                ("Export Android (APK/Gradle) --target android", "android"),
-                ("Export iOS (Xcode/Metal)  --target ios", "ios"),
+                ("Export WebGPU (Browser)     --target web", "web"),
+                ("Export Xiaohongshu MiniTool --target xhs-minitool", "xhs-minitool"),
+                ("Export Bilibili MiniGame    --target bilibili-minigame", "bilibili-minigame"),
+                ("Export Bilibili H5 / Live   --target bilibili-h5", "bilibili-h5"),
+                ("Export Windows Desktop      --target windows", "windows"),
+                ("Export Windows Single-Exe   --target windows-single", "windows-single"),
+                ("Export Linux Desktop        --target linux", "linux"),
+                ("Export macOS (.app)         --target macos", "macos"),
+                ("Export Android (Gradle)     --target android", "android"),
+                ("Export iOS (XcodeGen)       --target ios", "ios"),
             ] {
                 if ui.button(label).clicked() {
                     out.run_build_target = Some(target.to_string());

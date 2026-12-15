@@ -1,0 +1,19 @@
+# Bilibili Mini Game Deployment (`{{APP_NAME}}`)
+
+Exported by SplaX (`splax build --target bilibili-minigame`) using SplaX Lite WebGL2 + Compile-Time Luau AOT JS (`zero eval`, `zero new Function`).
+
+- **App ID**: `{{APP_ID}}`
+- **Orientation**: `{{ORIENTATION}}`
+- **WebGL 2.0 HighPerformance+**: Enabled in `game.json` (requires Bilibili App `>= 8.93`)
+
+## Preview & Upload via Official CLI
+
+```bash
+npm install -g bili-sgame-cli@latest
+
+# Local preview (scan QR with Bilibili App)
+bili-sgame-cli serve <YOUR_BILI_UID>
+
+# Upload build to Bilibili Mini Game Console
+bili-sgame-cli upload <YOUR_BILI_UID> "v{{VERSION}} - SplaX export"
+```

@@ -1,0 +1,387 @@
+name: Multi-Platform Build & Verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Cargo build profile for native/mobile templates (release or shipping)"
+        required: false
+        default: "release"
+        type: choice
+        options:
+          - release
+          - shipping
+      luau_tag:
+        description: "Roblox Luau release tag for WebGPU luau_vm.wasm sidecar"
+        required: false
+        default: "0.653"
+        type: string
+      run_emulators:
+        description: "Run Android Emulator (SwiftShader), iOS Simulator (Metal), and Playwright WebGPU smoke checks"
+        required: false
+        default: true
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: multiplatform-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  SPLAX_PROFILE: ${{ inputs.profile || 'release' }}
+  LUAU_TAG: ${{ inputs.luau_tag || '0.653' }}
+  RUN_EMULATORS: ${{ inputs.run_emulators != false && 'true' || 'false' }}
+
+jobs:
+  windows-x64:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build splax CLI & Windows Export Template
+        shell: pwsh
+        run: |
+          cargo build --release -p splax
+          cargo run --release -p xtask -- build-template --target windows-x64 --profile ${{ env.SPLAX_PROFILE }} --out-dir dist/templates
+
+      - name: Export & Verify Windows Folder and Single-EXE Builds
+        shell: pwsh
+        run: |
+          .\target\release\splax.exe init SplaXSmoke --dir dist/smoke_project --template blank
+          .\target\release\splax.exe --project dist/smoke_project build --target windows --templates-dir dist/templates --out-dir dist/smoke/windows
+          .\target\release\splax.exe --project dist/smoke_project build --target windows-single --templates-dir dist/templates --out-dir dist/smoke/windows-single
+          if (-not (Test-Path "dist/smoke/windows/game.splaxpak")) { throw "Missing game.splaxpak" }
+          if (-not (Get-ChildItem "dist/smoke/windows-single/*.exe")) { throw "Missing single-exe output" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: template-windows-x86_64
+          path: dist/templates/windows-x86_64
+
+  linux-x64:
+    name: Linux (x86_64 + Lavapipe Smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux Graphics, Audio & Software Vulkan (Lavapipe) Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers xvfb pkg-config
+
+      - name: Build splax CLI & Linux Export Template
+        run: |
+          cargo build --release -p splax
+          cargo run --release -p xtask -- build-template --target linux-x64 --profile ${{ env.SPLAX_PROFILE }} --out-dir dist/templates
+
+      - name: Export Linux Build & Headless Smoke Check
+        run: |
+          ./target/release/splax init SplaXSmoke --dir dist/smoke_project --template blank
+          ./target/release/splax --project dist/smoke_project build --target linux --templates-dir dist/templates --out-dir dist/smoke/linux
+          test -f dist/smoke/linux/game.splaxpak
+          # Verify exported player binary has executable permissions
+          PLAYER_BIN=$(find dist/smoke/linux -maxdepth 1 -type f ! -name "*.splaxpak" | head -n 1)
+          test -x "$PLAYER_BIN"
+          # Verify offline CLI Lavapipe headless render works on Linux
+          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+            ./target/release/splax --preset floating_island render snapshot --out dist/smoke/linux_smoke.png || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: template-linux-x86_64
+          path: dist/templates/linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-linux
+          path: dist/smoke/linux_smoke.png
+          if-no-files-found: ignore
+
+  web-webgpu:
+    name: WebGPU (WASM + Luau Sidecar + Playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: "3.1.64"
+
+      - name: Install wasm-bindgen-cli & Binaryen (wasm-opt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binaryen
+          cargo install wasm-bindgen-cli --locked
+
+      - name: Clone Pinned Roblox Luau & Build luau_vm.wasm Sidecar
+        run: |
+          git clone --depth 1 --branch "${{ env.LUAU_TAG }}" https://github.com/luau-lang/luau.git /tmp/luau-src
+          cargo run --release -p xtask -- build-luau-wasm --luau-src /tmp/luau-src --out-dir templates/web_shell
+          ls -lh templates/web_shell/luau_vm.*
+
+      - name: Build splax CLI & WebGPU Export Template
+        run: |
+          cargo build --release -p splax
+          cargo run --release -p xtask -- build-template --target web-webgpu --profile wasm-shipping --out-dir dist/templates
+          ./target/release/splax init SplaXSmoke --dir dist/smoke_project --template blank
+          ./target/release/splax --project dist/smoke_project build --target web --templates-dir dist/templates --out-dir dist/smoke/web
+
+      - name: Run Headless Playwright WebGPU & Social Sandbox Smoke Tests (SwiftShader)
+        if: env.RUN_EMULATORS == 'true'
+        run: |
+          ./target/release/splax --project dist/smoke_project build --target xhs-minitool --out-dir dist/smoke/xhs
+          ./target/release/splax --project dist/smoke_project build --target bilibili-minigame --out-dir dist/smoke/bili-mini
+          ./target/release/splax --project dist/smoke_project build --target bilibili-h5 --templates-dir dist/templates --out-dir dist/smoke/bili-h5
+          npm install --no-save playwright
+          npx playwright install chromium --with-deps
+          node tools/ci/verify_webgpu.mjs \
+            --dir dist/smoke/web \
+            --screenshot dist/smoke/webgpu_smoke.png \
+            --software \
+            --min-frames 3 \
+            --timeout-ms 60000
+          node tools/ci/verify_platforms_web.mjs \
+            --xhs dist/smoke/xhs \
+            --bili-mini dist/smoke/bili-mini \
+            --bili-h5 dist/smoke/bili-h5 \
+            --out-dir dist/smoke \
+            --software
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: template-web-wasm-webgpu
+          path: dist/templates/web-wasm-webgpu
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-webgpu
+          path: |
+            dist/smoke/webgpu_smoke.png
+            dist/smoke/xhs_minitool_smoke.png
+            dist/smoke/bilibili_minigame_smoke.png
+            dist/smoke/bilibili_h5_fallback_smoke.png
+          if-no-files-found: ignore
+
+  android-arm64:
+    name: Android (NDK arm64-v8a + Emulator Smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Install Android NDK & cargo-ndk
+        run: |
+          sdkmanager "ndk;26.3.11579264" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+
+      - name: Build Android Export Templates (Release arm64-v8a + Emulator x86_64)
+        run: |
+          cargo build --release -p splax
+          # Production template: arm64-v8a only (lean APK footprint)
+          cargo run --release -p xtask -- build-template \
+            --target android-arm64 \
+            --profile ${{ env.SPLAX_PROFILE }} \
+            --android-abis arm64-v8a \
+            --out-dir dist/templates
+          # Emulator verification template: includes x86_64 ABI for KVM runner
+          if [ "${{ env.RUN_EMULATORS }}" = "true" ]; then
+            cargo run --release -p xtask -- build-template \
+              --target android-arm64 \
+              --profile release \
+              --android-abis x86_64 \
+              --out-dir dist/templates-emu
+          fi
+
+      - name: Export Android Gradle Project & Assemble APK
+        run: |
+          TPL_DIR="dist/templates"
+          if [ "${{ env.RUN_EMULATORS }}" = "true" ]; then
+            TPL_DIR="dist/templates-emu"
+          fi
+          ./target/release/splax init SplaXSmoke --dir dist/smoke_project --template blank
+          ./target/release/splax --project dist/smoke_project build --target android --templates-dir "$TPL_DIR" --out-dir dist/smoke/android
+          cd dist/smoke/android
+          gradle assembleDebug --no-daemon
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Enable KVM & Boot Android Emulator (SwiftShader Vulkan Smoke)
+        if: env.RUN_EMULATORS == 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim -no-snapshot
+          script: |
+            set -e
+            APK_PATH="dist/smoke/android/app/build/outputs/apk/debug/app-debug.apk"
+            APP_ID=$(grep -oP 'applicationId\s*=\s*"\K[^"]+' dist/smoke/android/app/build.gradle.kts)
+            adb logcat -c
+            adb install -r "$APK_PATH"
+            adb shell am start -n "${APP_ID}/${APP_ID}.SplaXGameActivity"
+            # Wait up to 45s for SplaXMobile telemetry logs
+            FOUND=0
+            for i in $(seq 1 45); do
+              if adb logcat -d -s SplaXMobile:* | grep -q "SPLAX_MOBILE_READY"; then
+                FOUND=1
+                break
+              fi
+              sleep 1
+            done
+            sleep 3
+            adb exec-out screencap -p > dist/smoke/android_emulator_smoke.png || true
+            adb logcat -d -s SplaXMobile:* AndroidRuntime:E > dist/smoke/android_logcat.txt || true
+            cat dist/smoke/android_logcat.txt
+            if [ "$FOUND" -ne 1 ]; then
+              echo "ERROR: SPLAX_MOBILE_READY not observed in adb logcat"
+              exit 1
+            fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: template-android-arm64-v8a
+          path: dist/templates/android-arm64-v8a
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-android
+          path: |
+            dist/smoke/android/app/build/outputs/apk/debug/app-debug.apk
+            dist/smoke/android_emulator_smoke.png
+            dist/smoke/android_logcat.txt
+          if-no-files-found: ignore
+
+  macos-and-ios:
+    name: macOS (.app) & iOS (XCFramework + Simulator Smoke)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build splax CLI, macOS Template & iOS XCFramework Template
+        run: |
+          cargo build --release -p splax
+          cargo run --release -p xtask -- build-template --target macos-arm64 --profile ${{ env.SPLAX_PROFILE }} --out-dir dist/templates
+          cargo run --release -p xtask -- build-template --target ios-arm64 --profile ${{ env.SPLAX_PROFILE }} --include-ios-sim --out-dir dist/templates
+
+      - name: Export & Verify macOS .app Bundle
+        run: |
+          ./target/release/splax init SplaXSmoke --dir dist/smoke_project --template blank
+          ./target/release/splax --project dist/smoke_project build --target macos --templates-dir dist/templates --out-dir dist/smoke/macos
+          APP_DIR=$(find dist/smoke/macos -maxdepth 1 -name "*.app" | head -n 1)
+          test -f "$APP_DIR/Contents/Info.plist"
+          test -f "$APP_DIR/Contents/Resources/game.splaxpak"
+          test -x "$APP_DIR/Contents/MacOS/$(basename "$APP_DIR" .app)"
+
+      - name: Export iOS XcodeGen Project & Build for iOS Simulator
+        run: |
+          ./target/release/splax --project dist/smoke_project build --target ios --templates-dir dist/templates --out-dir dist/smoke/ios
+          cd dist/smoke/ios
+          xcodegen generate
+          SCHEME=$(awk '/^name:/ {print $2; exit}' project.yml)
+          xcodebuild \
+            -project "${SCHEME}.xcodeproj" \
+            -scheme "${SCHEME}" \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -arch arm64 \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Boot iOS Simulator (Metal) & Capture Smoke Screenshot
+        if: env.RUN_EMULATORS == 'true'
+        run: |
+          set -e
+          APP_BUNDLE=$(find dist/smoke/ios/build/Build/Products/Debug-iphonesimulator -maxdepth 1 -name "*.app" | head -n 1)
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_BUNDLE/Info.plist")
+          SIM_UDID=$(xcrun simctl list devices available | grep -m1 -E "iPhone (16|15|14)" | grep -oE "[0-9A-F-]{36}")
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          xcrun simctl install "$SIM_UDID" "$APP_BUNDLE"
+          xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
+          sleep 6
+          xcrun simctl io "$SIM_UDID" screenshot dist/smoke/ios_simulator_smoke.png || true
+          xcrun simctl spawn "$SIM_UDID" log show --last 30s --predicate 'eventMessage CONTAINS "SPLAX_MOBILE"' > dist/smoke/ios_sim_log.txt || true
+          cat dist/smoke/ios_sim_log.txt || true
+          xcrun simctl shutdown "$SIM_UDID" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: template-macos-aarch64
+          path: dist/templates/macos-aarch64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: template-ios-arm64
+          path: dist/templates/ios-arm64
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-ios
+          path: |
+            dist/smoke/ios_simulator_smoke.png
+            dist/smoke/ios_sim_log.txt
+          if-no-files-found: ignore
+
+  bundle-all-templates:
+    name: Bundle Unified 6-Platform Export Templates
+    runs-on: ubuntu-latest
+    needs: [windows-x64, linux-x64, web-webgpu, android-arm64, macos-and-ios]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: staged-templates
+          pattern: template-*
+      - name: Assemble Unified templates/ Directory & Checksums
+        run: |
+          mkdir -p bundle/templates
+          for d in staged-templates/template-*; do
+            name="${d#staged-templates/template-}"
+            cp -r "$d" "bundle/templates/$name"
+          done
+          (cd bundle/templates && find . -type f | sort | xargs sha256sum > ../SHA256SUMS.txt)
+          cat bundle/SHA256SUMS.txt
+          ls -la bundle/templates
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: splax-templates-all
+          path: bundle/

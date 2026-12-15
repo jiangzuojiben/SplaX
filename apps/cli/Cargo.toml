@@ -43,6 +43,7 @@ wgpu.workspace = true
 glam.workspace = true
 clap.workspace = true
 flate2.workspace = true
+base64.workspace = true
 tiny_http.workspace = true
 ureq.workspace = true
 serde.workspace = true

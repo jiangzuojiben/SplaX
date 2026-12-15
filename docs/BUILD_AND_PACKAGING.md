@@ -13,6 +13,12 @@ SplaX supports two distinct production packaging pipelines:
 cargo run --release -p xtask -- build-template --target windows-x64 --profile release --out-dir dist/templates
 cargo run --release -p xtask -- build-template --target web-webgpu --profile wasm-shipping --out-dir dist/templates
 
+# Android template with custom ABI list (default: arm64-v8a; include x86_64 for emulator testing)
+cargo run --release -p xtask -- build-template --target android-arm64 --profile shipping --android-abis arm64-v8a --out-dir dist/templates
+
+# iOS template with dual-slice XCFramework (physical arm64 + Apple Silicon Simulator, macOS host required)
+cargo run --release -p xtask -- build-template --target ios-arm64 --profile shipping --include-ios-sim --out-dir dist/templates
+
 # Assemble a complete redistributable Engine SDK (`dist/engine/`)
 # Produces: bin/ (splax, splax-studio, splax-harness, splax-player), sdk/ (splax.d.luau, C-ABI headers), templates/ + SHA-256 manifests
 cargo run --release -p xtask -- dist-engine --out-dir dist/engine
@@ -39,12 +45,35 @@ Game projects declare build presets in `export_presets.ron` (auto-initialized vi
 # Pack project assets (`scenes/`, `scripts/`, `assets/`, `splax.project.ron`) into `game.spak`
 splax project pack --out dist/game.spak
 
-# Export ready-to-run builds for all 5 targets
-splax build --target windows         # Standalone folder: <game>.exe + game.spak
-splax build --target windows-single  # Self-contained single EXE (embedded .spak tail)
-splax build --target web             # WebGPU WASM bundle: index.html + boot.js + luau_bridge.js + .wasm + game.spak
-splax build --target android         # Gradle / GameActivity + Vulkan + Oboe project scaffold
-splax build --target ios             # Xcode / UIKit + Metal + CoreAudio project scaffold
+# Export ready-to-run builds for Desktop, Web, Social MiniTools/MiniGames, and Mobile
+splax build --target windows            # Standalone folder: <game>.exe + game.splaxpak
+splax build --target windows-single     # Self-contained single EXE (embedded .splaxpak tail)
+splax build --target linux              # Standalone folder: <game> (+x) + game.splaxpak
+splax build --target macos              # macOS .app bundle: <game>.app/Contents/{MacOS,Resources/game.splaxpak,Info.plist}
+splax build --target web                # WebGPU WASM bundle: index.html + boot_config.js + boot.js + .wasm + game.splaxpak
+splax build --target xhs-minitool       # Xiaohongshu Builder Hub offline `.zip` (SPXLITE + WebGL2 + AOT Luau JS + CSP audit)
+splax build --target bilibili-minigame  # Bilibili Mini Game (`game.json` HighPerformance+ WebGL2 + `game.js` + `bl_adapter.js` + AOT Luau JS)
+splax build --target bilibili-h5        # Bilibili Interactive H5 / Live Room WebGPU + `bili_live_bridge.js` + WebGL2 Lite fallback
+splax build --target android            # Gradle / GameActivity (SplaXGameActivity) + Vulkan + Oboe + jniLibs
+splax build --target ios                # XcodeGen (project.yml) + UIKit/Metal + AVAudioSession + XCFramework/.a
+```
+
+### Asset Culling (Tree-Shaking), Cooking & Multi-Pak Chunking (L1–L3)
+`splax build` enables dependency-graph tree-shaking (`PackMode::ReachableFromRoots`) by default:
+- **L1 Dependency Culling & Fast Packing**: Crawls roots (`splax.project.ron`, `startup_scene`, `entry_scenes`, `autoloads`, `cue_handlers`, `force_include_globs`) across scenes, prefabs, splat GStex sidecars, VFX, RenderGraphs/WGSL, audio, and Luau `require`/`res://` refs; strips unreferenced files, `scripts/editor/**`, `*.d.luau`, and non-target native `plugins/<os>-<arch>/**`; skips redundant Zlib on pre-compressed formats (`.png`/`.webp`/`.ogg`/`.spz`/`.spxg2`/`.woff2`); deduplicates identical SHA-256 payloads (zero format break); and caches cooked chunks under `.splax/cook_cache/`.
+- **L2 Platform Texture Cooking & Optional Auto-Bake SDFs**: Web and Mobile presets cap packed PNG/JPEG textures to `max_texture_dim = Some(1024)` without modifying disk sources; passing `--auto-bake-splats` bakes unbaked `ProceduralSdfComp` scenes into compressed `.spz` purely inside the packed archive.
+- **L3 Multi-Pak Chunking**: Pass `--chunk-by-scene` (or set `chunk_strategy: ByScene` in `export_presets.ron`) to promote shared assets into `game.splaxpak` and split exclusive non-startup scene assets into `chunks/chunk_<scene>.splaxpak` + `chunks.manifest.json`. `SplaxPakVfs::open` auto-mounts `preload: true` chunks and supports on-demand mounting via `mount_pak_file` / `mount_pak_bytes`.
+
+```powershell
+# Inspect dependency graph, culled assets, reference chains, dynamic-path warnings, and L3 chunks
+splax --json pack analyze --target web --chunk-by-scene --top 20 --out pack_report.json
+
+# Dry-run build report (writes no binaries or archives)
+splax build --target web --dry-run --report build_report.json
+
+# Build with L3 multi-pak chunks + in-memory SDF auto-baking (or fall back to full dir via --pack-mode all)
+splax build --target web --chunk-by-scene --auto-bake-splats --report build_report.json
+splax build --target windows --pack-mode all --no-cache
 ```
 
 ---
@@ -71,15 +100,59 @@ python -m http.server 8080 --directory dist/web
 - **Audio, Video & Input**: Browser WebAudio unlocks on first user gesture; `VideoSourceComp::WebVideoElement` syncs `<video>` elements via `copyExternalImageToTexture` and marks `DynamicTexturePool` dirty (`mark_content_dirty`) to live-update mipmapped `LightTextureArray` for textured/video LTC Area Lights and Spot Gobo projections; Gamepad API and Touch Virtual Controls (`engine-input/src/touch.rs`) activate automatically.
 - **Luau Sidecar**: Build `luau_vm.wasm` via `cargo run -p xtask -- build-luau-wasm` and place next to `luau_bridge.js` for full browser Luau `LuauWebRuntime` execution.
 
+### Xiaohongshu MiniTool & Bilibili Web/MiniGame Publishing
+Because Xiaohongshu Builder Hub enforces strict offline sandboxing (ZIP ≤ 10 MiB, recommended ≤ 2 MiB, zero inline `<script>`, zero `eval`/`new Function`, zero network `fetch`, WebGL/Canvas2D instead of WebGPU) and Bilibili Mini Game uses WebGL 2.0 (`androidHighPerformance+`/`iOSHighPerformance+`) with a DOM-less `bl` runtime, SplaX provides three dedicated social targets:
+
+- **`splax build --target xhs-minitool`**: Bakes the startup scene into compact 20 B/splat `SPXL` v1 (`scene_data.js`), ahead-of-time transpiles project `.luau` scripts into strict-CSP static JS (`luau_aot_bundle.js`, zero `eval` / zero `new Function`), bundles the zero-dependency WebGL2/Canvas2D 3DGS player (`splax_lite_webgl.js`) + `window.xhs` Storage bridge (`xhs_bridge.js`), runs the built-in static compliance auditor, and emits `<Game>_xhs_minitool.zip` ready for Builder Hub upload.
+- **`splax build --target bilibili-minigame`**: Emits `game.json` (with `androidHighPerformance+` / `iOSHighPerformance+`), `game.js`, `bl_adapter.js`, `scene_data.js`, `luau_aot_bundle.js`, and `README_DEPLOY.md` ready for `bili-sgame-cli serve` / `upload`.
+- **`splax build --target bilibili-h5`**: Exports the full SplaX WebGPU bundle with external `boot_config.js` (zero inline script), `bili_live_bridge.js` (Bilibili Live Open Platform danmaku/gift WebSocket bridge + `?demo=1` local simulator), and automatic `SplaXLite` WebGL2 fallback when opened in WebViews without `navigator.gpu`.
+- **Device-free sandbox testing**: `node tools/ci/verify_platforms_web.mjs --xhs <dir> --bili-mini <dir> --bili-h5 <dir>` verifies strict CSP (`connect-src 'none'`), Mock `window.xhs`, Mock `window.bl`, and WebGPU-less fallback rendering in headless Playwright Chromium.
+
 ---
 
 ## 4. Mobile Portability (Android & iOS)
 
-`apps/player-mobile` (`splax_player_mobile`) builds as `cdylib` (Android JNI / `GameActivity`) and `staticlib` (iOS Xcode / `UIKit`) using `wgpu` Vulkan / Metal, native Oboe / CoreAudio, and native vendored Luau (`mlua-native`). Templates under `templates/mobile/android/` and `templates/mobile/ios/` are instantiated automatically by `splax build --target android|ios`.
+`apps/player-mobile` (`splax_player_mobile`) builds as `cdylib` (Android `android_main` / `GameActivity` + Vulkan + Oboe `oboe-shared-stdcxx`) and `staticlib` / `XCFramework` (iOS `splax_ios_start` / `UIKit` + Metal + CoreAudio `AVAudioSession`) with native vendored Luau (`mlua-native`). Templates under `templates/mobile/android/` and `templates/mobile/ios/` are instantiated automatically by `splax build --target android|ios`.
+
+### Local Windows Android Setup Helper
+To build Android `.so` libraries and debug APKs locally on Windows:
+```powershell
+# Inspect environment / install Rust Android targets & cargo-ndk
+.\tools\setup_android_windows.ps1 -InstallTools
+
+# Compile arm64-v8a template (requires Android NDK r26+)
+.\tools\setup_android_windows.ps1 -BuildTemplate -Abis "arm64-v8a"
+
+# Export Gradle project and assemble app-debug.apk (requires JDK 17 + Gradle 8.7+)
+.\tools\setup_android_windows.ps1 -BuildTemplate -BuildApk -Abis "arm64-v8a"
+```
+
+### iOS XcodeGen Build (macOS / CI)
+```bash
+splax build --target ios --out-dir dist/ios
+cd dist/ios
+xcodegen generate
+xcodebuild -project <Game>.xcodeproj -scheme <Game> -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build
+```
 
 ---
 
-## 5. Production Security & Shipping Hardening
+## 5. Device-Free Multi-Platform CI & Verification
+
+When developing on a single Windows workstation without physical Linux, macOS, Android, or iOS hardware, trigger the GitHub Actions workflow `.github/workflows/multiplatform-build-verify.yml` manually (`workflow_dispatch`) or via a `v*` tag push:
+
+- **Windows (`windows-latest`)**: Builds `windows-x86_64` template and verifies both folder & single-EXE exports.
+- **Linux (`ubuntu-latest`)**: Builds `linux-x86_64` template and runs Mesa Lavapipe software-Vulkan smoke check.
+- **WebGPU (`ubuntu-latest`)**: Compiles pinned Roblox Luau `luau_vm.wasm` via Emscripten, optimizes with `wasm-opt`, and runs Playwright Chromium WebGPU verification (`tools/ci/verify_webgpu.mjs --software`) with screenshot artifact.
+- **Android (`ubuntu-latest`)**: Cross-compiles `arm64-v8a` (production) + `x86_64` (emulator) via `cargo-ndk --link-libcxx-shared`, assembles APK via Gradle, boots a headless KVM Android Emulator (`-gpu swiftshader_indirect`), verifies `SPLAX_MOBILE_READY` in `adb logcat`, and uploads `android_emulator_smoke.png`.
+- **macOS & iOS (`macos-latest`)**: Builds `macos-aarch64` `.app` and dual-slice `libsplax_player_mobile.xcframework` (`ios-arm64` + `ios-arm64-sim`), runs `xcodegen` + `xcodebuild`, boots an Apple Silicon iOS Simulator (Metal-backed), and uploads `ios_simulator_smoke.png`.
+- **Unified Templates Bundle**: Downloads all 6 templates into `splax-templates-all` + `SHA256SUMS.txt`. Unzip into `dist/templates/` on your Windows machine to run `splax build --target <any>` offline.
+
+Before store submission, you can optionally upload CI-built APKs to Firebase Test Lab or signed iOS archives to TestFlight for physical-GPU sign-off.
+
+---
+
+## 6. Production Security & Shipping Hardening
 
 Configure shipping flags in `splax.project.ron`:
 - `is_shipping` (`SplaxPakVfs`): Read-only `.spak` virtual filesystem prevents tampering with bundled scenes/scripts.

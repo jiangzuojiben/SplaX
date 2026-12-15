@@ -4056,6 +4056,7 @@ dependencies = [
 name = "splax"
 version = "0.7.3"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "engine-anim",
  "engine-assets",

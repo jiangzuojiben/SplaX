@@ -2,9 +2,12 @@ mod agent_cmds;
 mod build_cmds;
 mod debug_cmds;
 mod mcp_server;
+mod minitool_audit;
+mod pack_graph;
 mod project_cmds;
 mod rpc_client;
 mod sdk_cmds;
+mod spxlite;
 mod cinematics_cmds;
 mod spline_cmds;
 mod vfx_cmds;
@@ -421,15 +424,23 @@ enum Commands {
         #[arg(long)]
         strict: bool,
     },
-    /// Pack a game project into a shipping `.splaxpak` archive (verified with SHA-256)
+    /// Pack a game project into a shipping `.splaxpak` archive, or run `splax pack analyze`
     Pack {
-        /// Output `.splaxpak` file path
+        #[command(subcommand)]
+        action: Option<build_cmds::PackAction>,
+        /// Output `.splaxpak` file path (when no subcommand is given)
         #[arg(long, default_value = "dist/game.splaxpak")]
         out: PathBuf,
+        /// Asset selection mode (`reachable` = dependency-graph culling, `all` = legacy full dir)
+        #[arg(long, value_enum)]
+        pack_mode: Option<build_cmds::PackModeArg>,
+        /// Disable incremental cook cache under `.splax/cook_cache`
+        #[arg(long)]
+        no_cache: bool,
     },
-    /// Build & package a game project for Desktop, WebGPU (WASM), or Mobile using Export Templates
+    /// Build & package a game project for Desktop, WebGPU (WASM), Mobile, Xiaohongshu MiniTool, or Bilibili
     Build {
-        /// Target export platform (`windows`, `linux`, `macos`, `web`, `android`, `ios`)
+        /// Target export platform (`windows`, `windows-single`, `linux`, `macos`, `web`, `xhs-minitool`, `bilibili-minigame`, `bilibili-h5`, `android`, `ios`)
         #[arg(long, value_enum)]
         target: build_cmds::BuildTargetArg,
         /// Optional named preset inside `export_presets.ron`
@@ -447,6 +458,24 @@ enum Commands {
         /// Embed `.splaxpak` directly into the Desktop executable trailer (`SPLXTRL1`)
         #[arg(long)]
         embed_pak: bool,
+        /// Override asset selection mode (`reachable` = default tree-shaking, `all` = full directory)
+        #[arg(long, value_enum)]
+        pack_mode: Option<build_cmds::PackModeArg>,
+        /// Enable L3 per-scene multi-pak chunking (`game.splaxpak` + `chunks/chunk_*.splaxpak` + `chunks.manifest.json`)
+        #[arg(long)]
+        chunk_by_scene: bool,
+        /// Run dependency analysis & culling report only without writing build artifacts
+        #[arg(long)]
+        dry_run: bool,
+        /// Disable `.splax/cook_cache/` incremental cook cache
+        #[arg(long)]
+        no_cache: bool,
+        /// Auto-bake unbaked `ProceduralSdfComp` scenes into `.spz` in the packed copy (never mutates source files)
+        #[arg(long)]
+        auto_bake_splats: bool,
+        /// Optional path to write the full JSON build & culling analysis report
+        #[arg(long)]
+        report: Option<PathBuf>,
     },
     /// Serve a WebGPU export directory locally over HTTP (with proper WASM/gzip/COOP-COEP headers)
     Serve {
@@ -10099,8 +10128,25 @@ fn dispatch_offline_part3(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
             project_cmds::run_doctor_with_opts(cli.project.as_deref(), *strict)
                 .map_err(CliErr::internal)
         }
-        Commands::Pack { out } => {
-            project_cmds::run_pack(cli.project.as_deref(), out).map_err(CliErr::internal)
+        Commands::Pack {
+            action,
+            out,
+            pack_mode,
+            no_cache,
+        } => {
+            if let Some(act) = action {
+                build_cmds::run_pack_action(cli.project.as_deref(), act).map_err(CliErr::internal)
+            } else if pack_mode.is_some() || *no_cache {
+                build_cmds::run_smart_pack(
+                    cli.project.as_deref(),
+                    out,
+                    pack_mode.map(|m| m.to_pack_mode()),
+                    *no_cache,
+                )
+                .map_err(CliErr::internal)
+            } else {
+                project_cmds::run_pack(cli.project.as_deref(), out).map_err(CliErr::internal)
+            }
         }
         Commands::Build {
             target,
@@ -10109,6 +10155,12 @@ fn dispatch_offline_part3(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
             templates_dir,
             dev,
             embed_pak,
+            pack_mode,
+            chunk_by_scene,
+            dry_run,
+            no_cache,
+            auto_bake_splats,
+            report,
         } => build_cmds::run_build(
             cli.project.as_deref(),
             *target,
@@ -10117,6 +10169,14 @@ fn dispatch_offline_part3(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
             templates_dir.as_deref(),
             *dev,
             *embed_pak,
+            build_cmds::BuildExtraOptions {
+                pack_mode_override: pack_mode.map(|m| m.to_pack_mode()),
+                chunk_by_scene: *chunk_by_scene,
+                dry_run: *dry_run,
+                no_cache: *no_cache,
+                auto_bake_splats: *auto_bake_splats,
+                report_path: report.clone(),
+            },
         )
         .map_err(CliErr::internal),
         Commands::Serve {
