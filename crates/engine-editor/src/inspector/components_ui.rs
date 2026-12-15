@@ -2455,27 +2455,38 @@ impl ComponentInspector for DirectionalLightInspector {
                 light_changed = true;
             }
         });
-        light_changed |= ui.checkbox(&mut dl.cast_shadows, "Cast Shadows (CSM)").changed();
+        light_changed |= ui
+            .checkbox(&mut dl.cast_shadows, "Cast Shadows (Cluster-BVH RT)")
+            .on_hover_text("Directional sun shadows use 2-level Cluster-BVH Ray-Gaussian tracing.")
+            .changed();
         if dl.cast_shadows {
             light_changed |= ui
-                .add(egui::Slider::new(&mut dl.cascade_count, 1..=2).text("Cascades"))
+                .add(egui::Slider::new(&mut dl.shadow_bias, 0.0..=0.10).text("Depth Bias (t_min)"))
+                .on_hover_text("Minimum ray t_min along sun direction (overrides RenderSettings when non-default).")
                 .changed();
             light_changed |= ui
-                .add(egui::Slider::new(&mut dl.shadow_bias, 0.0..=0.02).text("Depth Bias"))
-                .changed();
-            light_changed |= ui
-                .add(egui::Slider::new(&mut dl.normal_bias, 0.0..=0.25).text("Normal Bias"))
+                .add(egui::Slider::new(&mut dl.normal_bias, 0.0..=2.0).text("Normal Bias"))
+                .on_hover_text("Ray origin offset along surface normal (overrides RenderSettings when non-default).")
                 .changed();
             let mut pcss_override = dl.pcss_light_size.is_some();
-            if ui.checkbox(&mut pcss_override, "Override PCSS Light Size").changed() {
-                dl.pcss_light_size = if pcss_override { Some(1.5) } else { None };
+            if ui
+                .checkbox(&mut pcss_override, "Override RT Sun Light Size")
+                .on_hover_text("Override sun cone angular softness (0.0 = deterministic hard rays, zero temporal jitter).")
+                .changed()
+            {
+                dl.pcss_light_size = if pcss_override { Some(0.05) } else { None };
                 light_changed = true;
             }
             if let Some(ref mut sz) = dl.pcss_light_size {
                 light_changed |= ui
-                    .add(egui::Slider::new(sz, 0.05..=8.0).text("PCSS Size"))
+                    .add(egui::Slider::new(sz, 0.0..=2.0).text("RT Sun Light Size"))
                     .changed();
             }
+            ui.add_enabled(
+                false,
+                egui::Slider::new(&mut dl.cascade_count, 1..=2).text("Cascades (Legacy CSM)"),
+            )
+            .on_disabled_hover_text("Legacy CSM field retained for scene compatibility; directional shadows now use Cluster-BVH RT.");
         }
         ui.separator();
         ui.strong("Gobo / Light Cookie");

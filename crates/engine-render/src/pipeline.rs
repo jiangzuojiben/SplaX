@@ -7242,25 +7242,48 @@ impl SplatRenderer {
         };
 
         let sun_dir_w = settings.sun_direction();
+        let eff_shadow_bias = prepared.uniform.shadow_params[0].clamp(0.0, 5.0);
+        let eff_normal_bias = prepared.uniform.shadow_params[1].clamp(0.0, 10.0);
+        let eff_alpha_cutoff = prepared.uniform.shadow_params[2].clamp(0.02, 0.99);
         let sun_pcss_size = self
             .scene_lighting
             .pcss_light_size
             .unwrap_or(settings.lighting.pcss_light_size)
-            .clamp(0.001, 1.0);
-        let sun_tan_half = if is_crisp_shadow {
+            .clamp(0.0, 2.0);
+        let is_deterministic_hard = is_crisp_shadow || sun_pcss_size <= 1e-5;
+        let is_pcss_shadow = settings.lighting.shadow_filter
+            == engine_core::render_settings::ShadowFilterMode::Pcss;
+        let sun_tan_scale = if is_pcss_shadow { 0.45 } else { 0.14 };
+        let sun_tan_half = if is_deterministic_hard {
             0.0
         } else {
-            (sun_pcss_size * 0.14).clamp(0.002, 0.10)
+            (sun_pcss_size * sun_tan_scale).clamp(1e-4, 0.25)
         };
-        let scene_span = (self.cached_far_bounds.scene_radius * 2.5).clamp(24.0, 256.0);
+        let scene_span = (self.cached_far_bounds.scene_radius * 2.5).clamp(24.0, 512.0);
+        let dir_shadow_params_sig = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            sun_tan_half.to_bits().hash(&mut h);
+            eff_normal_bias.to_bits().hash(&mut h);
+            eff_shadow_bias.to_bits().hash(&mut h);
+            eff_alpha_cutoff.to_bits().hash(&mut h);
+            is_deterministic_hard.hash(&mut h);
+            prepared.dir_shadows_on.hash(&mut h);
+            fp_override.hash(&mut h);
+            settings.splat_scale.to_bits().hash(&mut h);
+            h.finish()
+        };
         let sun_same = self.shadow_bvh.last_sun_dir.dot(sun_dir_w.normalize_or_zero()) >= 0.9999;
+        let params_same = self.shadow_bvh.last_params_sig == dir_shadow_params_sig;
         let offline_static_reuse = is_offline_single_frame
             && static_cam
             && self.shadow_bvh.history_valid
             && !need_subcluster_build
             && !dyn_changed
             && !cam_cut
-            && sun_same;
+            && sun_same
+            && params_same;
         let run_rt_dir_shadow = needs_shadows
             && prepared.dir_shadows_on
             && pool.cluster_count > 0
@@ -7269,6 +7292,9 @@ impl SplatRenderer {
             self.shadow_bvh.invalidate_history();
             self.megalights.invalidate_history();
         }
+        // `dyn_changed` already tracks active animation ticks (`elapsed_time` advanced) and dynamic
+        // transform/topology changes, while allowing paused animated scenes to converge statically.
+        let shadows_dynamic = dyn_changed;
         let (rt_dir_cur_slot, rt_dir_prev_slot, rt_dir_is_crisp) = if run_rt_dir_shadow {
             self.shadow_bvh.prepare_dir_shadow_frame(
                 queue,
@@ -7277,19 +7303,24 @@ impl SplatRenderer {
                 sun_dir_w,
                 sun_tan_half,
                 settings.splat_scale,
+                eff_normal_bias,
+                eff_shadow_bias,
+                eff_alpha_cutoff,
                 scene_span,
                 prepared.dir_shadows_on,
-                is_crisp_shadow,
+                is_deterministic_hard,
                 fp_override,
                 !is_sub_camera,
                 is_offline_single_frame,
                 false,
                 has_anim_shadows,
+                shadows_dynamic,
+                dir_shadow_params_sig,
                 shadow_jitter_delta,
                 shadow_jitter_active,
             )
         } else {
-            (self.shadow_bvh.ping, 1 - self.shadow_bvh.ping, is_crisp_shadow)
+            (self.shadow_bvh.ping, 1 - self.shadow_bvh.ping, is_deterministic_hard)
         };
 
         let has_active_cluster_lights =
@@ -16948,6 +16979,7 @@ impl SplatRenderer {
         let saved_sbvh_ping = self.shadow_bvh.ping;
         let saved_sbvh_fc = self.shadow_bvh.frame_counter;
         let saved_sbvh_sun = self.shadow_bvh.last_sun_dir;
+        let saved_sbvh_params_sig = self.shadow_bvh.last_params_sig;
         let saved_ml_hist = self.megalights.history_valid;
         let saved_ml_ping = self.megalights.ping;
         let saved_ml_fc = self.megalights.frame_counter;
@@ -16989,6 +17021,7 @@ impl SplatRenderer {
         self.shadow_bvh.ping = saved_sbvh_ping;
         self.shadow_bvh.frame_counter = saved_sbvh_fc;
         self.shadow_bvh.last_sun_dir = saved_sbvh_sun;
+        self.shadow_bvh.last_params_sig = saved_sbvh_params_sig;
         self.megalights.history_valid = saved_ml_hist;
         self.megalights.ping = saved_ml_ping;
         self.megalights.frame_counter = saved_ml_fc;
@@ -25102,6 +25135,25 @@ mod tests {
         assert!(avg_luma(&wc_rgba) > 25.0);
         assert_ne!(oil_rgba, wc_rgba, "Watercolor must visibly differ from Oil");
         assert_ne!(impasto_rgba, wc_rgba, "Watercolor must visibly differ from Impasto");
+
+        settings.apply_painterly_anime_cel_preset();
+        settings.sort_mode = SortMode::GpuRadix;
+        settings.lighting.gi_tier = GiTier::SkyShOnly;
+        settings.post.bloom_enabled = false;
+        let (_, _, anime_rgba) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &cam,
+            &settings,
+            0.048,
+            1,
+        );
+        assert!(avg_luma(&anime_rgba) > 25.0, "AnimeCel preset must render visible lit wall");
+        assert_ne!(oil_rgba, anime_rgba, "AnimeCel must visibly differ from Oil");
+        assert_ne!(impasto_rgba, anime_rgba, "AnimeCel must visibly differ from Impasto");
+        assert_ne!(wc_rgba, anime_rgba, "AnimeCel must visibly differ from Watercolor");
     }
 
     #[test]
@@ -26652,5 +26704,913 @@ mod tests {
             "32B compact static splat projection must match 64B SplatGpu closely (mean_diff={mean_diff:.2})"
         );
         assert!(rgba_rt.iter().any(|&v| v > 10));
+    }
+
+    #[test]
+    fn rt_dir_shadow_params_grazing_coarse_plane_and_temporal_stability() {
+        use engine_core::render_settings::{
+            AnimMode, FootprintShape, ShadowFilterMode, StylizationPipelineMode,
+        };
+        use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool};
+        use engine_splat::types::{MaterialGpu, SplatGpu, covariance_from_basis};
+
+        let Ok(gpu) = GpuContext::new_headless() else {
+            eprintln!("Skipping RT directional shadow GPU verification test (no GPU adapter)");
+            return;
+        };
+
+        // Build a large coarse-sampled flat armor plate (res = 0.85 m, +/- 25 m, slight height jitter & tilt)
+        // plus an elevated solid truss occluder, a translucent alpha-cutoff test panel (opacity = 0.50),
+        // and a distant tall tower 55 m away along the sun ray to cast a long-distance soft penumbra!
+        let mut splats: Vec<SplatGpu> = Vec::new();
+        let mut inst_ids: Vec<u32> = Vec::new();
+
+        let res = 0.85f32;
+        for gz in -30i32..=30i32 {
+            for gx in -30i32..=30i32 {
+                let hash = ((gx.wrapping_mul(73856093) ^ gz.wrapping_mul(19349663)) as u32) & 0xFF;
+                let j_y = ((hash as f32 / 255.0) - 0.5) * 0.03; // +/-1.5cm normal-axis scan jitter
+                let tilt_x = (((hash >> 4) as f32 / 15.0) - 0.5) * 0.04;
+                let tilt_z = (((hash & 15) as f32 / 15.0) - 0.5) * 0.04;
+                let n = glam::Vec3::new(tilt_x, 1.0, tilt_z).normalize();
+                let t1 = n.cross(glam::Vec3::Z).normalize();
+                let t2 = n.cross(t1).normalize();
+                let cov = covariance_from_basis(t1, t2, n, 0.52, 0.52, 0.045);
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(gx as f32 * res, j_y, gz as f32 * res),
+                    0.98,
+                    cov,
+                    [200, 200, 205],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                inst_ids.push(0u32);
+            }
+        }
+
+        // Elevated solid truss beam hovering at y = 2.6 m on the +X side (casts real shadow onto the plane)
+        let beam_cov = covariance_from_basis(glam::Vec3::X, glam::Vec3::Z, glam::Vec3::Y, 0.25, 0.25, 0.25);
+        for gz in -14i32..=14i32 {
+            for gx in 0i32..=6i32 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(4.0 + gx as f32 * 0.35, 2.6, gz as f32 * 0.35),
+                    0.99,
+                    beam_cov,
+                    [150, 150, 155],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                inst_ids.push(1u32);
+            }
+        }
+
+        // Translucent panel (opacity = 0.50) hovering at y = 2.6 m on the -X side to test shadow_alpha_cutoff (0.35 vs 0.65)
+        for gz in -10i32..=10i32 {
+            for gx in 0i32..=8i32 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(-4.0 + gx as f32 * 0.35, 2.6, gz as f32 * 0.35),
+                    0.50,
+                    beam_cov,
+                    [170, 190, 210],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                inst_ids.push(2u32);
+            }
+        }
+
+        // Distant occluder wall ~55 m away along +Z (sun azimuth 0, elevation 11 deg -> shadow reaches z ~ 0!)
+        let far_cov = covariance_from_basis(glam::Vec3::X, glam::Vec3::Z, glam::Vec3::Y, 0.65, 0.65, 0.65);
+        for gy in 1i32..=16i32 {
+            for gx in -12i32..=12i32 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(gx as f32 * 0.9, gy as f32 * 0.9, 55.0),
+                    0.99,
+                    far_cov,
+                    [140, 140, 145],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::NEG_Z,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                inst_ids.push(3u32);
+            }
+        }
+
+        let instances = vec![
+            GpuInstance::from_transform(1, glam::Mat4::IDENTITY, true).with_material_id(0, false),
+            GpuInstance::from_transform(2, glam::Mat4::IDENTITY, true).with_material_id(0, false),
+            GpuInstance::from_transform(3, glam::Mat4::IDENTITY, true).with_material_id(0, false),
+            GpuInstance::from_transform(4, glam::Mat4::IDENTITY, true).with_material_id(0, false),
+        ];
+        let mats = vec![MaterialGpu::from_params(
+            [200, 200, 205],
+            1.0,
+            0.0,
+            0.85,
+            0.5,
+            1.0,
+            [0.0; 3],
+            0.0,
+            1,
+            0.0,
+            0.1,
+            [0; 3],
+            0.0,
+            FootprintShape::SoftGaussian,
+            0,
+            0,
+            0,
+            false,
+            false,
+            false,
+        )];
+
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &instances);
+        pool.upload_materials(&gpu.device, &gpu.queue, &mats);
+
+        let w = 256u32;
+        let h = 192u32;
+        let mut settings = RenderSettings::default();
+        settings.pipeline_mode = StylizationPipelineMode::None;
+        settings.pixel_scale = 1;
+        settings.debug_view = DebugView::Shadows;
+        settings.lighting.shadows_enabled = true;
+        settings.lighting.shadow_filter = ShadowFilterMode::CrispPixelSnapped;
+        settings.lighting.shadow_normal_bias = 0.045;
+        settings.lighting.shadow_bias = 0.0025;
+        settings.lighting.shadow_alpha_cutoff = 0.35;
+        settings.lighting.pcss_light_size = 0.05;
+        // Grazing angle: elevation 10 deg -> NoL = sin(10 deg) = 0.1736!
+        settings.sun_elevation_deg = 10.0;
+        settings.sun_azimuth_deg = 90.0; // sun from +X casting shadows toward -X
+
+        let palettes = engine_core::palette::builtin_palettes();
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            w,
+            h,
+            1,
+            &palettes[0],
+            &settings,
+        );
+        renderer.ensure_virtual_size(&gpu.device, w, h, 1);
+
+        let scene_l = SceneLightingInput {
+            scene_bounds_min: [-60.0, -2.0, -60.0],
+            scene_bounds_max: [60.0, 20.0, 65.0],
+            ..Default::default()
+        };
+        renderer.set_scene_lighting(scene_l.clone());
+
+        // Camera looking down at the open sunlit region on the +X side (x in +10..+22, completely unobstructed by beam/panel!)
+        let mut open_cam = OrbitCamera::new_isometric();
+        open_cam.projection = engine_core::camera::ProjectionMode::Perspective;
+        open_cam.target = glam::Vec3::new(15.0, 0.0, 0.0);
+        open_cam.distance = 14.0;
+        open_cam.yaw = 0.0;
+        open_cam.pitch = 1.05;
+
+        let (_, _, open_grazing) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &open_cam,
+            &settings,
+            0.0,
+            1,
+        );
+        let mut fg_cnt = 0usize;
+        let mut false_dark_cnt = 0usize;
+        for px in open_grazing.chunks_exact(4) {
+            // Sky/background in DebugView::Shadows is (5, 5, 10) where B > R
+            if px[0] == px[1] && px[1] == px[2] {
+                fg_cnt += 1;
+                if px[0] < 160 {
+                    false_dark_cnt += 1;
+                }
+            }
+        }
+        assert!(fg_cnt > 10_000, "Open coarse plane must fill viewport (fg={fg_cnt})");
+        let false_dark_ratio = false_dark_cnt as f32 / fg_cnt as f32;
+        assert!(
+            false_dark_ratio < 0.01,
+            "Coarse res=0.85m flat plane at grazing NoL=0.17 must have <1% self-shadow moire (got {:.2}% = {false_dark_cnt}/{fg_cnt})",
+            false_dark_ratio * 100.0
+        );
+
+        // 2. Verify real elevated truss shadow + parameter responsiveness (`normal_bias`, `shadow_bias`, `alpha_cutoff`, `pcss_light_size`)
+        let mut shadow_cam = OrbitCamera::new_isometric();
+        shadow_cam.projection = engine_core::camera::ProjectionMode::Perspective;
+        shadow_cam.target = glam::Vec3::new(-4.0, 0.0, 0.0);
+        shadow_cam.distance = 22.0;
+        shadow_cam.yaw = 0.0;
+        shadow_cam.pitch = 1.15;
+        settings.sun_elevation_deg = 24.0;
+        settings.sun_azimuth_deg = 90.0;
+
+        let (_, _, sh_base) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &shadow_cam,
+            &settings,
+            0.0,
+            1,
+        );
+        let dark_base = sh_base
+            .chunks_exact(4)
+            .filter(|px| px[0] == px[1] && px[1] == px[2] && px[0] < 120)
+            .count();
+        assert!(
+            dark_base > 200,
+            "Elevated truss + panel must cast real shadow onto coarse plane (dark_base={dark_base})"
+        );
+
+        let count_diff = |a: &[u8], b: &[u8]| -> (usize, u8, f32) {
+            let mut changed = 0usize;
+            let mut max_d = 0u8;
+            let mut sum_d = 0u64;
+            let mut n = 0u64;
+            for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+                let d = pa[0].abs_diff(pb[0]);
+                if d > 5 {
+                    changed += 1;
+                }
+                max_d = max_d.max(d);
+                sum_d += d as u64;
+                n += 1;
+            }
+            (changed, max_d, sum_d as f32 / n.max(1) as f32)
+        };
+
+        // 2a. shadow_normal_bias: 0.045 -> 1.50
+        let mut s_nb = settings.clone();
+        s_nb.lighting.shadow_normal_bias = 1.50;
+        let (_, _, sh_nb) = renderer.render_frame_to_rgba8(
+            &gpu.device, &gpu.queue, &pool, &splats, &shadow_cam, &s_nb, 0.0, 1,
+        );
+        let (nb_diff, _, _) = count_diff(&sh_base, &sh_nb);
+        assert!(
+            nb_diff > 50,
+            "shadow_normal_bias 0.045 -> 1.50 must visibly change --pass shadows (changed_px={nb_diff})"
+        );
+
+        // 2b. shadow_bias (t_min): 0.0025 -> 2.50 (clears nearby 2.6m truss rays at steepened t_min)
+        let mut s_db = settings.clone();
+        s_db.lighting.shadow_bias = 2.50;
+        let (_, _, sh_db) = renderer.render_frame_to_rgba8(
+            &gpu.device, &gpu.queue, &pool, &splats, &shadow_cam, &s_db, 0.0, 1,
+        );
+        let (db_diff, _, _) = count_diff(&sh_base, &sh_db);
+        assert!(
+            db_diff > 50,
+            "shadow_bias 0.0025 -> 2.50 must visibly change --pass shadows (changed_px={db_diff})"
+        );
+
+        // 2c. shadow_alpha_cutoff: 0.35 -> 0.65 (removes the opacity=0.50 panel's shadow!)
+        let mut s_ac = settings.clone();
+        s_ac.lighting.shadow_alpha_cutoff = 0.65;
+        let (_, _, sh_ac) = renderer.render_frame_to_rgba8(
+            &gpu.device, &gpu.queue, &pool, &splats, &shadow_cam, &s_ac, 0.0, 1,
+        );
+        let (ac_diff, _, _) = count_diff(&sh_base, &sh_ac);
+        assert!(
+            ac_diff > 50,
+            "shadow_alpha_cutoff 0.35 -> 0.65 must remove opacity=0.50 occluder shadow (changed_px={ac_diff})"
+        );
+
+        // 2d. pcss_light_size: 0.0 -> 0.45 in SmoothPcf mode
+        let mut s_soft0 = settings.clone();
+        s_soft0.lighting.shadow_filter = ShadowFilterMode::SmoothPcf;
+        s_soft0.lighting.pcss_light_size = 0.0;
+        let (_, _, sh_soft0) = renderer.render_frame_to_rgba8(
+            &gpu.device, &gpu.queue, &pool, &splats, &shadow_cam, &s_soft0, 0.0, 1,
+        );
+        let mut s_soft_hi = s_soft0.clone();
+        s_soft_hi.lighting.pcss_light_size = 0.45;
+        let (_, _, sh_soft_hi) = renderer.render_frame_to_rgba8(
+            &gpu.device, &gpu.queue, &pool, &splats, &shadow_cam, &s_soft_hi, 0.0, 1,
+        );
+        let (pcss_diff, _, _) = count_diff(&sh_soft0, &sh_soft_hi);
+        assert!(
+            pcss_diff > 50,
+            "pcss_light_size 0.0 -> 0.45 must visibly soften --pass shadows (changed_px={pcss_diff})"
+        );
+
+        // 3. Static-camera realtime temporal stability at half-res (800x450 > 640x360) on a 55m long-distance penumbra!
+        let rw = 800u32;
+        let rh = 450u32;
+        renderer.ensure_virtual_size(&gpu.device, rw, rh, 1);
+        let rt_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rt_shadow_stability_target"),
+            size: wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let rt_view = rt_tex.create_view(&Default::default());
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = (rw * 4).div_ceil(align) * align;
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rt_shadow_stability_rb"),
+            size: (padded_bpr * rh) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let render_realtime_frame = |ren: &mut SplatRenderer, cam: &OrbitCamera, st: &RenderSettings, t: f32| -> Vec<u8> {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            ren.encode_frame(&gpu.device, &gpu.queue, &mut enc, &rt_view, &pool, &splats, cam, st, t);
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &rt_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bpr),
+                        rows_per_image: Some(rh),
+                    },
+                },
+                wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+            );
+            gpu.queue.submit(Some(enc.finish()));
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            gpu.device.poll(wgpu::Maintain::Wait);
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range();
+            let mut out = vec![0u8; (rw * rh * 4) as usize];
+            for row in 0..rh as usize {
+                let src = &mapped[row * padded_bpr as usize..row * padded_bpr as usize + (rw as usize * 4)];
+                out[row * (rw as usize * 4)..(row + 1) * (rw as usize * 4)].copy_from_slice(src);
+            }
+            drop(mapped);
+            readback.unmap();
+            out
+        };
+
+        // Distant wall at z=55m, height ~14m -> sun azimuth 0 (+Z), elevation 14 deg casts soft penumbra across z ~ 0!
+        let mut far_cam = OrbitCamera::new_isometric();
+        far_cam.projection = engine_core::camera::ProjectionMode::Perspective;
+        far_cam.target = glam::Vec3::new(0.0, 0.0, -2.0);
+        far_cam.distance = 22.0;
+        far_cam.yaw = 0.0;
+        far_cam.pitch = 1.05;
+
+        let mut s_far_soft = settings.clone();
+        s_far_soft.lighting.shadow_filter = ShadowFilterMode::SmoothPcf;
+        s_far_soft.lighting.pcss_light_size = 0.08;
+        s_far_soft.sun_elevation_deg = 14.0;
+        s_far_soft.sun_azimuth_deg = 0.0;
+
+        // Warm up 40 realtime frames, capturing consecutive frames at (18, 19) and (38, 39) to verify convergence!
+        let mut frame_18 = Vec::new();
+        let mut frame_19 = Vec::new();
+        let mut frame_38 = Vec::new();
+        let mut frame_39 = Vec::new();
+        for f in 0..40 {
+            let px = render_realtime_frame(&mut renderer, &far_cam, &s_far_soft, f as f32 * 0.016);
+            match f {
+                18 => frame_18 = px,
+                19 => frame_19 = px,
+                38 => frame_38 = px,
+                39 => frame_39 = px,
+                _ => {}
+            }
+        }
+        // Confirm the distant 55m occluder actually casts a penumbra in this view
+        let penumbra_px = frame_18
+            .chunks_exact(4)
+            .filter(|px| px[0] == px[1] && px[1] == px[2] && px[0] > 20 && px[0] < 235)
+            .count();
+        assert!(
+            penumbra_px > 500,
+            "55m distant occluder must produce a soft penumbra ROI (penumbra_px={penumbra_px})"
+        );
+        let (soft_gt5_19, soft_max_19, soft_mean_19) = count_diff(&frame_18, &frame_19);
+        let (soft_gt5_39, soft_max_39, soft_mean_39) = count_diff(&frame_38, &frame_39);
+        assert!(
+            soft_max_19 < 25 && soft_mean_19 < 1.5,
+            "Static-camera 55m soft shadow penumbra at frame 19 must have zero edge spikes (max={soft_max_19}/255, mean={soft_mean_19:.3}, diff>5={soft_gt5_19})"
+        );
+        assert!(
+            soft_max_39 < 12 && soft_mean_39 < 0.65 && soft_mean_39 < soft_mean_19,
+            "Static-camera 55m soft shadow penumbra must keep converging by frame 39 (max={soft_max_39}/255, mean={soft_mean_39:.3} vs f19={soft_mean_19:.3}, diff>5={soft_gt5_39})"
+        );
+
+        // 3b. Deterministic hard fallback: pcss_light_size == 0.0 in SmoothPcf AND BayerDithered (pixel_scale=2) -> EXACT 0 diff!
+        for (filter, pscale) in [
+            (ShadowFilterMode::SmoothPcf, 1u32),
+            (ShadowFilterMode::BayerDithered, 2u32),
+        ] {
+            let mut s_det = s_far_soft.clone();
+            s_det.lighting.shadow_filter = filter;
+            s_det.lighting.pcss_light_size = 0.0;
+            s_det.pixel_scale = pscale;
+            renderer.ensure_virtual_size(&gpu.device, rw / pscale, rh / pscale, pscale);
+            let _ = render_realtime_frame(&mut renderer, &far_cam, &s_det, 0.50);
+            let det_t0 = render_realtime_frame(&mut renderer, &far_cam, &s_det, 0.516);
+            let det_t1 = render_realtime_frame(&mut renderer, &far_cam, &s_det, 0.532);
+            let (det_gt5, det_max, det_mean) = count_diff(&det_t0, &det_t1);
+            assert_eq!(
+                det_max, 0,
+                "pcss_light_size == 0.0 ({filter:?}, pixel_scale={pscale}) must have ZERO frame-to-frame diff (max={det_max}, mean={det_mean:.4}, diff>5={det_gt5})"
+            );
+        }
+    }
+
+    #[test]
+    fn rt_dir_shadow_adversarial_edge_cases() {
+        use engine_core::render_settings::{
+            AnimMode, FootprintShape, ShadowFilterMode, StylizationPipelineMode, UpscalerMode,
+        };
+        use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool};
+        use engine_splat::types::{MaterialGpu, SplatGpu, covariance_from_basis};
+
+        let Ok(gpu) = GpuContext::new_headless() else {
+            return;
+        };
+
+        let mut splats: Vec<SplatGpu> = Vec::new();
+        let mut inst_ids: Vec<u32> = Vec::new();
+
+        // Instance 0: Coarse flat floor (res = 0.85 m, y = 0) + underside hull layer at y = -0.45 m
+        let res = 0.85f32;
+        let floor_cov = covariance_from_basis(glam::Vec3::X, glam::Vec3::Z, glam::Vec3::Y, 0.52, 0.52, 0.045);
+        for gz in -20i32..=20i32 {
+            for gx in -20i32..=20i32 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(gx as f32 * res, 0.0, gz as f32 * res),
+                    0.98,
+                    floor_cov,
+                    [200, 200, 205],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                inst_ids.push(0u32);
+                // Underside of hollow armor plate at y = -0.45 m
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(gx as f32 * res, -0.45, gz as f32 * res),
+                    0.98,
+                    floor_cov,
+                    [120, 120, 125],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::NEG_Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                inst_ids.push(0u32);
+            }
+        }
+
+        // Instance 1: Low vertical wall/curb standing ON the floor at x = 2.0 m, z in [-5..5]
+        // Single bottom row of vertical flat splats (sigma_y=0.52, sigma_z=0.52, sigma_x=0.045) centered at y = 0.20 m!
+        let wall_cov = covariance_from_basis(glam::Vec3::Y, glam::Vec3::Z, glam::Vec3::X, 0.52, 0.52, 0.045);
+        for gz in -8i32..=8i32 {
+            splats.push(SplatGpu::new(
+                glam::Vec3::new(2.0, 0.20, gz as f32 * 0.65),
+                0.99,
+                wall_cov,
+                [160, 140, 130],
+                0,
+                0,
+                FootprintShape::SoftGaussian,
+                0,
+                glam::Vec3::NEG_X,
+                AnimMode::Static,
+                0.0,
+                0.0,
+                0.0,
+            ));
+            inst_ids.push(1u32);
+        }
+
+        // Instance 2: Elevated panel at x = -4.0, y = 2.5 with raw opacity = 0.99 BUT instance tint_material.w = 0.10 (faded out!)
+        let panel_cov = covariance_from_basis(glam::Vec3::X, glam::Vec3::Z, glam::Vec3::Y, 0.35, 0.35, 0.20);
+        for gz in -6i32..=6i32 {
+            for gx in 0i32..=6i32 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(-4.0 + gx as f32 * 0.45, 2.5, gz as f32 * 0.45),
+                    0.99,
+                    panel_cov,
+                    [180, 180, 190],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                inst_ids.push(2u32);
+            }
+        }
+
+        // Instance 3: Tall solid pillar at x = 8.0, z = 12.0 (separated from wall at z = 0!)
+        let pillar_cov = covariance_from_basis(glam::Vec3::X, glam::Vec3::Z, glam::Vec3::Y, 0.55, 0.55, 0.55);
+        for gy in 1i32..=12i32 {
+            for gz in -2i32..=2i32 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(8.0, gy as f32 * 0.65, 12.0 + gz as f32 * 0.65),
+                    0.99,
+                    pillar_cov,
+                    [140, 140, 145],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::NEG_X,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                inst_ids.push(3u32);
+            }
+        }
+
+        let mut faded_inst = GpuInstance::from_transform(3, glam::Mat4::IDENTITY, true).with_material_id(0, false);
+        faded_inst.entity_id_flags[2] |= 8; // tint alpha override enabled
+        faded_inst.tint_material[3] = 0.10; // effective opacity = 0.99 * 0.10 = 0.099 < 0.35!
+        let instances = vec![
+            GpuInstance::from_transform(1, glam::Mat4::IDENTITY, true).with_material_id(0, false),
+            GpuInstance::from_transform(2, glam::Mat4::IDENTITY, true).with_material_id(0, false),
+            faded_inst,
+            GpuInstance::from_transform(4, glam::Mat4::IDENTITY, true).with_material_id(0, false),
+        ];
+        let mats = vec![MaterialGpu::from_params(
+            [200, 200, 205], 1.0, 0.0, 0.85, 0.5, 1.0, [0.0; 3], 0.0, 1, 0.0, 0.1, [0; 3], 0.0,
+            FootprintShape::SoftGaussian, 0, 0, 0, false, false, false,
+        )];
+
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &instances);
+        pool.upload_materials(&gpu.device, &gpu.queue, &mats);
+
+        let w = 256u32;
+        let h = 192u32;
+        let mut settings = RenderSettings::default();
+        settings.pipeline_mode = StylizationPipelineMode::None;
+        settings.pixel_scale = 1;
+        settings.debug_view = DebugView::Shadows;
+        settings.lighting.shadows_enabled = true;
+        settings.lighting.shadow_filter = ShadowFilterMode::CrispPixelSnapped;
+        settings.lighting.shadow_normal_bias = 0.045;
+        settings.lighting.shadow_bias = 0.0025;
+        settings.lighting.shadow_alpha_cutoff = 0.35;
+        settings.lighting.pcss_light_size = 0.05;
+
+        let palettes = engine_core::palette::builtin_palettes();
+        let mut renderer = SplatRenderer::new(
+            &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, w, h, 1, &palettes[0], &settings,
+        );
+        renderer.ensure_virtual_size(&gpu.device, w, h, 1);
+        renderer.set_scene_lighting(SceneLightingInput {
+            scene_bounds_min: [-30.0, -2.0, -30.0],
+            scene_bounds_max: [30.0, 15.0, 30.0],
+            ..Default::default()
+        });
+
+        // --- TEST A: Vertical wall / curb at x = 2.0, y = 0.20 under grazing sun (10 deg from +X) ---
+        // Verifies coplanar self-hit guard does NOT erase low vertical wall/curb contact shadows!
+        let mut wall_cam = OrbitCamera::new_isometric();
+        wall_cam.projection = engine_core::camera::ProjectionMode::Perspective;
+        wall_cam.target = glam::Vec3::new(0.2, 0.0, 0.0);
+        wall_cam.distance = 8.0;
+        wall_cam.yaw = 0.0;
+        wall_cam.pitch = 1.25;
+        settings.sun_elevation_deg = 10.0;
+        settings.sun_azimuth_deg = 90.0;
+        let (_, _, wall_img) = renderer.render_frame_to_rgba8(
+            &gpu.device, &gpu.queue, &pool, &splats, &wall_cam, &settings, 0.0, 1,
+        );
+        let wall_shadow_px = wall_img.chunks_exact(4).filter(|p| p[0] == p[1] && p[1] == p[2] && p[0] < 120).count();
+        assert!(
+            wall_shadow_px > 15_000,
+            "Vertical wall/curb (y=0.20) on coarse floor at grazing 10 deg sun must cast strong floor shadow (got only {wall_shadow_px} dark px)"
+        );
+
+        // --- TEST B: Faded instance (tint_material.w = 0.10, effective opacity = 0.099 < cutoff 0.35) ---
+        let mut fade_cam = OrbitCamera::new_isometric();
+        fade_cam.projection = engine_core::camera::ProjectionMode::Perspective;
+        fade_cam.target = glam::Vec3::new(-7.5, 0.0, 0.0);
+        fade_cam.distance = 9.0;
+        fade_cam.yaw = 0.0;
+        fade_cam.pitch = 1.25;
+        settings.sun_elevation_deg = 32.0;
+        settings.sun_azimuth_deg = 90.0;
+        let (_, _, fade_img) = renderer.render_frame_to_rgba8(
+            &gpu.device, &gpu.queue, &pool, &splats, &fade_cam, &settings, 0.0, 1,
+        );
+        let fade_shadow_px = fade_img.chunks_exact(4).filter(|p| p[0] == p[1] && p[1] == p[2] && p[0] < 180).count();
+        assert_eq!(
+            fade_shadow_px, 0,
+            "Faded instance with effective opacity 0.10 < shadow_alpha_cutoff 0.35 must cast ZERO shadow (got {fade_shadow_px} dark px)"
+        );
+
+        // --- TEST C: Grazing soft shadow (elevation=4 deg, NoL=0.07 < tan_half=0.16) on hollow plate ---
+        // Look at completely unobstructed open area (+12, 0, -10) with sun from -Z (azimuth=180) so NO wall/pillar blocks it!
+        let mut hollow_cam = OrbitCamera::new_isometric();
+        hollow_cam.projection = engine_core::camera::ProjectionMode::Perspective;
+        hollow_cam.target = glam::Vec3::new(12.0, 0.0, -10.0);
+        hollow_cam.distance = 8.0;
+        hollow_cam.yaw = 0.0;
+        hollow_cam.pitch = 1.25;
+        let mut s_hol = settings.clone();
+        s_hol.lighting.shadow_filter = ShadowFilterMode::Pcss;
+        s_hol.lighting.pcss_light_size = 0.35; // tan_half = 0.1575 > NoL = 0.07!
+        s_hol.sun_elevation_deg = 4.0;
+        s_hol.sun_azimuth_deg = 180.0; // shining from -Z, completely unobstructed at (+12, 0, -10)!
+        let (_, _, hol_img) = renderer.render_frame_to_rgba8(
+            &gpu.device, &gpu.queue, &pool, &splats, &hollow_cam, &s_hol, 0.0, 1,
+        );
+        let hol_fg = hol_img.chunks_exact(4).filter(|p| p[0] == p[1] && p[1] == p[2]).count();
+        let hol_dark = hol_img.chunks_exact(4).filter(|p| p[0] == p[1] && p[1] == p[2] && p[0] < 200).count();
+        assert!(hol_fg > 10_000, "Hollow plate must fill viewport (hol_fg={hol_fg})");
+        assert_eq!(
+            hol_dark, 0,
+            "Unobstructed hollow plate at grazing soft shadow (NoL < tan_half) must have ZERO underside self-shadow (got {hol_dark}/{hol_fg})"
+        );
+
+        // --- Realtime 800x450 setup for Tests D & E ---
+        let rw = 800u32;
+        let rh = 450u32;
+        renderer.ensure_virtual_size(&gpu.device, rw, rh, 1);
+        let rt_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rt_adv_target"),
+            size: wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let rt_view = rt_tex.create_view(&Default::default());
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = (rw * 4).div_ceil(align) * align;
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rt_adv_rb"),
+            size: (padded_bpr * rh) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let render_rt = |ren: &mut SplatRenderer, cam: &OrbitCamera, st: &RenderSettings, t: f32| -> Vec<u8> {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            ren.encode_frame(&gpu.device, &gpu.queue, &mut enc, &rt_view, &pool, &splats, cam, st, t);
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &rt_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_bpr), rows_per_image: Some(rh) } },
+                wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+            );
+            gpu.queue.submit(Some(enc.finish()));
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            gpu.device.poll(wgpu::Maintain::Wait);
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range();
+            let mut out = vec![0u8; (rw * rh * 4) as usize];
+            for row in 0..rh as usize {
+                let src = &mapped[row * padded_bpr as usize..row * padded_bpr as usize + (rw as usize * 4)];
+                out[row * (rw as usize * 4)..(row + 1) * (rw as usize * 4)].copy_from_slice(src);
+            }
+            drop(mapped);
+            readback.unmap();
+            out
+        };
+        let count_diff = |a: &[u8], b: &[u8]| -> (usize, u8, f32) {
+            let mut changed = 0usize;
+            let mut max_d = 0u8;
+            let mut sum_d = 0u64;
+            let mut n = 0u64;
+            for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+                let d = pa[0].abs_diff(pb[0]);
+                if d > 5 { changed += 1; }
+                max_d = max_d.max(d);
+                sum_d += d as u64;
+                n += 1;
+            }
+            (changed, max_d, sum_d as f32 / n.max(1) as f32)
+        };
+
+        // --- TEST D: Slowly rotating sun (1.0 deg/frame -> dot=0.99985 >= 0.9996!) anti-ghosting check ---
+        let mut sun_cam = OrbitCamera::new_isometric();
+        sun_cam.projection = engine_core::camera::ProjectionMode::Perspective;
+        sun_cam.target = glam::Vec3::new(-1.0, 0.0, 12.0);
+        sun_cam.distance = 14.0;
+        sun_cam.yaw = 0.0;
+        sun_cam.pitch = 1.25;
+        let mut s_rot = settings.clone();
+        s_rot.lighting.shadow_filter = ShadowFilterMode::SmoothPcf;
+        s_rot.lighting.pcss_light_size = 0.06;
+        s_rot.sun_elevation_deg = 25.0;
+        s_rot.sun_azimuth_deg = 70.0;
+        for f in 0..25 {
+            let _ = render_rt(&mut renderer, &sun_cam, &s_rot, f as f32 * 0.016);
+        }
+        let mut rot_final = Vec::new();
+        for step in 1..=15 {
+            s_rot.sun_azimuth_deg = 70.0 + step as f32 * 1.0;
+            rot_final = render_rt(&mut renderer, &sun_cam, &s_rot, (25 + step) as f32 * 0.016);
+        }
+        renderer.shadow_bvh.invalidate_history();
+        let mut gt_final = Vec::new();
+        for f in 0..20 {
+            gt_final = render_rt(&mut renderer, &sun_cam, &s_rot, (50 + f) as f32 * 0.016);
+        }
+        let (_, _, ghost_mean) = count_diff(&rot_final, &gt_final);
+        let ghost_severe = rot_final.chunks_exact(4).zip(gt_final.chunks_exact(4))
+            .filter(|(a, b)| a[0].abs_diff(b[0]) > 40).count();
+        assert!(
+            ghost_mean < 15.0 && ghost_severe < 12_000,
+            "Slowly rotating sun (1 deg/frame) must track cleanly without frozen shadow ghosting (mean={ghost_mean:.2}, diff>40={ghost_severe})"
+        );
+
+        // --- TEST E: Static camera temporal convergence (UpscalerMode::Off consecutive frames + UpscalerMode::Taa same Halton phase & DebugView::Final) ---
+        let mut s_notaa = s_rot.clone();
+        s_notaa.post.upscaler_mode = UpscalerMode::Off;
+        s_notaa.sun_azimuth_deg = 85.0;
+        renderer.shadow_bvh.invalidate_history();
+        let mut notaa_38 = Vec::new();
+        let mut notaa_39 = Vec::new();
+        for f in 0..40 {
+            let px = render_rt(&mut renderer, &sun_cam, &s_notaa, f as f32 * 0.016);
+            if f == 38 {
+                notaa_38 = px;
+            } else if f == 39 {
+                notaa_39 = px;
+            }
+        }
+        let (nt_gt5, nt_max, nt_mean) = count_diff(&notaa_38, &notaa_39);
+        assert!(
+            nt_max < 10 && nt_gt5 == 0 && nt_mean < 0.25,
+            "Static camera (UpscalerMode::Off) soft shadow must converge cleanly (max={nt_max}, mean={nt_mean:.3}, >5={nt_gt5})"
+        );
+
+        // Under UpscalerMode::Taa, compare same Halton jitter phase (f23 vs f39, 16 frames apart) in DebugView::Shadows
+        // AND consecutive frames (f38 vs f39) in DebugView::Final (where TAA resolve unjitters)!
+        let mut s_taa = s_rot.clone();
+        s_taa.post.upscaler_mode = UpscalerMode::Taa;
+        s_taa.sun_azimuth_deg = 85.0;
+        renderer.shadow_bvh.invalidate_history();
+        let mut taa_23 = Vec::new();
+        let mut taa_39 = Vec::new();
+        for f in 0..40 {
+            let px = render_rt(&mut renderer, &sun_cam, &s_taa, f as f32 * 0.016);
+            if f == 23 {
+                taa_23 = px;
+            } else if f == 39 {
+                taa_39 = px;
+            }
+        }
+        let (phase_gt5, phase_max, phase_mean) = count_diff(&taa_23, &taa_39);
+        assert!(
+            phase_max < 20 && phase_mean < 0.5,
+            "Static camera under TAA (same Halton phase f23 vs f39) must remain converged (max={phase_max}, mean={phase_mean:.3}, >5={phase_gt5})"
+        );
+
+        let mut s_taa_final = s_taa.clone();
+        s_taa_final.debug_view = DebugView::Final;
+        renderer.shadow_bvh.invalidate_history();
+        let mut fin_38 = Vec::new();
+        let mut fin_39 = Vec::new();
+        for f in 0..40 {
+            let px = render_rt(&mut renderer, &sun_cam, &s_taa_final, f as f32 * 0.016);
+            if f == 38 {
+                fin_38 = px;
+            } else if f == 39 {
+                fin_39 = px;
+            }
+        }
+        let (fin_gt5, fin_max, fin_mean) = count_diff(&fin_38, &fin_39);
+        assert!(
+            fin_max < 25 && fin_mean < 0.5,
+            "Static camera DebugView::Final under TAA (f38 vs f39) must remain temporally stable (max={fin_max}, mean={fin_mean:.3}, >5={fin_gt5})"
+        );
+
+        // --- TEST F: Scaled coarse instance (scale = 8x, local res=0.10m -> world res=0.80m) at grazing angle ---
+        let mut scaled_splats: Vec<SplatGpu> = Vec::new();
+        let mut scaled_iids: Vec<u32> = Vec::new();
+        let loc_cov = covariance_from_basis(glam::Vec3::X, glam::Vec3::Z, glam::Vec3::Y, 0.065, 0.065, 0.0056);
+        for gz in -15i32..=15i32 {
+            for gx in -15i32..=15i32 {
+                let hash = ((gx.wrapping_mul(73856093) ^ gz.wrapping_mul(19349663)) as u32) & 0xFF;
+                let jy = ((hash as f32 / 255.0) - 0.5) * 0.004;
+                scaled_splats.push(SplatGpu::new(
+                    glam::Vec3::new(gx as f32 * 0.10, jy, gz as f32 * 0.10),
+                    0.98,
+                    loc_cov,
+                    [200, 200, 205],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                scaled_iids.push(0u32);
+            }
+        }
+        let scaled_instances = vec![GpuInstance::from_transform(
+            1,
+            glam::Mat4::from_scale(glam::Vec3::splat(8.0)),
+            true,
+        )
+        .with_material_id(0, false)];
+        let mut scaled_pool = GpuSplatPool::new(&gpu.device, scaled_splats.len());
+        scaled_pool.upload_rest_instanced(
+            &gpu.device,
+            &gpu.queue,
+            &scaled_splats,
+            &scaled_iids,
+            &scaled_instances,
+        );
+        scaled_pool.upload_materials(&gpu.device, &gpu.queue, &mats);
+        renderer.ensure_virtual_size(&gpu.device, w, h, 1);
+        let mut sc_cam = OrbitCamera::new_isometric();
+        sc_cam.projection = engine_core::camera::ProjectionMode::Perspective;
+        sc_cam.target = glam::Vec3::ZERO;
+        sc_cam.distance = 10.0;
+        sc_cam.yaw = 0.0;
+        sc_cam.pitch = 1.15;
+        let mut s_sc = settings.clone();
+        s_sc.sun_elevation_deg = 9.0;
+        s_sc.sun_azimuth_deg = 90.0;
+        let (_, _, sc_img) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &scaled_pool,
+            &scaled_splats,
+            &sc_cam,
+            &s_sc,
+            0.0,
+            1,
+        );
+        let sc_fg = sc_img.chunks_exact(4).filter(|p| p[0] == p[1] && p[1] == p[2]).count();
+        let sc_dark = sc_img.chunks_exact(4).filter(|p| p[0] == p[1] && p[1] == p[2] && p[0] < 160).count();
+        assert!(sc_fg > 10_000, "Scaled coarse plane must fill viewport (sc_fg={sc_fg})");
+        assert!(
+            (sc_dark as f32 / sc_fg as f32) < 0.01,
+            "8x scaled coarse plane (world res=0.80m) at grazing 9 deg sun must have <1% self-shadow moire (got {sc_dark}/{sc_fg})"
+        );
     }
 }

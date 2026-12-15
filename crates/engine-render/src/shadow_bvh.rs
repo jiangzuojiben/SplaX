@@ -74,24 +74,27 @@ pub struct SubClusterBuildUniform {
 /// while eliminating all 2x2 half-res quadrant flicker, odd-dimension drift, and 1px silhouette popping.
 pub const FULL_RES_SHADOW_PIXEL_THRESHOLD: u64 = 640 * 360;
 
-/// 96-byte uniform driving `rt_shadow_trace.wgsl` and `rt_shadow_denoise.wgsl`.
+/// 112-byte uniform driving `rt_shadow_trace.wgsl` and `rt_shadow_denoise.wgsl`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct RtShadowUniform {
-    /// `xyz` = normalized `sun_dir`, `w` = `tan_half_sun_angle` (0.0 for Crisp hard shadow).
+    /// `xyz` = normalized `sun_dir`, `w` = `tan_half_sun_angle` (0.0 for deterministic hard shadow).
     pub sun_dir_tan: [f32; 4],
     /// `[trace_w, trace_h, full_w, full_h]`
     pub dims: [f32; 4],
-    /// `[splat_scale, inv_splat_scale_sq, ray_normal_bias, max_trace_dist]`
+    /// `[splat_scale, inv_splat_scale_sq, shadow_normal_bias, max_trace_dist]`
     pub params_a: [f32; 4],
     /// `[spp, frame_index, bvh_node_count, flags]`
-    /// `flags`: bit0=shadows_enabled, bit1=history_valid, bit2=hiz_pretrace, bit3=is_crisp,
-    ///          bits[4..6]=quadrant_phase (fixed 0), bits[8..11]=footprint_override, bit11=animate_enabled
+    /// `flags`: bit0=shadows_enabled, bit1=history_valid, bit2=hiz_pretrace, bit3=is_deterministic_hard,
+    ///          bits[4..6]=quadrant_phase (fixed 0), bits[8..11]=footprint_override,
+    ///          bit11=animate_enabled, bit12=shadows_dynamic
     pub counts_flags: [u32; 4],
     /// `[atrous_step, temporal_blend_min, depth_sigma, normal_power]`
     pub denoise_params: [f32; 4],
     /// `[jitter_delta_x_px, jitter_delta_y_px, jitter_active, 0.0]`
     pub jitter_params: [f32; 4],
+    /// `[shadow_bias (depth_bias), shadow_alpha_cutoff, 0.0, 0.0]`
+    pub bias_params: [f32; 4],
 }
 
 #[derive(Copy, Clone)]
@@ -654,6 +657,7 @@ pub struct ShadowBvhSystem {
     // Cache & temporal state
     pub last_tlas_sig: u64,
     pub last_subcluster_sig: u64,
+    pub last_params_sig: u64,
     pub last_sun_dir: Vec3,
     pub history_valid: bool,
     pub ping: usize,
@@ -883,6 +887,7 @@ impl ShadowBvhSystem {
             last_max_trace_dist: 64.0,
             last_tlas_sig: 0,
             last_subcluster_sig: 0,
+            last_params_sig: 0,
             last_sun_dir: Vec3::ZERO,
             history_valid: false,
             ping: 0,
@@ -1104,7 +1109,7 @@ impl ShadowBvhSystem {
     }
 
     /// Prepare `RtShadowUniform` for the current frame and advance ping-pong / temporal state.
-    /// Returns `(cur_slot, prev_slot, is_crisp)` where `atrous_tmp_view` will hold the final denoised output.
+    /// Returns `(cur_slot, prev_slot, is_deterministic_hard)` where `atrous_tmp_view` will hold the final output.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_dir_shadow_frame(
         &mut self,
@@ -1114,14 +1119,19 @@ impl ShadowBvhSystem {
         sun_dir: Vec3,
         sun_tan_half: f32,
         splat_scale: f32,
+        shadow_normal_bias: f32,
+        shadow_bias: f32,
+        shadow_alpha_cutoff: f32,
         max_trace_dist: f32,
         shadows_enabled: bool,
-        is_crisp: bool,
+        is_deterministic_hard: bool,
         footprint_override: u32,
         allow_temporal_history: bool,
         is_offline_single_frame: bool,
         hiz_pretrace: bool,
         animate_enabled: bool,
+        shadows_dynamic: bool,
+        params_sig: u64,
         jitter_delta_px: [f32; 2],
         jitter_active: bool,
     ) -> (usize, usize, bool) {
@@ -1132,14 +1142,31 @@ impl ShadowBvhSystem {
             Vec3::new(0.4, 0.8, 0.4).normalize()
         };
 
-        // Reset temporal history on sun angle jump (> ~1.5 deg) or disabled temporal history
-        if !allow_temporal_history || self.last_sun_dir.dot(sun_n) < 0.9996 {
+        let eff_tan_half = if is_deterministic_hard || sun_tan_half <= 1e-5 {
+            0.0
+        } else {
+            sun_tan_half.max(0.0)
+        };
+        let hard_mode = is_deterministic_hard || eff_tan_half <= 1e-5;
+
+        let sun_dot = self.last_sun_dir.dot(sun_n);
+        // Smooth slow sun rotations (< ~1.5 deg/frame, e.g. time-of-day or slider drag) keep temporal
+        // history alive but activate anti-ghosting clamping via `eff_shadows_dynamic`.
+        let sun_moved = self.history_valid && sun_dot < 0.9999995;
+
+        // Reset temporal history on sun angle jump (> ~1.5 deg), shadow param change, or disabled temporal history
+        if !allow_temporal_history
+            || sun_dot < 0.9996
+            || self.last_params_sig != params_sig
+        {
             self.history_valid = false;
         }
         self.last_sun_dir = sun_n;
+        self.last_params_sig = params_sig;
 
         let hist_valid = self.history_valid && allow_temporal_history;
-        let spp = select_dir_shadow_spp(is_crisp, hist_valid, is_offline_single_frame);
+        let eff_shadows_dynamic = shadows_dynamic || (sun_moved && hist_valid);
+        let spp = select_dir_shadow_spp(hard_mode, hist_valid, is_offline_single_frame);
 
         // Fixed quadrant (0, 0) eliminates 4-frame cross-quadrant temporal disocclusion & period-4 flicker
         let quad_phase = 0u32;
@@ -1153,7 +1180,7 @@ impl ShadowBvhSystem {
         if hiz_pretrace {
             flags |= 1 << 2;
         }
-        if is_crisp {
+        if hard_mode {
             flags |= 1 << 3;
         }
         flags |= (quad_phase & 3) << 4;
@@ -1161,14 +1188,22 @@ impl ShadowBvhSystem {
         if animate_enabled {
             flags |= 1 << 11;
         }
+        if eff_shadows_dynamic {
+            flags |= 1 << 12;
+        }
 
         let max_d = max_trace_dist.max(12.0);
         self.last_quad_offset = [0, 0];
         self.last_max_trace_dist = max_d;
 
         let s_mult = splat_scale.max(0.2);
+        let eff_normal_bias = shadow_normal_bias.clamp(0.0, 10.0);
+        let eff_depth_bias = shadow_bias.clamp(0.0, 5.0);
+        let eff_alpha_cutoff = shadow_alpha_cutoff.clamp(0.02, 0.99);
+        let temporal_blend_min = if eff_shadows_dynamic { 0.08 } else { 0.015 };
+
         let base_u = RtShadowUniform {
-            sun_dir_tan: [sun_n.x, sun_n.y, sun_n.z, if is_crisp { 0.0 } else { sun_tan_half.max(0.0) }],
+            sun_dir_tan: [sun_n.x, sun_n.y, sun_n.z, eff_tan_half],
             dims: [
                 self.half_w as f32,
                 self.half_h as f32,
@@ -1178,17 +1213,18 @@ impl ShadowBvhSystem {
             params_a: [
                 s_mult,
                 1.0 / (s_mult * s_mult),
-                0.004,
+                eff_normal_bias,
                 max_d,
             ],
             counts_flags: [spp, self.frame_counter, self.bvh_node_count, flags],
-            denoise_params: [1.0, 0.04, 0.04, 32.0],
+            denoise_params: [1.0, temporal_blend_min, 0.04, 32.0],
             jitter_params: [
                 jitter_delta_px[0],
                 jitter_delta_px[1],
                 if jitter_active { 1.0 } else { 0.0 },
                 0.0,
             ],
+            bias_params: [eff_depth_bias, eff_alpha_cutoff, 0.0, 0.0],
         };
         queue.write_buffer(&self.rt_u_buf, 0, bytemuck::bytes_of(&base_u));
 
@@ -1205,7 +1241,7 @@ impl ShadowBvhSystem {
         self.ping = cur_slot;
         self.history_valid = allow_temporal_history;
         self.frame_counter = self.frame_counter.wrapping_add(1);
-        (cur_slot, prev_slot, is_crisp)
+        (cur_slot, prev_slot, hard_mode)
     }
 
     pub fn last_quad_phase(&self) -> u32 {
@@ -1286,7 +1322,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ShadowBvhNodeGpu>(), 32);
         assert_eq!(std::mem::size_of::<QuantizedAabb8B>(), 8);
         assert_eq!(std::mem::size_of::<SubClusterBuildUniform>(), 32);
-        assert_eq!(std::mem::size_of::<RtShadowUniform>(), 96);
+        assert_eq!(std::mem::size_of::<RtShadowUniform>(), 112);
     }
 
     #[test]

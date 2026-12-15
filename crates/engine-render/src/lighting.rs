@@ -788,7 +788,19 @@ pub fn prepare_frame_lighting_full(
     let pcss_light_size = input
         .pcss_light_size
         .unwrap_or(settings.lighting.pcss_light_size)
-        .clamp(0.001, 1.0);
+        .clamp(0.0, 2.0);
+    let eff_shadow_bias = if (input.sun_shadow_bias - 0.0025).abs() > 1e-6 {
+        input.sun_shadow_bias
+    } else {
+        settings.lighting.shadow_bias
+    }
+    .clamp(0.0, 5.0);
+    let eff_normal_bias = if (input.sun_normal_bias - 0.045).abs() > 1e-6 {
+        input.sun_normal_bias
+    } else {
+        settings.lighting.shadow_normal_bias
+    }
+    .clamp(0.0, 10.0);
     let pcss_min_tx = settings.lighting.pcss_min_penumbra_texels.clamp(0.25, 32.0);
     let pcss_max_tx = settings
         .lighting
@@ -819,9 +831,9 @@ pub fn prepare_frame_lighting_full(
         // Filled by pipeline.rs with [bvh_node_count, dir_q_off_x, dir_q_off_y, max_trace_dist]
         dir_shadow_splits: [0.0, 0.0, 0.0, 64.0],
         shadow_params: [
-            input.sun_shadow_bias,
-            input.sun_normal_bias,
-            settings.lighting.shadow_alpha_cutoff,
+            eff_shadow_bias,
+            eff_normal_bias,
+            settings.lighting.shadow_alpha_cutoff.clamp(0.02, 0.99),
             0.0,
         ],
         shadow_flags: [

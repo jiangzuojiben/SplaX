@@ -3252,8 +3252,15 @@ pub fn collect_scene_lighting_input(
 
     if let Some((_, _, dl)) = resolve_active_directional_light_with_id(world) {
         out.sun_cast_shadows = settings.lighting.shadows_enabled && dl.cast_shadows;
-        out.sun_shadow_bias = dl.shadow_bias;
-        out.sun_normal_bias = dl.normal_bias;
+        // Prefer explicit non-default DirectionalLightComp overrides while allowing
+        // RenderSettings.lighting shadow biases to take effect when the entity uses defaults.
+        let dl_defaults = DirectionalLightComp::default();
+        if (dl.shadow_bias - dl_defaults.shadow_bias).abs() > 1e-6 {
+            out.sun_shadow_bias = dl.shadow_bias;
+        }
+        if (dl.normal_bias - dl_defaults.normal_bias).abs() > 1e-6 {
+            out.sun_normal_bias = dl.normal_bias;
+        }
         out.sun_cascade_count = dl.cascade_count.clamp(1, 2);
         if dl.pcss_light_size.is_some() {
             out.pcss_light_size = dl.pcss_light_size;
@@ -4454,5 +4461,54 @@ mod tests {
         let sl = &input.local_lights[0];
         assert_eq!(sl.cookie_uri, "textures/blinds_gobo.png");
         assert!((sl.cookie_rotation_deg - 45.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn collect_scene_lighting_merges_directional_light_overrides() {
+        let mut world = GameWorld::new(SceneMeta::default());
+        let sun_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Sun".into(),
+                ..Default::default()
+            }
+            .with_comp("directional_light", &DirectionalLightComp::default()),
+        );
+        world.rebuild_children_and_transforms();
+
+        // 1. DirectionalLightComp uses defaults -> RenderSettings.lighting biases & pcss_light_size apply
+        let mut settings = RenderSettings::default();
+        settings.lighting.shadow_bias = 0.04;
+        settings.lighting.shadow_normal_bias = 0.65;
+        settings.lighting.pcss_light_size = 0.0;
+        let out = collect_scene_lighting_input(&world, Vec3::splat(-50.0), Vec3::splat(50.0), &settings);
+        assert!((out.sun_shadow_bias - 0.04).abs() < 1e-6);
+        assert!((out.sun_normal_bias - 0.65).abs() < 1e-6);
+        assert_eq!(out.pcss_light_size, None);
+
+        // 2. Non-default DirectionalLightComp overrides take priority over RenderSettings.lighting
+        let mut world_ovr = GameWorld::new(SceneMeta::default());
+        let mut dl_ovr = DirectionalLightComp::default();
+        dl_ovr.shadow_bias = 0.08;
+        dl_ovr.normal_bias = 1.25;
+        dl_ovr.pcss_light_size = Some(0.12);
+        let _ = sun_id;
+        world_ovr.spawn_blueprint(
+            EntityBlueprint {
+                name: "SunOverride".into(),
+                ..Default::default()
+            }
+            .with_comp("directional_light", &dl_ovr),
+        );
+        world_ovr.rebuild_children_and_transforms();
+
+        let out_ovr = collect_scene_lighting_input(
+            &world_ovr,
+            Vec3::splat(-50.0),
+            Vec3::splat(50.0),
+            &settings,
+        );
+        assert!((out_ovr.sun_shadow_bias - 0.08).abs() < 1e-6);
+        assert!((out_ovr.sun_normal_bias - 1.25).abs() < 1e-6);
+        assert_eq!(out_ovr.pcss_light_size, Some(0.12));
     }
 }

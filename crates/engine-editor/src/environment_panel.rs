@@ -13,7 +13,6 @@ use engine_runtime::host::EngineHost;
 
 type CommandVec = Vec<(EngineCommand, Option<String>)>;
 
-const SHADOW_RESOLUTIONS: [u32; 4] = [256, 512, 1024, 2048];
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum EnvFilterCategory {
@@ -269,7 +268,10 @@ pub fn draw_environment_panel(
                         let mut l = s.lighting.clone();
                         let mut changed = false;
 
-                        changed |= ui.checkbox(&mut l.shadows_enabled, "3DGS Shadows").changed();
+                        changed |= ui
+                            .checkbox(&mut l.shadows_enabled, "3DGS RT Shadows (Cluster-BVH)")
+                            .on_hover_text("Directional sun shadows use 2-level Cluster-BVH Ray-Gaussian tracing + spatiotemporal denoising.")
+                            .changed();
                         if l.shadows_enabled {
                             ui.indent("env_shadows_opts", |ui| {
                                 egui::ComboBox::from_label("Shadow Filter")
@@ -285,54 +287,15 @@ pub fn draw_environment_panel(
                                                 .changed();
                                         }
                                     });
-                                egui::ComboBox::from_label("Shadow Resolution")
-                                    .selected_text(format!("{}×{}", l.shadow_resolution, l.shadow_resolution))
-                                    .show_ui(ui, |ui| {
-                                        for res in SHADOW_RESOLUTIONS {
-                                            changed |= ui
-                                                .selectable_value(
-                                                    &mut l.shadow_resolution,
-                                                    res,
-                                                    format!("{res}×{res}"),
-                                                )
-                                                .changed();
-                                        }
-                                    });
-                                if l.shadow_filter == ShadowFilterMode::Pcss {
+                                if l.shadow_filter != ShadowFilterMode::CrispPixelSnapped {
                                     changed |= ui
                                         .add(
-                                            egui::Slider::new(&mut l.pcss_light_size, 0.05..=8.0)
-                                                .text("PCSS Light Size"),
+                                            egui::Slider::new(&mut l.pcss_light_size, 0.0..=2.0)
+                                                .text("RT Sun Light Size"),
                                         )
-                                        .changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut l.pcss_min_penumbra_texels,
-                                                0.25..=6.0,
-                                            )
-                                            .text("PCSS Min Penumbra"),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut l.pcss_max_penumbra_texels,
-                                                1.0..=32.0,
-                                            )
-                                            .text("PCSS Max Penumbra"),
-                                        )
+                                        .on_hover_text("Directional sun cone angular softness for Cluster-BVH RT shadows (0.0 = deterministic hard rays, zero temporal jitter).")
                                         .changed();
                                 }
-                                changed |= ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut l.voxel_soft_shadow_strength,
-                                            0.0..=1.0,
-                                        )
-                                        .text("Voxel Soft Shadow"),
-                                    )
-                                    .changed();
                                 ui.horizontal(|ui| {
                                     ui.label("Shadow Tint:");
                                     changed |= ui.color_edit_button_rgb(&mut l.shadow_tint).changed();
@@ -342,21 +305,34 @@ pub fn draw_environment_panel(
                                         egui::Slider::new(&mut l.shadow_alpha_cutoff, 0.05..=0.95)
                                             .text("Shadow Alpha Cutoff"),
                                     )
+                                    .on_hover_text("Minimum Ray-Gaussian hit alpha required to occlude directional shadow rays.")
                                     .changed();
-                                if !has_dir_light {
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(&mut l.shadow_bias, 0.0..=0.02)
-                                                .text("Shadow Depth Bias"),
-                                        )
-                                        .changed();
-                                }
                                 changed |= ui
                                     .add(
-                                        egui::Slider::new(&mut l.shadow_normal_bias, 0.0..=0.25)
+                                        egui::Slider::new(&mut l.shadow_bias, 0.0..=0.10)
+                                            .text("Shadow Depth Bias (t_min)"),
+                                    )
+                                    .on_hover_text(if has_dir_light {
+                                        "Minimum ray t_min along sun direction (overridden by DirectionalLightComp when non-default)."
+                                    } else {
+                                        "Minimum ray t_min along sun direction (scaled adaptively at grazing angles)."
+                                    })
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut l.shadow_normal_bias, 0.0..=2.0)
                                             .text("Shadow Normal Bias"),
                                     )
+                                    .on_hover_text(if has_dir_light {
+                                        "Ray origin offset along surface normal (overridden by DirectionalLightComp when non-default)."
+                                    } else {
+                                        "Ray origin offset along surface normal (scaled adaptively at grazing angles)."
+                                    })
                                     .changed();
+                                ui.small(
+                                    egui::RichText::new("Directional shadows use Cluster-BVH RT (legacy CSM resolution/cascade/voxel fields are retained for scene compatibility only).")
+                                        .color(theme::TEXT_MUTED),
+                                );
                             });
                         }
 

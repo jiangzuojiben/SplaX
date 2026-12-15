@@ -46,10 +46,11 @@ struct SplatClusterGpu {
 struct RtShadowUniform {
     sun_dir_tan: vec4<f32>,   // xyz = normalized sun_dir, w = tan_half_sun_angle
     dims: vec4<f32>,          // x = trace_w, y = trace_h, z = full_w, w = full_h
-    params_a: vec4<f32>,      // x = splat_scale, y = inv_splat_scale_sq, z = ray_normal_bias, w = max_trace_dist
+    params_a: vec4<f32>,      // x = splat_scale, y = inv_splat_scale_sq, z = shadow_normal_bias, w = max_trace_dist
     counts_flags: vec4<u32>,  // x = spp, y = frame_index, z = bvh_node_count, w = flags
     denoise_params: vec4<f32>,
     jitter_params: vec4<f32>,
+    bias_params: vec4<f32>,   // x = shadow_bias (depth_bias), y = shadow_alpha_cutoff, z = 0, w = 0
 };
 
 // 6/8 Storage Buffers, 5/16 Sampled Textures, 1 Storage Texture
@@ -148,6 +149,7 @@ fn trace_bvh_shadow_ray(
     n_world: vec3<f32>,
     ray_o: vec3<f32>,
     ray_d: vec3<f32>,
+    ray_eps: f32,
     t_min: f32,
     t_max: f32
 ) -> vec2<f32> {
@@ -165,7 +167,11 @@ fn trace_bvh_shadow_ray(
 
     let s_mult = rt_u.params_a.x;
     let inv_scale_sq = rt_u.params_a.y;
-    let self_plane_eps = max(rt_u.params_a.z * 0.85, 0.0025);
+    let self_plane_eps = max(ray_eps * 0.85, 0.0025);
+    let alpha_cutoff = clamp(rt_u.bias_params.y, 0.02, 0.99);
+    // Conservative 4-bit quantized opacity lower bound matching `shadow_bvh_build.wgsl` (`ceil(op * 15)`).
+    let min_op_q4 = u32(floor(alpha_cutoff * 15.0));
+    let ray_nol = max(dot(n_world, ray_d), 0.05);
     let fp_override = (rt_u.counts_flags.w >> 8u) & 7u;
     let total_splats = arrayLength(&raw_splats);
     let inst_len = arrayLength(&instances);
@@ -180,6 +186,8 @@ fn trace_bvh_shadow_ray(
     var loc_inv_d = inv_d;
     var loc_p = world_pos;
     var loc_n_plane = n_world;
+    var loc_inst_scale = 1.0;
+    var loc_inst_op_mul = 1.0;
     var loc_valid = true;
 
     var stack: array<u32, 32>;
@@ -249,6 +257,8 @@ fn trace_bvh_shadow_ray(
                 loc_inv_d = inv_d;
                 loc_p = world_pos;
                 loc_n_plane = n_world;
+                loc_inst_scale = 1.0;
+                loc_inst_op_mul = 1.0;
                 loc_valid = true;
             }
         } else if (cached_inst != inst_idx) {
@@ -268,9 +278,18 @@ fn trace_bvh_shadow_ray(
                     dot(inst.model[1].xyz, n_world),
                     dot(inst.model[2].xyz, n_world)
                 );
+                loc_inst_scale = max(
+                    length(inst.model[0].xyz),
+                    max(length(inst.model[1].xyz), length(inst.model[2].xyz))
+                );
+                loc_inst_op_mul = select(
+                    1.0,
+                    clamp(inst.tint_material.w, 0.0, 1.0),
+                    (inst.entity_id_flags.z & 8u) != 0u
+                );
             }
         }
-        if (!loc_valid) {
+        if (!loc_valid || loc_inst_op_mul < alpha_cutoff) {
             continue;
         }
 
@@ -285,6 +304,14 @@ fn trace_bvh_shadow_ray(
             continue;
         }
 
+        let cl_world_scale = max(cl.max_scale * loc_inst_scale * s_mult, 1e-4);
+        let cl_max_t_guard = clamp(
+            max(cl_world_scale * 2.2, (3.2 * cl_world_scale) / ray_nol),
+            0.04,
+            16.0
+        );
+        let cl_max_plane_guard = max(self_plane_eps, cl_world_scale * 0.45);
+
         let bucket_base = cid * SUB_CLUSTER_BUCKET_STRIDE;
         let perm_base = cid * SUB_CLUSTER_PERM_WORDS;
 
@@ -295,7 +322,7 @@ fn trace_bvh_shadow_ray(
         // Level 1 inside cluster: 4 macro-groups (64 splats each)
         for (var g = 0u; g < 4u; g = g + 1u) {
             let mg = sub_buckets[bucket_base + g];
-            if (quantized_aabb_count(mg) == 0u) {
+            if (quantized_aabb_count(mg) == 0u || ((mg.max_yz_meta >> 20u) & 0xFu) < min_op_q4) {
                 continue;
             }
             let mg_min = decode_quantized_aabb_min(mg, p_min, p_ext);
@@ -311,7 +338,7 @@ fn trace_bvh_shadow_ray(
                 let b_idx = b0 + lb;
                 let qb = sub_buckets[bucket_base + 4u + b_idx];
                 let b_cnt = quantized_aabb_count(qb);
-                if (b_cnt == 0u) {
+                if (b_cnt == 0u || ((qb.max_yz_meta >> 20u) & 0xFu) < min_op_q4) {
                     continue;
                 }
                 let b_min = decode_quantized_aabb_min(qb, p_min, p_ext);
@@ -362,25 +389,69 @@ fn trace_bvh_shadow_ray(
                         is_disc = fp_u == 1u;
                     }
 
+                    let sp_opacity = clamp(sp_g.pos_density.w * loc_inst_op_mul, 0.0, 1.0);
+                    if (sp_opacity < alpha_cutoff) {
+                        continue;
+                    }
+
                     let hit = intersect_gaussian_adjugate(
                         loc_o,
                         loc_d,
                         mu,
                         sp_g.cov0_color.xyz,
                         sp_g.cov1_kind.xyz,
-                        clamp(sp_g.pos_density.w, 0.0, 1.0),
+                        sp_opacity,
                         inv_scale_sq,
                         is_disc,
                         t_min,
                         t_max
                     );
-                    if (hit.alpha > 0.02) {
-                        // Scale-adaptive receiver-plane self-hit guard: skip jittered same-surface splats near t=0
-                        // while preserving 90-deg corner occluders (tight on dense scenes, clean on coarse pixel-art splats!)
-                        let self_t_guard = clamp(cl.max_scale * 1.5, 0.04, 0.16);
-                        let self_plane_guard = max(self_plane_eps, cl.max_scale * 0.45);
-                        if (hit.t < self_t_guard && dot(mu - loc_p, loc_n_plane) <= self_plane_guard) {
-                            continue;
+                    if (hit.alpha >= alpha_cutoff) {
+                        // Fast early-skip for distant / elevated occluders: only evaluate the covariance
+                        // normal self-hit guard when hit.t and plane_h can actually fall inside the guard zone.
+                        if (hit.t < cl_max_t_guard) {
+                            let plane_h = dot(mu - loc_p, loc_n_plane);
+                            if (plane_h <= cl_max_plane_guard) {
+                                // World-scale & grazing-angle adaptive receiver-plane self-hit guard:
+                                // `sigma_n^2 = n_world^T (M Sigma_local M^T) n_world = loc_n_plane^T Sigma_local loc_n_plane`
+                                // Distinguish coplanar flat receiver splats from perpendicular walls/curbs so
+                                // coarse flat planes (res 0.4..0.85 m) stay moire-free at grazing angles WITHOUT
+                                // erasing low vertical wall/curb contact shadows!
+                                let c0 = sp_g.cov0_color.xyz;
+                                let c1 = sp_g.cov1_kind.xyz;
+                                let sn_vec = vec3<f32>(
+                                    c0.x * loc_n_plane.x + c0.y * loc_n_plane.y + c0.z * loc_n_plane.z,
+                                    c0.y * loc_n_plane.x + c1.x * loc_n_plane.y + c1.y * loc_n_plane.z,
+                                    c0.z * loc_n_plane.x + c1.y * loc_n_plane.y + c1.z * loc_n_plane.z
+                                );
+                                let splat_sigma_n = sqrt(max(dot(loc_n_plane, sn_vec), 0.0)) * s_mult;
+                                let splat_world_r = max(
+                                    sqrt(max(max(c0.x, c1.x), c1.z)) * loc_inst_scale * s_mult,
+                                    1e-4
+                                );
+                                let eff_scale = max(splat_world_r, cl_world_scale * 0.5);
+                                let is_coplanar = splat_sigma_n < splat_world_r * 0.65;
+                                let self_plane_guard = select(
+                                    self_plane_eps,
+                                    max(self_plane_eps, min(2.2 * splat_sigma_n + 0.18 * eff_scale, eff_scale * 0.45)),
+                                    is_coplanar
+                                );
+                                let self_t_guard = select(
+                                    clamp(eff_scale * 1.8, 0.04, 1.5),
+                                    clamp(
+                                        max(
+                                            eff_scale * 1.6,
+                                            (2.8 * splat_sigma_n + 0.35 * eff_scale) / ray_nol
+                                        ),
+                                        0.04,
+                                        16.0
+                                    ),
+                                    is_coplanar
+                                );
+                                if (hit.t < self_t_guard && plane_h <= self_plane_guard) {
+                                    continue;
+                                }
+                            }
                         }
                         trans = trans * (1.0 - hit.alpha);
                         best_hit_t = min(best_hit_t, hit.t);
@@ -443,14 +514,20 @@ fn cs_rt_dir_shadow_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let px_uv = (vec2<f32>(full_px) + vec2<f32>(0.5)) / vec2<f32>(full_dims);
     let world_pos = reconstruct_world_pos_rt(px_uv, depth);
-    let ray_eps = max(rt_u.params_a.z, 0.002);
+    let normal_bias = max(rt_u.params_a.z, 0.0);
+    let depth_bias = max(rt_u.bias_params.x, 0.0);
+    let grazing_boost = clamp(0.22 / max(nol, 0.12), 0.22, 1.85);
+    let ray_eps = max(normal_bias * grazing_boost, 0.002);
     let ray_o = world_pos + n * ray_eps;
+    let t_min = max(depth_bias * clamp(1.0 / max(nol, 0.15), 1.0, 6.67), 0.002);
     let t_max = max(rt_u.params_a.w, 8.0);
-    let tan_half = select(rt_u.sun_dir_tan.w, 0.0, is_crisp);
+    let is_hard_shadow = is_crisp || rt_u.sun_dir_tan.w <= 1e-5;
+    let tan_half = select(rt_u.sun_dir_tan.w, 0.0, is_hard_shadow);
 
-    let spp = clamp(rt_u.counts_flags.x, 1u, 16u);
-    let frame_idx = rt_u.counts_flags.y;
+    let spp = select(clamp(rt_u.counts_flags.x, 1u, 16u), 1u, is_hard_shadow);
+    let frame_idx = rt_u.counts_flags.y & 1023u;
     let bn = textureLoad(blue_noise, hpx & vec2<i32>(63), 0).rg;
+    let min_ray_nol = min(nol * 0.5, 0.015);
 
     var vis_sum = 0.0;
     var hit_dist_sum = 0.0;
@@ -461,7 +538,15 @@ fn cs_rt_dir_shadow_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         // R2 quasi-random spatiotemporal sequence offset over tiled 64x64 blue noise
         let u1 = fract(bn.x + sample_idx * 0.7548776662);
         let u2 = fract(bn.y + sample_idx * 0.5698402910);
-        let ray_d = sample_cone_dir(sun_dir, tan_half, u1, u2);
+        var ray_d = sample_cone_dir(sun_dir, tan_half, u1, u2);
+        // Prevent soft-shadow cone rays from dipping below the receiver's tangent plane at steep grazing angles
+        // (`nol < tan_half`), which otherwise shoots downward into hollow/double-sided plate undersides.
+        if (tan_half > 1e-5) {
+            let d_nol = dot(n, ray_d);
+            if (d_nol < min_ray_nol) {
+                ray_d = normalize(ray_d + n * (min_ray_nol - d_nol));
+            }
+        }
 
         var r_vis = 1.0;
         var r_hit = t_max;
@@ -475,7 +560,7 @@ fn cs_rt_dir_shadow_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         if (!hiz_occluded) {
-            let res = trace_bvh_shadow_ray(world_pos, n, ray_o, ray_d, 0.002, t_max);
+            let res = trace_bvh_shadow_ray(world_pos, n, ray_o, ray_d, ray_eps, t_min, t_max);
             r_vis = res.x;
             r_hit = res.y;
         }

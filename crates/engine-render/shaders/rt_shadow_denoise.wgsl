@@ -17,10 +17,11 @@
 struct RtShadowUniform {
     sun_dir_tan: vec4<f32>,   // xyz = normalized sun_dir, w = tan_half_sun_angle
     dims: vec4<f32>,          // x = trace_w, y = trace_h, z = full_w, w = full_h
-    params_a: vec4<f32>,      // x = splat_scale, y = inv_splat_scale_sq, z = ray_normal_bias, w = max_trace_dist
+    params_a: vec4<f32>,      // x = splat_scale, y = inv_splat_scale_sq, z = shadow_normal_bias, w = max_trace_dist
     counts_flags: vec4<u32>,  // x = spp, y = frame_index, z = bvh_node_count, w = flags
     denoise_params: vec4<f32>,// x = atrous_step, y = temporal_blend_min, z = depth_sigma, w = normal_power
     jitter_params: vec4<f32>, // x = jitter_delta_x_px, y = jitter_delta_y_px, z = jitter_active, w = unused
+    bias_params: vec4<f32>,   // x = shadow_bias (depth_bias), y = shadow_alpha_cutoff, z = 0, w = 0
 };
 
 // Shared Group 0 layout across both entry points (strictly <= 7/16 sampled textures, 0 storage buffers)
@@ -85,26 +86,28 @@ fn cs_rt_dir_shadow_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    // Crisp deterministic shadows (tan_half == 0) have zero ray variance -> bypass temporal blend completely (0.000 jitter!)
-    if (is_crisp) {
+    // Deterministic hard shadows (`crisp_pixel_snapped` or `pcss_light_size == 0`) have zero ray variance -> bypass temporal blend completely (0.000 jitter!)
+    let is_hard_shadow = is_crisp || rt_u.sun_dir_tan.w <= 1e-5;
+    if (is_hard_shadow) {
         textureStore(out_shadow, hpx, vec4<f32>(cur_vis, 0.0, 1.0, cur_hit));
         return;
     }
 
-    // 3x3 spatial moments of current raw visibility (for variance estimation & anti-ghosting clamping)
+    // 5x5 spatial moments of current raw visibility (reduces 1-spp Bernoulli variance collapse on distant penumbras)
     var m1 = 0.0;
     var m2 = 0.0;
     var w_sum = 0.0;
     let d_sig = max(cur_depth * 0.05, 0.08);
-    for (var dy = -1; dy <= 1; dy = dy + 1) {
-        for (var dx = -1; dx <= 1; dx = dx + 1) {
+    for (var dy = -2; dy <= 2; dy = dy + 1) {
+        for (var dx = -2; dx <= 2; dx = dx + 1) {
             let np = clamp(hpx + vec2<i32>(dx, dy), vec2<i32>(0), half_dims - vec2<i32>(1));
             let s = textureLoad(raw_or_src_shadow, np, 0);
             if (s.a < 0.5) {
                 continue;
             }
             let d_diff = abs(s.b - cur_depth) / d_sig;
-            let w = exp(-d_diff * d_diff);
+            let dist2 = f32(dx * dx + dy * dy);
+            let w = exp(-d_diff * d_diff - dist2 * 0.12);
             m1 = m1 + s.r * w;
             m2 = m2 + s.r * s.r * w;
             w_sum = w_sum + w;
@@ -183,23 +186,64 @@ fn cs_rt_dir_shadow_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    if (acc_hw < 0.05) {
-        textureStore(out_shadow, hpx, vec4<f32>(cur_vis, spatial_var, 1.0, cur_hit));
+    let shadows_dynamic = (flags & (1u << 12u)) != 0u;
+    let speed = length(vel * full_dims_f);
+
+    if (acc_hw < 1e-4 && jitter_active && speed < 0.05) {
+        // Under static-camera TAA/FSR2 Halton jitter, 1px silhouettes can miss the 2x2 bilinear footprint
+        // by a half-res texel; check 4 axial neighbors before falling back to disocclusion reset.
+        let offs = array<vec2<i32>, 4>(
+            vec2<i32>(-1, 0),
+            vec2<i32>(1, 0),
+            vec2<i32>(0, -1),
+            vec2<i32>(0, 1)
+        );
+        for (var k = 0; k < 4; k = k + 1) {
+            let ppx = clamp(hpx + offs[k], vec2<i32>(0), half_dims - vec2<i32>(1));
+            let pg = textureLoad(prev_geom_tex, ppx, 0);
+            if (pg.x >= 900.0) {
+                continue;
+            }
+            let d_ok = abs(pg.x - cur_depth) <= depth_thresh;
+            let pn = decode_octahedral_normal(pg.yz);
+            let n_ok = dot(pn, cur_n) >= norm_thresh;
+            let inst_ok = abs(pg.w - cur_inst_h) < (0.5 / 1024.0);
+            if (d_ok && n_ok && inst_ok) {
+                acc_hist = acc_hist + textureLoad(prev_shadow_hist, ppx, 0);
+                acc_hw = acc_hw + 1.0;
+            }
+        }
+    }
+
+    if (acc_hw < 1e-4) {
+        // Use depth-weighted 5x5 spatial mean on disocclusion reset to prevent 1-spp binary {0, 255} flashes
+        let init_v = select(cur_vis, mean_v, w_sum > 1.5);
+        textureStore(out_shadow, hpx, vec4<f32>(init_v, spatial_var, 1.0, cur_hit));
         return;
     }
 
     let hist = acc_hist / acc_hw;
-    let prev_len = clamp(hist.b, 0.0, 24.0);
-    let new_len = min(prev_len + 1.0, 24.0);
+    let is_stationary_static = (!shadows_dynamic) && (speed < 0.05);
+    let max_len = select(select(24.0, 12.0, shadows_dynamic), 64.0, is_stationary_static);
+    let prev_len = clamp(hist.b, 0.0, max_len);
+    let new_len = min(prev_len + 1.0, max_len);
 
-    // Neighborhood variance clamping (wider when stationary/converged, tighter when moving)
-    let speed = length(vel * full_dims_f);
-    let clamp_gamma = mix(2.0, 0.95, clamp(speed * 0.25, 0.0, 1.0));
-    let v_lo = clamp(mean_v - clamp_gamma * max(spatial_std, 0.06), 0.0, 1.0);
-    let v_hi = clamp(mean_v + clamp_gamma * max(spatial_std, 0.06), 0.0, 1.0);
-    let clamped_hist_v = clamp(hist.r, v_lo, v_hi);
+    // On stationary pixels with static shadow casters and stationary sun, geometry passed disocclusion validation
+    // and true visibility is invariant across frames: avoid collapsing converged history onto 1-spp streaks!
+    // When moving camera or when dynamic casters / sun angle changed, apply sample-count-aware 5x5 variance clamping.
+    var clamped_hist_v = hist.r;
+    if (!is_stationary_static) {
+        let mc_std_floor = max(0.06, 0.35 / sqrt(max(w_sum, 1.0)));
+        let hist_std_term = select(sqrt(max(hist.g, 0.0)) * 0.5, 0.0, shadows_dynamic);
+        let eff_std = max(spatial_std, max(hist_std_term, mc_std_floor));
+        let cam_gamma = mix(2.2, 1.15, clamp(speed * 0.25, 0.0, 1.0));
+        let clamp_gamma = select(cam_gamma, min(cam_gamma, 1.45), shadows_dynamic);
+        let v_lo = clamp(mean_v - clamp_gamma * eff_std, 0.0, 1.0);
+        let v_hi = clamp(mean_v + clamp_gamma * eff_std, 0.0, 1.0);
+        clamped_hist_v = clamp(hist.r, v_lo, v_hi);
+    }
 
-    let min_alpha = clamp(rt_u.denoise_params.y, 0.03, 0.35);
+    let min_alpha = clamp(rt_u.denoise_params.y, 0.01, 0.35);
     let alpha = max(1.0 / new_len, min_alpha);
     let out_v = mix(clamped_hist_v, cur_vis, alpha);
     let out_hit = mix(hist.a, cur_hit, alpha);
@@ -239,8 +283,8 @@ fn cs_rt_dir_shadow_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     let q_off = QUADRANT_OFFSETS[quad_phase];
     let center = textureLoad(raw_or_src_shadow, hpx, 0);
 
-    // Crisp hard shadow mode: pass through untouched for razor-sharp pixel edges
-    if (is_crisp) {
+    // Deterministic hard shadow mode (`crisp_pixel_snapped` or `pcss_light_size == 0`): pass through untouched
+    if (is_crisp || rt_u.sun_dir_tan.w <= 1e-5) {
         textureStore(out_shadow, hpx, center);
         return;
     }

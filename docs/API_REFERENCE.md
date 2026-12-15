@@ -494,8 +494,9 @@ export type WindSample = {
   - `none` (`3`, alias `none_pbr` / `raw_hdr`, v0.6.1 新增)：原始 HDR PBR 直通模式，跳过像素量化、轮廓描边与边缘超采样（`effective_pixel_scale() == 1`）
 - **`GlyphAsciiSettings`** (`GlyphCharsetMode` & `GlyphColorMode`)：
   - `cell_size_px` (`4..=24`, 默认 `8`), `charset_mode`: `ascii_density` | `block_shade` | `botanical_glyph` | `custom_atlas`, `color_mode`: `quantized_splat_color` | `monochrome_tinted` | `terminal_duotone`, `fg_tint` *(sRGB `[0..1]^3`)*, `bg_color` *(sRGB `[0..1]^3`, 默认 `[0.03, 0.03, 0.035]`)*, `fg_boost` (`1.25`), `bg_mix` (`0.55`), `depth_edge_weight`, `jitter_stability`, `custom_atlas_slot`, `atlas_cols`, `atlas_rows`
-- **`PainterlySettings`**（含 Painterly 2.0 / **3.0** 能力，`PainterlyUniform` 336 字节）：
-  - **Painterly 3.0 媒介与物理参数** *(v0.6.1 新增)*：`medium: PainterlyMedium`（`oil` [雕塑感油画] | `impasto` [厚涂高浮雕] | `watercolor` [冷压水彩晕染]）、`edge_overhang_px`（`0.0..=10.0`，受 Early-Z 深度保护约束的轮廓自然外溢像素上限）、`watercolor_edge_darkening`（`0.0..=1.0`，水彩干边颜料聚集）、`watercolor_granulation`（`0.0..=1.0`，冷压纸谷矿物颜料沉淀）、`watercolor_paper_reserve`（`0.0..=1.0`，高光留白呼吸感）
+- **`PainterlySettings`**（含 Painterly 2.0 / **3.0** 能力，`PainterlyUniform` 368 字节）：
+  - **Painterly 3.0 媒介与物理参数** *(v0.6.1 新增，v0.7.3 扩展 `AnimeCel`)*：`medium: PainterlyMedium`（`oil` [雕塑感油画] | `impasto` [厚涂高浮雕] | `watercolor` [冷压水彩晕染] | `anime_cel` [日漫赛璐璐与尖头手绘笔触，别名 `anime`/`manga`/`cel`]）、`edge_overhang_px`（`0.0..=10.0`，受 Early-Z 深度保护约束的轮廓自然外溢像素上限）、`watercolor_edge_darkening`（`0.0..=1.0`，水彩干边颜料聚集）、`watercolor_granulation`（`0.0..=1.0`，冷压纸谷矿物颜料沉淀）、`watercolor_paper_reserve`（`0.0..=1.0`，高光留白呼吸感）
+  - **日漫赛璐璐手绘笔触参数** *(v0.7.3 新增，对应一键 Preset `painterly_anime_cel` / `anime_cel` / `anime` / `manga`)*：`anime_cel_steps`（`2..=5`，默认 `3`，感知对数赛璐璐明暗色阶数）、`anime_cel_softness`（`0.02..=0.50`，默认 `0.14`，色阶交界柔和度）、`anime_rim_strength`（`0.0..=1.5`，默认 `0.55`，硬边逆光轮廓光带强度）、`anime_shadow_hatch`（`0.0..=1.0`，默认 `0.25`，暗部 45° 轻斜线排线强度）、`anime_shadow_tint_srgb`（默认 `[0.56, 0.62, 0.88]`，日系通透冷紫蓝暗部偏移）；配合非对称尖头马克笔 SDF 笔触与光影感知压感融色 G 笔勾线（色トレス）
   - 笔刷几何 (`brush_size`, `brush_length`, `brush_thinness`, `brush_roundness`, `brush_bend`, `brush_softness`)、刷毛与颜料 (`bristle_density`, `grain_strength`, `streak_length`, `edge_paint_load`, `paint_opacity`, `hue_variation`, `value_variation`, `saturation_boost`)、流向与景深自适应 (`flow_align_strength`, `depth_adaptive_enabled`, `depth_influence`, `detail_influence`, `min_size_mult`, `max_size_mult`)、浮雕光照与纸纹 (`relief_strength`, `impasto_specular`, `paper_strength`, `paper_scale`, `light_offset_xy`, `light_height`, `relief_light_mode`: `scene_sun` | `point2_d`, `relief_point_uv`)、手绘墨线与画廊纸边 (`ink_outline_*`, `frame_*`)、**Painterly 2.0**：`history_enabled`、`history_retention`、`motion_repaint_threshold`、`camera_reproject`、`mixbox_blend`（Kubelka-Munk 颜料混合）、`brush_zones: [PainterlyBrushZone; 4]`（4 分区 HSV 笔刷乘数）
 - **逐材质像素规则 (`PixelMaterialComp`)**：
   - `MaterialDitherRule`: `scene_default` (0) | `none` (1) | `bayer2x2` (2) | `bayer4x4` (3) | `blue_noise` (4)
@@ -519,7 +520,7 @@ export type WindSample = {
 
 - **聚类局部光与解析 LTC 面光源管线** *(v0.6.3 升级)*：
   - 容量上限：`MAX_LOCAL_LIGHTS = 1024`、`MAX_AREA_LIGHTS = 128`、`MAX_LOCAL_SHADOW_TILES = 16`、`MAX_LOCAL_SHADOW_SLOTS = 96`。
-  - **解耦阴影与自适应图集**：分离方向光 CSM 与局部 `2048×2048` 动态 `BuddyShadowAtlas`（`512/256/128` 分辨率滞回缓存、点光 6 面视锥剔除、局部透视亚纹素 `shadow_cluster_cull.wgsl` LOD）。
+  - **Cluster-BVH 光追阴影与 MegaLights** *(v0.7.0+ 替代旧版 CSM / BuddyShadowAtlas 光栅阴影图)*：方向光切换为 2 级 8-Splat Sub-Cluster BVH Ray-Gaussian 实时软阴影（`rt_dir_shadow_trace` + `rt_dir_shadow_temporal` + `rt_dir_shadow_atrous`），局部点/聚/面光使用 MegaLights 半分屏解耦光追与 ReSTIR DI，零光栅阴影图集；支持静/动态 Cluster 增量 Refit。
   - **16×9×24 共享内存双端 Froxel 聚类**：单 Froxel 最高 `64` 盏光源（点/聚光与 LTC 面光双向打包），配合 `SurfaceViewCache` 逐像素视角不变项提升与早期 `NoL` 背面剔除；内置 `64×64×2 Rgba16Float` GGX LTC LUT、`512×512×16` 10 级 GPU Mipmap `LightTextureArray`（服务纹理/流式视频 LTC 面光源与 Spot Gobo 投影）以及 `area_light_vis_pass` 直接可见发光体（严格控制在 WebGPU 默认 `7/8` Storage Buffers 与 `13/16` Sampled Textures 内）。
 
 - **`GiTier` (3 档)**：
@@ -527,10 +528,10 @@ export type WindSample = {
   - `surfel_vct` (`1`)：Sky SH/IBL + 各向异性 Surfel Clipmap VCT 多反弹漫反射 GI
   - `world_rc_vct_ssr` (`2`, 默认；兼容别名 `full_vct_ssgi_ssr` / `radiance_cascades`)：完整管线 — Sky SH/IBL + **4 级 Surfel Clipmap（含缓存全场景包围盒的远景 GI 与多速率低频静态冻结调度）** + **World-Space 3D Radiance Cascades（含时分片 Far World RC `16³×8²` Geomerics L1 SH）** + Hi-Z SSR
 - **`ShadowFilterMode` (4 种)**：
-  - `crisp_pixel_snapped` (`0`) · `bayer_dithered` (`1`) · `smooth_pcf` (`2`, 默认：确定性 16-tap Soft Vogel Disk PCF + Voxel Cone 软阴影，零蓝噪声颗粒) · `pcss` (`3`, v0.4.0 新增：Blocker Search + 接触硬化可变半影)
-  - 阴影管线在 v0.5.0 默认支持 **静/动态阴影图分离缓存** 与 GPU 级 Cluster/Shadow 剔除。
+  - `crisp_pixel_snapped` (`0`)：原生 1× 确定性硬射线（`tan_half = 0`，零随机抖动与时域混合） · `bayer_dithered` (`1`)：4×4 Bayer 有序抖动阴影（`pcss_light_size == 0.0` 时自动退化为确定性硬射线，适配 `pixel_scale > 1` 像素风格） · `smooth_pcf` (`2`, 默认：Cluster-BVH RT 软阴影 + 时空/À-Trous 降噪) · `pcss` (`3`：Cluster-BVH 接触硬化可变半影软阴影)
 - **`LightingSettings` 核心字段**：
-  - **阴影与 PCSS**：`shadows_enabled`, `shadow_filter`, `shadow_resolution` (默认 `1024`), `shadow_alpha_cutoff` (`0.35`), `shadow_bias` (`0.0025`), `shadow_normal_bias` (`0.045`), `voxel_soft_shadow_strength` (`0.45`), `shadow_tint` (`[1, 1, 1]`), `pcss_light_size` (`0.04`), `pcss_min_penumbra_texels` (`1.0`), `pcss_max_penumbra_texels` (`12.0`)
+  - **Cluster-BVH RT 方向光阴影参数**：`shadows_enabled`, `shadow_filter`, `shadow_alpha_cutoff` (`0.35`，控制 Ray-Gaussian 遮挡命中透明度阈值), `shadow_bias` (`0.0025`，控制射线 `t_min` 偏移，按掠射角自适应缩放), `shadow_normal_bias` (`0.045`，控制射线起点法线偏移，按掠射角自适应缩放；实体 `DirectionalLightComp` 非默认值优先覆盖), `pcss_light_size` (`0.04`，控制方向光锥角半影宽度；设为 `0.0` 时关闭随机半影角扰动并退化为确定性硬射线), `shadow_tint` (`[1, 1, 1]`)
+  - **旧版 CSM 兼容保留字段（Cluster-BVH RT 方向光下不生效）**：`shadow_resolution`、`pcss_min_penumbra_texels`、`pcss_max_penumbra_texels`、`voxel_soft_shadow_strength`（保留反序列化兼容）
   - **方向光 Cookie 投射** *(v0.4.0 新增)*：`dir_cookie_uri`, `dir_cookie_scale` (`[0.08, 0.08]`), `dir_cookie_scroll` (`[0.0, 0.0]`), `dir_cookie_rotation_deg` (`0.0`), `dir_cookie_strength` (`1.0`)
   - **确定性 Voxel Cone AO (VCAO)** *(v0.5.0 替代 Contact Shadow & Bitmask GTAO)*：`ao_enabled`, `ao_radius` (`1.25` m), `ao_intensity` (`0.75`), `ao_min_floor` (`0.28`)
   - **GI、光追反射与多光源 ReSTIR DI** *(v0.7.0 增强)*：`gi_tier`, `surfel_gi_intensity` (`1.0`), `ssr_intensity` (`0.75`), `ssr_max_roughness` (`0.45`), `gi_bounce_saturation` (`1.15`), `gi_diffuse_color_boost` (`1.25`), `sky_intensity` (`1.0`), `specular_aa_strength` (`0.5`), `split_shading_normal` (`true`), `rt_glossy_reflections` (`false`，桌面写实预设开启为 `true`), `rt_glossy_max_roughness` (`0.42`，桌面写实预设设为 `0.38`), `restir_di_enabled` (`true`)
@@ -582,7 +583,7 @@ export type WindSample = {
 | `anim` | `ProceduralAnimComp` | Animation | GPU 过程动画 (`WindSway`/`BobFloat`/`WaterFall`/`OrbitSwirl`/`PulseBreath`) |
 | `mpm_body` | `MpmBodyComp` | Physics | 6 材质统一 WGSL MLS-MPM 物理体 |
 | `force_field` | `ForceFieldComp` | Physics | 物理力场发射/吸引/涡流 |
-| `directional_light` | `DirectionalLightComp` | Lighting | 方向光、CSM 级联阴影、PCSS (`pcss_light_size`) 与 Cookie 投射 (`cookie_uri`/`cookie_scale`/`cookie_scroll`/`cookie_rotation_deg`/`cookie_strength`) *(v0.4.0–v0.5.0 移除旧版 `contact_shadow_length`)* |
+| `directional_light` | `DirectionalLightComp` | Lighting | 方向光、Cluster-BVH RT 光追阴影（`shadow_bias`/`normal_bias` 非默认值优先覆盖 `RenderSettings.lighting`、`pcss_light_size` 控制半影锥角且 `0.0` 为确定性硬射线；旧版 `cascade_count` 字段保留用于场景兼容）与 Cookie 投射 (`cookie_uri`/`cookie_scale`/`cookie_scroll`/`cookie_rotation_deg`/`cookie_strength`) |
 | `point_light` | `PointLightComp` | Lighting | 点光源 |
 | `spot_light` | `SpotLightComp` | Lighting | 聚光灯；*(v0.6.3 升级)* 新增 `cookie_uri`（`dyn://<slot>` 或 VFS 图像/视频）与 `cookie_rotation_deg` Gobo 投影（同时调制表面 PBR 与 Froxel 体积雾） |
 | `rect_light` | `RectLightComp` | Lighting | *(v0.6.3 升级为通用解析 LTC 面光源)* 支持 `shape` (`rect` [含 `barn_door_angle_deg`/`barn_door_length` 遮光叶] \| `disk` \| `tube` [`tube_radius`])、`two_sided`、`shadow_mode` (`auto` \| `atlas_pcss` \| `voxel_cone` \| `none`，宽幅面光阴影视锥宽高比自适应)、`voxel_shadow_strength`、`texture_uri` / `texture_uv_scale`（同实体挂载 `VideoSourceComp` 时自动绑定 `dyn://{target_slot}`，或直接引用图像/`.mp4` 经 `LightTextureArray` 预滤波采样）、`visible_to_camera` / `camera_visibility_scale`（`area_light_vis_pass` 直接可见发光面）与 `softbox_vignette` |
