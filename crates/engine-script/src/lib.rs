@@ -1,3 +1,4 @@
+pub mod aot_js;
 pub mod authoring_ptc;
 pub mod commands;
 pub mod editor_hooks;
@@ -15,6 +16,7 @@ pub mod vm;
 #[cfg(not(feature = "mlua-native"))]
 pub mod web_sidecar;
 
+pub use aot_js::{AotJsBundle, transpile_luau_module_to_js, transpile_project_scripts_to_static_js};
 pub use authoring_ptc::{AuthoringPtcHost, PtcLimits, PtcRunOutput, run_authoring_ptc};
 pub use commands::{
     DynamicSplatPointDto, ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptCommand,

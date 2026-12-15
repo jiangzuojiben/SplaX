@@ -5,9 +5,10 @@ pub mod sha256;
 pub mod vfs;
 
 pub use export::{
-    CanvasMode, CommonExportConfig, DesktopPreset, EXPORT_PRESETS_FILENAME,
-    EXPORT_PRESETS_SCHEMA_VERSION, ExportPreset, ExportPresetsFile, MobilePreset,
-    ScreenOrientation, ShippingOverrides, TouchControlMode, WebPreset, glob_matches,
+    BilibiliH5Preset, BilibiliMiniGamePreset, CanvasMode, ChunkStrategy, CommonExportConfig,
+    CompressionProfile, DesktopPreset, EXPORT_PRESETS_FILENAME, EXPORT_PRESETS_SCHEMA_VERSION,
+    ExportPreset, ExportPresetsFile, MobilePreset, PackMode, ScreenOrientation, ShippingOverrides,
+    TouchControlMode, WebPreset, XhsMiniToolPreset, glob_matches,
 };
 pub use manifest::{
     AudioCueRoute, ENGINE_VERSION_STR, GameplayConventions, InputActionMap,
@@ -16,9 +17,11 @@ pub use manifest::{
     RtpcBindingDef, ShippingConfig, WindowConfig,
 };
 pub use pak::{
-    SPLAXPAK_MAGIC, SPLAXPAK_MAGIC_V2, SPLAXPAK_TRAILER_MAGIC, SplaxPakArchive, SplaxPakCookOptions,
-    SplaxPakEntry, SplaxPakIndex, SplaxPakMetadata, SplaxPakReport, embed_splaxpak_into_executable,
-    normalize_rel_path, pack_directory_to_splaxpak, pack_directory_with_options,
+    CHUNKS_MANIFEST_FILENAME, ChunkManifest, ChunkManifestEntry, SPLAXPAK_MAGIC,
+    SPLAXPAK_MAGIC_V2, SPLAXPAK_TRAILER_MAGIC, SplaxPakArchive, SplaxPakCookOptions,
+    SplaxPakEntry, SplaxPakIndex, SplaxPakMetadata, SplaxPakReport,
+    embed_splaxpak_into_executable, is_precompressed_extension, normalize_rel_path,
+    pack_directory_to_splaxpak, pack_directory_with_options,
 };
 pub use sha256::{sha256_bytes, sha256_hex};
 pub use vfs::{
@@ -160,6 +163,7 @@ mod tests {
             target_label: Some("web".into()),
             app_version: Some("1.2.3".into()),
             format_version: 2,
+            ..Default::default()
         };
         let pak_path = tmp.join("cooked.splaxpak");
         let rep = pack_directory_with_options(&proj, &pak_path, &opts).unwrap();
@@ -199,6 +203,140 @@ mod tests {
         assert_eq!(arch.format_version(), 2);
         assert_eq!(arch.metadata().target.as_deref(), Some("web"));
         assert!(arch.exists("scenes/main.ron"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_bundled_pak_supports_sibling_and_macos_app_resources() {
+        let tmp = std::env::temp_dir().join(format!(
+            "splax_vfs_bundle_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 1. Windows / Linux sibling layout: <dir>/game.splaxpak
+        let flat_dir = tmp.join("flat");
+        std::fs::create_dir_all(&flat_dir).unwrap();
+        let flat_exe = flat_dir.join("MyGame");
+        let flat_pak = flat_dir.join("game.splaxpak");
+        std::fs::write(&flat_exe, b"bin").unwrap();
+        std::fs::write(&flat_pak, b"pak").unwrap();
+        assert_eq!(
+            ProjectContext::find_bundled_pak_near_exe(&flat_exe).as_deref(),
+            Some(flat_pak.as_path())
+        );
+
+        // 2. macOS .app layout: MyGame.app/Contents/MacOS/MyGame -> ../Resources/game.splaxpak
+        let macos_dir = tmp.join("MyGame.app/Contents/MacOS");
+        let res_dir = tmp.join("MyGame.app/Contents/Resources");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        std::fs::create_dir_all(&res_dir).unwrap();
+        let macos_exe = macos_dir.join("MyGame");
+        let macos_pak = res_dir.join("game.splaxpak");
+        std::fs::write(&macos_exe, b"macho").unwrap();
+        std::fs::write(&macos_pak, b"pak").unwrap();
+        assert_eq!(
+            ProjectContext::find_bundled_pak_near_exe(&macos_exe).as_deref(),
+            Some(macos_pak.as_path())
+        );
+
+        // 3. Persistent user_data_dir ends with SplaXGames/<sanitized_slug>
+        let user_dir = ProjectContext::default_user_data_dir("My Space Game!");
+        assert!(user_dir.ends_with(std::path::Path::new("SplaXGames").join("My_Space_Game_")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn splaxpak_dedup_precompressed_bypass_incremental_cache_and_multipak_chunk_mount() {
+        let tmp = std::env::temp_dir().join(format!(
+            "splax_vfs_l3_pack_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let proj = tmp.join("proj");
+        std::fs::create_dir_all(proj.join("scenes")).unwrap();
+        std::fs::create_dir_all(proj.join("assets")).unwrap();
+
+        ProjectManifest::default()
+            .save_ron(&proj.join(PROJECT_MANIFEST_FILENAME))
+            .unwrap();
+        let dup_body = "SplaX_Repeated_Payload_Block_0123456789\n".repeat(400);
+        std::fs::write(proj.join("scenes/a.ron"), &dup_body).unwrap();
+        std::fs::write(proj.join("scenes/b.ron"), &dup_body).unwrap();
+        std::fs::write(proj.join("assets/icon.png"), vec![0x89u8; 256]).unwrap();
+
+        let cache_dir = tmp.join("cook_cache");
+        let base_pak = tmp.join("out/game.splaxpak");
+        let opts = SplaxPakCookOptions {
+            explicit_files: Some(vec![
+                PROJECT_MANIFEST_FILENAME.into(),
+                "scenes/a.ron".into(),
+                "scenes/b.ron".into(),
+                "assets/icon.png".into(),
+            ]),
+            deduplicate_blobs: true,
+            compression_level: 6,
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+        let rep1 = pack_directory_with_options(&proj, &base_pak, &opts).unwrap();
+        assert_eq!(rep1.file_count, 4);
+        assert_eq!(rep1.dedup_count, 1);
+        assert!(rep1.dedup_saved_bytes > 0);
+        assert_eq!(rep1.precompressed_bypassed, 1);
+        assert_eq!(rep1.cache_hits, 0);
+        assert!(rep1.cache_misses >= 2);
+
+        let rep2 = pack_directory_with_options(&proj, &base_pak, &opts).unwrap();
+        assert_eq!(rep2.pak_sha256, rep1.pak_sha256);
+        assert!(rep2.cache_hits >= 2);
+        assert_eq!(rep2.cache_misses, 0);
+
+        let chunk_dir = tmp.join("out/chunks");
+        std::fs::create_dir_all(&chunk_dir).unwrap();
+        let chunk_pak = chunk_dir.join("chunk_level2.splaxpak");
+        let mut chunk_opts = SplaxPakCookOptions::default();
+        chunk_opts.explicit_files = Some(vec!["scenes/level2.ron".into(), "scenes/b.ron".into()]);
+        chunk_opts
+            .cooked_overrides
+            .insert("scenes/level2.ron".into(), b"LEVEL2_DATA".to_vec());
+        chunk_opts
+            .cooked_overrides
+            .insert("scenes/b.ron".into(), b"PATCHED_B".to_vec());
+        let crep = pack_directory_with_options(&proj, &chunk_pak, &chunk_opts).unwrap();
+
+        let cm = ChunkManifest {
+            schema_version: 1,
+            base_file: "game.splaxpak".into(),
+            base_sha256: rep1.pak_sha256.clone(),
+            base_bytes: rep1.packed_bytes,
+            chunks: vec![ChunkManifestEntry {
+                name: "level2".into(),
+                entry_scene: "res://scenes/level2.ron".into(),
+                file: "chunks/chunk_level2.splaxpak".into(),
+                sha256: crep.pak_sha256,
+                packed_bytes: crep.packed_bytes,
+                file_count: crep.file_count,
+                preload: true,
+                files: vec!["scenes/level2.ron".into(), "scenes/b.ron".into()],
+            }],
+        };
+        std::fs::write(
+            tmp.join("out").join(CHUNKS_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&cm).unwrap(),
+        )
+        .unwrap();
+
+        let vfs = SplaxPakVfs::open(&base_pak, tmp.join("user")).unwrap();
+        assert_eq!(vfs.mounted_pak_count(), 2);
+        assert_eq!(vfs.read_res_string("res://scenes/a.ron").unwrap(), dup_body);
+        assert_eq!(vfs.read_res_string("res://scenes/b.ron").unwrap(), "PATCHED_B");
+        assert_eq!(
+            vfs.read_res_string("res://scenes/level2.ron").unwrap(),
+            "LEVEL2_DATA"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

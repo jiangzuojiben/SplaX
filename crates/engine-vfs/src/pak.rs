@@ -5,9 +5,11 @@ use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub const CHUNKS_MANIFEST_FILENAME: &str = "chunks.manifest.json";
 
 pub const SPLAXPAK_MAGIC: &[u8; 8] = b"SPLXPAK1";
 pub const SPLAXPAK_MAGIC_V2: &[u8; 8] = b"SPLXPAK2";
@@ -45,10 +47,75 @@ pub struct SplaxPakIndex {
     pub entries: Vec<SplaxPakEntry>,
 }
 
+/// Multi-pak chunk manifest written alongside `game.splaxpak` when `ChunkStrategy::ByScene` is active.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChunkManifest {
+    pub schema_version: u32,
+    pub base_file: String,
+    pub base_sha256: String,
+    pub base_bytes: u64,
+    pub chunks: Vec<ChunkManifestEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChunkManifestEntry {
+    pub name: String,
+    pub entry_scene: String,
+    /// Relative path next to `game.splaxpak` (e.g. `"chunks/chunk_level2.splaxpak"`).
+    pub file: String,
+    pub sha256: String,
+    pub packed_bytes: u64,
+    pub file_count: usize,
+    #[serde(default)]
+    pub preload: bool,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+/// Returns true for already-compressed asset formats where running Zlib wastes CPU with near-zero gain.
+pub fn is_precompressed_extension(rel: &str) -> bool {
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some(
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "ogg"
+                | "mp3"
+                | "flac"
+                | "aac"
+                | "m4a"
+                | "mp4"
+                | "webm"
+                | "spz"
+                | "spxg2"
+                | "spxv"
+                | "woff2"
+                | "zip"
+                | "gz"
+                | "dds"
+                | "exr"
+                | "hdr"
+        )
+    )
+}
+
 /// Cooking & filtering options for `.splaxpak` v2 packaging (`splax build`).
 #[derive(Clone, Debug)]
 pub struct SplaxPakCookOptions {
-    /// Optional include globs (empty = include all non-excluded files).
+    /// Optional explicit list of normalized relative paths to pack (used by dependency-graph tree-shaking
+    /// and multi-pak chunking). When `Some`, directory scanning is bypassed and only these files
+    /// (plus any virtual keys in `cooked_overrides`) are included.
+    pub explicit_files: Option<Vec<String>>,
+    /// Optional in-memory cooked byte overrides keyed by normalized relative `res://` path
+    /// (used for L2 texture downscaling, auto-baked `.spz`/rewritten scenes without mutating disk).
+    pub cooked_overrides: BTreeMap<String, Vec<u8>>,
+    /// Optional include globs (empty = include all non-excluded files; ignored when `explicit_files` is `Some`).
     pub include_globs: Vec<String>,
     /// Exclude globs applied to relative `res://` paths.
     pub exclude_globs: Vec<String>,
@@ -56,6 +123,12 @@ pub struct SplaxPakCookOptions {
     pub shipping_overrides: Option<ShippingOverrides>,
     /// Strip `//` & `/* ... */` comments and empty lines from `.ron` text assets during cooking.
     pub strip_ron_comments: bool,
+    /// Reuse identical SHA-256 payload blobs inside `.splaxpak` (zero format break).
+    pub deduplicate_blobs: bool,
+    /// Zlib compression level (1 = fast, 6 = balanced, 9 = best).
+    pub compression_level: u32,
+    /// Optional content-hashed incremental cook cache directory (e.g. `.splax/cook_cache/<target>`).
+    pub cache_dir: Option<PathBuf>,
     /// Target label recorded into `.splaxpak` v2 metadata (e.g. `"web"`, `"windows"`).
     pub target_label: Option<String>,
     /// Game version string recorded into metadata.
@@ -67,10 +140,15 @@ pub struct SplaxPakCookOptions {
 impl Default for SplaxPakCookOptions {
     fn default() -> Self {
         Self {
+            explicit_files: None,
+            cooked_overrides: BTreeMap::new(),
             include_globs: Vec::new(),
             exclude_globs: Vec::new(),
             shipping_overrides: None,
             strip_ron_comments: false,
+            deduplicate_blobs: true,
+            compression_level: 9,
+            cache_dir: None,
             target_label: None,
             app_version: None,
             format_version: 2,
@@ -89,9 +167,21 @@ pub struct SplaxPakReport {
     pub packed_bytes: u64,
     pub pak_sha256: String,
     #[serde(default)]
+    pub dedup_count: usize,
+    #[serde(default)]
+    pub dedup_saved_bytes: u64,
+    #[serde(default)]
+    pub cache_hits: usize,
+    #[serde(default)]
+    pub cache_misses: usize,
+    #[serde(default)]
+    pub precompressed_bypassed: usize,
+    #[serde(default)]
     pub size_by_extension: BTreeMap<String, u64>,
     #[serde(default)]
     pub size_by_top_dir: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub top_files: Vec<(String, u64)>,
 }
 
 /// Binary archive format for shipping closed-source SplaX games:
@@ -268,28 +358,40 @@ pub fn pack_directory_with_options(
             src_dir.display()
         ));
     }
-    let mut all_files = Vec::new();
-    collect_files_recursive(src_dir, src_dir, &mut all_files)?;
-    all_files.sort();
-
-    let mut rel_files = Vec::with_capacity(all_files.len());
+    let mut rel_files: Vec<String> = Vec::new();
     let mut excluded_count = 0usize;
-    for rel in all_files {
-        // Always retain `splax.project.ron` so shipping runtimes can boot
-        let is_manifest = rel.eq_ignore_ascii_case(PROJECT_MANIFEST_FILENAME);
-        if !is_manifest {
-            if !opts.include_globs.is_empty()
-                && !opts.include_globs.iter().any(|g| glob_matches(g, &rel))
-            {
-                excluded_count += 1;
-                continue;
-            }
-            if opts.exclude_globs.iter().any(|g| glob_matches(g, &rel)) {
-                excluded_count += 1;
-                continue;
+    if let Some(ref explicit) = opts.explicit_files {
+        let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for rel in explicit {
+            if let Ok(norm) = normalize_rel_path(rel) {
+                if !norm.is_empty() {
+                    set.insert(norm);
+                }
             }
         }
-        rel_files.push(rel);
+        rel_files.extend(set);
+    } else {
+        let mut all_files = Vec::new();
+        collect_files_recursive(src_dir, src_dir, &mut all_files)?;
+        all_files.sort();
+
+        for rel in all_files {
+            // Always retain `splax.project.ron` so shipping runtimes can boot
+            let is_manifest = rel.eq_ignore_ascii_case(PROJECT_MANIFEST_FILENAME);
+            if !is_manifest {
+                if !opts.include_globs.is_empty()
+                    && !opts.include_globs.iter().any(|g| glob_matches(g, &rel))
+                {
+                    excluded_count += 1;
+                    continue;
+                }
+                if opts.exclude_globs.iter().any(|g| glob_matches(g, &rel)) {
+                    excluded_count += 1;
+                    continue;
+                }
+            }
+            rel_files.push(rel);
+        }
     }
 
     let format_version = if opts.format_version >= 2 { 2 } else { 1 };
@@ -299,19 +401,35 @@ pub fn pack_directory_with_options(
         SPLAXPAK_MAGIC
     };
 
+    if let Some(ref cdir) = opts.cache_dir {
+        let _ = std::fs::create_dir_all(cdir);
+    }
+    let comp_level = opts.compression_level.clamp(1, 9);
+
     let mut payload = Vec::new();
     payload.extend_from_slice(magic);
     payload.extend_from_slice(&[0u8; 16]);
 
     let mut entries = Vec::with_capacity(rel_files.len());
     let mut raw_total = 0u64;
+    let mut dedup_count = 0usize;
+    let mut dedup_saved_bytes = 0u64;
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
+    let mut precompressed_bypassed = 0usize;
+    let mut seen_blobs: HashMap<String, (u64, u64, bool)> = HashMap::new();
     let mut size_by_extension: BTreeMap<String, u64> = BTreeMap::new();
     let mut size_by_top_dir: BTreeMap<String, u64> = BTreeMap::new();
+    let mut per_file_sizes: Vec<(String, u64)> = Vec::with_capacity(rel_files.len());
 
     for rel in rel_files {
-        let full = src_dir.join(&rel);
-        let mut raw = std::fs::read(&full)
-            .map_err(|e| format!("Failed to read '{}': {e}", full.display()))?;
+        let mut raw = if let Some(override_bytes) = opts.cooked_overrides.get(&rel) {
+            override_bytes.clone()
+        } else {
+            let full = src_dir.join(&rel);
+            std::fs::read(&full)
+                .map_err(|e| format!("Failed to read '{}': {e}", full.display()))?
+        };
 
         // Cook `splax.project.ron` with shipping overrides without modifying disk sources
         if rel.eq_ignore_ascii_case(PROJECT_MANIFEST_FILENAME) {
@@ -341,19 +459,60 @@ pub fn pack_directory_with_options(
         raw_total = raw_total.saturating_add(raw.len() as u64);
         let digest = sha256_hex(&raw);
 
-        // Try zlib compression; store uncompressed if already compressed (e.g. PNG/SPZ/OGG)
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
-        enc.write_all(&raw)
-            .map_err(|e| format!("Compression failed for '{rel}': {e}"))?;
-        let compressed_bytes = enc
-            .finish()
-            .map_err(|e| format!("Compression finish failed for '{rel}': {e}"))?;
-        let use_compressed = compressed_bytes.len() + 16 < raw.len();
-        let stored = if use_compressed {
-            &compressed_bytes
+        // 1. Content-addressed payload deduplication (zero format break!)
+        if opts.deduplicate_blobs {
+            if let Some(&(dup_offset, dup_len, dup_compressed)) = seen_blobs.get(&digest) {
+                dedup_count += 1;
+                dedup_saved_bytes = dedup_saved_bytes.saturating_add(dup_len);
+                per_file_sizes.push((rel.clone(), 0));
+                entries.push(SplaxPakEntry {
+                    path: rel,
+                    offset: dup_offset,
+                    compressed_len: dup_len,
+                    raw_len: raw.len() as u64,
+                    compressed: dup_compressed,
+                    sha256: digest,
+                });
+                continue;
+            }
+        }
+
+        // 2. Smart pre-compressed bypass + content-hashed incremental cook cache
+        let (use_compressed, stored_vec): (bool, Vec<u8>) = if is_precompressed_extension(&rel) {
+            precompressed_bypassed += 1;
+            (false, raw.clone())
         } else {
-            &raw
+            let cache_file = opts
+                .cache_dir
+                .as_ref()
+                .map(|cdir| cdir.join(format!("{digest}_L{comp_level}.blob")));
+            let cached = cache_file
+                .as_ref()
+                .and_then(|p| std::fs::read(p).ok())
+                .filter(|b| !b.is_empty());
+            if let Some(blob) = cached {
+                cache_hits += 1;
+                (blob[0] == 1, blob[1..].to_vec())
+            } else {
+                cache_misses += 1;
+                let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(comp_level));
+                enc.write_all(&raw)
+                    .map_err(|e| format!("Compression failed for '{rel}': {e}"))?;
+                let compressed_bytes = enc
+                    .finish()
+                    .map_err(|e| format!("Compression finish failed for '{rel}': {e}"))?;
+                let use_c = compressed_bytes.len() + 16 < raw.len();
+                let chosen = if use_c { compressed_bytes } else { raw.clone() };
+                if let Some(ref cpath) = cache_file {
+                    let mut blob = Vec::with_capacity(1 + chosen.len());
+                    blob.push(if use_c { 1 } else { 0 });
+                    blob.extend_from_slice(&chosen);
+                    let _ = std::fs::write(cpath, &blob);
+                }
+                (use_c, chosen)
+            }
         };
+        let stored = stored_vec.as_slice();
 
         let ext = Path::new(&rel)
             .extension()
@@ -369,9 +528,13 @@ pub fn pack_directory_with_options(
             .unwrap_or("(root)")
             .to_string();
         *size_by_top_dir.entry(top_dir).or_insert(0) += stored.len() as u64;
+        per_file_sizes.push((rel.clone(), stored.len() as u64));
 
         let offset = payload.len() as u64;
         payload.extend_from_slice(stored);
+        if opts.deduplicate_blobs {
+            seen_blobs.insert(digest.clone(), (offset, stored.len() as u64, use_compressed));
+        }
         entries.push(SplaxPakEntry {
             path: rel,
             offset,
@@ -381,6 +544,9 @@ pub fn pack_directory_with_options(
             sha256: digest,
         });
     }
+
+    per_file_sizes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    per_file_sizes.truncate(20);
 
     let index = SplaxPakIndex {
         version: format_version,
@@ -419,8 +585,14 @@ pub fn pack_directory_with_options(
         raw_bytes: raw_total,
         packed_bytes: payload.len() as u64,
         pak_sha256,
+        dedup_count,
+        dedup_saved_bytes,
+        cache_hits,
+        cache_misses,
+        precompressed_bypassed,
         size_by_extension,
         size_by_top_dir,
+        top_files: per_file_sizes,
     })
 }
 

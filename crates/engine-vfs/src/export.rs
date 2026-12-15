@@ -68,6 +68,57 @@ impl Default for ShippingOverrides {
     }
 }
 
+/// Asset selection strategy during `.splaxpak` cooking.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PackMode {
+    /// Dependency-graph tree-shaking starting from startup_scene, entry_scenes, autoloads,
+    /// cue_handlers, and `force_include_globs` (default).
+    #[default]
+    ReachableFromRoots,
+    /// Legacy full-directory packing filtered only by `include_globs` / `exclude_globs`.
+    AllResources,
+}
+
+/// Zlib compression profile for compressible assets inside `.splaxpak`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CompressionProfile {
+    /// Fast iteration (`Compression::fast()`).
+    Fast,
+    /// Balanced speed & size (`Compression::default()`).
+    Balanced,
+    /// Smallest shipping archive (`Compression::best()`).
+    #[default]
+    Best,
+}
+
+impl CompressionProfile {
+    pub const fn level(self) -> u32 {
+        match self {
+            Self::Fast => 1,
+            Self::Balanced => 6,
+            Self::Best => 9,
+        }
+    }
+}
+
+/// Multi-pak chunking strategy (L3).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChunkStrategy {
+    /// Pack all reachable assets into a single `game.splaxpak`.
+    #[default]
+    SinglePak,
+    /// Split exclusive non-startup scene assets into `chunks/chunk_<scene>.splaxpak` +
+    /// `chunks.manifest.json`, promoting shared assets automatically into base `game.splaxpak`.
+    ByScene,
+}
+
+fn default_web_mobile_tex_dim() -> Option<u32> {
+    Some(1024)
+}
+
 /// Shared export metadata across all target platforms.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CommonExportConfig {
@@ -78,9 +129,36 @@ pub struct CommonExportConfig {
     #[serde(default = "default_version")]
     pub version: String,
     #[serde(default)]
+    pub pack_mode: PackMode,
+    /// Additional root scenes beyond `splax.project.ron::startup_scene` (e.g. `res://scenes/level2.ron`).
+    #[serde(default)]
+    pub entry_scenes: Vec<String>,
+    /// Glob whitelist forced into the pack even when `pack_mode == ReachableFromRoots`
+    /// (for assets loaded via dynamic path concatenation).
+    #[serde(default)]
+    pub force_include_globs: Vec<String>,
+    #[serde(default)]
     pub include_globs: Vec<String>,
     #[serde(default = "default_exclude_globs")]
     pub exclude_globs: Vec<String>,
+    /// Automatically strip editor-only scripts (`scripts/editor/**`, `*.d.luau`, `.luaurc`, workflows).
+    #[serde(default = "default_true")]
+    pub strip_editor_assets: bool,
+    /// Reuse identical SHA-256 payload blobs inside `.splaxpak` (zero format break).
+    #[serde(default = "default_true")]
+    pub deduplicate_blobs: bool,
+    /// Compression effort for non-precompressed assets.
+    #[serde(default)]
+    pub compression: CompressionProfile,
+    /// Reuse compressed/cooked chunks from `.splax/cook_cache/` across rebuilds.
+    #[serde(default = "default_true")]
+    pub incremental_cache: bool,
+    /// Single `.splaxpak` or L3 per-scene multi-pak chunking (`chunks.manifest.json`).
+    #[serde(default)]
+    pub chunk_strategy: ChunkStrategy,
+    /// Chunk names marked `preload: true` in `chunks.manifest.json` (auto-mounted at boot).
+    #[serde(default)]
+    pub preload_chunks: Vec<String>,
     #[serde(default)]
     pub shipping_overrides: ShippingOverrides,
     #[serde(default = "default_true")]
@@ -93,8 +171,17 @@ impl Default for CommonExportConfig {
             app_name: None,
             app_id: None,
             version: default_version(),
+            pack_mode: PackMode::ReachableFromRoots,
+            entry_scenes: Vec::new(),
+            force_include_globs: Vec::new(),
             include_globs: Vec::new(),
             exclude_globs: default_exclude_globs(),
+            strip_editor_assets: true,
+            deduplicate_blobs: true,
+            compression: CompressionProfile::Best,
+            incremental_cache: true,
+            chunk_strategy: ChunkStrategy::SinglePak,
+            preload_chunks: Vec::new(),
             shipping_overrides: ShippingOverrides::default(),
             strip_ron_comments: true,
         }
@@ -141,6 +228,8 @@ pub struct DesktopPreset {
     pub embed_pak_in_exe: bool,
     #[serde(default = "default_high_tier")]
     pub quality_tier: RenderQualityTier,
+    #[serde(default)]
+    pub max_texture_dim: Option<u32>,
 }
 
 fn default_high_tier() -> RenderQualityTier {
@@ -160,6 +249,7 @@ impl Default for DesktopPreset {
             console_subsystem: false,
             embed_pak_in_exe: false,
             quality_tier: RenderQualityTier::High,
+            max_texture_dim: None,
         }
     }
 }
@@ -178,6 +268,8 @@ pub struct WebPreset {
     pub quality_tier: RenderQualityTier,
     #[serde(default = "default_canvas_bg")]
     pub background_hex: String,
+    #[serde(default = "default_web_mobile_tex_dim")]
+    pub max_texture_dim: Option<u32>,
 }
 
 fn default_canvas_bg() -> String {
@@ -193,6 +285,7 @@ impl Default for WebPreset {
             include_luau_sidecar: Some(true),
             quality_tier: RenderQualityTier::Medium,
             background_hex: default_canvas_bg(),
+            max_texture_dim: default_web_mobile_tex_dim(),
         }
     }
 }
@@ -209,6 +302,8 @@ pub struct MobilePreset {
     pub orientation: ScreenOrientation,
     #[serde(default = "default_mobile_tier")]
     pub quality_tier: RenderQualityTier,
+    #[serde(default = "default_web_mobile_tex_dim")]
+    pub max_texture_dim: Option<u32>,
 }
 
 impl Default for MobilePreset {
@@ -219,6 +314,137 @@ impl Default for MobilePreset {
             min_ios: default_min_ios(),
             orientation: ScreenOrientation::Landscape,
             quality_tier: RenderQualityTier::Mobile,
+            max_texture_dim: default_web_mobile_tex_dim(),
+        }
+    }
+}
+
+fn default_xhs_max_zip_mb() -> f32 {
+    10.0
+}
+fn default_xhs_warn_zip_mb() -> f32 {
+    2.0
+}
+fn default_xhs_max_splats() -> usize {
+    25_000
+}
+fn default_bili_max_splats() -> usize {
+    40_000
+}
+fn default_pixel_scale() -> u32 {
+    2
+}
+fn default_bili_app_id() -> String {
+    "biligame_dev".to_string()
+}
+
+/// Xiaohongshu (小红书) Builder Hub Mini Tool offline `.zip` export preset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct XhsMiniToolPreset {
+    /// Hard ZIP size ceiling in MiB (platform max 10 MiB).
+    #[serde(default = "default_xhs_max_zip_mb")]
+    pub max_zip_mb: f32,
+    /// Soft ZIP size warning threshold in MiB (platform recommends <= 2 MiB for instant open).
+    #[serde(default = "default_xhs_warn_zip_mb")]
+    pub warn_zip_mb: f32,
+    /// Maximum baked Gaussian splats packed into `scene.spxlite`.
+    #[serde(default = "default_xhs_max_splats")]
+    pub max_splats: usize,
+    /// Preferred screen orientation (Xiaohongshu notes default to Portrait).
+    #[serde(default = "default_portrait_orientation")]
+    pub orientation: ScreenOrientation,
+    /// Pixel-GS internal pixelation factor (1 = native, 2..4 = crisp pixel art).
+    #[serde(default = "default_pixel_scale")]
+    pub pixel_scale: u32,
+    /// Use `window.xhs` Storage API with JSON guardrail (1 MB/key, 10 MB total).
+    #[serde(default = "default_true")]
+    pub enable_xhs_storage: bool,
+    /// Canvas background color hex.
+    #[serde(default = "default_canvas_bg")]
+    pub background_hex: String,
+}
+
+fn default_portrait_orientation() -> ScreenOrientation {
+    ScreenOrientation::Portrait
+}
+
+impl Default for XhsMiniToolPreset {
+    fn default() -> Self {
+        Self {
+            max_zip_mb: default_xhs_max_zip_mb(),
+            warn_zip_mb: default_xhs_warn_zip_mb(),
+            max_splats: default_xhs_max_splats(),
+            orientation: ScreenOrientation::Portrait,
+            pixel_scale: default_pixel_scale(),
+            enable_xhs_storage: true,
+            background_hex: default_canvas_bg(),
+        }
+    }
+}
+
+/// Bilibili Mini Game (`bili-sgame-cli` / `bl` WebGL2 runtime) export preset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BilibiliMiniGamePreset {
+    /// Bilibili Mini Game `appId` registered in Bilibili Developer Console.
+    #[serde(default = "default_bili_app_id")]
+    pub app_id: String,
+    /// Screen orientation (`portrait` or `landscape`).
+    #[serde(default = "default_portrait_orientation")]
+    pub orientation: ScreenOrientation,
+    /// Enable `androidHighPerformance+` and `iOSHighPerformance+` (required for WebGL 2.0).
+    #[serde(default = "default_true")]
+    pub high_performance_plus: bool,
+    /// Optional remote HTTPS CDN base URL for offloading large scene data outside the 4 MB main package.
+    #[serde(default)]
+    pub cdn_data_url: Option<String>,
+    /// Maximum baked Gaussian splats packed into `scene.spxlite`.
+    #[serde(default = "default_bili_max_splats")]
+    pub max_splats: usize,
+    /// Pixel-GS internal pixelation factor.
+    #[serde(default = "default_pixel_scale")]
+    pub pixel_scale: u32,
+    /// Canvas background color hex.
+    #[serde(default = "default_canvas_bg")]
+    pub background_hex: String,
+}
+
+impl Default for BilibiliMiniGamePreset {
+    fn default() -> Self {
+        Self {
+            app_id: default_bili_app_id(),
+            orientation: ScreenOrientation::Portrait,
+            high_performance_plus: true,
+            cdn_data_url: None,
+            max_splats: default_bili_max_splats(),
+            pixel_scale: default_pixel_scale(),
+            background_hex: default_canvas_bg(),
+        }
+    }
+}
+
+/// Bilibili Interactive H5 / Live Room Web Plugin (`bilibili-h5`) export preset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BilibiliH5Preset {
+    #[serde(default)]
+    pub web: WebPreset,
+    /// Include `bili_live_bridge.js` for Bilibili Live Open Platform danmaku/gift WebSocket events.
+    #[serde(default = "default_true")]
+    pub enable_live_bridge: bool,
+    /// Embed `splax_lite_webgl.js` + `scene.spxlite` fallback when opened inside WebViews lacking WebGPU.
+    #[serde(default = "default_true")]
+    pub fallback_lite_preview: bool,
+    /// Maximum splats baked for the WebGL2 fallback preview.
+    #[serde(default = "default_xhs_max_splats")]
+    pub fallback_max_splats: usize,
+}
+
+impl Default for BilibiliH5Preset {
+    fn default() -> Self {
+        Self {
+            web: WebPreset::default(),
+            enable_live_bridge: true,
+            fallback_lite_preview: true,
+            fallback_max_splats: default_xhs_max_splats(),
         }
     }
 }
@@ -228,6 +454,9 @@ pub enum ExportPreset {
     Desktop(DesktopPreset),
     Web(WebPreset),
     Mobile(MobilePreset),
+    XhsMiniTool(XhsMiniToolPreset),
+    BilibiliMiniGame(BilibiliMiniGamePreset),
+    BilibiliH5(BilibiliH5Preset),
 }
 
 /// Canonical project-level multi-platform export presets (`export_presets.ron`).
@@ -248,6 +477,12 @@ impl Default for ExportPresetsFile {
         presets.insert("linux".into(), ExportPreset::Desktop(DesktopPreset::default()));
         presets.insert("macos".into(), ExportPreset::Desktop(DesktopPreset::default()));
         presets.insert("web".into(), ExportPreset::Web(WebPreset::default()));
+        presets.insert("xhs-minitool".into(), ExportPreset::XhsMiniTool(XhsMiniToolPreset::default()));
+        presets.insert(
+            "bilibili-minigame".into(),
+            ExportPreset::BilibiliMiniGame(BilibiliMiniGamePreset::default()),
+        );
+        presets.insert("bilibili-h5".into(), ExportPreset::BilibiliH5(BilibiliH5Preset::default()));
         presets.insert("android".into(), ExportPreset::Mobile(MobilePreset::default()));
         presets.insert("ios".into(), ExportPreset::Mobile(MobilePreset::default()));
         Self {
@@ -448,6 +683,7 @@ mod tests {
                 include_luau_sidecar: Some(true),
                 quality_tier: RenderQualityTier::Medium,
                 background_hex: "#101820".into(),
+                ..Default::default()
             }),
         );
         presets.presets.insert(
@@ -458,6 +694,7 @@ mod tests {
                 min_ios: "16.0".into(),
                 orientation: ScreenOrientation::Portrait,
                 quality_tier: RenderQualityTier::Mobile,
+                ..Default::default()
             }),
         );
 

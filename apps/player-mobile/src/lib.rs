@@ -6,6 +6,7 @@
 
 use engine_core::platform::{PlatformKind, PlatformMetrics, RenderQualityTier, SafeAreaInsets};
 use engine_core::time::Instant;
+use engine_debug::{LogLevel, init_global_logger};
 use engine_gpu::context::GpuContext;
 use engine_input::TouchPhase;
 use engine_runtime::host::EngineHost;
@@ -16,6 +17,42 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
+
+#[cfg(target_os = "android")]
+#[link(name = "log")]
+unsafe extern "C" {
+    fn __android_log_write(
+        prio: std::ffi::c_int,
+        tag: *const std::ffi::c_char,
+        text: *const std::ffi::c_char,
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(target_os = "android")]
+fn android_logcat_sink(level: LogLevel, line: &str) {
+    // Android log priority constants from <android/log.h>
+    let prio: std::ffi::c_int = match level {
+        LogLevel::Trace => 2, // ANDROID_LOG_VERBOSE
+        LogLevel::Debug => 3, // ANDROID_LOG_DEBUG
+        LogLevel::Info => 4,  // ANDROID_LOG_INFO
+        LogLevel::Warn => 5,  // ANDROID_LOG_WARN
+        LogLevel::Error => 6, // ANDROID_LOG_ERROR
+    };
+    let clean = line.replace('\0', " ");
+    if let Ok(c_msg) = std::ffi::CString::new(clean) {
+        unsafe {
+            __android_log_write(prio, c"SplaXMobile".as_ptr(), c_msg.as_ptr());
+        }
+    }
+}
+
+fn init_mobile_logger() {
+    init_global_logger(LogLevel::Info, true, LogLevel::Info);
+    #[cfg(target_os = "android")]
+    {
+        engine_debug::global_log_hub().set_console_sink(Some(android_logcat_sink));
+    }
+}
 
 /// Boot configuration supplied by Android `GameActivity` or iOS SwiftUI Metal host.
 #[derive(Clone, Debug)]
@@ -34,6 +71,7 @@ struct MobilePlayerApp {
     surface_config: Option<wgpu::SurfaceConfiguration>,
     host: Option<EngineHost>,
     last_frame: Instant,
+    rendered_frames: u64,
 }
 
 impl MobilePlayerApp {
@@ -46,6 +84,7 @@ impl MobilePlayerApp {
             surface_config: None,
             host: None,
             last_frame: Instant::now(),
+            rendered_frames: 0,
         }
     }
 
@@ -84,6 +123,18 @@ impl MobilePlayerApp {
         host.encode_render_to_view(&gpu.device, &gpu.queue, &mut encoder, &view);
         gpu.queue.submit(Some(encoder.finish()));
         frame.present();
+
+        self.rendered_frames = self.rendered_frames.saturating_add(1);
+        if self.rendered_frames == 1 || self.rendered_frames == 5 {
+            log::info!(
+                "SPLAX_MOBILE_FRAME_OK frames={} size={}x{} splats={} fps={:.1}",
+                self.rendered_frames,
+                cfg.width,
+                cfg.height,
+                host.pool.splat_count,
+                host.fps_smooth
+            );
+        }
     }
 }
 
@@ -157,6 +208,16 @@ impl ApplicationHandler for MobilePlayerApp {
         host.preview_game_camera = true;
         host.adopt_primary_camera();
         host.enter_play();
+
+        log::info!(
+            "SPLAX_MOBILE_READY platform={:?} backend={:?} size={}x{} splats={} scene={}",
+            PlatformKind::current(),
+            gpu.adapter.get_info().backend,
+            cfg.width,
+            cfg.height,
+            host.pool.splat_count,
+            host.active_world().meta.name
+        );
 
         self.window = Some(window);
         self.gpu = Some(gpu);
@@ -234,9 +295,12 @@ impl ApplicationHandler for MobilePlayerApp {
     }
 }
 
-/// Shared mobile event-loop runner called by Android `android_main` or iOS `splax_ios_main`.
-pub fn run_mobile_player(config: MobileLaunchConfig) -> Result<(), String> {
-    let event_loop = EventLoop::new().map_err(|e| format!("Mobile EventLoop error: {e}"))?;
+/// Shared mobile event-loop runner called with an already-constructed `EventLoop`
+/// (required on Android where `EventLoopBuilderExtAndroid::with_android_app` attaches `AndroidApp`).
+pub fn run_mobile_player_with_loop(
+    event_loop: EventLoop<()>,
+    config: MobileLaunchConfig,
+) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = MobilePlayerApp::new(config);
     event_loop
@@ -244,14 +308,68 @@ pub fn run_mobile_player(config: MobileLaunchConfig) -> Result<(), String> {
         .map_err(|e| format!("Mobile run_app error: {e}"))
 }
 
-/// C-ABI entry point invoked by the iOS SwiftUI/UIKit Metal host (`SplaXHostApp.swift`).
+/// Shared mobile event-loop runner called by iOS `splax_ios_start` or desktop mobile harness.
+pub fn run_mobile_player(config: MobileLaunchConfig) -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|e| format!("Mobile EventLoop error: {e}"))?;
+    run_mobile_player_with_loop(event_loop, config)
+}
+
+/// Native Android `GameActivity` entry point invoked by `android-activity` (`extern "Rust"` ABI).
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+
+    init_mobile_logger();
+    log::info!("SplaX Android android_main starting...");
+
+    let pak_bytes = match app
+        .asset_manager()
+        .open(c"game.splaxpak")
+        .and_then(|mut asset| asset.buffer().ok().map(|b| b.to_vec()))
+    {
+        Some(bytes) if !bytes.is_empty() => bytes,
+        _ => {
+            log::error!("SPLAX_MOBILE_ERROR missing APK asset: assets/game.splaxpak");
+            return;
+        }
+    };
+
+    let user_data_dir = app
+        .internal_data_path()
+        .unwrap_or_else(|| std::env::temp_dir().join("SplaXMobile"))
+        .join("SplaXUser");
+
+    let cfg = MobileLaunchConfig {
+        pak_bytes,
+        user_data_dir,
+        safe_area: SafeAreaInsets::default(),
+        quality_tier: RenderQualityTier::Mobile,
+    };
+
+    let event_loop = match EventLoop::builder().with_android_app(app).build() {
+        Ok(el) => el,
+        Err(e) => {
+            log::error!("SPLAX_MOBILE_ERROR Android EventLoop build failed: {e}");
+            return;
+        }
+    };
+
+    if let Err(e) = run_mobile_player_with_loop(event_loop, cfg) {
+        log::error!("SPLAX_MOBILE_ERROR Android player failed: {e}");
+    }
+}
+
+/// C-ABI entry point invoked by the iOS Swift host (`SplaXHostApp.swift`).
 #[unsafe(no_mangle)]
 pub extern "C" fn splax_ios_start(
     pak_ptr: *const u8,
     pak_len: usize,
     user_dir_utf8: *const std::ffi::c_char,
 ) -> i32 {
+    init_mobile_logger();
     if pak_ptr.is_null() || pak_len == 0 {
+        log::error!("SPLAX_MOBILE_ERROR null or empty .splaxpak passed to splax_ios_start");
         return -1;
     }
     let pak_bytes = unsafe { std::slice::from_raw_parts(pak_ptr, pak_len) }.to_vec();

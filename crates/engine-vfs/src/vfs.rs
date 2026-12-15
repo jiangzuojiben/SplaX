@@ -1,8 +1,8 @@
 use crate::manifest::{PROJECT_MANIFEST_FILENAME, ProjectManifest};
-use crate::pak::{SplaxPakArchive, normalize_rel_path};
-use std::collections::BTreeMap;
+use crate::pak::{CHUNKS_MANIFEST_FILENAME, ChunkManifest, SplaxPakArchive, normalize_rel_path};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Pluggable sandboxed persistence backend for `user://` data (OS filesystem on Desktop/Mobile,
 /// in-memory + browser localStorage/IndexedDB sync on WebAssembly).
@@ -365,8 +365,10 @@ impl Vfs for DirVfs {
 }
 
 /// Shipping read-only `.splaxpak` VFS for closed-source `splax-player` / `splax-player-web` / mobile distribution.
+/// Supports L3 multi-pak chunking & hot-patch mounting: later-mounted chunk archives take lookup
+/// precedence over earlier archives so DLC/patch chunks can extend or override base assets cleanly.
 pub struct SplaxPakVfs {
-    archive: SplaxPakArchive,
+    archives: RwLock<Vec<SplaxPakArchive>>,
     user_root: PathBuf,
     user_storage: Arc<dyn UserStorage>,
 }
@@ -374,13 +376,30 @@ pub struct SplaxPakVfs {
 impl SplaxPakVfs {
     pub fn open(pak_path: &Path, user_root: PathBuf) -> Result<Self, String> {
         let archive = SplaxPakArchive::open_file(pak_path)?;
-        Ok(Self::from_archive(archive, user_root))
+        let vfs = Self::from_archive(archive, user_root);
+        // Auto-mount any sibling `chunks.manifest.json` chunks marked `preload: true`
+        if let Some(dir) = pak_path.parent() {
+            let manifest_path = dir.join(CHUNKS_MANIFEST_FILENAME);
+            if manifest_path.is_file() {
+                if let Ok(txt) = std::fs::read_to_string(&manifest_path) {
+                    if let Ok(cm) = serde_json::from_str::<ChunkManifest>(&txt) {
+                        for chunk in cm.chunks.iter().filter(|c| c.preload) {
+                            let cpath = dir.join(&chunk.file);
+                            if cpath.is_file() {
+                                let _ = vfs.mount_pak_file(&cpath);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(vfs)
     }
 
     pub fn from_archive(archive: SplaxPakArchive, user_root: PathBuf) -> Self {
         let user_storage: Arc<dyn UserStorage> = Arc::new(FsUserStorage::new(user_root.clone()));
         Self {
-            archive,
+            archives: RwLock::new(vec![archive]),
             user_root,
             user_storage,
         }
@@ -392,10 +411,36 @@ impl SplaxPakVfs {
         user_storage: Arc<dyn UserStorage>,
     ) -> Self {
         Self {
-            archive,
+            archives: RwLock::new(vec![archive]),
             user_root: PathBuf::from("user://"),
             user_storage,
         }
+    }
+
+    /// Mount an additional `.splaxpak` chunk or patch archive from disk at runtime (L3).
+    pub fn mount_pak_file(&self, pak_path: &Path) -> Result<usize, String> {
+        let archive = SplaxPakArchive::open_file(pak_path)?;
+        let count = archive.entry_count();
+        self.archives
+            .write()
+            .map_err(|_| "SplaxPakVfs archive lock poisoned".to_string())?
+            .push(archive);
+        Ok(count)
+    }
+
+    /// Mount an additional `.splaxpak` chunk or patch archive from in-memory bytes (e.g. CDN fetch).
+    pub fn mount_pak_bytes(&self, bytes: Vec<u8>) -> Result<usize, String> {
+        let archive = SplaxPakArchive::from_bytes(bytes)?;
+        let count = archive.entry_count();
+        self.archives
+            .write()
+            .map_err(|_| "SplaxPakVfs archive lock poisoned".to_string())?
+            .push(archive);
+        Ok(count)
+    }
+
+    pub fn mounted_pak_count(&self) -> usize {
+        self.archives.read().map(|g| g.len()).unwrap_or(0)
     }
 }
 
@@ -413,15 +458,37 @@ impl Vfs for SplaxPakVfs {
     }
 
     fn read_res_bytes(&self, uri: &str) -> Result<Vec<u8>, String> {
-        self.archive.read_bytes(uri)
+        let guard = self
+            .archives
+            .read()
+            .map_err(|_| "SplaxPakVfs archive lock poisoned".to_string())?;
+        // Reverse order: later-mounted chunks / patches take precedence over base pak
+        for arch in guard.iter().rev() {
+            if arch.exists(uri) {
+                return arch.read_bytes(uri);
+            }
+        }
+        Err(format!("Asset '{uri}' not found in any mounted .splaxpak"))
     }
 
     fn exists_res(&self, uri: &str) -> bool {
-        self.archive.exists(uri)
+        self.archives
+            .read()
+            .map(|g| g.iter().rev().any(|a| a.exists(uri)))
+            .unwrap_or(false)
     }
 
     fn list_res_dir(&self, uri_dir: &str) -> Vec<String> {
-        self.archive.list_prefix(uri_dir)
+        let Ok(guard) = self.archives.read() else {
+            return Vec::new();
+        };
+        let mut merged = BTreeSet::new();
+        for arch in guard.iter() {
+            for item in arch.list_prefix(uri_dir) {
+                merged.insert(item);
+            }
+        }
+        merged.into_iter().collect()
     }
 
     fn resolve_native_path(&self, _uri: &str) -> Option<PathBuf> {
@@ -475,7 +542,9 @@ pub struct ProjectContext {
 }
 
 impl ProjectContext {
-    /// Compute deterministic per-game sandbox save directory under OS local data / temp fallback.
+    /// Compute deterministic per-game sandbox save directory under OS persistent app data
+    /// (Windows `%LOCALAPPDATA%`, macOS `~/Library/Application Support`, Linux `$XDG_DATA_HOME`
+    /// or `~/.local/share`), falling back to OS temp directory only if no home/data env is set.
     pub fn default_user_data_dir(project_name: &str) -> PathBuf {
         let slug: String = project_name
             .chars()
@@ -486,11 +555,52 @@ impl ProjectContext {
         } else {
             slug
         };
-        let base = std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("SplaXData"));
-        base.join("SplaXGames").join(slug)
+        Self::default_user_data_base_dir().join("SplaXGames").join(slug)
+    }
+
+    fn default_user_data_base_dir() -> PathBuf {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                return PathBuf::from(local);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support");
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                return PathBuf::from(xdg);
+            }
+            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                return PathBuf::from(home).join(".local").join("share");
+            }
+        }
+        std::env::temp_dir().join("SplaXData")
+    }
+
+    /// Locate a bundled `game.splaxpak` relative to an executable path:
+    /// 1. Sibling `<exe_dir>/game.splaxpak` (Windows / Linux folder export)
+    /// 2. macOS `.app` bundle `<exe_dir>/../Resources/game.splaxpak`
+    pub fn find_bundled_pak_near_exe(exe_path: &Path) -> Option<PathBuf> {
+        let exe_dir = exe_path.parent()?;
+        let sibling_pak = exe_dir.join("game.splaxpak");
+        if sibling_pak.is_file() {
+            return Some(sibling_pak);
+        }
+        if let Some(contents_dir) = exe_dir.parent() {
+            let macos_res_pak = contents_dir.join("Resources").join("game.splaxpak");
+            if macos_res_pak.is_file() {
+                return Some(macos_res_pak);
+            }
+        }
+        None
     }
 
     /// Open a development game project directory containing `splax.project.ron`.
@@ -527,7 +637,7 @@ impl ProjectContext {
             ProjectManifest::default()
         };
         let user_dir = Self::default_user_data_dir(&manifest.name);
-        let vfs = Arc::new(SplaxPakVfs::from_archive(archive, user_dir));
+        let vfs = Arc::new(SplaxPakVfs::open(pak_path, user_dir)?);
         Ok(Self {
             manifest,
             vfs,
@@ -613,11 +723,10 @@ impl ProjectContext {
                     pak_path: Some(exe),
                 });
             }
+            if let Some(bundled_pak) = Self::find_bundled_pak_near_exe(&exe) {
+                return Self::open_pak(&bundled_pak);
+            }
             if let Some(exe_dir) = exe.parent() {
-                let sibling_pak = exe_dir.join("game.splaxpak");
-                if sibling_pak.is_file() {
-                    return Self::open_pak(&sibling_pak);
-                }
                 if exe_dir.join(PROJECT_MANIFEST_FILENAME).is_file() {
                     return Self::open_dir(exe_dir);
                 }

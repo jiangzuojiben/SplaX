@@ -12,21 +12,84 @@ pub struct GpuContext {
 
 impl GpuContext {
     /// Negotiate up to 1 GiB storage/buffer limits when the adapter supports it, while keeping
-    /// shader stage binding counts (`max_storage_buffers_per_shader_stage = 8`,
-    /// `max_sampled_textures_per_shader_stage = 16`) at WebGPU Core defaults.
+    /// shader stage binding counts at WebGPU Core defaults and safely clamping every limit to
+    /// `adapter.limits()` so constrained Mobile Vulkan / iOS Simulator / SwiftShader adapters
+    /// never fail `request_device`.
     fn preferred_device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
         const TARGET_STORAGE_BINDING_BYTES: u32 = 1024 * 1024 * 1024;
         const TARGET_BUFFER_BYTES: u64 = 1024 * 1024 * 1024;
 
-        let mut limits = wgpu::Limits::default();
         let supported = adapter.limits();
-        limits.max_storage_buffer_binding_size = TARGET_STORAGE_BINDING_BYTES
-            .min(supported.max_storage_buffer_binding_size)
-            .max(limits.max_storage_buffer_binding_size);
-        limits.max_buffer_size = TARGET_BUFFER_BYTES
-            .min(supported.max_buffer_size)
-            .max(limits.max_buffer_size);
+        let mut limits = wgpu::Limits::default()
+            .using_resolution(supported.clone())
+            .using_alignment(supported.clone());
+        limits.max_storage_buffer_binding_size =
+            TARGET_STORAGE_BINDING_BYTES.min(supported.max_storage_buffer_binding_size);
+        limits.max_buffer_size = TARGET_BUFFER_BYTES.min(supported.max_buffer_size);
+        limits.max_uniform_buffer_binding_size = limits
+            .max_uniform_buffer_binding_size
+            .min(supported.max_uniform_buffer_binding_size);
+        limits.max_storage_buffers_per_shader_stage = limits
+            .max_storage_buffers_per_shader_stage
+            .min(supported.max_storage_buffers_per_shader_stage);
+        limits.max_sampled_textures_per_shader_stage = limits
+            .max_sampled_textures_per_shader_stage
+            .min(supported.max_sampled_textures_per_shader_stage);
+        limits.max_samplers_per_shader_stage = limits
+            .max_samplers_per_shader_stage
+            .min(supported.max_samplers_per_shader_stage);
+        limits.max_storage_textures_per_shader_stage = limits
+            .max_storage_textures_per_shader_stage
+            .min(supported.max_storage_textures_per_shader_stage);
+        limits.max_compute_invocations_per_workgroup = limits
+            .max_compute_invocations_per_workgroup
+            .min(supported.max_compute_invocations_per_workgroup);
+        limits.max_compute_workgroup_size_x = limits
+            .max_compute_workgroup_size_x
+            .min(supported.max_compute_workgroup_size_x);
+        limits.max_compute_workgroup_size_y = limits
+            .max_compute_workgroup_size_y
+            .min(supported.max_compute_workgroup_size_y);
+        limits.max_compute_workgroup_size_z = limits
+            .max_compute_workgroup_size_z
+            .min(supported.max_compute_workgroup_size_z);
+        limits.max_compute_workgroups_per_dimension = limits
+            .max_compute_workgroups_per_dimension
+            .min(supported.max_compute_workgroups_per_dimension);
+        limits.max_compute_workgroup_storage_size = limits
+            .max_compute_workgroup_storage_size
+            .min(supported.max_compute_workgroup_storage_size);
+        limits.max_color_attachments = limits
+            .max_color_attachments
+            .min(supported.max_color_attachments);
+        limits.max_color_attachment_bytes_per_sample = limits
+            .max_color_attachment_bytes_per_sample
+            .min(supported.max_color_attachment_bytes_per_sample);
         limits
+    }
+
+    async fn request_adapter_with_fallback(
+        instance: &wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'_>>,
+    ) -> Option<wgpu::Adapter> {
+        if let Some(adapter) = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface,
+                force_fallback_adapter: false,
+            })
+            .await
+        {
+            return Some(adapter);
+        }
+        log::warn!("Primary GPU adapter unavailable; retrying with software fallback adapter...");
+        instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface,
+                force_fallback_adapter: true,
+            })
+            .await
     }
 
     fn create_instance() -> wgpu::Instance {
@@ -46,12 +109,7 @@ impl GpuContext {
     /// Async headless WebGPU adapter & device initialization (portable across native & Web).
     pub async fn new_headless_async() -> Result<Self, String> {
         let instance = Self::create_instance();
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            })
+        let adapter = Self::request_adapter_with_fallback(&instance, None)
             .await
             .ok_or_else(|| "No suitable WebGPU adapter found".to_string())?;
 
@@ -107,12 +165,7 @@ impl GpuContext {
             .create_surface(window)
             .map_err(|e| format!("create_surface failed: {e}"))?;
 
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
+        let adapter = Self::request_adapter_with_fallback(&instance, Some(&surface))
             .await
             .ok_or_else(|| {
                 "No suitable WebGPU adapter found (ensure WebGPU is enabled in your browser/GPU driver)"

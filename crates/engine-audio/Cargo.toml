@@ -24,5 +24,8 @@ libloading = { workspace = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 cpal = { workspace = true, features = ["wasm-bindgen"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+cpal = { workspace = true, features = ["oboe-shared-stdcxx"] }
+
 [dev-dependencies]
 ron = { workspace = true }
