@@ -3,11 +3,11 @@
 **SplaX** is a production-ready, agent-native **Pixel / HD-2D / Painterly Gaussian Splat** game engine written in **Rust + WebGPU (`wgpu 24`) + `hecs` ECS + Luau + `egui_dock`**, designed for desktop, WebGPU browsers, and mobile (Android / iOS) from a single layered 38-member workspace.
 
 > **Production Documentation Suite**
-> - [API Reference (v0.7.3)](docs/API_REFERENCE.md) — Complete public interfaces across Luau SDK, RenderGraph, 62 ECS components, 105 OpenRPC methods, 56 CLI subcommands, 29 Stdio MCP tools (6 resources), and C-ABI extensions.
+> - [API Reference (v0.7.4)](docs/API_REFERENCE.md) — Complete public interfaces across Luau SDK, RenderGraph, 62 ECS components, 105 OpenRPC methods, 56 CLI subcommands, 29 Stdio MCP tools (6 resources), and C-ABI extensions.
 > - [Agentic 3D Modeling Skill & MCP Reference](docs/AGENT_MODELING_SKILL.md) — Extensible 2D Canvas Workflows (`modeling_strict` & `lighting_cinematic` in `splax-harness`), `LightingAuthor` geometry guard, Lookdev QC & Master Light Rigs, L2.5 Sandboxed Luau Authoring PTC (`splax_ptc_luau`), declarative layout solver, multi-level deterministic verifier, read-only multi-view/`#ID` observers, 3-tier memory, and `splax mcp serve`.
 > - [Architecture & Decoupling Guide](docs/ARCHITECTURE.md) — 38-member layered workspace architecture, dependency red lines, optional scripting feature (`2B`), RenderGraph, and O(1) `Edit ↔ Play` rollback.
 > - [Luau Scripting & SDK Guide](docs/SCRIPTING_GUIDE.md) — Entity/Autoload/Ability/Cue/Editor-Hook lifecycles, `ctx.*` SDK, Native `mlua` vs WebGPU WASM Sidecar, and `splax.d.luau` LSP workflow.
-> - [Build, WebGPU & Packaging Guide](docs/BUILD_AND_PACKAGING.md) — Engine SDK distribution (`cargo xtask`), game project `.spak` packaging (`splax build`), WebGPU browser deployment, and Android/iOS templates.
+> - [Build, WebGPU & Packaging Guide](docs/BUILD_AND_PACKAGING.md) — Engine SDK distribution (`cargo xtask`), L1–L3 dependency-culling & multi-pak chunking (`splax pack analyze` / `splax build`), WebGPU & Xiaohongshu/Bilibili publishing, Android/iOS templates, and device-free multi-platform CI.
 > - [CLI & Render Debugging Guide](docs/CLI_AND_DEBUGGING.md) — Dual-mode `splax` CLI (offline GPU & live `--attach auto` JSON-RPC 2.0), 42 Render Debug Views, `Render Debugger`, and `--debug-sheet` contact sheets.
 > - [28 Showcase & Lab Scenes Index](Contents/README.md) — Technical guides and regression gates for all 28 scenes under `scenes/`.
 
@@ -98,9 +98,12 @@ cargo build --release -p splax-studio -p splax-harness -p splax-player -p splax 
 cargo run --release -p xtask -- dist-engine --out dist/engine
 cargo run --release -p xtask -- verify-templates --dir dist/engine/templates
 
-# Package a game project into Windows single-EXE or WebGPU web bundle
+# Analyze bundle dependency graph & package game builds (Desktop, WebGPU, Xiaohongshu/Bilibili, Mobile)
+.\target\release\splax.exe --json pack analyze --target web --chunk-by-scene
 .\target\release\splax.exe build --target windows-single
-.\target\release\splax.exe build --target web
+.\target\release\splax.exe build --target web --chunk-by-scene --auto-bake-splats
+.\target\release\splax.exe build --target xhs-minitool
+.\target\release\splax.exe build --target bilibili-minigame
 ```
 
 ---

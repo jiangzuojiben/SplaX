@@ -1,6 +1,6 @@
-# SplaX Engine v0.7.3 接口参考文档 (API Reference)
+# SplaX Engine v0.7.4 接口参考文档 (API Reference)
 
-> **适用版本**：SplaX Engine `v0.7.3`（涵盖 `v0.4.0`–`v0.7.3` 全部公开接口演进）  
+> **适用版本**：SplaX Engine `v0.7.4`（涵盖 `v0.4.0`–`v0.7.4` 全部公开接口演进）  
 > **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。  
 > **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
 
@@ -36,7 +36,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 | **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
 
 > [!NOTE]
-> **v0.4.0 → v0.7.3 主要接口演进速览**：
+> **v0.4.0 → v0.7.4 主要接口演进速览**：
 > - **全局光照与阴影**：以 **World-Space 3D Radiance Cascades + 4 级 Surfel Clipmap 全场景远景 GI** 替代旧版 2.5D SSRC / SSGI（`GiTier::WorldRcVctSsr`、`DebugView::WorldRc`、`RenderShowFlags.world_rc`）；以确定性 **Voxel Cone AO (VCAO)** 与 **Soft Vogel PCF / PCSS + 方向光 Cookie** 替代 Contact Shadow & Bitmask GTAO，并支持阴影动静分离缓存。
 > - **GPU-Driven 3DGS 与超分/景深**：新增 O(W×H) 5×5 屏幕空间联合双边法线滤波（v0.7.2 移除旧版 `ObjectEwa` 成为唯一默认法线滤波）、`EdgeSupersampleMode`（边缘 2×2 超采样）、`UpscalerMode`（TAA / FSR 1.0 / FSR 2）、`DepthOfFieldSettings`（物理薄透镜 + 移轴）、`VolumetricFogSettings.start_distance`、`sh_max_degree`/`sh_strength`（SH 1-3 阶球谐）以及 254 色 `32³` Oklab Shortlist LUT 调色板。
 > - **多材质、程序化建模与流式容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）、4 个程序化建模组件（`VegetationComp` / `GeoFormComp` / `ArchBuildComp` / `CableAndClothComp`）；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1 / v2**（分层粗到细流式块）容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
@@ -65,6 +65,10 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 > - **v0.7.3 补丁更新**：
 >   - **Painterly 3.0 日漫赛璐璐手绘笔触（`PainterlyMedium::AnimeCel`）**：在既有 3DGS 原生 Painterly 3.0 笔触管线下新增 `AnimeCel` 媒介与 `Anime Cel` 一键预设（支持 `painterly_anime_cel` / `anime_cel` / `anime` / `manga`）；扩展 `PainterlyUniform` 至 368 字节，新增 5 个向后兼容参数（`anime_cel_steps`、`anime_cel_softness`、`anime_rim_strength`、`anime_shadow_hatch`、`anime_shadow_tint_srgb`）；实现感知对数赛璐璐底涂与冷紫暗部色偏、非对称尖头马克笔 SDF 笔触、硬边逆光轮廓光带、屏幕稳定 45° 暗部轻排线及光影感知压感融色 G 笔勾线（色トレス），并全链路接入 Studio `Style` 面板、CommandBus、`r.style_preset` CVar 与 CLI `--style-preset`。
 >   - **Cluster-BVH RT 方向光阴影参数闭环与时域稳定性加固**：扩容 `RtShadowUniform` 至 112 字节透传 `shadow_bias`（`t_min`）与 `shadow_alpha_cutoff`，完善 `DirectionalLightComp` 对 `RenderSettings.lighting` 偏移与半影参数的覆写优先级及 `pcss_light_size == 0.0` 确定性硬射线退化；升级 `rt_shadow_trace.wgsl` 与 `rt_shadow_denoise.wgsl`（5×5 空间矩、TAA/FSR2 抖动邻域保护、低掠射角粗采样平板防自阴影穿帮与缓慢旋转太阳抗拖影），同步更新 Studio `Environment` / `DirectionalLight` 检查器 UI 并补充 2 项对抗级 GPU 回归测试。
+> - **v0.7.4 补丁更新（全平台部署 + 小红书/B站 Web 发布 + L1–L3 资源打包剔除与分包）**：
+>   - **桌面/WebGPU/移动端全平台部署与无真机 CI 闭环**：补全 `engine-vfs` 跨平台 `user://` 路径与 macOS `.app/Contents/Resources/game.splaxpak` 发现、`engine-gpu` 适配器限额安全钳位与软件回退、`engine-audio` Android `oboe-shared-stdcxx`、`apps/player-mobile` Android `android_main` (`SplaXGameActivity` + NDK `AssetManager` + `libc++_shared.so`) 与 iOS `AVAudioSession` + XcodeGen (`project.yml.tmpl`)；新增 `cargo xtask` `--rust-target` / `--android-abis` / `--include-ios-sim`（双架构 `XCFramework`）与纯 Rust `build-luau-wasm`，配套 Windows 本地 Android 辅助脚本及 `.github/workflows/multiplatform-build-verify.yml`（`workflow_dispatch` + `v*` Tag 触发，覆盖 6 平台与模拟器/Playwright 验证）。
+>   - **小红书 Builder Hub 小工具与 B站小游戏/互动 H5 发布 + 编译期 Luau → 静态 JS AOT 转译**：新增 `--target xhs-minitool`、`--target bilibili-minigame`、`--target bilibili-h5` 与 Studio 一键导出入口；实现编译期 Luau → 严格模式静态 JS AOT 转译器（`engine-script::aot_js`，零 `eval` / 零 `new Function`）、20 B/splat `SPXL` v1 离线烘焙器（`scene_data.js`）、零依赖纯 JS WebGL2/Canvas2D 渲染壳（`splax_lite_webgl.js`，同时作为 WebGPU 缺失时的自动降级）、小红书离线合规审计与 ZIP 打包器（≤10 MiB / 零内联脚本 / 零网络请求）以及无头沙箱回归脚本 `tools/ci/verify_platforms_web.mjs`。
+>   - **L1–L3 资源打包剔除（Tree-Shaking）、平台烘焙与多包 Chunking**：`splax build` 默认启用可达依赖图裁剪（`PackMode::ReachableFromRoots`，支持 `--pack-mode all` 回退），自动剔除未引用资产、编辑器脚本与跨平台原生插件，并在小红书/B站 AOT 转译前裁剪不可达 Luau 模块；`SPLXPAK2` 新增 SHA-256 零格式破坏去重、预压缩格式 Zlib 绕过、内容哈希增量烘焙缓存（`.splax/cook_cache/`）、Web/移动端纹理尺寸上限降采（默认 `1024`）及 `--auto-bake-splats` 内存 SDF 烘焙；新增 `--chunk-by-scene` 多包分片（`game.splaxpak` 共享底座 + `chunks/chunk_<scene>.splaxpak` + `chunks.manifest.json`）与 `SplaxPakVfs` 运行时多包挂载，配套 `splax pack analyze`、`splax build --dry-run` 与 `--report`。
 
 ---
 
@@ -660,7 +664,7 @@ export type WindSample = {
 
 ### 5.2 全量 105 个 OpenRPC 方法目录
 
-按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.3`）：
+按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.4`）：
 
 | 子系统 | 方法名 (`method`) |
 | --- | --- |
@@ -748,7 +752,7 @@ export type WindSample = {
 
 | 分组 | 顶层子命令 | 关键子操作 / v0.5.0–v0.6.3 亮点 |
 | --- | --- | --- |
-| **项目、诊断与打包** | `init`, `doctor`, `pack`, `build`, `serve`, `templates`, `run`, `studio`, `save` | `doctor --strict` 将 Splat-First 告警（`>4KB` ParamBuf、0 几何绑定 Pass、`>500` 未烘焙 SDF）升格为失败；`build --target <windows/linux/macos/web/android/ios> --embed-pak`；离线 CLI/MCP 支持向上自动发现项目根目录并绑定项目 VFS（`res://` 解析与缺失资产去重诊断） |
+| **项目、诊断与打包** | `init`, `doctor`, `pack`, `build`, `serve`, `templates`, `run`, `studio`, `save` | `doctor --strict` 将 Splat-First 告警（`>4KB` ParamBuf、0 几何绑定 Pass、`>500` 未烘焙 SDF）升格为失败；*(v0.7.4)* `pack analyze` 离线依赖图/体积/分包诊断；`build --target <windows\|windows-single\|linux\|macos\|web\|xhs-minitool\|bilibili-minigame\|bilibili-h5\|android\|ios>` 默认启用可达图 Tree-Shaking、SHA-256 去重与增量缓存，支持 `--pack-mode all` / `--chunk-by-scene` / `--auto-bake-splats` / `--dry-run` / `--report` / `--no-cache` / `--embed-pak`；离线 CLI/MCP 支持向上自动发现项目根目录并绑定项目 VFS |
 | **场景、Prefab 与资产** | `scene`, `prefab`, `asset`, `sdf`, `volume`, `paint`, `sprite` | `scene validate`（`SceneIntegrity` + `ResourceBudget`）；`scene bake-splats` 离线批量烘焙 SDF/CSG 至 `.spz`/`.splat`/`.ply`；`asset convert` 支持脏网格修复（`--fix-winding` / `--recompute-normals` / `--ignore-normal-map`）；*(v0.6.2)* `asset depth-to-splat` 新增 `--normal-map` / `--normal-space` / `--normal-flip-y` / `--semantic-mask`；`asset import --as-destructible --link-vox`；`asset bake-script` |
 | **Agent Harness、工作流、PTC、布光与 MCP** | `layout`, `verify`, `inspect`, `pipeline`, `ptc`, `workflow`, `harness`, `lighting`, `mcp` | *(v0.6.2)* `ptc run`（L2.5 沙箱 Luau Authoring PTC 原子事务 + `--dry-run`）；`workflow list\|init\|status\|attach\|approve\|advance\|rework\|override\|export-template`（严格 2D 画布工作流门禁与自动返工循环）；`harness open`（启动独立 `splax-harness` 桌面窗口）；*(v0.6.3)* `lighting lookdev-rig (spawn\|remove\|status) / audit / rig (save\|apply\|list)`；`layout solve`；`verify --checks fast\|all`；`inspect state-graph\|entity-sheet\|id-map\|compare\|health`；`pipeline ...`；`mcp serve`（29 个 SSOT 工具 + 6 个资源） |
 | **渲染、相机与风格** | `render`, `camera`, `style`, `cam`, `seq` | 截图/转盘 (`render`)、42 调试视图（`--pass world-rc`，兼容别名 `ssrc`/`ssgi`；离线渲染在开启 Surfel/World RC GI 时自动执行预热帧收敛）、虚拟相机融合 (`cam`)、嵌套定序器 (`seq`) |
@@ -759,8 +763,8 @@ export type WindSample = {
 
 ### 7.3 `cargo xtask` 构建与 SDK 分发编排 (`tools/xtask`)
 
-- `cargo xtask build-template --target <windows-x64|linux-x64|macos-arm64|web-webgpu|android-arm64|ios-arm64> [--profile <release|shipping|wasm-shipping>] [--out-dir dist/templates]`
-- `cargo xtask dist-engine [--version <ver>] [--profile release] [--out-dir dist/engine] [--skip-web]`
+- `cargo xtask build-template --target <windows-x64|linux-x64|macos-arm64|web-webgpu|android-arm64|ios-arm64> [--profile <release|shipping|wasm-shipping>] [--rust-target <triple>] [--android-abis arm64-v8a,x86_64] [--include-ios-sim] [--out-dir dist/templates]`
+- `cargo xtask dist-engine [--version <ver>] [--profile release] [--out-dir dist/engine] [--skip-web]` — 同时分发主机二进制、SDK 声明与全量 Export Templates（含 `web_lite` / `xhs_minitool` / `bilibili_minigame` / `bilibili_h5`）
 - `cargo xtask verify-templates [--dir dist/templates]` — 校验全部 Export Template 产物 SHA-256 清单
 - `cargo xtask build-luau-wasm --luau-src <path> [--out-dir templates/web_shell]` — 通过 Emscripten 编译 C++20 Luau WASM Sidecar
 
