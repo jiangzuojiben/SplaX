@@ -413,7 +413,7 @@ fn srgb_to_linear_f32(c: f32) -> f32 {
     srgb_to_linear_hdr(c, 1.0)
 }
 
-/// 336-byte GPU uniform driving all passes of the 3DGS-Native Painterly 3.0 pipeline.
+/// 368-byte GPU uniform driving all passes of the 3DGS-Native Painterly 3.0 pipeline.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct PainterlyUniform {
@@ -445,8 +445,12 @@ pub struct PainterlyUniform {
     pub zone_bounds: [[f32; 4]; 4],
     /// Per-zone multipliers: `[brush_size_mult (0=disabled), bristle_density_mult, grain_mult, paint_opacity_mult]`.
     pub zone_mods: [[f32; 4]; 4],
-    /// `[medium (0=Oil, 1=Impasto, 2=Watercolor), edge_overhang_px, watercolor_edge_darkening, watercolor_granulation]`
+    /// `[medium (0=Oil, 1=Impasto, 2=Watercolor, 3=AnimeCel), edge_overhang_px, watercolor_edge_darkening, watercolor_granulation]`
     pub medium_params: [f32; 4],
+    /// `[anime_cel_steps (2..=5), anime_cel_softness, anime_rim_strength, anime_shadow_hatch]`
+    pub anime_a: [f32; 4],
+    /// `[anime_shadow_tint_r_lin, anime_shadow_tint_g_lin, anime_shadow_tint_b_lin, 0.0]`
+    pub anime_b: [f32; 4],
 }
 
 impl PainterlyUniform {
@@ -581,10 +585,23 @@ impl PainterlyUniform {
                     PainterlyMedium::Oil => 0.0,
                     PainterlyMedium::Impasto => 1.0,
                     PainterlyMedium::Watercolor => 2.0,
+                    PainterlyMedium::AnimeCel => 3.0,
                 },
                 p.edge_overhang_px.clamp(0.0, 10.0),
                 p.watercolor_edge_darkening.clamp(0.0, 1.0),
                 p.watercolor_granulation.clamp(0.0, 1.0),
+            ],
+            anime_a: [
+                p.anime_cel_steps.clamp(2, 5) as f32,
+                p.anime_cel_softness.clamp(0.02, 0.50),
+                p.anime_rim_strength.clamp(0.0, 1.5),
+                p.anime_shadow_hatch.clamp(0.0, 1.0),
+            ],
+            anime_b: [
+                srgb_to_linear_f32(p.anime_shadow_tint_srgb[0]),
+                srgb_to_linear_f32(p.anime_shadow_tint_srgb[1]),
+                srgb_to_linear_f32(p.anime_shadow_tint_srgb[2]),
+                0.0,
             ],
         }
     }
@@ -749,7 +766,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ExposureUniform>(), 48);
         assert_eq!(std::mem::size_of::<ConvolutionBloomUniform>(), 80);
         assert_eq!(std::mem::size_of::<FinalCompositeUniform>(), 80);
-        assert_eq!(std::mem::size_of::<PainterlyUniform>(), 336);
+        assert_eq!(std::mem::size_of::<PainterlyUniform>(), 368);
         assert_eq!(std::mem::size_of::<TemporalUniform>(), 160);
         assert_eq!(std::mem::size_of::<UpscalerUniform>(), 144);
         assert_eq!(std::mem::size_of::<DofUniform>(), 80);

@@ -1743,8 +1743,9 @@ mod tests {
         assert_eq!(bp_back.get_comp::<PrefabRefComp>("prefab_ref"), Some(prefab));
         assert_eq!(bp_back.get_comp::<ColliderLayerComp>("collider_layer"), Some(layer));
 
-        // RenderSettings RON & JSON roundtrip across all 4 style presets
+        // RenderSettings RON & JSON roundtrip across all 5 style presets
         let mut presets = [
+            engine_core::render_settings::RenderSettings::default(),
             engine_core::render_settings::RenderSettings::default(),
             engine_core::render_settings::RenderSettings::default(),
             engine_core::render_settings::RenderSettings::default(),
@@ -1754,6 +1755,7 @@ mod tests {
         presets[1].apply_painterly_oil_preset();
         presets[2].apply_painterly_impasto_preset();
         presets[3].apply_painterly_watercolor_preset();
+        presets[4].apply_painterly_anime_cel_preset();
         for rs in &presets {
             let j = serde_json::to_string(rs).unwrap();
             let j_back: engine_core::render_settings::RenderSettings =

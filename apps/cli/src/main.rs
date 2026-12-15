@@ -2260,7 +2260,7 @@ enum RenderAction {
         palette: Option<String>,
         #[arg(long)]
         dither: Option<String>,
-        /// Optional render style preset: pixel | oil | impasto | watercolor
+        /// Optional render style preset: pixel | oil | impasto | watercolor | anime
         #[arg(long)]
         style_preset: Option<String>,
         /// Optional Track B Volumetric Gaussian blend mode: auto | sorted | stoch1 | stoch4
@@ -2309,7 +2309,7 @@ enum RenderAction {
         scale: u32,
         #[arg(long, default_value_t = 0.0)]
         time: f32,
-        /// Optional render style preset: pixel | oil | impasto | watercolor
+        /// Optional render style preset: pixel | oil | impasto | watercolor | anime
         #[arg(long)]
         style_preset: Option<String>,
     },
@@ -2421,7 +2421,7 @@ enum RecordAction {
         /// Optional palette name (offline mode)
         #[arg(long)]
         palette: Option<String>,
-        /// Optional render style preset: pixel | oil | impasto | watercolor (offline mode)
+        /// Optional render style preset: pixel | oil | impasto | watercolor | anime (offline mode)
         #[arg(long)]
         style_preset: Option<String>,
         /// Optional explicit path to `ffmpeg` executable (overrides `SPLAX_FFMPEG` / `PATH`)

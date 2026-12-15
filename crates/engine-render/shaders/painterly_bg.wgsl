@@ -29,7 +29,9 @@ struct PainterlyUniform {
     relief_point: vec4<f32>,
     zone_bounds: array<vec4<f32>, 4>,
     zone_mods: array<vec4<f32>, 4>,
-    medium_params: vec4<f32>, // x=medium(0=Oil,1=Impasto,2=Watercolor), y=edge_overhang_px, z=wc_edge_darkening, w=wc_granulation
+    medium_params: vec4<f32>, // x=medium(0=Oil,1=Impasto,2=Watercolor,3=AnimeCel), y=edge_overhang_px, z=wc_edge_darkening, w=wc_granulation
+    anime_a: vec4<f32>,       // x=cel_steps, y=cel_softness, z=rim_strength, w=shadow_hatch
+    anime_b: vec4<f32>,       // xyz=shadow_tint_linear, w=0
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -87,6 +89,45 @@ fn sample_paper(px_f: vec2<f32>, scale: f32) -> f32 {
 
 fn luma_rec709(c: vec3<f32>) -> f32 {
     return dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// Perceptual log-compressed cel-band quantization + luminous anime cool shadow shift.
+// Returns (quantized_rgb, shadow_band_weight in [0, 1]).
+fn quantize_anime_cel(
+    col_in: vec3<f32>,
+    steps: f32,
+    softness: f32,
+    shadow_tint: vec3<f32>,
+    sat_boost: f32,
+) -> vec4<f32> {
+    let col = max(col_in, vec3<f32>(0.0));
+    let lum = luma_rec709(col);
+    let l_norm = lum / (lum + 0.55);
+    let n_steps = clamp(steps, 2.0, 5.0);
+    let scaled = clamp(l_norm, 0.0, 0.999) * n_steps;
+    let band = floor(scaled);
+    let frac = scaled - band;
+    let s_half = clamp(softness * 0.5, 0.01, 0.25);
+    let step_t = smoothstep(0.5 - s_half, 0.5 + s_half, frac);
+    let q_norm = clamp((band + step_t + 0.28) / (n_steps + 0.28), 0.03, 0.96);
+
+    let target_lum = (q_norm * 0.55) / max(1.0 - q_norm, 0.06);
+    let cel_lum = mix(lum, target_lum, smoothstep(0.008, 0.045, lum));
+    let scale = clamp(cel_lum / max(lum, 1e-4), 0.18, 2.15);
+    var q_col = col * scale;
+
+    // Clean anime chroma boost + cool indigo shadow shift (avoids muddy desaturated shadows)
+    let q_l = luma_rec709(q_col);
+    q_col = max(mix(vec3<f32>(q_l), q_col, mix(1.0, sat_boost, 0.72)), vec3<f32>(0.0));
+
+    let shadow_w = 1.0 - smoothstep(0.18, 0.62, l_norm);
+    let lit_w = smoothstep(0.55, 0.85, l_norm);
+    let tint_l = max(luma_rec709(shadow_tint), 0.15);
+    let norm_tint = mix(vec3<f32>(1.0), shadow_tint / tint_l, 0.72);
+    let lit_warm = vec3<f32>(1.03, 1.01, 0.96);
+    let tint_mult = mix(mix(vec3<f32>(1.0), norm_tint, shadow_w * 0.65), lit_warm, lit_w * 0.35);
+    q_col = max(q_col * tint_mult, vec3<f32>(0.0));
+    return vec4<f32>(q_col, shadow_w);
 }
 
 fn mixbox_rgb_to_ks(c: vec3<f32>) -> vec3<f32> {
@@ -151,6 +192,7 @@ fn fs_main(in: VsOut) -> FsOut {
     let paper_h = sample_paper(px_f, paint_u.impasto_a.w);
     let medium = u32(paint_u.medium_params.x + 0.5);
     let is_watercolor = medium == 2u;
+    let is_anime = medium == 3u;
 
     // Optional deckled gallery frame margin: leave bare paper (alpha = 0) outside organic ragged boundary
     if (frame_enabled) {
@@ -247,6 +289,25 @@ fn fs_main(in: VsOut) -> FsOut {
         let c_lum = luma_rec709(center_hdr);
         let emissive_keep = smoothstep(2.2, 6.0, c_lum);
         final_col = mix(final_col, center_hdr, emissive_keep * 0.80);
+
+        if (is_anime) {
+            // ─── ANIME CEL: Clean Stepped Luminance Bands + Luminous Cool Shadow Shift ───
+            let cel_res = quantize_anime_cel(
+                final_col,
+                paint_u.anime_a.x,
+                paint_u.anime_a.y,
+                paint_u.anime_b.xyz,
+                paint_u.brush_c.w,
+            );
+            var anime_col = mix(cel_res.rgb, center_hdr, emissive_keep * 0.82);
+            anime_col = anime_col * (1.0 + (paper_h - 0.5) * paint_u.impasto_a.z * 0.05);
+
+            var out_anime: FsOut;
+            out_anime.paint_color = vec4<f32>(max(anime_col, vec3<f32>(0.0)), 1.0);
+            // Flat matte paper height (0.02); carry shadow band weight in .g and detail in .b for Resolve pass
+            out_anime.paint_height = vec4<f32>(0.02, clamp(cel_res.w, 0.0, 1.0), clamp(detail, 0.0, 1.0), 1.0);
+            return out_anime;
+        }
 
         // Arcane-inspired chromatic value polish: gentle saturation lift + warm-lit / cool-indigo shadow shift
         let lum = luma_rec709(final_col);

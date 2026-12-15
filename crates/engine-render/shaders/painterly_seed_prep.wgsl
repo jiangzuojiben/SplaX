@@ -26,6 +26,8 @@ struct PainterlyUniform {
     zone_bounds: array<vec4<f32>, 4>,
     zone_mods: array<vec4<f32>, 4>,
     medium_params: vec4<f32>,
+    anime_a: vec4<f32>,
+    anime_b: vec4<f32>,
 };
 
 struct DrawIndirectArgsRead {

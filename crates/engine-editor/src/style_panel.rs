@@ -50,6 +50,7 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                             ("Oil Painting", "painterly_oil"),
                             ("Thick Impasto", "painterly_impasto"),
                             ("Watercolor", "painterly_watercolor"),
+                            ("Anime Cel", "painterly_anime_cel"),
                         ] {
                             if ui.small_button(label).clicked() {
                                 commands.push((
@@ -597,7 +598,55 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                         }
 
                         ui.separator();
-                        if p.medium == PainterlyMedium::Watercolor {
+                        if p.medium == PainterlyMedium::AnimeCel {
+                            ui.strong("Anime Cel & G-Pen Shading");
+                            let mut cel_steps = p.anime_cel_steps as i32;
+                            if ui
+                                .add(egui::Slider::new(&mut cel_steps, 2..=5).text("Cel Shading Steps"))
+                                .changed()
+                            {
+                                p.anime_cel_steps = cel_steps.clamp(2, 5) as u32;
+                                changed = true;
+                            }
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.anime_cel_softness, 0.02..=0.50)
+                                        .text("Cel Edge Softness"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.anime_rim_strength, 0.0..=1.5)
+                                        .text("Anime Rim Light"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.anime_shadow_hatch, 0.0..=1.0)
+                                        .text("Shadow Pen Hatching"),
+                                )
+                                .changed();
+                            ui.horizontal(|ui| {
+                                ui.label("Shadow Tint");
+                                changed |= ui
+                                    .color_edit_button_rgb(&mut p.anime_shadow_tint_srgb)
+                                    .changed();
+                            });
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.paper_strength, 0.0..=1.0)
+                                        .text("Paper Grain"),
+                                )
+                                .changed();
+                            if p.paper_strength > 1e-4 || p.frame_enabled {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.paper_scale, 0.25..=4.0)
+                                            .text("Paper Scale"),
+                                    )
+                                    .changed();
+                            }
+                        } else if p.medium == PainterlyMedium::Watercolor {
                             ui.strong("Watercolor Physics & Paper");
                             changed |= ui
                                 .add(

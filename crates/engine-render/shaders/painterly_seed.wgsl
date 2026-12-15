@@ -31,6 +31,8 @@ struct PainterlyUniform {
     zone_bounds: array<vec4<f32>, 4>,
     zone_mods: array<vec4<f32>, 4>,
     medium_params: vec4<f32>,
+    anime_a: vec4<f32>,
+    anime_b: vec4<f32>,
 };
 
 struct ProjectedSplat {
@@ -169,9 +171,11 @@ fn eval_candidate(tid: u32) -> SeedCandidate {
     // - L0 (24x24px): broad strokes ONLY on calm low-detail non-emissive planes
     // - L1 (12x12px): mid-scale form strokes across general surfaces (never emissive spikes)
     // - L2 (6x6px):   crisp fine strokes on edges, architectural details & luminous highlights
+    let medium = u32(paint_u.medium_params.x + 0.5);
+    let l2_detail_thresh = select(0.22, 0.16, medium == 3u);
     out.allow_l0 = (detail < 0.45) && !is_emissive_spike;
     out.allow_l1 = (detail < 0.85) && (exp_lum <= 3.6);
-    out.allow_l2 = (detail >= 0.22) || (exp_lum > 1.8);
+    out.allow_l2 = (detail >= l2_detail_thresh) || (exp_lum > 1.8);
     return out;
 }
 

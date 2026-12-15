@@ -38,6 +38,8 @@ struct PainterlyUniform {
     zone_bounds: array<vec4<f32>, 4>,
     zone_mods: array<vec4<f32>, 4>,
     medium_params: vec4<f32>,
+    anime_a: vec4<f32>,
+    anime_b: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -156,6 +158,73 @@ fn eval_handmade_ink_outline(px_f: vec2<f32>, dims: vec2<i32>) -> f32 {
     return clamp(edge_strength * pressure * breakup, 0.0, 1.0);
 }
 
+// Light-aware pressure-tapered Japanese G-Pen outline detector.
+// Returns vec2(ink_alpha_mask, is_silhouette_ratio) so outer silhouettes stay deep while
+// interior creases blend harmoniously with local surface color (iro-tore / colored lineart).
+fn eval_anime_gpen_outline(px_f: vec2<f32>, dims: vec2<i32>) -> vec2<f32> {
+    let handmade = paint_u.ink_b.y;
+    let thickness = clamp(paint_u.ink_b.x, 0.15, 3.0);
+
+    // Sleek, confident G-Pen warp (noticeably cleaner than watercolor wobble)
+    let w1 = vec2<f32>(
+        value_noise(px_f * 0.032 + vec2<f32>(11.3, 4.7)) - 0.5,
+        value_noise(px_f * 0.032 + vec2<f32>(27.1, 19.2)) - 0.5
+    );
+    let warped = px_f + w1 * 1.05 * handmade;
+    let cpx = clamp(vec2<i32>(floor(warped)), vec2<i32>(0), dims - vec2<i32>(1));
+
+    let d_c = textureLoad(gbuf_depth, cpx, 0).r;
+    let n_c = decode_octahedral_normal(textureLoad(gbuf_normal, cpx, 0).xy);
+    let k_c = textureLoad(gbuf_mat_kind, cpx, 0).y;
+    let is_bg = d_c <= 1e-4 || d_c >= 900.0;
+
+    // Light-aware G-Pen pressure tapering: thinner on sunlit side, bolder on shadow/silhouette side
+    let ndotl = select(dot(n_c, style.sun_relight.xyz), 0.0, is_bg);
+    let light_pressure = mix(1.22, 0.48, smoothstep(-0.15, 0.68, ndotl));
+    let dist_atten = select(1.0 / (1.0 + max(d_c - 6.0, 0.0) * 0.035), 1.0, is_bg);
+    let step_i = max(1, i32(round(thickness * mix(0.85, 1.35, clamp(light_pressure * dist_atten, 0.0, 1.35)))));
+
+    let offs = array<vec2<i32>, 4>(
+        vec2<i32>( step_i,  0),
+        vec2<i32>(-step_i,  0),
+        vec2<i32>( 0,  step_i),
+        vec2<i32>( 0, -step_i)
+    );
+
+    var sil_edge = 0.0;
+    var crease_edge = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let np = clamp(cpx + offs[i], vec2<i32>(0), dims - vec2<i32>(1));
+        let d_n = textureLoad(gbuf_depth, np, 0).r;
+        let n_bg = d_n <= 1e-4 || d_n >= 900.0;
+        if (is_bg != n_bg) {
+            sil_edge = max(sil_edge, 1.0);
+            continue;
+        }
+        if (is_bg) {
+            continue;
+        }
+        let rel_d = abs(d_c - d_n) / max(min(d_c, d_n), 0.25);
+        sil_edge = max(sil_edge, smoothstep(0.075, 0.22, rel_d));
+
+        let k_n = textureLoad(gbuf_mat_kind, np, 0).y;
+        if (k_n != k_c && d_n < d_c + 0.05) {
+            crease_edge = max(crease_edge, 0.82);
+        }
+        let n_n = decode_octahedral_normal(textureLoad(gbuf_normal, np, 0).xy);
+        let ndot = dot(n_c, n_n);
+        crease_edge = max(crease_edge, smoothstep(0.62, 0.18, ndot) * 0.68);
+    }
+
+    let sil_w = sil_edge * mix(0.82, 1.15, clamp(light_pressure, 0.0, 1.25)) * mix(0.70, 1.0, dist_atten);
+    let crease_w = crease_edge * light_pressure * dist_atten;
+    let raw_edge = max(sil_w, crease_w);
+
+    let nib_pressure = mix(1.0, 0.72 + 0.45 * value_noise(px_f * 0.052 + vec2<f32>(71.0, 13.0)), handmade);
+    let sil_ratio = clamp(sil_w / max(raw_edge, 1e-4), 0.0, 1.0);
+    return vec2<f32>(clamp(raw_edge * nib_pressure, 0.0, 1.0), sil_ratio);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(paint_color));
@@ -173,6 +242,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let frame_enabled = (flags & 4u) != 0u;
     let medium = u32(paint_u.medium_params.x + 0.5);
     let is_watercolor = medium == 2u;
+    let is_anime = medium == 3u;
 
     // Warm gallery rag-paper margin (unlit bare paper where no paint landed)
     let paper_bg = paint_u.frame_col.rgb * (0.965 + 0.065 * (paper_center - 0.5));
@@ -182,7 +252,64 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var lit_col: vec3<f32>;
 
-    if (is_watercolor) {
+    if (is_anime) {
+        // ─── ANIME CEL RESOLVE: Matte Cel Flats + Stepped Backlit Rim Band + Optional Shadow Pen Hatching ───
+        let paper_mod = 1.0 + (paper_center - 0.5) * paint_u.impasto_a.z * 0.10;
+        lit_col = max(pc.rgb * paper_mod, vec3<f32>(0.0));
+
+        let d_c = textureLoad(gbuf_depth, ipx, 0).r;
+        if (d_c > 1e-4 && d_c < 900.0) {
+            let wn = decode_octahedral_normal(textureLoad(gbuf_normal, ipx, 0).xy);
+            let view_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+            let n_view = normalize(view_rot * wn);
+            let sun_ndotl = dot(wn, style.sun_relight.xyz);
+
+            // 1. Stepped Anime Backlight Rim Highlight Band (crisp cel rim on sunlit grazing silhouettes)
+            if (paint_u.anime_a.z > 0.001) {
+                let d_r = textureLoad(gbuf_depth, clamp(ipx + vec2<i32>(2, 0), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+                let d_l = textureLoad(gbuf_depth, clamp(ipx + vec2<i32>(-2, 0), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+                let d_u = textureLoad(gbuf_depth, clamp(ipx + vec2<i32>(0, -2), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+                let sil_jump = max(
+                    max(
+                        select(0.0, 1.0, d_r <= 1e-4 || d_r > d_c * 1.16),
+                        select(0.0, 1.0, d_l <= 1e-4 || d_l > d_c * 1.16)
+                    ),
+                    select(0.0, 1.0, d_u <= 1e-4 || d_u > d_c * 1.16)
+                );
+                let grazing = 1.0 - clamp(abs(n_view.z), 0.0, 1.0);
+                let rim_geo = max(sil_jump * 0.90, smoothstep(0.58, 0.88, grazing));
+                let rim_lit = smoothstep(-0.20, 0.45, sun_ndotl);
+                let rim_step = smoothstep(0.36, 0.54, rim_geo * rim_lit);
+                let rim_tint = mix(vec3<f32>(0.85, 0.92, 1.0), style.sun_color.rgb, 0.72);
+                lit_col = lit_col + (lit_col * 0.42 + vec3<f32>(0.16)) * rim_tint * rim_step * paint_u.anime_a.z;
+            }
+
+            // 2. Optional Screen-Stable Diagonal Shadow Pen Hatching
+            if (paint_u.anime_a.w > 0.005) {
+                let normal_sh = 1.0 - smoothstep(-0.15, 0.32, sun_ndotl);
+                let sh_mask = clamp(max(ph_center.g, normal_sh * 0.75), 0.0, 1.0);
+                let hatch_zone = smoothstep(0.42, 0.72, sh_mask);
+                if (hatch_zone > 0.01) {
+                    let wobble = (value_noise(px_f * 0.045) - 0.5) * 0.60;
+                    let diag1 = (px_f.x + px_f.y) * 0.24 + wobble;
+                    let line1 = 1.0 - smoothstep(0.09, 0.20, abs(fract(diag1) - 0.5));
+                    let pen_break = smoothstep(0.16, 0.54, value_noise(vec2<f32>((px_f.x - px_f.y) * 0.055, floor(diag1) * 3.7)));
+                    var hatch = line1 * pen_break * hatch_zone;
+
+                    // Subtle cross-hatch in deepest shadow crevices
+                    let deep_sh = smoothstep(0.76, 0.94, sh_mask);
+                    if (deep_sh > 0.01) {
+                        let diag2 = (px_f.x - px_f.y) * 0.24 - wobble;
+                        let line2 = 1.0 - smoothstep(0.09, 0.20, abs(fract(diag2) - 0.5));
+                        hatch = max(hatch, line2 * pen_break * deep_sh * 0.58);
+                    }
+
+                    let hatch_ink = mix(paint_u.ink_a.rgb, lit_col * 0.30, 0.35);
+                    lit_col = mix(lit_col, hatch_ink, clamp(hatch * paint_u.anime_a.w * 0.50, 0.0, 0.65));
+                }
+            }
+        }
+    } else if (is_watercolor) {
         // ─── WATERCOLOR RESOLVE: Matte Cold-Press Paper Tooth + Valley Granulation (Zero Plastic Specular!) ───
         let paper_relief = 1.0 + (paper_center - 0.5) * paint_u.impasto_a.z * 0.16;
         let wc_gran = paint_u.medium_params.w;
@@ -263,12 +390,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Optional Handmade Wobbly Ink Outlines
+    // Optional Handmade Wobbly Ink Outlines / Light-Aware Tapered Anime G-Pen Outlines
     if (ink_enabled) {
-        let ink_m = eval_handmade_ink_outline(px_f, dims);
-        let paint_atten = select(1.0 - clamp(ph_center.r * 0.65, 0.0, 0.75), 1.0, ink_over_paint || is_watercolor);
-        let ink_a = clamp(ink_m * paint_u.ink_a.w * paint_atten, 0.0, 1.0);
-        lit_col = mix(lit_col, paint_u.ink_a.rgb, ink_a);
+        if (is_anime) {
+            let gpen = eval_anime_gpen_outline(px_f, dims);
+            let ink_a = clamp(gpen.x * paint_u.ink_a.w, 0.0, 1.0);
+            // Colored lineart (iro-tore): deep ink on outer silhouettes, hue-harmonized darkened color on interior creases
+            let crease_tint = mix(paint_u.ink_a.rgb, max(pc.rgb, vec3<f32>(0.0)) * 0.28, 0.42);
+            let sil_tint = mix(paint_u.ink_a.rgb, max(pc.rgb, vec3<f32>(0.0)) * 0.22, 0.20);
+            let anime_ink_col = mix(crease_tint, sil_tint, gpen.y);
+            lit_col = mix(lit_col, anime_ink_col, ink_a);
+        } else {
+            let ink_m = eval_handmade_ink_outline(px_f, dims);
+            let paint_atten = select(1.0 - clamp(ph_center.r * 0.65, 0.0, 0.75), 1.0, ink_over_paint || is_watercolor);
+            let ink_a = clamp(ink_m * paint_u.ink_a.w * paint_atten, 0.0, 1.0);
+            lit_col = mix(lit_col, paint_u.ink_a.rgb, ink_a);
+        }
     }
 
     // Composite spilled strokes cleanly over gallery rag paper when frame is enabled

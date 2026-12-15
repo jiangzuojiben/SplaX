@@ -4914,6 +4914,9 @@ impl EngineHost {
                             "painterly_watercolor" | "watercolor" => {
                                 self.state.settings.apply_painterly_watercolor_preset();
                             }
+                            "painterly_anime_cel" | "painterly_anime" | "anime_cel" | "anime" | "manga" => {
+                                self.state.settings.apply_painterly_anime_cel_preset();
+                            }
                             _ => {}
                         }
                     }
@@ -14360,7 +14363,7 @@ transform: Transform::default(),
         assert_eq!(host.state.settings.pipeline_mode, StylizationPipelineMode::PainterlyImpasto);
 
         let mut frames = Vec::new();
-        for preset in ["oil", "impasto", "watercolor", "pixel"] {
+        for preset in ["oil", "impasto", "watercolor", "anime_cel", "pixel"] {
             host.execute_command(
                 &gpu.device,
                 &gpu.queue,
@@ -14393,7 +14396,9 @@ transform: Transform::default(),
         }
         assert_ne!(frames[0], frames[1], "Oil and Impasto must visibly differ");
         assert_ne!(frames[0], frames[2], "Oil and Watercolor must visibly differ");
-        assert_ne!(frames[0], frames[3], "Oil and Pixel must visibly differ");
+        assert_ne!(frames[0], frames[3], "Oil and AnimeCel must visibly differ");
+        assert_ne!(frames[2], frames[3], "Watercolor and AnimeCel must visibly differ");
+        assert_ne!(frames[0], frames[4], "Oil and Pixel must visibly differ");
     }
 
     #[test]

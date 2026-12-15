@@ -44,7 +44,9 @@ struct PainterlyUniform {
     relief_point: vec4<f32>, // x=point_u, y=point_v, z=history_valid, w=camera_reproject
     zone_bounds: array<vec4<f32>, 4>,
     zone_mods: array<vec4<f32>, 4>,
-    medium_params: vec4<f32>, // x=medium(0=Oil,1=Impasto,2=Watercolor), y=edge_overhang_px, z=wc_edge_darkening, w=wc_granulation
+    medium_params: vec4<f32>, // x=medium(0=Oil,1=Impasto,2=Watercolor,3=AnimeCel), y=edge_overhang_px, z=wc_edge_darkening, w=wc_granulation
+    anime_a: vec4<f32>,       // x=cel_steps, y=cel_softness, z=rim_strength, w=shadow_hatch
+    anime_b: vec4<f32>,       // xyz=shadow_tint_linear, w=0
 };
 
 struct ProjectedSplat {
@@ -112,6 +114,46 @@ fn rotate_hue_linear(col: vec3<f32>, angle_rad: f32) -> vec3<f32> {
     let c = cos(angle_rad);
     let s = sin(angle_rad);
     return max(col * c + cross(k, col) * s + k * dot(k, col) * (1.0 - c), vec3<f32>(0.0));
+}
+
+fn luma_rec709(c: vec3<f32>) -> f32 {
+    return dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn quantize_anime_cel_splat(
+    col_in: vec3<f32>,
+    steps: f32,
+    softness: f32,
+    shadow_tint: vec3<f32>,
+    sat_boost: f32,
+) -> vec4<f32> {
+    let col = max(col_in, vec3<f32>(0.0));
+    let lum = luma_rec709(col);
+    let l_norm = lum / (lum + 0.55);
+    let n_steps = clamp(steps, 2.0, 5.0);
+    let scaled = clamp(l_norm, 0.0, 0.999) * n_steps;
+    let band = floor(scaled);
+    let frac = scaled - band;
+    let s_half = clamp(softness * 0.5, 0.01, 0.25);
+    let step_t = smoothstep(0.5 - s_half, 0.5 + s_half, frac);
+    let q_norm = clamp((band + step_t + 0.28) / (n_steps + 0.28), 0.03, 0.96);
+
+    let target_lum = (q_norm * 0.55) / max(1.0 - q_norm, 0.06);
+    let cel_lum = mix(lum, target_lum, smoothstep(0.008, 0.045, lum));
+    let scale = clamp(cel_lum / max(lum, 1e-4), 0.18, 2.15);
+    var q_col = col * scale;
+
+    let q_l = luma_rec709(q_col);
+    q_col = max(mix(vec3<f32>(q_l), q_col, sat_boost), vec3<f32>(0.0));
+
+    let shadow_w = 1.0 - smoothstep(0.18, 0.62, l_norm);
+    let lit_w = smoothstep(0.55, 0.85, l_norm);
+    let tint_l = max(luma_rec709(shadow_tint), 0.15);
+    let norm_tint = mix(vec3<f32>(1.0), shadow_tint / tint_l, 0.72);
+    let lit_warm = vec3<f32>(1.03, 1.01, 0.96);
+    let tint_mult = mix(mix(vec3<f32>(1.0), norm_tint, shadow_w * 0.65), lit_warm, lit_w * 0.35);
+    q_col = max(q_col * tint_mult, vec3<f32>(0.0));
+    return vec4<f32>(q_col, shadow_w);
 }
 
 fn mixbox_rgb_to_ks(c: vec3<f32>) -> vec3<f32> {
@@ -226,6 +268,9 @@ fn vs_main(
     let h2 = hash_u32(splat_idx * 1103515245u + seed_byte * 668265263u + 97u);
     let h3 = hash_u32(splat_idx * 636413622u + seed_byte * 2147483647u + 131u);
 
+    let medium = u32(paint_u.medium_params.x + 0.5);
+    let is_anime = medium == 3u;
+
     // Correlated stroke profile (broad swipe / sculpted dab / crisp accent)
     var len_var = 1.0;
     var wid_var = 1.0;
@@ -242,6 +287,11 @@ fn vs_main(
         len_var = 1.14 + h1 * 0.24;
         wid_var = 0.72 + h2 * 0.16;
         round_off = -0.05;
+    }
+    if (is_anime) {
+        // Sleek decisive tapered Japanese anime marker/brush flick proportions
+        len_var = len_var * 1.12;
+        wid_var = wid_var * 0.86;
     }
 
     let zmod = eval_brush_zone_mod(max(p.color_ramp.rgb, vec3<f32>(0.0)));
@@ -264,8 +314,8 @@ fn vs_main(
     var delta = theta_tensor - theta_fallback;
     delta = delta - PI_LOCAL * round(delta / PI_LOCAL);
     let align_w = clamp(paint_u.flow_a.z * smoothstep(0.04, 0.38, t_conf), 0.0, 1.0);
-    // Subtle hand jitter (stronger on broad L0, tighter on crisp L2 details)
-    let jitter_amp = select(select(0.24, 0.17, layer_id == 1u), 0.10, layer_id >= 2u);
+    // Subtle hand jitter (stronger on broad L0, tighter on crisp L2 details & disciplined for Anime Cel)
+    let jitter_amp = select(select(0.24, 0.17, layer_id == 1u), 0.10, layer_id >= 2u) * select(1.0, 0.52, is_anime);
     let angle_jitter = (h3 - 0.5) * jitter_amp * (1.0 - t_conf * 0.55);
     let theta_final = theta_fallback + delta * align_w + angle_jitter;
 
@@ -349,30 +399,50 @@ fn vs_main(
         lit_rgb = lit_rgb * (comp_lum / max(raw_lum, 1e-4));
     }
 
-    // ─── Arcane-Inspired Chromatic Pigment Richness & Warm-Lit / Cool-Shadow Shifting ───
-    let lum = dot(lit_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    lit_rgb = max(mix(vec3<f32>(lum), lit_rgb, paint_u.brush_c.w), vec3<f32>(0.0));
-    let hue_shift = (h1 - 0.5) * 2.0 * paint_u.flow_a.x * 2.0;
-    if (abs(hue_shift) > 1e-4) {
-        lit_rgb = rotate_hue_linear(lit_rgb, hue_shift);
-    }
-    let val_mult = 1.0 + (h3 - 0.5) * 2.0 * paint_u.flow_a.y;
-    let warm_cool = clamp((lum - 0.34) * 0.95, -1.0, 1.0) * paint_u.flow_a.y * 0.48;
-    let temp_tint = vec3<f32>(1.0 + warm_cool * 0.32, 1.0 + warm_cool * 0.06, 1.0 - warm_cool * 0.44);
-    if (paint_u.history_a.z > 0.001) {
-        let pigment_target = mix(vec3<f32>(0.06, 0.14, 0.54), vec3<f32>(0.96, 0.80, 0.26), clamp(lum * 0.75 + 0.15, 0.0, 1.0));
-        let km_col = mixbox_lerp_hdr(lit_rgb * val_mult, pigment_target, 0.28);
-        lit_rgb = max(mix(lit_rgb * val_mult * temp_tint, km_col, paint_u.history_a.z), vec3<f32>(0.0));
+    var height_scale = (0.58 + h2 * 0.78) * select(1.0, 0.82, layer_id >= 2u);
+
+    if (is_anime) {
+        // ─── ANIME CEL PIGMENT: Clean Stepped Cel Value + Subtle Hand-Painted Variation ───
+        let cel_res = quantize_anime_cel_splat(
+            lit_rgb,
+            paint_u.anime_a.x,
+            paint_u.anime_a.y,
+            paint_u.anime_b.xyz,
+            paint_u.brush_c.w,
+        );
+        lit_rgb = cel_res.rgb;
+        let hue_shift = (h1 - 0.5) * 2.0 * paint_u.flow_a.x * 1.1;
+        if (abs(hue_shift) > 1e-4) {
+            lit_rgb = rotate_hue_linear(lit_rgb, hue_shift);
+        }
+        let val_mult = 1.0 + (h3 - 0.5) * 2.0 * paint_u.flow_a.y * 0.65;
+        lit_rgb = max(lit_rgb * val_mult, vec3<f32>(0.0));
+        // Carry shadow band weight into fs_main via brush_params.w
+        height_scale = cel_res.w;
     } else {
-        lit_rgb = max(lit_rgb * val_mult * temp_tint, vec3<f32>(0.0));
+        // ─── Arcane-Inspired Chromatic Pigment Richness & Warm-Lit / Cool-Shadow Shifting ───
+        let lum = dot(lit_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        lit_rgb = max(mix(vec3<f32>(lum), lit_rgb, paint_u.brush_c.w), vec3<f32>(0.0));
+        let hue_shift = (h1 - 0.5) * 2.0 * paint_u.flow_a.x * 2.0;
+        if (abs(hue_shift) > 1e-4) {
+            lit_rgb = rotate_hue_linear(lit_rgb, hue_shift);
+        }
+        let val_mult = 1.0 + (h3 - 0.5) * 2.0 * paint_u.flow_a.y;
+        let warm_cool = clamp((lum - 0.34) * 0.95, -1.0, 1.0) * paint_u.flow_a.y * 0.48;
+        let temp_tint = vec3<f32>(1.0 + warm_cool * 0.32, 1.0 + warm_cool * 0.06, 1.0 - warm_cool * 0.44);
+        if (paint_u.history_a.z > 0.001) {
+            let pigment_target = mix(vec3<f32>(0.06, 0.14, 0.54), vec3<f32>(0.96, 0.80, 0.26), clamp(lum * 0.75 + 0.15, 0.0, 1.0));
+            let km_col = mixbox_lerp_hdr(lit_rgb * val_mult, pigment_target, 0.28);
+            lit_rgb = max(mix(lit_rgb * val_mult * temp_tint, km_col, paint_u.history_a.z), vec3<f32>(0.0));
+        } else {
+            lit_rgb = max(lit_rgb * val_mult * temp_tint, vec3<f32>(0.0));
+        }
     }
 
-    let medium = u32(paint_u.medium_params.x + 0.5);
     let layer_op_scale = select(select(0.76, 0.88, layer_id == 1u), 0.96, layer_id >= 2u);
     let wc_scale = select(1.0, 0.72, medium == 2u);
     let stroke_op = clamp(paint_u.brush_c.z * zmod.w * layer_op_scale * wc_scale * (0.88 + h0 * 0.18), 0.08, 0.98);
     let roundness = clamp(paint_u.brush_a.w + round_off, 0.0, 1.0);
-    let height_scale = (0.58 + h2 * 0.78) * select(1.0, 0.82, layer_id >= 2u);
 
     let ndc_x = (px.x / vw) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / vh) * 2.0;
@@ -467,21 +537,39 @@ fn fs_main(in: VsOut) -> FsOut {
         sil_mask = smoothstep(0.20, 0.62, ndot);
     }
 
-    // 3. Rounded-rectangle-to-ellipse SDF with subtle organic edge wobble
-    let corner_r = mix(0.22, 0.96, roundness);
-    let d_box = sd_rounded_box(vec2<f32>(u, vb), vec2<f32>(0.96, 0.94), corner_r);
-    let d_ell = length(vec2<f32>(u, vb)) - 0.96;
-    let edge_wobble = (noise1d(u * 4.5 + seed_phase) - 0.5) * 0.055
-        + (noise1d(vb * 6.0 + seed_phase * 1.7) - 0.5) * 0.035;
-    let d_sdf = mix(d_box, d_ell, roundness * 0.65) + edge_wobble;
+    let medium = u32(paint_u.medium_params.x + 0.5);
+    let is_watercolor = medium == 2u;
+    let is_anime = medium == 3u;
 
-    let softness = max(paint_u.brush_b.y, 0.02);
+    // 3. Medium-Specific Brush Silhouette SDF
+    var d_sdf = 0.0;
+    var softness = max(paint_u.brush_b.y, 0.02);
+    if (is_anime) {
+        // Tapered lenticular / crescent anime marker & G-Pen brush flick (fuller start, sharp pointed flick tail)
+        let u_shift = clamp(u * 0.92 + 0.08, -1.0, 1.0);
+        let taper_exp = mix(0.55, 0.92, 1.0 - roundness);
+        let taper = max(0.06, pow(clamp(1.0 - u_shift * u_shift, 0.0, 1.0), taper_exp));
+        let edge_wobble = (noise1d(u * 3.8 + seed_phase) - 0.5) * 0.028;
+        let d_side = (abs(vb) - taper * 0.88) + edge_wobble;
+        let d_ends = abs(u) - 0.98;
+        d_sdf = max(d_side, d_ends);
+        softness = clamp(paint_u.brush_b.y * 0.45, 0.015, 0.14);
+    } else {
+        // Rounded-rectangle-to-ellipse SDF with subtle organic edge wobble (Oil / Impasto / Watercolor)
+        let corner_r = mix(0.22, 0.96, roundness);
+        let d_box = sd_rounded_box(vec2<f32>(u, vb), vec2<f32>(0.96, 0.94), corner_r);
+        let d_ell = length(vec2<f32>(u, vb)) - 0.96;
+        let edge_wobble = (noise1d(u * 4.5 + seed_phase) - 0.5) * 0.055
+            + (noise1d(vb * 6.0 + seed_phase * 1.7) - 0.5) * 0.035;
+        d_sdf = mix(d_box, d_ell, roundness * 0.65) + edge_wobble;
+    }
+
     let base_cov = 1.0 - smoothstep(-softness, softness, d_sdf);
     if (base_cov <= 0.005) {
         discard;
     }
 
-    // 4. Procedural bristle tracks along major stroke axis
+    // 4. Procedural bristle / nib tracks along major stroke axis
     let bristle_dens = paint_u.brush_b.z * in.zone_mods.x * 0.42;
     let grain_str = paint_u.brush_b.w * in.zone_mods.y;
     let streak_len = max(paint_u.brush_c.x, 0.2);
@@ -493,8 +581,9 @@ fn fs_main(in: VsOut) -> FsOut {
 
     // 5. Loaded-start (u = -1) to dry-feathered-end (u = +1) paint falloff
     let along01 = clamp(u * 0.5 + 0.5, 0.0, 1.0);
-    let dry_tail = smoothstep(0.62, 1.02, along01);
-    let dry_mask = clamp(1.0 - dry_tail * (1.0 - bristle) * (0.38 + 0.42 * min(grain_str, 1.2)), 0.0, 1.0);
+    let dry_tail = smoothstep(select(0.62, 0.72, is_anime), 1.02, along01);
+    let dry_strength = select(0.38 + 0.42 * min(grain_str, 1.2), 0.16 + 0.32 * min(grain_str, 1.0), is_anime);
+    let dry_mask = clamp(1.0 - dry_tail * (1.0 - bristle) * dry_strength, 0.0, 1.0);
 
     // 6. Canvas-anchored cold-press paper tooth
     let p_px = vec2<i32>(floor(in.clip_pos.xy * paint_u.impasto_a.w)) & vec2<i32>(255);
@@ -507,9 +596,6 @@ fn fs_main(in: VsOut) -> FsOut {
         discard;
     }
 
-    let medium = u32(paint_u.medium_params.x + 0.5);
-    let is_watercolor = medium == 2u;
-
     let interior = clamp(-d_sdf, 0.0, 1.0);
     let rim_dist = (d_sdf + 0.13) / 0.12;
     let rim_ridge = exp(-rim_dist * rim_dist) * paint_u.brush_c.y * (1.0 - dry_tail * 0.55);
@@ -518,7 +604,21 @@ fn fs_main(in: VsOut) -> FsOut {
     var stroke_height: f32;
     var height_g: f32;
 
-    if (is_watercolor) {
+    if (is_anime) {
+        // Anime Cel / Hand-Painted Marker dab: crisp flat cel body, subtle directional nib streak,
+        // optional fine axial dry-pen accent in shadow bands, zero 3D oil impasto ridge!
+        let shadow_w = clamp(height_scale, 0.0, 1.0);
+        let nib_streak = 1.0 + (bristle - 0.5) * 0.045 * min(grain_str, 1.0);
+        var anime_rgb = max(in.stroke_rgb_op.rgb * nib_streak, vec3<f32>(0.0));
+        if (shadow_w > 0.35 && paint_u.anime_a.w > 0.01) {
+            let pen_lines = smoothstep(0.68, 0.88, sin(vb * 22.0 + seed_phase * 2.0) * 0.5 + 0.5);
+            let hatch_mix = pen_lines * paint_u.anime_a.w * smoothstep(0.35, 0.78, shadow_w) * 0.16;
+            anime_rgb = mix(anime_rgb, paint_u.ink_a.rgb * 0.8 + anime_rgb * 0.2, hatch_mix);
+        }
+        out_rgb = max(anime_rgb, vec3<f32>(0.0));
+        stroke_height = 0.02;
+        height_g = shadow_w;
+    } else if (is_watercolor) {
         // Watercolor dab: translucent pigment pooling (EDGE DARKENING & SATURATION), matte flat paper, granulation!
         let wc_edge_dark = paint_u.medium_params.z;
         let wc_gran = paint_u.medium_params.w;

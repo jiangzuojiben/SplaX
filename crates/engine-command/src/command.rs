@@ -100,7 +100,7 @@ impl CameraPatch {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct RenderSettingsPatch {
-    /// Optional 1-click preset applied before individual overrides (`"none"`, `"pixel"`, `"oil"`, `"impasto"`, `"watercolor"`).
+    /// Optional 1-click preset applied before individual overrides (`"none"`, `"pixel"`, `"oil"`, `"impasto"`, `"watercolor"`, `"anime"`).
     pub style_preset: Option<String>,
     pub pipeline_mode: Option<StylizationPipelineMode>,
     pub pixel_scale: Option<u32>,
@@ -176,6 +176,10 @@ impl RenderSettingsPatch {
                 }
                 "painterly_watercolor" | "watercolor" => {
                     s.apply_painterly_watercolor_preset();
+                    dirty |= DirtyFlags::VIRTUAL_SIZE | DirtyFlags::UPDATE_PALETTE;
+                }
+                "painterly_anime_cel" | "painterly_anime" | "anime_cel" | "anime" | "manga" => {
+                    s.apply_painterly_anime_cel_preset();
                     dirty |= DirtyFlags::VIRTUAL_SIZE | DirtyFlags::UPDATE_PALETTE;
                 }
                 _ => {}

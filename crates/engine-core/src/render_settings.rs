@@ -1183,8 +1183,8 @@ impl ShadowFilterMode {
         match self {
             Self::CrispPixelSnapped => "Crisp Pixel-Snapped",
             Self::BayerDithered => "Bayer 4x4 Dithered",
-            Self::SmoothPcf => "Soft Vogel PCF",
-            Self::Pcss => "Soft PCSS",
+            Self::SmoothPcf => "Soft RT (Smooth)",
+            Self::Pcss => "Soft RT (PCSS)",
         }
     }
 }
@@ -1591,16 +1591,21 @@ pub enum PainterlyMedium {
     Impasto = 1,
     /// Luminous cold-press watercolor wash (wet-on-wet diffusion, highlight paper reserve, edge darkening, granulation & matte pen ink).
     Watercolor = 2,
+    /// Japanese anime cel-shading + crisp tapered hand-painted marker/G-Pen strokes,
+    /// stepped backlit rim band, colored pressure-tapered ink lines & optional shadow hatching.
+    #[serde(alias = "anime", alias = "manga", alias = "cel")]
+    AnimeCel = 3,
 }
 
 impl PainterlyMedium {
-    pub const ALL: [Self; 3] = [Self::Oil, Self::Impasto, Self::Watercolor];
+    pub const ALL: [Self; 4] = [Self::Oil, Self::Impasto, Self::Watercolor, Self::AnimeCel];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Oil => "Oil Painting (Sculpted)",
             Self::Impasto => "Thick Impasto (Heavy-Body)",
             Self::Watercolor => "Watercolor (Cold-Press Wash)",
+            Self::AnimeCel => "Anime Cel (Hand-Painted)",
         }
     }
 }
@@ -1760,7 +1765,7 @@ pub struct PainterlySettings {
     pub brush_zones: [PainterlyBrushZone; 4],
 
     // ── Painterly 3.0 (Medium Differentiation, Silhouette Overhang & Watercolor Physics) ──
-    /// Active painting medium (`Oil` / `Impasto` / `Watercolor`).
+    /// Active painting medium (`Oil` / `Impasto` / `Watercolor` / `AnimeCel`).
     pub medium: PainterlyMedium,
     /// Maximum organic brushstroke overhang past depth/object silhouettes in pixels (`0.0..=10.0`).
     pub edge_overhang_px: f32,
@@ -1770,6 +1775,18 @@ pub struct PainterlySettings {
     pub watercolor_granulation: f32,
     /// Watercolor sunlit highlight paper reserve / breathing white (`0.0..=1.0`).
     pub watercolor_paper_reserve: f32,
+
+    // ── Anime Cel (Hand-Painted Japanese Anime Brushstrokes, Rim & Shadow Hatching) ──
+    /// Number of stepped luminance cel bands (`2..=5`, default `3`).
+    pub anime_cel_steps: u32,
+    /// Transition softness between stepped cel bands (`0.02..=0.50`, default `0.14`).
+    pub anime_cel_softness: f32,
+    /// Crisp backlit anime silhouette rim band intensity (`0.0..=1.5`, default `0.55`).
+    pub anime_rim_strength: f32,
+    /// Optional diagonal manga/anime pen-hatching strength inside shadow bands (`0.0..=1.0`, default `0.25`).
+    pub anime_shadow_hatch: f32,
+    /// Cool shadow color tint in sRGB (`[0..1]^3`, default luminous lavender-indigo `[0.56, 0.62, 0.88]`).
+    pub anime_shadow_tint_srgb: [f32; 3],
 }
 
 impl Default for PainterlySettings {
@@ -1830,6 +1847,11 @@ impl PainterlySettings {
             watercolor_edge_darkening: 0.0,
             watercolor_granulation: 0.0,
             watercolor_paper_reserve: 0.0,
+            anime_cel_steps: 3,
+            anime_cel_softness: 0.14,
+            anime_rim_strength: 0.55,
+            anime_shadow_hatch: 0.25,
+            anime_shadow_tint_srgb: [0.56, 0.62, 0.88],
         }
     }
 
@@ -1884,6 +1906,11 @@ impl PainterlySettings {
             watercolor_edge_darkening: 0.0,
             watercolor_granulation: 0.0,
             watercolor_paper_reserve: 0.0,
+            anime_cel_steps: 3,
+            anime_cel_softness: 0.14,
+            anime_rim_strength: 0.55,
+            anime_shadow_hatch: 0.25,
+            anime_shadow_tint_srgb: [0.56, 0.62, 0.88],
         }
     }
 
@@ -1938,6 +1965,71 @@ impl PainterlySettings {
             watercolor_edge_darkening: 0.65,
             watercolor_granulation: 0.45,
             watercolor_paper_reserve: 0.35,
+            anime_cel_steps: 3,
+            anime_cel_softness: 0.14,
+            anime_rim_strength: 0.55,
+            anime_shadow_hatch: 0.25,
+            anime_shadow_tint_srgb: [0.56, 0.62, 0.88],
+        }
+    }
+
+    /// Japanese anime cel-shading + hand-painted tapered marker/G-Pen brushstroke preset
+    /// (clean stepped value bands, cool luminous shadows, tapered nib sweeps, light-aware colored G-Pen ink & rim band).
+    pub fn anime_cel_default() -> Self {
+        Self {
+            brush_size: 1.05,
+            brush_length: 1.55,
+            brush_thinness: 1.35,
+            brush_roundness: 0.25,
+            brush_bend: 0.18,
+            brush_softness: 0.05,
+            bristle_density: 18.0,
+            grain_strength: 0.22,
+            streak_length: 2.20,
+            edge_paint_load: 0.0,
+            paint_opacity: 0.90,
+            hue_variation: 0.012,
+            value_variation: 0.035,
+            saturation_boost: 1.22,
+            flow_align_strength: 0.92,
+            depth_adaptive_enabled: true,
+            depth_influence: 0.28,
+            detail_influence: 0.92,
+            min_size_mult: 0.42,
+            max_size_mult: 1.35,
+            relief_strength: 0.0,
+            impasto_specular: 0.0,
+            paper_strength: 0.06,
+            paper_scale: 1.20,
+            light_offset_xy: [0.0, 0.0],
+            light_height: 0.80,
+            ink_outline_enabled: true,
+            ink_outline_color_srgb: [0.11, 0.09, 0.16],
+            ink_outline_opacity: 0.85,
+            ink_outline_thickness: 0.70,
+            ink_outline_handmade: 0.45,
+            ink_over_paint: true,
+            frame_enabled: false,
+            frame_margin_px: 48.0,
+            frame_color_srgb: [0.98, 0.975, 0.96],
+            history_enabled: false,
+            history_retention: 0.85,
+            motion_repaint_threshold: 0.04,
+            camera_reproject: true,
+            mixbox_blend: 0.0,
+            relief_light_mode: PainterlyReliefLightMode::SceneSun,
+            relief_point_uv: [0.5, 0.5],
+            brush_zones: std::array::from_fn(|_| PainterlyBrushZone::default()),
+            medium: PainterlyMedium::AnimeCel,
+            edge_overhang_px: 1.2,
+            watercolor_edge_darkening: 0.0,
+            watercolor_granulation: 0.0,
+            watercolor_paper_reserve: 0.0,
+            anime_cel_steps: 3,
+            anime_cel_softness: 0.14,
+            anime_rim_strength: 0.55,
+            anime_shadow_hatch: 0.25,
+            anime_shadow_tint_srgb: [0.56, 0.62, 0.88],
         }
     }
 }
@@ -2915,6 +3007,18 @@ impl RenderSettings {
         self.painterly = PainterlySettings::watercolor_default();
     }
 
+    /// Preset 5: Anime Cel (Japanese anime cel-shaded hand-painted tapered brushstrokes,
+    /// stepped backlit rim band, colored pressure-tapered G-Pen ink & optional shadow pen-hatching).
+    pub fn apply_painterly_anime_cel_preset(&mut self) {
+        self.apply_painterly_oil_preset();
+        self.color.tonemapper = TonemapperKind::PbrNeutral;
+        self.post.bloom_enabled = true;
+        self.post.bloom_space = BloomSpace::FullRes;
+        self.post.bloom_intensity = 0.20;
+        self.post.vignette_intensity = 0.04;
+        self.painterly = PainterlySettings::anime_cel_default();
+    }
+
     /// Preset 5: WebGPU / Mobile Balanced Profile (disables RT Glossy ray-tracing in favor of
     /// free Hi-Z SSR + Surfel VCT + HDRI PMREM; keeps ReSTIR DI enabled and 32B compact static off).
     pub fn apply_web_mobile_preset(&mut self) {
@@ -3000,9 +3104,23 @@ mod tests {
         assert!(s_wc.painterly.watercolor_granulation > 0.3);
         assert!(s_wc.painterly.watercolor_paper_reserve > 0.2);
         assert!(s_wc.painterly.ink_outline_enabled);
+
+        // 5. Painterly Anime Cel preset
+        let mut s_anime = RenderSettings::default();
+        s_anime.apply_painterly_anime_cel_preset();
+        assert_eq!(s_anime.pipeline_mode, StylizationPipelineMode::PainterlyImpasto);
+        assert_eq!(s_anime.color.tonemapper, TonemapperKind::PbrNeutral);
+        assert_eq!(s_anime.painterly.medium, PainterlyMedium::AnimeCel);
+        assert_eq!(s_anime.painterly.anime_cel_steps, 3);
+        assert!(s_anime.painterly.anime_rim_strength > 0.3);
+        assert!(s_anime.painterly.ink_outline_enabled);
+        assert_eq!(s_anime.painterly.relief_strength, 0.0);
+
         let legacy_paint: PainterlySettings = serde_json::from_str(r#"{"brush_size":1.2}"#).unwrap();
         assert_eq!(legacy_paint.medium, PainterlyMedium::Oil);
         assert!((legacy_paint.edge_overhang_px - 2.0).abs() < 1e-5);
+        assert_eq!(legacy_paint.anime_cel_steps, 3);
+        assert!((legacy_paint.anime_cel_softness - 0.14).abs() < 1e-5);
 
         // 4. StyleUniform packing via to_uniform + Pod byte representation
         s_pixel.footprint_override = Some(FootprintShape::Diamond);
