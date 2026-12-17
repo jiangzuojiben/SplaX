@@ -1,3 +1,4 @@
+use crate::i18n::{t, tf};
 use engine_anim::{AnimClip, AnimNotifyKind, AnimParamValue, AnimPlayerComp, SkeletonComp};
 use engine_command::command::{EngineCommand, SimControl};
 use engine_ecs::components::EntityId;
@@ -55,10 +56,8 @@ pub fn draw_timeline_panel(
     if anim_entities.is_empty() {
         ui.vertical_centered(|ui| {
             ui.add_space(14.0);
-            ui.label("No animated entities in the current scene.");
-            ui.small(
-                "Tip: Load the 'Anim Showcase' preset or add [Skeleton] + [AnimPlayer] in the Inspector.",
-            );
+            ui.label(t("timeline.no_animated_entities_current_scene") /* No animated entities in the current scene. */);
+            ui.small(t("timeline.tip_load_anim_showcase_preset") /* Tip: Load the 'Anim Showcase' preset or add [Skeleton] + [AnimPlayer] in the Inspector. */);
         });
         state.active_entity = None;
         return out;
@@ -175,7 +174,7 @@ pub fn draw_timeline_panel(
         egui::ComboBox::from_id_salt("timeline_clip_combo")
             .width(130.0)
             .selected_text(if displayed_clip_name.is_empty() {
-                "(no clips)"
+                t("timeline.no_clips") /* (no clips) */
             } else {
                 displayed_clip_name.as_str()
             })
@@ -214,11 +213,18 @@ pub fn draw_timeline_panel(
         // Transport Controls
         let running = host.mode == EngineMode::Play { paused: false };
         if ui
-            .selectable_label(running, if running { "⏸ Pause" } else { "▶ Play" })
+            .selectable_label(
+                running,
+                if running {
+                    t("timeline.pause") /* ⏸ Pause */
+                } else {
+                    t("timeline.play") /* ▶ Play */
+                },
+            )
             .on_hover_text(if is_playing {
-                "Pause / Resume Play simulation"
+                t("timeline.pause_resume_play_simulation") /* Pause / Resume Play simulation */
             } else {
-                "Enter Play Mode to preview live animation, springs, IK & state machine"
+                t("timeline.enter_play_mode_preview_live") /* Enter Play Mode to preview live animation, springs, IK & state machine */
             })
             .clicked()
         {
@@ -235,7 +241,7 @@ pub fn draw_timeline_panel(
         }
         if ui
             .small_button("⏭")
-            .on_hover_text("Step 1 fixed animation/physics frame")
+            .on_hover_text(t("timeline.step_1_fixed_animation_physics") /* Step 1 fixed animation/physics frame */)
             .clicked()
         {
             commands_out.push((
@@ -249,8 +255,8 @@ pub fn draw_timeline_panel(
 
         if !is_playing && host.is_edit_anim_preview_active() {
             if ui
-                .small_button("↺ Reset Bind")
-                .on_hover_text("Exit Edit scrub preview and restore exact bind pose (O(1))")
+                .small_button(t("timeline.reset_bind") /* ↺ Reset Bind */)
+                .on_hover_text(t("timeline.exit_edit_scrub_preview_restore") /* Exit Edit scrub preview and restore exact bind pose (O(1)) */)
                 .clicked()
             {
                 out.clear_edit_anim_preview = true;
@@ -261,16 +267,16 @@ pub fn draw_timeline_panel(
         ui.separator();
 
         // Time slider
-        let mut t = state.scrub_time;
+        let mut scrub_t = state.scrub_time;
         let slider = ui.add(
-            egui::Slider::new(&mut t, 0.0..=duration)
+            egui::Slider::new(&mut scrub_t, 0.0..=duration)
                 .fixed_decimals(2)
                 .suffix("s")
                 .max_decimals(3),
         );
         if slider.changed() && has_skeleton && (!displayed_clip_name.is_empty() || is_playing) {
-            state.scrub_time = if t.is_finite() {
-                t.clamp(0.0, duration)
+            state.scrub_time = if scrub_t.is_finite() {
+                scrub_t.clamp(0.0, duration)
             } else {
                 0.0
             };
@@ -292,7 +298,7 @@ pub fn draw_timeline_panel(
         ui.separator();
 
         // Stepped Pixel FPS quick selector (Ink Studio aesthetic!)
-        ui.weak("FPS:");
+        ui.weak(t("timeline.fps") /* FPS: */);
         let cur_fps = player.quantize_fps;
         for &(lbl, preset_fps) in STEPPED_FPS_PRESETS {
             let active = match (cur_fps, preset_fps) {
@@ -300,7 +306,15 @@ pub fn draw_timeline_panel(
                 (Some(a), Some(b)) => (a - b).abs() < 0.25,
                 _ => false,
             };
-            let btn = ui.add_enabled(!is_playing, egui::SelectableLabel::new(active, lbl));
+            let display_lbl = if preset_fps.is_none() {
+                t("common.smooth") /* Smooth */
+            } else {
+                lbl
+            };
+            let btn = ui.add_enabled(
+                !is_playing,
+                egui::SelectableLabel::new(active, display_lbl),
+            );
             if !is_playing && btn.clicked() && !active {
                 let mut patched = player.clone();
                 patched.quantize_fps = preset_fps;
@@ -317,19 +331,20 @@ pub fn draw_timeline_panel(
         // Live state badge
         if is_playing {
             ui.separator();
-            let mut status = format!("State: {}", snap.current_state);
+            let mut status = tf("timeline.state_current_state", &[("current_state", &snap.current_state)]) /* State: {current_state} */;
             if let Some(ref cf) = snap.crossfading_from {
-                status.push_str(&format!(" (fade ← {cf})"));
+                status.push_str(&tf("timeline.fade_cf", &[("cf", &cf)]) /* (fade ← {cf}) */);
             }
             if !snap.active_layers.is_empty() {
-                status.push_str(&format!(" | {} layer(s)", snap.active_layers.len()));
+                let n_layers = snap.active_layers.len();
+                status.push_str(&tf("timeline.n_layers_layer_s", &[("n_layers", &n_layers)]) /* | {n_layers} layer(s) */);
             }
             ui.colored_label(egui::Color32::from_rgb(105, 230, 150), status);
         } else if host.is_edit_anim_preview_active() {
             ui.separator();
             ui.colored_label(
                 egui::Color32::from_rgb(255, 200, 90),
-                "Previewing Scrub Pose (non-destructive)",
+                t("timeline.previewing_scrub_pose_non_destructive") /* Previewing Scrub Pose (non-destructive) */,
             );
         }
     });
@@ -346,7 +361,11 @@ pub fn draw_timeline_panel(
     if !param_map.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.weak(if is_playing { "Params (Live):" } else { "Params (Init):" });
+            ui.weak(if is_playing {
+                t("timeline.params_live") /* Params (Live): */
+            } else {
+                t("timeline.params_init") /* Params (Init): */
+            });
             let mut edited_init = if !is_playing {
                 player.state_machine.as_ref().map(|sm| sm.initial_params.clone())
             } else {
@@ -423,7 +442,7 @@ pub fn draw_timeline_panel(
                     AnimParamValue::Trigger(_) => {
                         if ui
                             .add_enabled(is_playing, egui::Button::new(format!("⚡ {k}")).small())
-                            .on_hover_text("Fire State Machine Trigger (Play Mode)")
+                            .on_hover_text(t("timeline.fire_state_machine_trigger_play") /* Fire State Machine Trigger (Play Mode) */)
                             .clicked()
                         {
                             commands_out.push((
@@ -461,7 +480,7 @@ pub fn draw_timeline_panel(
 
     // ── Row 3: Multi-Track Keyframe & Notify Dope Sheet Canvas ──
     let Some(clip) = active_clip else {
-        ui.weak("Selected entity has no AnimClips yet.");
+        ui.weak(t("timeline.selected_entity_has_no_animclips") /* Selected entity has no AnimClips yet. */);
         return out;
     };
 
@@ -576,9 +595,9 @@ pub fn draw_timeline_panel(
                 egui::pos2(rect.min.x + 8.0, rect.min.y + 4.0),
                 egui::Align2::LEFT_TOP,
                 if let Some(fps) = effective_fps.filter(|f| f.is_finite() && *f > 0.5) {
-                    format!("Tracks ({fps:.0}fps)")
+                    tf("timeline.tracks_fps_fps", &[("fps", &format!("{:.0}", fps))]) /* Tracks ({fps}fps) */
                 } else {
-                    "Tracks (Smooth)".to_string()
+                    t("timeline.tracks_smooth") /* Tracks (Smooth) */.to_string()
                 },
                 egui::FontId::proportional(11.0),
                 egui::Color32::from_rgb(180, 195, 220),
@@ -622,10 +641,11 @@ pub fn draw_timeline_panel(
                 0.0,
                 egui::Color32::from_rgb(28, 30, 42),
             );
+            let n_notifies = clip.notifies.len();
             painter.text(
                 egui::pos2(rect.min.x + 8.0, notify_cy),
                 egui::Align2::LEFT_CENTER,
-                format!("⚡ Notifies ({})", clip.notifies.len()),
+                tf("timeline.notifies_n_notifies", &[("n_notifies", &n_notifies)]) /* ⚡ Notifies ({n_notifies}) */,
                 egui::FontId::proportional(11.0),
                 egui::Color32::from_rgb(255, 200, 100),
             );
@@ -642,10 +662,8 @@ pub fn draw_timeline_panel(
                 draw_diamond(&painter, egui::pos2(x, notify_cy), 5.0, col);
                 if let Some(hp) = hover_pos {
                     if hp.distance(egui::pos2(x, notify_cy)) < 8.0 {
-                        tooltip_text = Some(format!(
-                            "Notify: {}\nKind: {:?} | t={:.3}s | mag={:.1}",
-                            notify.tag, notify.kind, notify.time, notify.magnitude
-                        ));
+                        let kind_lbl = notify_kind_label(notify.kind);
+                        tooltip_text = Some(tf("timeline.notify_tag_kind_kind_lbl", &[("tag", &notify.tag), ("kind_lbl", &kind_lbl), ("time", &format!("{:.3}", notify.time)), ("magnitude", &format!("{:.1}", notify.magnitude))]) /* Notify: {tag}\nKind: {kind_lbl} | t={time}s | mag={magnitude} */);
                     }
                 }
             }
@@ -694,21 +712,16 @@ pub fn draw_timeline_panel(
                         if hp.distance(egui::pos2(x, cy)) < 7.5 {
                             let mut channels = Vec::new();
                             if let Some(p) = kf.pos {
-                                channels.push(format!("pos=({:.2},{:.2},{:.2})", p[0], p[1], p[2]));
+                                channels.push(tf("timeline.pos_x_y_z", &[("x", &format!("{:.2}", p[0])), ("y", &format!("{:.2}", p[1])), ("z", &format!("{:.2}", p[2]))]) /* pos=({x},{y},{z}) */);
                             }
                             if let Some(r) = kf.rot_deg {
-                                channels.push(format!("rot=({:.0}°,{:.0}°,{:.0}°)", r[0], r[1], r[2]));
+                                channels.push(tf("timeline.rot_x_y_z", &[("x", &format!("{:.0}", r[0])), ("y", &format!("{:.0}", r[1])), ("z", &format!("{:.0}", r[2]))]) /* rot=({x}°,{y}°,{z}°) */);
                             }
                             if let Some(s) = kf.scale {
-                                channels.push(format!("scl=({:.2},{:.2},{:.2})", s[0], s[1], s[2]));
+                                channels.push(tf("timeline.scl_x_y_z", &[("x", &format!("{:.2}", s[0])), ("y", &format!("{:.2}", s[1])), ("z", &format!("{:.2}", s[2]))]) /* scl=({x},{y},{z}) */);
                             }
-                            tooltip_text = Some(format!(
-                                "{} @ {:.3}s ({:?})\n{}",
-                                track.bone_name,
-                                kf.time,
-                                kf.easing,
-                                channels.join(" | ")
-                            ));
+                            let ease_lbl = easing_label(kf.easing);
+                            tooltip_text = Some(tf("timeline.bone_name_time_s_ease", &[("bone_name", &track.bone_name), ("time", &format!("{:.3}", kf.time)), ("ease_lbl", &ease_lbl), ("join", &(channels.join(" | ")))]) /* {bone_name} @ {time}s ({ease_lbl})\n{join} */);
                         }
                     }
                 }
@@ -737,6 +750,27 @@ pub fn draw_timeline_panel(
         });
 
     out
+}
+
+fn notify_kind_label(kind: AnimNotifyKind) -> &'static str {
+    match kind {
+        AnimNotifyKind::GameplayEvent => t("timeline.gameplayevent") /* GameplayEvent */,
+        AnimNotifyKind::GameplayCue => t("timeline.gameplaycue") /* GameplayCue */,
+        AnimNotifyKind::LuauCallback => t("timeline.luaucallback") /* LuauCallback */,
+    }
+}
+
+fn easing_label(easing: engine_curve::Easing) -> &'static str {
+    match easing {
+        engine_curve::Easing::Step => t("timeline.step") /* Step */,
+        engine_curve::Easing::Linear => t("timeline.linear") /* Linear */,
+        engine_curve::Easing::EaseIn => t("timeline.easein") /* EaseIn */,
+        engine_curve::Easing::EaseOut => t("timeline.easeout") /* EaseOut */,
+        engine_curve::Easing::EaseInOut => t("timeline.easeinout") /* EaseInOut */,
+        engine_curve::Easing::CubicBezier { .. } => {
+            t("timeline.cubicbezier") /* CubicBezier */
+        }
+    }
 }
 
 fn draw_diamond(painter: &egui::Painter, center: egui::Pos2, r: f32, fill: egui::Color32) {

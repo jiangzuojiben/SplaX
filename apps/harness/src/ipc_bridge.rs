@@ -7,6 +7,7 @@
 
 use base64::Engine;
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use engine_core::i18n::{t, tf};
 use engine_pipeline::{ImageGenProvider, ImageGenProviderKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -251,17 +252,18 @@ fn send_rpc(
     if !target.token.is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", target.token));
     }
-    let resp = req
-        .send_json(body)
-        .map_err(|e| format!("IPC connection to {} failed: {e}", target.endpoint))?;
-    let json_val: Value = resp
-        .into_json()
-        .map_err(|e| format!("Invalid JSON-RPC response: {e}"))?;
+    let resp = req.send_json(body).map_err(|e| {
+        let ep = &target.endpoint;
+        tf("harness.ipc.ipc_connection_ep_failed_e", &[("ep", &ep), ("e", &e)]) /* IPC connection to {ep} failed: {e} */
+    })?;
+    let json_val: Value = resp.into_json().map_err(|e| {
+        tf("harness.ipc.invalid_json_rpc_response_e", &[("e", &e)]) /* Invalid JSON-RPC response: {e} */
+    })?;
     if let Some(err) = json_val.get("error") {
         let msg = err
             .get("message")
             .and_then(|v| v.as_str())
-            .unwrap_or("Unknown RPC error");
+            .unwrap_or_else(|| t("harness.ipc.unknown_rpc_error") /* Unknown RPC error */);
         return Err(msg.to_string());
     }
     Ok(json_val.get("result").cloned().unwrap_or(Value::Null))
@@ -275,8 +277,10 @@ fn run_image_provider(
     ref_path: Option<&Path>,
 ) -> Result<PathBuf, String> {
     if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating artifact dir '{}': {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            let p = parent.display();
+            tf("harness.ipc.failed_creating_artifact_dir_p", &[("p", &p), ("e", &e)]) /* Failed creating artifact dir '{p}': {e} */
+        })?;
     }
     let out_str = out_path.display().to_string();
     let ref_str = ref_path
@@ -296,22 +300,20 @@ fn run_image_provider(
             let output = std::process::Command::new(program)
                 .args(&expanded)
                 .output()
-                .map_err(|e| format!("Failed running provider command '{program}': {e}"))?;
+                .map_err(|e| {
+                    tf("harness.ipc.failed_running_provider_command_program", &[("program", &program), ("e", &e)]) /* Failed running provider command '{program}': {e} */
+                })?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(format!(
-                    "Provider '{}' exited with {}: {}",
-                    provider.id,
-                    output.status,
-                    stderr.trim()
-                ));
+                let status = output.status;
+                let pid = &provider.id;
+                let err_trim = stderr.trim();
+                return Err(tf("harness.ipc.provider_pid_exited_status_err", &[("pid", &pid), ("status", &status), ("err_trim", &err_trim)]) /* Provider '{pid}' exited with {status}: {err_trim} */);
             }
             if !out_path.exists() {
-                return Err(format!(
-                    "Provider '{}' succeeded but did not write expected output '{}'",
-                    provider.id,
-                    out_path.display()
-                ));
+                let pid = &provider.id;
+                let out_disp = out_path.display();
+                return Err(tf("harness.ipc.provider_pid_succeeded_but_did", &[("pid", &pid), ("out_disp", &out_disp)]) /* Provider '{pid}' succeeded but did not write expected output '{out_disp}' */);
             }
             Ok(out_path.to_path_buf())
         }
@@ -327,19 +329,22 @@ fn run_image_provider(
                     obj.insert("reference_path".into(), json!(ref_str));
                 }
             }
-            let resp = agent
-                .post(url)
-                .send_json(payload)
-                .map_err(|e| format!("HTTP provider '{}' POST {url} failed: {e}", provider.id))?;
-            let val: Value = resp
-                .into_json()
-                .map_err(|e| format!("HTTP provider '{}' returned non-JSON: {e}", provider.id))?;
+            let pid = &provider.id;
+            let resp = agent.post(url).send_json(payload).map_err(|e| {
+                tf("harness.ipc.http_provider_pid_post_url", &[("pid", &pid), ("url", &url), ("e", &e)]) /* HTTP provider '{pid}' POST {url} failed: {e} */
+            })?;
+            let val: Value = resp.into_json().map_err(|e| {
+                tf("harness.ipc.http_provider_pid_returned_non", &[("pid", &pid), ("e", &e)]) /* HTTP provider '{pid}' returned non-JSON: {e} */
+            })?;
             if let Some(b64) = val.get("image_base64").and_then(|v| v.as_str()) {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64.trim())
-                    .map_err(|e| format!("Invalid image_base64 from provider: {e}"))?;
-                std::fs::write(out_path, bytes)
-                    .map_err(|e| format!("Failed writing decoded image: {e}"))?;
+                    .map_err(|e| {
+                        tf("harness.ipc.invalid_image_base64_from_provider", &[("e", &e)]) /* Invalid image_base64 from provider: {e} */
+                    })?;
+                std::fs::write(out_path, bytes).map_err(|e| {
+                    tf("harness.ipc.failed_writing_decoded_image_e", &[("e", &e)]) /* Failed writing decoded image: {e} */
+                })?;
                 return Ok(out_path.to_path_buf());
             }
             if let Some(p) = val.get("image_path").and_then(|v| v.as_str()) {
@@ -358,10 +363,7 @@ fn run_image_provider(
             if out_path.exists() {
                 Ok(out_path.to_path_buf())
             } else {
-                Err(format!(
-                    "HTTP provider '{}' response missing 'image_base64' or existing 'image_path'",
-                    provider.id
-                ))
+                Err(tf("harness.ipc.http_provider_pid_response_missing", &[("pid", &pid)]) /* HTTP provider '{pid}' response missing 'image_base64' or existing 'image_path' */)
             }
         }
     }

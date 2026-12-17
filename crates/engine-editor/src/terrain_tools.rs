@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
 use engine_ecs::components::{EntityId, GlobalTransform};
@@ -32,14 +33,14 @@ impl TerrainBrushMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            TerrainBrushMode::Off => "Off",
-            TerrainBrushMode::Raise => "▲ Raise",
-            TerrainBrushMode::Lower => "▼ Lower",
-            TerrainBrushMode::Smooth => "〰 Smooth",
-            TerrainBrushMode::Flatten => "▬ Flatten",
-            TerrainBrushMode::Terrace => "▤ Terrace",
-            TerrainBrushMode::PaintBiome => "🎨 Paint",
-            TerrainBrushMode::StampCrater => "💥 Crater",
+            TerrainBrushMode::Off => t("terrain_tool.off") /* Off */,
+            TerrainBrushMode::Raise => t("terrain_tool.raise") /* ▲ Raise */,
+            TerrainBrushMode::Lower => t("terrain_tool.lower") /* ▼ Lower */,
+            TerrainBrushMode::Smooth => t("terrain_tool.smooth") /* 〰 Smooth */,
+            TerrainBrushMode::Flatten => t("terrain_tool.flatten") /* ▬ Flatten */,
+            TerrainBrushMode::Terrace => t("terrain_tool.terrace") /* ▤ Terrace */,
+            TerrainBrushMode::PaintBiome => t("terrain_tool.paint") /* 🎨 Paint */,
+            TerrainBrushMode::StampCrater => t("terrain_tool.crater") /* 💥 Crater */,
         }
     }
 
@@ -119,6 +120,18 @@ impl TerrainBrushUiState {
     }
 }
 
+fn biome_display_name(name: &str) -> &str {
+    match name {
+        "Grass" => t("terrain_tool.grass") /* Grass */,
+        "DirtPath" => t("terrain_tool.dirtpath") /* DirtPath */,
+        "RockCliff" => t("terrain_tool.rockcliff") /* RockCliff */,
+        "SandShore" => t("terrain_tool.sandshore") /* SandShore */,
+        "SnowPeak" => t("terrain_tool.snowpeak") /* SnowPeak */,
+        "RiverBed" => t("terrain_tool.riverbed") /* RiverBed */,
+        other => other,
+    }
+}
+
 /// Compact Studio Viewport toolbar displayed whenever a `TerrainComp` entity is selected in Edit mode.
 pub fn draw_terrain_brush_toolbar(
     ui: &mut egui::Ui,
@@ -127,7 +140,7 @@ pub fn draw_terrain_brush_toolbar(
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        ui.strong("🏔 Terrain Brush:");
+        ui.strong(t("terrain_tool.terrain_brush") /* 🏔 Terrain Brush: */);
         for m in TerrainBrushMode::ALL {
             if ui.selectable_label(brush.mode == m, m.label()).clicked() {
                 brush.mode = m;
@@ -136,14 +149,14 @@ pub fn draw_terrain_brush_toolbar(
         }
         if brush.is_active() {
             ui.separator();
-            ui.label("Radius");
+            ui.label(t("common.radius") /* Radius */);
             ui.add(
                 egui::DragValue::new(&mut brush.radius)
                     .speed(0.05)
                     .range(0.15..=8.0)
                     .max_decimals(2),
             );
-            ui.label("Strength");
+            ui.label(t("common.strength") /* Strength */);
             ui.add(
                 egui::DragValue::new(&mut brush.strength)
                     .speed(0.02)
@@ -151,7 +164,7 @@ pub fn draw_terrain_brush_toolbar(
                     .max_decimals(2),
             );
             if brush.mode == TerrainBrushMode::Terrace {
-                ui.label("Step");
+                ui.label(t("terrain_tool.step") /* Step */);
                 ui.add(
                     egui::DragValue::new(&mut brush.terrace_step)
                         .speed(0.02)
@@ -166,8 +179,8 @@ pub fn draw_terrain_brush_toolbar(
                 }
                 let sel_name = biomes
                     .get(brush.biome_id as usize)
-                    .map(|b| b.name.as_str())
-                    .unwrap_or("Biome");
+                    .map(|b| biome_display_name(&b.name))
+                    .unwrap_or_else(|| t("terrain_tool.biome") /* Biome */);
                 egui::ComboBox::from_id_salt("terrain_brush_biome_combo")
                     .width(105.0)
                     .selected_text(format!("{}: {}", brush.biome_id, sel_name))
@@ -177,12 +190,17 @@ pub fn draw_terrain_brush_toolbar(
                             ui.selectable_value(
                                 &mut brush.biome_id,
                                 idx as u8,
-                                egui::RichText::new(format!("■ {}: {}", idx, b.name)).color(c),
+                                egui::RichText::new(format!(
+                                    "■ {}: {}",
+                                    idx,
+                                    biome_display_name(&b.name)
+                                ))
+                                .color(c),
                             );
                         }
                     });
             }
-            ui.weak("(LMB sculpt, Shift invert, RMB pan)");
+            ui.weak(t("terrain_tool.lmb_sculpt_shift_invert_rmb") /* (LMB sculpt, Shift invert, RMB pan) */);
         }
     });
 }

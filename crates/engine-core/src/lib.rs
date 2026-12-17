@@ -1,6 +1,7 @@
 pub mod camera;
 pub mod clock;
 pub mod dirty;
+pub mod i18n;
 pub mod input;
 pub mod lighting;
 pub mod palette;

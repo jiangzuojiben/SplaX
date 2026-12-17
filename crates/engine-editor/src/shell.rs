@@ -9,7 +9,8 @@ use crate::debug_panel::{
     DebugPanelUiState, draw_enhanced_console_panel, draw_profiler_debug_panel,
 };
 use crate::environment_panel::{EnvironmentPanelState, draw_environment_panel};
-use crate::gizmos::{GizmoMode, GizmoSystem, GizmoVisibility};
+use crate::gizmos::{GizmoMode, GizmoSpace, GizmoSystem, GizmoVisibility};
+use crate::i18n::{t, tf};
 use crate::icons::{self, IconKind};
 use crate::input_panel::{InputPanelUiState, draw_input_panel};
 use crate::graphics_settings_panel::draw_graphics_settings_panel;
@@ -93,10 +94,10 @@ pub enum PlayTool {
 impl PlayTool {
     pub fn label(self) -> &'static str {
         match self {
-            PlayTool::OrbitPick => "Pick",
-            PlayTool::RadialBlast => "Blast",
-            PlayTool::ThrowElastic => "Throw Jelly",
-            PlayTool::ThrowRigid => "Throw Crate",
+            PlayTool::OrbitPick => t("shell.pick") /* Pick */,
+            PlayTool::RadialBlast => t("shell.blast") /* Blast */,
+            PlayTool::ThrowElastic => t("shell.throw_jelly") /* Throw Jelly */,
+            PlayTool::ThrowRigid => t("shell.throw_crate") /* Throw Crate */,
         }
     }
 }
@@ -354,7 +355,8 @@ impl EditorShell {
     /// Persist the current dock layout to `.splax/studio_layout.ron`.
     pub fn save_project_layout(&self, project_root: Option<&Path>) -> Result<(), String> {
         let Some(path) = layout_file_path(project_root) else {
-            return Err("Read-only project (.splaxpak): cannot save studio_layout.ron".into());
+            return Err(t("shell.read_only_project_splaxpak_cannot") /* Read-only project (.splaxpak): cannot save studio_layout.ron */
+            .into());
         };
         save_layout_ron(&self.dock_state, &path)
     }
@@ -668,10 +670,10 @@ impl EditorShell {
                         } else {
                             egui::Color32::from_rgb(222, 180, 92)
                         },
-                        "Content Drawer",
+                        t("shell.content_drawer") /* Content Drawer */,
                         self.content_drawer_open,
                     )
-                    .on_hover_text("Toggle UE5 Content Drawer (Ctrl+Space)")
+                    .on_hover_text(t("shell.toggle_ue5_content_drawer_ctrl") /* Toggle UE5 Content Drawer (Ctrl+Space) */)
                     .clicked()
                     {
                         self.content_drawer_open = !self.content_drawer_open;
@@ -681,9 +683,9 @@ impl EditorShell {
                     }
 
                     let log_label = if log_error_count > 0 {
-                        format!("Output Log ({log_error_count})")
+                        tf("shell.output_log_log_error_count", &[("log_error_count", &log_error_count)]) /* Output Log ({log_error_count}) */
                     } else {
-                        "Output Log".to_string()
+                        t("shell.output_log") /* Output Log */.to_string()
                     };
                     if icons::icon_label_button(
                         ui,
@@ -698,7 +700,7 @@ impl EditorShell {
                         &log_label,
                         self.log_drawer_open,
                     )
-                    .on_hover_text("Toggle Floating Output Log Drawer")
+                    .on_hover_text(t("shell.toggle_floating_output_log_drawer") /* Toggle Floating Output Log Drawer */)
                     .clicked()
                     {
                         self.log_drawer_open = !self.log_drawer_open;
@@ -710,7 +712,7 @@ impl EditorShell {
                     ui.separator();
 
                     ui.label(
-                        egui::RichText::new(format!("Scene: {}", host.state.world.meta.name))
+                        egui::RichText::new(tf("shell.scene_name", &[("name", &host.state.world.meta.name)]) /* Scene: {name} */)
                             .size(11.0)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -745,7 +747,7 @@ impl EditorShell {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let tab_count = self.dock_state.iter_all_tabs().count();
                         ui.label(
-                            egui::RichText::new(format!("Ctrl+Space Drawer · Ctrl+P Search · {tab_count} panels"))
+                            egui::RichText::new(tf("shell.ctrl_space_drawer_ctrl_p", &[("tab_count", &tab_count)]) /* Ctrl+Space Drawer · Ctrl+P Search · {tab_count} panels */)
                                 .size(10.5)
                                 .color(theme::TEXT_MUTED),
                         );
@@ -892,16 +894,16 @@ impl EditorShell {
                             ui.set_max_size(egui::vec2((screen_rect.width() - 24.0).max(320.0), drawer_h));
                             ui.horizontal(|ui| {
                                 icons::draw_inline_icon(ui, 13.0, IconKind::Log, theme::ACCENT_BLUE);
-                                ui.strong("Output Log");
+                                ui.strong(t("shell.output_log") /* Output Log */);
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("Close").clicked() {
+                                    if ui.small_button(t("shell.close") /* Close */).clicked() {
                                         close_log = true;
                                     }
                                     if icons::icon_label_button(
                                         ui,
                                         IconKind::Pin,
                                         theme::ACCENT_BLUE,
-                                        "Dock in Layout",
+                                        t("shell.dock_in_layout") /* Dock in Layout */,
                                         false,
                                     )
                                     .clicked()
@@ -979,7 +981,7 @@ impl EditorShell {
         }
         if let Some(preset) = menu_actions.switch_preset {
             self.dock_state = build_preset_dock(preset);
-            out.status_message_override = Some(format!("Switched workspace to '{}'", preset.label()));
+            out.status_message_override = Some(tf("shell.switched_workspace_to_label", &[("label", &preset.label())]) /* Switched workspace to '{label}' */);
         }
         if let Some(tab) = menu_actions.toggle_tab {
             toggle_tab(&mut self.dock_state, tab);
@@ -990,7 +992,10 @@ impl EditorShell {
         if menu_actions.save_layout {
             match self.save_project_layout(host.project.vfs.project_root()) {
                 Ok(()) => {
-                    out.status_message_override = Some("Saved layout to .splax/studio_layout.ron".into());
+                    out.status_message_override = Some(
+                        t("shell.saved_layout_splax_studio_layout") /* Saved layout to .splax/studio_layout.ron */
+                        .into(),
+                    );
                 }
                 Err(e) => {
                     out.status_message_override = Some(e);
@@ -999,7 +1004,10 @@ impl EditorShell {
         }
         if menu_actions.reset_layout {
             self.dock_state = build_preset_dock(WorkspacePreset::DefaultUe5);
-            out.status_message_override = Some("Reset workspace to Default UE5 Layout".into());
+            out.status_message_override = Some(
+                t("shell.reset_workspace_default_ue5_layout") /* Reset workspace to Default UE5 Layout */
+                .into(),
+            );
         }
         if menu_actions.toggle_content_drawer {
             self.content_drawer_open = !self.content_drawer_open;
@@ -1236,10 +1244,7 @@ impl EditorShell {
                     resolve_picked_entity(host.active_world(), pick.entity_id, pick.kind_id)
                 {
                     self.selected_entity = Some(ent.id);
-                    host.status_message = format!(
-                        "Picked '{}' (Entity #{}, kind={}, depth={:.2})",
-                        ent.name, ent.id.0, pick.kind_id, pick.linear_depth
-                    );
+                    host.status_message = tf("shell.picked_name_entity_id_kind", &[("name", &ent.name), ("id", &ent.id.0), ("kind_id", &pick.kind_id), ("linear_depth", &format!("{:.2}", pick.linear_depth))]) /* Picked '{name}' (Entity #{id}, kind={kind_id}, depth={linear_depth}) */;
                 }
             }
         }
@@ -1281,13 +1286,7 @@ impl EditorShell {
             ) {
                 Ok((eid, name, count, fmt)) => {
                     self.selected_entity = Some(eid);
-                    host.status_message = format!(
-                        "Imported {} '{}' ({} splats, Entity #{})",
-                        fmt.label(),
-                        name,
-                        count,
-                        eid.0
-                    );
+                    host.status_message = tf("shell.imported_label_name_count_splats", &[("label", &fmt.label()), ("name", &name), ("count", &count), ("eid", &eid.0)]) /* Imported {label} '{name}' ({count} splats, Entity #{eid}) */;
                 }
                 Err(err) => {
                     host.status_message = err;
@@ -1296,17 +1295,17 @@ impl EditorShell {
         }
         if let Some(uri) = self.inspector_ui.pending_reimport_uri.take() {
             if let Err(err) = host.reimport_asset_uri(device, queue, &uri) {
-                host.status_message = format!("Re-import error: {err}");
+                host.status_message = tf("shell.re_import_error_err", &[("err", &err)]) /* Re-import error: {err} */;
             }
         }
         if let Some(eid) = self.inspector_ui.pending_reload_destruct_asset.take() {
             if let Err(err) = host.reload_destructible_voxel_asset(device, queue, eid) {
-                host.status_message = format!("Voxel reload error: {err}");
+                host.status_message = tf("shell.voxel_reload_error_err", &[("err", &err)]) /* Voxel reload error: {err} */;
             }
         }
         if let Some(eid) = self.inspector_ui.pending_bake_destruct_inline.take() {
             if let Err(err) = host.bake_destructible_voxel_inline(device, queue, eid) {
-                host.status_message = format!("Voxel inline bake error: {err}");
+                host.status_message = tf("shell.voxel_inline_bake_error_err", &[("err", &err)]) /* Voxel inline bake error: {err} */;
             }
         }
         if let Some((path, entity_opt, explicit_fmt, gltf_mode)) = out.export_3d_asset {
@@ -1329,10 +1328,7 @@ impl EditorShell {
                     }
                 }
                 None => {
-                    host.status_message = format!(
-                        "Export error: unrecognized extension for '{}' (use .glb, .gltf, .spz, .compressed.ply, .ply, .splat, .obj, .vox, or .bin)",
-                        path.display()
-                    );
+                    host.status_message = tf("shell.export_error_unrecognized_extension_path", &[("path", &path.display())]) /* Export error: unrecognized extension for '{path}' (use .glb, .gltf, .spz, .compressed.ply, .ply, .splat, .obj, .vox, or .bin) */;
                 }
             }
         }
@@ -1344,7 +1340,7 @@ impl EditorShell {
             match doc.save_ron(&path) {
                 Ok(()) => {
                     host.reloader.watch(path.clone());
-                    host.status_message = format!("Saved & watching {}", path.display());
+                    host.status_message = tf("shell.saved_watching_path", &[("path", &path.display())]) /* Saved & watching {path} */;
                 }
                 Err(e) => host.status_message = e,
             }
@@ -1354,7 +1350,7 @@ impl EditorShell {
             match doc.save_json(&path) {
                 Ok(()) => {
                     host.reloader.watch(path.clone());
-                    host.status_message = format!("Saved & watching {}", path.display());
+                    host.status_message = tf("shell.saved_watching_path", &[("path", &path.display())]) /* Saved & watching {path} */;
                 }
                 Err(e) => host.status_message = e,
             }
@@ -1362,8 +1358,7 @@ impl EditorShell {
         if let Some(path) = out.export_png_native {
             match host.renderer.export_png(device, queue, &path, 1) {
                 Ok((w, h)) => {
-                    host.status_message =
-                        format!("Exported 1:1 PNG ({w}x{h}) -> {}", path.display());
+                    host.status_message = tf("shell.exported_1_1_png_w", &[("w", &w), ("h", &h), ("path", &path.display())]) /* Exported 1:1 PNG ({w}x{h}) -> {path} */;
                 }
                 Err(e) => host.status_message = e,
             }
@@ -1376,8 +1371,7 @@ impl EditorShell {
                 host.state.settings.effective_pixel_scale(),
             ) {
                 Ok((w, h)) => {
-                    host.status_message =
-                        format!("Exported upscaled PNG ({w}x{h}) -> {}", path.display());
+                    host.status_message = tf("shell.exported_upscaled_png_w_x", &[("w", &w), ("h", &h), ("path", &path.display())]) /* Exported upscaled PNG ({w}x{h}) -> {path} */;
                 }
                 Err(e) => host.status_message = e,
             }
@@ -1385,15 +1379,19 @@ impl EditorShell {
         if let Some(path) = out.export_chem_heatmap {
             let world = host.active_world();
             let export_res: Result<(u32, u32), String> = (|| {
-                let cid = find_active_chemistry_entity(world)
-                    .ok_or_else(|| "No active EnvironmentFieldComp entity in scene".to_string())?;
-                let e = world
-                    .hecs_entity(cid)
-                    .ok_or_else(|| format!("Entity {} not found", cid.0))?;
+                let cid = find_active_chemistry_entity(world).ok_or_else(|| {
+                    t("shell.no_active_environmentfieldcomp_entity_scene") /* No active EnvironmentFieldComp entity in scene */
+                    .to_string()
+                })?;
+                let e = world.hecs_entity(cid).ok_or_else(|| {
+                    tf("shell.entity_cid_not_found", &[("cid", &cid.0)]) /* Entity {cid} not found */
+                })?;
                 let ef = world
                     .ecs
                     .get::<&EnvironmentFieldComp>(e)
-                    .map_err(|_| format!("Entity {} has no EnvironmentFieldComp", cid.0))?;
+                    .map_err(|_| {
+                        tf("shell.entity_cid_has_no_environmentfieldcomp", &[("cid", &cid.0)]) /* Entity {cid} has no EnvironmentFieldComp */
+                    })?;
                 let (w, h, rgba) = if let Some(ref grid) = ef.runtime_grid {
                     render_heatmap_rgba8(grid)
                 } else {
@@ -1423,8 +1421,7 @@ impl EditorShell {
             })();
             match export_res {
                 Ok((w, h)) => {
-                    host.status_message =
-                        format!("Exported Chemistry Heatmap ({w}x{h}) -> {}", path.display());
+                    host.status_message = tf("shell.exported_chemistry_heatmap_w_x", &[("w", &w), ("h", &h), ("path", &path.display())]) /* Exported Chemistry Heatmap ({w}x{h}) -> {path} */;
                 }
                 Err(e) => host.status_message = e,
             }
@@ -1452,20 +1449,20 @@ impl EditorShell {
                     Ok(()) => {
                         host.reloader.watch(save_path.clone());
                         self.content_browser.dirty_rescan = true;
-                        host.status_message = format!("Saved scene -> {}", save_path.display());
+                        host.status_message = tf("shell.saved_scene_save_path", &[("save_path", &save_path.display())]) /* Saved scene -> {save_path} */;
                     }
                     Err(e) => host.status_message = e,
                 }
             } else if let Some(p) = rfd::FileDialog::new()
                 .set_file_name(format!("{safe_name}.ron"))
-                .add_filter("RON Scene", &["ron"])
+                .add_filter(t("shell.ron_scene") /* RON Scene */, &["ron"])
                 .save_file()
             {
                 let doc = SceneDoc::from_world(&host.state.world);
                 match doc.save_ron(&p) {
                     Ok(()) => {
                         host.reloader.watch(p.clone());
-                        host.status_message = format!("Saved & watching {}", p.display());
+                        host.status_message = tf("shell.saved_watching_p", &[("p", &p.display())]) /* Saved & watching {p} */;
                     }
                     Err(e) => host.status_message = e,
                 }
@@ -1476,11 +1473,7 @@ impl EditorShell {
                 match save_entity_as_prefab(&bp, &out_path) {
                     Ok(()) => {
                         self.content_browser.dirty_rescan = true;
-                        host.status_message = format!(
-                            "Saved Prefab '{}' -> {}",
-                            bp.name,
-                            out_path.display()
-                        );
+                        host.status_message = tf("shell.saved_prefab_name_out_path", &[("name", &bp.name), ("out_path", &out_path.display())]) /* Saved Prefab '{name}' -> {out_path} */;
                     }
                     Err(e) => host.status_message = e,
                 }
@@ -1543,7 +1536,9 @@ impl EditorShell {
                         }
                         self.selected_entity = Some(gid);
                         self.outliner_ui.multi_selected = vec![gid];
-                        host.status_message = format!("Created CSG {op:?} Group (#{}) from {} entities", gid.0, ids.len());
+                        let count = ids.len();
+                        let group_id = gid.0;
+                        host.status_message = tf("shell.created_csg_op_group_group", &[("op", &format!("{:?}", op)), ("group_id", &group_id), ("count", &count)]) /* Created CSG {op} Group (#{group_id}) from {count} entities */;
                     }
                 }
             }
@@ -1557,7 +1552,7 @@ impl EditorShell {
                     None,
                 );
                 if wb.splats.is_empty() {
-                    host.status_message = format!("Freeze skipped: '{}' has 0 splats", bp.name);
+                    host.status_message = tf("shell.freeze_skipped_name_has_0", &[("name", &bp.name)]) /* Freeze skipped: '{name}' has 0 splats */;
                 } else {
                     let safe_name: String = bp
                         .name
@@ -1607,15 +1602,11 @@ impl EditorShell {
                                 None,
                             );
                             self.content_browser.dirty_rescan = true;
-                            host.status_message = format!(
-                                "Frozen '{}' -> {} ({} splats, {:.1} KB)",
-                                bp.name,
-                                uri,
-                                stats.splat_count,
-                                stats.file_bytes as f32 / 1024.0
-                            );
+                            host.status_message = tf("shell.frozen_name_uri_splat_count", &[("name", &bp.name), ("uri", &uri), ("splat_count", &stats.splat_count), ("f32", &format!("{:.1}", stats.file_bytes as f32 / 1024.0))]) /* Frozen '{name}' -> {uri} ({splat_count} splats, {f32} KB) */;
                         }
-                        Err(e) => host.status_message = format!("Freeze to .spxg2 failed: {e}"),
+                        Err(e) => {
+                            host.status_message = tf("shell.freeze_to_spxg2_failed_e", &[("e", &e)]) /* Freeze to .spxg2 failed: {e} */;
+                        }
                     }
                 }
             }
@@ -1641,12 +1632,16 @@ impl EditorShell {
                             if let Some(ent) = rec.affected_entity {
                                 self.selected_entity = Some(ent);
                             }
-                            host.status_message = format!("Dropped Prefab {uri}: {}", rec.message);
+                            host.status_message = tf("shell.dropped_prefab_uri_message", &[("uri", &uri), ("message", &rec.message)]) /* Dropped Prefab {uri}: {message} */;
                         }
-                        Err(e) => host.status_message = format!("Drop Prefab {uri} failed: {e}"),
+                        Err(e) => {
+                            host.status_message = tf("shell.drop_prefab_uri_failed_e", &[("uri", &uri), ("e", &e)]) /* Drop Prefab {uri} failed: {e} */;
+                        }
                     }
                 }
-                Err(e) => host.status_message = format!("Failed loading Prefab {uri}: {e}"),
+                Err(e) => {
+                    host.status_message = tf("shell.failed_loading_prefab_uri_e", &[("uri", &uri), ("e", &e)]) /* Failed loading Prefab {uri}: {e} */;
+                }
             }
         }
         if out.init_export_presets {
@@ -1656,21 +1651,21 @@ impl EditorShell {
                 match doc.save_ron(&target_path) {
                     Ok(()) => {
                         self.content_browser.dirty_rescan = true;
-                        host.status_message =
-                            format!("Initialized {}", target_path.display());
+                        host.status_message = tf("shell.initialized_target_path", &[("target_path", &target_path.display())]) /* Initialized {target_path} */;
                     }
-                    Err(e) => host.status_message = format!("Failed writing export_presets.ron: {e}"),
+                    Err(e) => {
+                        host.status_message = tf("shell.failed_writing_export_presets_ron", &[("e", &e)]) /* Failed writing export_presets.ron: {e} */;
+                    }
                 }
             } else {
-                host.status_message =
-                    "Cannot initialize export_presets.ron in a read-only .splaxpak project".into();
+                host.status_message = t("shell.cannot_initialize_export_presets_ron") /* Cannot initialize export_presets.ron in a read-only .splaxpak project */
+                .into();
             }
         }
         if let Some(target) = out.run_build_target {
             let root = host.project.vfs.project_root().map(Path::to_path_buf);
             spawn_background_splax_build(root, target.clone());
-            host.status_message =
-                format!("Started `splax build --target {target}` (see Output Log)...");
+            host.status_message = tf("shell.started_splax_build_target_target", &[("target", &target)]) /* Started `splax build --target {target}` (see Output Log)... */;
         }
         if out.reload_scripts {
             self.editor_scripts.reload(host.project.vfs.as_ref());
@@ -1683,7 +1678,9 @@ impl EditorShell {
                 None,
             ) {
                 Ok(rec) => host.status_message = rec.message,
-                Err(e) => host.status_message = format!("Script reload failed: {e}"),
+                Err(e) => {
+                    host.status_message = tf("shell.script_reload_failed_e", &[("e", &e)]) /* Script reload failed: {e} */;
+                }
             }
         }
         if out.regen_luau_stubs {
@@ -1708,14 +1705,16 @@ impl EditorShell {
                 match res {
                     Ok(()) => {
                         self.content_browser.dirty_rescan = true;
-                        host.status_message =
-                            "Regenerated .splax/types/splax.d.luau & .luaurc".into();
+                        host.status_message = t("shell.regenerated_splax_types_splax_d") /* Regenerated .splax/types/splax.d.luau & .luaurc */
+                        .into();
                     }
-                    Err(e) => host.status_message = format!("Failed writing Luau stubs: {e}"),
+                    Err(e) => {
+                        host.status_message = tf("shell.failed_writing_luau_stubs_e", &[("e", &e)]) /* Failed writing Luau stubs: {e} */;
+                    }
                 }
             } else {
-                host.status_message =
-                    "Cannot write Luau stubs into a read-only .splaxpak project".into();
+                host.status_message = t("shell.cannot_write_luau_stubs_into") /* Cannot write Luau stubs into a read-only .splaxpak project */
+                .into();
             }
         }
 
@@ -1750,10 +1749,10 @@ impl EditorShell {
                         duration_sec,
                         looping,
                     });
-                    host.status_message = format!("Auditioning {uri}");
+                    host.status_message = tf("shell.auditioning_uri", &[("uri", &uri)]) /* Auditioning {uri} */;
                 }
                 Err(e) => {
-                    host.status_message = format!("Audio preview failed for {uri}: {e}");
+                    host.status_message = tf("shell.audio_preview_failed_uri_e", &[("uri", &uri), ("e", &e)]) /* Audio preview failed for {uri}: {e} */;
                 }
             }
         }
@@ -1768,14 +1767,15 @@ impl EditorShell {
                             self.editor_scripts.reload(host.project.vfs.as_ref());
                             self.related_assets_cache.clear();
                         }
-                        host.status_message = format!("Saved res://{rel_path}");
+                        host.status_message = tf("shell.saved_res_rel_path", &[("rel_path", &rel_path)]) /* Saved res://{rel_path} */;
                     }
                     Err(e) => {
-                        host.status_message = format!("Failed saving res://{rel_path}: {e}");
+                        host.status_message = tf("shell.failed_saving_res_rel_path", &[("rel_path", &rel_path), ("e", &e)]) /* Failed saving res://{rel_path}: {e} */;
                     }
                 }
             } else {
-                host.status_message = "Cannot save in read-only .splaxpak project".into();
+                host.status_message = t("shell.cannot_save_read_only_splaxpak") /* Cannot save in read-only .splaxpak project */
+                .into();
             }
         }
         if let Some(rel_path) = pa.open_in_viewer {
@@ -1800,7 +1800,7 @@ impl EditorShell {
                 Transform::default(),
             ) {
                 self.selected_entity = Some(eid);
-                host.status_message = format!("Imported {} '{}' ({} splats)", fmt.label(), name, count);
+                host.status_message = tf("shell.imported_label_name_count_splats_2", &[("label", &fmt.label()), ("name", &name), ("count", &count)]) /* Imported {label} '{name}' ({count} splats) */;
             }
         }
         if let Some(uri) = pa.spawn_sprite_uri {
@@ -1837,7 +1837,7 @@ impl EditorShell {
                 if let Some(eid) = rec.affected_entity {
                     self.selected_entity = Some(eid);
                 }
-                host.status_message = format!("Spawned 2.5D Sprite from {uri}");
+                host.status_message = tf("shell.spawned_2_5d_sprite_from", &[("uri", &uri)]) /* Spawned 2.5D Sprite from {uri} */;
             }
         }
         if let Some(uri) = pa.spawn_audio_uri {
@@ -1870,7 +1870,7 @@ impl EditorShell {
                 if let Some(eid) = rec.affected_entity {
                     self.selected_entity = Some(eid);
                 }
-                host.status_message = format!("Spawned AudioSource for {uri}");
+                host.status_message = tf("shell.spawned_audiosource_for_uri", &[("uri", &uri)]) /* Spawned AudioSource for {uri} */;
             }
         }
         if let Some(uri) = pa.spawn_vfx_uri {
@@ -1907,7 +1907,7 @@ impl EditorShell {
                 if let Some(eid) = rec.affected_entity {
                     self.selected_entity = Some(eid);
                 }
-                host.status_message = format!("Spawned VFX Emitter for {uri}");
+                host.status_message = tf("shell.spawned_vfx_emitter_for_uri", &[("uri", &uri)]) /* Spawned VFX Emitter for {uri} */;
             }
         }
         if let Some(uri) = pa.spawn_sequencer_uri {
@@ -1940,7 +1940,7 @@ impl EditorShell {
                 if let Some(eid) = rec.affected_entity {
                     self.selected_entity = Some(eid);
                 }
-                host.status_message = format!("Spawned Sequencer for {uri}");
+                host.status_message = tf("shell.spawned_sequencer_for_uri", &[("uri", &uri)]) /* Spawned Sequencer for {uri} */;
             }
         }
         if let Some(uri) = pa.attach_script_uri {
@@ -1956,7 +1956,7 @@ impl EditorShell {
                     },
                     None,
                 );
-                host.status_message = format!("Attached {uri} to Entity #{}", eid.0);
+                host.status_message = tf("shell.attached_uri_to_entity_eid", &[("uri", &uri), ("eid", &eid.0)]) /* Attached {uri} to Entity #{eid} */;
             }
         }
         if pa.reload_scripts {
@@ -2139,10 +2139,13 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::AgentPipeline => {
                 ui.vertical_centered(|ui| {
                     ui.add_space(24.0);
-                    ui.heading("Agent Harness moved to External Window");
-                    ui.label("Launch `splax-harness` via Tools -> Launch Agent Harness (External Window).");
+                    ui.heading(t("shell.agent_harness_moved_external_window") /* Agent Harness moved to External Window */);
+                    ui.label(t("shell.launch_splax_harness_via_tools") /* Launch `splax-harness` via Tools -> Launch Agent Harness (External Window). */);
                     ui.add_space(8.0);
-                    if ui.button("Launch External Agent Harness").clicked() {
+                    if ui
+                        .button(t("shell.launch_external_agent_harness") /* Launch External Agent Harness */)
+                        .clicked()
+                    {
                         self.out.launch_external_harness = true;
                     }
                 });
@@ -2196,10 +2199,10 @@ impl StudioTabViewer<'_> {
                     free_cam_enabled,
                     egui::SelectableLabel::new(
                         self.host.state.camera.projection == ProjectionMode::Orthographic,
-                        "Ortho",
+                        t("shell.ortho") /* Ortho */,
                     ),
                 )
-                .on_hover_text("Editor Viewport free camera: Isometric Orthographic projection")
+                .on_hover_text(t("shell.editor_viewport_free_camera_isometric") /* Editor Viewport free camera: Isometric Orthographic projection */)
                 .clicked()
             {
                 self.out.commands.push((
@@ -2214,10 +2217,10 @@ impl StudioTabViewer<'_> {
                     free_cam_enabled,
                     egui::SelectableLabel::new(
                         self.host.state.camera.projection == ProjectionMode::Perspective,
-                        "Persp",
+                        t("shell.persp") /* Persp */,
                     ),
                 )
-                .on_hover_text("Editor Viewport free camera: Perspective projection")
+                .on_hover_text(t("shell.editor_viewport_free_camera_perspective") /* Editor Viewport free camera: Perspective projection */)
                 .clicked()
             {
                 self.out.commands.push((
@@ -2228,23 +2231,23 @@ impl StudioTabViewer<'_> {
                 ));
             }
             if ui
-                .add_enabled(free_cam_enabled, egui::Button::new("Frame"))
-                .on_hover_text("Frame the Editor Viewport free camera to scene bounds (F)")
+                .add_enabled(free_cam_enabled, egui::Button::new(t("shell.frame") /* Frame */))
+                .on_hover_text(t("shell.frame_editor_viewport_free_camera") /* Frame the Editor Viewport free camera to scene bounds (F) */)
                 .clicked()
             {
                 self.out.commands.push((EngineCommand::FrameCamera, None));
             }
             ui.add_enabled_ui(free_cam_enabled, |ui| {
-                ui.menu_button("Cam ▾", |ui| {
+                ui.menu_button(t("shell.cam") /* Cam ▾ */, |ui| {
                     ui.set_min_width(210.0);
-                    ui.strong("View Presets");
+                    ui.strong(t("shell.view_presets") /* View Presets */);
                     ui.horizontal_wrapped(|ui| {
                         for (label, preset) in [
-                            ("Iso", CameraPreset::Isometric),
-                            ("Persp", CameraPreset::Perspective),
-                            ("Front", CameraPreset::Front),
-                            ("Top", CameraPreset::Top),
-                            ("Side", CameraPreset::Side),
+                            (t("shell.iso") /* Iso */, CameraPreset::Isometric),
+                            (t("shell.persp") /* Persp */, CameraPreset::Perspective),
+                            (t("shell.front") /* Front */, CameraPreset::Front),
+                            (t("shell.top") /* Top */, CameraPreset::Top),
+                            (t("shell.side") /* Side */, CameraPreset::Side),
                         ] {
                             if ui.small_button(label).clicked() {
                                 self.out
@@ -2260,7 +2263,10 @@ impl StudioTabViewer<'_> {
                         ProjectionMode::Perspective => {
                             let mut fov = cam.fov_y_deg;
                             if ui
-                                .add(egui::Slider::new(&mut fov, 15.0..=110.0).text("FOV Y °"))
+                                .add(
+                                    egui::Slider::new(&mut fov, 15.0..=110.0)
+                                        .text(t("shell.fov_y") /* FOV Y ° */),
+                                )
                                 .changed()
                             {
                                 self.out.commands.push((
@@ -2280,7 +2286,7 @@ impl StudioTabViewer<'_> {
                                 .add(
                                     egui::Slider::new(&mut hh, 0.3..=40.0)
                                         .logarithmic(true)
-                                        .text("Ortho Half-H"),
+                                        .text(t("shell.ortho_half_h") /* Ortho Half-H */),
                                 )
                                 .changed()
                             {
@@ -2295,7 +2301,10 @@ impl StudioTabViewer<'_> {
                                 ));
                             }
                             let mut snap = cam.pixel_snap;
-                            if ui.checkbox(&mut snap, "Pixel Grid Snap").changed() {
+                            if ui
+                                .checkbox(&mut snap, t("shell.pixel_grid_snap") /* Pixel Grid Snap */)
+                                .changed()
+                            {
                                 self.out.commands.push((
                                     EngineCommand::SetCamera {
                                         patch: CameraPatch {
@@ -2310,7 +2319,10 @@ impl StudioTabViewer<'_> {
                     }
                     ui.separator();
                     let mut tt = cam.auto_turntable;
-                    if ui.checkbox(&mut tt, "Auto Turntable").changed() {
+                    if ui
+                        .checkbox(&mut tt, t("shell.auto_turntable") /* Auto Turntable */)
+                        .changed()
+                    {
                         self.out.commands.push((
                             EngineCommand::SetCamera {
                                 patch: CameraPatch {
@@ -2326,7 +2338,7 @@ impl StudioTabViewer<'_> {
                         if ui
                             .add(
                                 egui::Slider::new(&mut spd, -3.0..=3.0)
-                                    .text("Turntable Speed"),
+                                    .text(t("shell.turntable_speed") /* Turntable Speed */),
                             )
                             .changed()
                         {
@@ -2347,10 +2359,9 @@ impl StudioTabViewer<'_> {
             ui.separator();
 
             let game_cam_tip = match (active_cam_id, active_cam_name.as_deref()) {
-                (Some(cid), Some(name)) => {
-                    format!("Preview scene Camera entity #{} '{}' in Viewport", cid.0, name)
-                }
-                _ => "No active CameraComp entity in scene (add Camera via + Add)".to_string(),
+                (Some(cid), Some(name)) => tf("shell.preview_scene_camera_entity_cid", &[("cid", &cid.0), ("name", &name)]) /* Preview scene Camera entity #{cid} '{name}' in Viewport */,
+                _ => t("shell.no_active_cameracomp_entity_scene") /* No active CameraComp entity in scene (add Camera via + Add) */
+                .to_string(),
             };
             ui.add_enabled_ui(has_game_cam, |ui| {
                 if icons::icon_label_button(
@@ -2361,7 +2372,7 @@ impl StudioTabViewer<'_> {
                     } else {
                         theme::TEXT_SECONDARY
                     },
-                    "Game Cam",
+                    t("shell.game_cam") /* Game Cam */,
                     previewing_game_cam,
                 )
                 .on_hover_text(game_cam_tip)
@@ -2375,11 +2386,11 @@ impl StudioTabViewer<'_> {
                     let badge = format!(
                         "#{} {}",
                         cid.0,
-                        active_cam_name.as_deref().unwrap_or("Camera")
+                        active_cam_name.as_deref().unwrap_or(t("shell.camera") /* Camera */)
                     );
                     if ui
                         .small_button(egui::RichText::new(badge).color(theme::PAUSE_AMBER))
-                        .on_hover_text("Viewport orbit locked to Game Camera. Click to select Camera in Details.")
+                        .on_hover_text(t("shell.viewport_orbit_locked_game_camera") /* Viewport orbit locked to Game Camera. Click to select Camera in Details. */)
                         .clicked()
                     {
                         *self.selected_entity = Some(cid);
@@ -2392,9 +2403,21 @@ impl StudioTabViewer<'_> {
 
             // W / E / R Transform Gizmo Mode + World/Local Space + Grid/Angle Snap
             for (mode, short, tip) in [
-                (GizmoMode::Translate, "W", "Translate Gizmo (W) — XYZ axes + XY/XZ/YZ planes"),
-                (GizmoMode::Rotate, "E", "Rotate Gizmo (E) — XYZ rings + angle arc"),
-                (GizmoMode::Scale, "R", "Scale Gizmo (R) — XYZ handles + uniform center"),
+                (
+                    GizmoMode::Translate,
+                    "W",
+                    t("shell.translate_gizmo_w_xyz_axes") /* Translate Gizmo (W) — XYZ axes + XY/XZ/YZ planes */,
+                ),
+                (
+                    GizmoMode::Rotate,
+                    "E",
+                    t("shell.rotate_gizmo_e_xyz_rings") /* Rotate Gizmo (E) — XYZ rings + angle arc */,
+                ),
+                (
+                    GizmoMode::Scale,
+                    "R",
+                    t("shell.scale_gizmo_r_xyz_handles") /* Scale Gizmo (R) — XYZ handles + uniform center */,
+                ),
             ] {
                 if ui
                     .selectable_label(self.gizmos.mode == mode, short)
@@ -2404,21 +2427,20 @@ impl StudioTabViewer<'_> {
                     self.gizmos.mode = mode;
                 }
             }
+            let space_label = match self.gizmos.space {
+                GizmoSpace::World => t("shell.world") /* World */,
+                GizmoSpace::Local => t("shell.local") /* Local */,
+            };
             if ui
-                .button(self.gizmos.space.label())
-                .on_hover_text("Toggle Transform Gizmo Space: World / Local (X)")
+                .button(space_label)
+                .on_hover_text(t("shell.toggle_transform_gizmo_space_world") /* Toggle Transform Gizmo Space: World / Local (X) */)
                 .clicked()
             {
                 self.gizmos.space = self.gizmos.space.toggle();
             }
             if ui
-                .selectable_label(self.gizmos.snap.enabled, "🧲 Snap")
-                .on_hover_text(format!(
-                    "Toggle Grid ({:.2}m) / Angle ({:.0}°) / Scale ({:.2}) Snap (or hold Ctrl while dragging)",
-                    self.gizmos.snap.grid_step,
-                    self.gizmos.snap.angle_step_deg,
-                    self.gizmos.snap.scale_step
-                ))
+                .selectable_label(self.gizmos.snap.enabled, t("shell.snap") /* 🧲 Snap */)
+                .on_hover_text(tf("shell.toggle_grid_grid_step_m", &[("grid_step", &format!("{:.2}", self.gizmos.snap.grid_step)), ("angle_step_deg", &format!("{:.0}", self.gizmos.snap.angle_step_deg)), ("scale_step", &format!("{:.2}", self.gizmos.snap.scale_step))]) /* Toggle Grid ({grid_step}m) / Angle ({angle_step_deg}°) / Scale ({scale_step}) Snap (or hold Ctrl while dragging) */)
                 .clicked()
             {
                 self.gizmos.snap.enabled = !self.gizmos.snap.enabled;
@@ -2426,9 +2448,14 @@ impl StudioTabViewer<'_> {
 
             ui.separator();
 
+            let vis_label = match self.gizmos.visibility {
+                GizmoVisibility::Off => t("shell.gizmos_off") /* Gizmos: Off */,
+                GizmoVisibility::Selected => t("shell.gizmos_selected") /* Gizmos: Selected */,
+                GizmoVisibility::All => t("shell.gizmos_all") /* Gizmos: All */,
+            };
             if ui
-                .button(self.gizmos.visibility.label())
-                .on_hover_text("Cycle 3D Viewport Component Gizmos (Off / Selected / All)")
+                .button(vis_label)
+                .on_hover_text(t("shell.cycle_3d_viewport_component_gizmos") /* Cycle 3D Viewport Component Gizmos (Off / Selected / All) */)
                 .clicked()
             {
                 *self.saved_gizmo_visibility = None;
@@ -2448,10 +2475,10 @@ impl StudioTabViewer<'_> {
                 } else {
                     theme::TEXT_SECONDARY
                 },
-                "Game View",
+                t("shell.game_view") /* Game View */,
                 game_view_on,
             )
-            .on_hover_text("Toggle Game View — Hide/Show all Viewport Gizmos (G)")
+            .on_hover_text(t("shell.toggle_game_view_hide_show") /* Toggle Game View — Hide/Show all Viewport Gizmos (G) */)
             .clicked()
             {
                 if let Some(prev) = self.saved_gizmo_visibility.take() {
@@ -2517,11 +2544,11 @@ impl StudioTabViewer<'_> {
                 } else {
                     self.terrain_brush.end_stroke();
                     ui.horizontal(|ui| {
-                        ui.strong("🏔 Terrain Brush:");
+                        ui.strong(t("shell.terrain_brush") /* 🏔 Terrain Brush: */);
                         if is_playing {
-                            ui.weak("Terrain sculpting is available in Edit mode.");
+                            ui.weak(t("shell.terrain_sculpting_available_edit_mode") /* Terrain sculpting is available in Edit mode. */);
                         } else {
-                            ui.weak("Select an active Terrain entity in Hierarchy to sculpt.");
+                            ui.weak(t("shell.select_active_terrain_entity_hierarchy") /* Select an active Terrain entity in Hierarchy to sculpt. */);
                         }
                     });
                 }
@@ -2852,9 +2879,9 @@ transform: Transform {
                         egui::StrokeKind::Inside,
                     );
                     let drop_hint = match kind {
-                        crate::content_browser::AssetKind::Prefab => format!("Drop to Spawn Prefab: {drag_uri}"),
-                        crate::content_browser::AssetKind::Mesh3D => format!("Drop to Import 3D Asset: {drag_uri}"),
-                        crate::content_browser::AssetKind::Scene => format!("Drop to Open Scene: {drag_uri}"),
+                        crate::content_browser::AssetKind::Prefab => tf("shell.drop_spawn_prefab_drag_uri", &[("drag_uri", &drag_uri)]) /* Drop to Spawn Prefab: {drag_uri} */,
+                        crate::content_browser::AssetKind::Mesh3D => tf("shell.drop_import_3d_asset_drag", &[("drag_uri", &drag_uri)]) /* Drop to Import 3D Asset: {drag_uri} */,
+                        crate::content_browser::AssetKind::Scene => tf("shell.drop_open_scene_drag_uri", &[("drag_uri", &drag_uri)]) /* Drop to Open Scene: {drag_uri} */,
                         _ => String::new(),
                     };
                     if !drop_hint.is_empty() {
@@ -2946,7 +2973,7 @@ transform: Transform {
                     self.out.save_prefab = Some((eid, out_dir.join(default_name)));
                 } else if let Some(p) = rfd::FileDialog::new()
                     .set_file_name(&default_name)
-                    .add_filter("SplaX Prefab", &["ron"])
+                    .add_filter(t("shell.splax_prefab") /* SplaX Prefab */, &["ron"])
                     .save_file()
                 {
                     self.out.save_prefab = Some((eid, p));
@@ -3006,11 +3033,11 @@ transform: Transform {
                 icons::draw_inline_icon(ui, 32.0, IconKind::Preview, theme::TEXT_MUTED);
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("No asset open in Asset Viewer")
+                    egui::RichText::new(t("shell.no_asset_open_asset_viewer") /* No asset open in Asset Viewer */)
                         .strong()
                         .color(theme::TEXT_SECONDARY),
                 );
-                ui.weak("Double-click any asset in Content Browser or Content Drawer (Ctrl+Space) to inspect it here.");
+                ui.weak(t("shell.double_click_any_asset_content") /* Double-click any asset in Content Browser or Content Drawer (Ctrl+Space) to inspect it here. */);
             });
             return;
         }
@@ -3065,6 +3092,7 @@ transform: Transform {
                                             )
                                             .frame(false),
                                         )
+                                        .on_hover_text(t("shell.close_tab") /* Close tab */)
                                         .clicked()
                                     {
                                         close_idx = Some(idx);

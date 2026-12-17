@@ -1,3 +1,4 @@
+use crate::i18n::{footprint_shape_label, lit_edge_mode_label, material_dither_rule_label, normal_map_space_label, projection_mode_label, semantic_motion_kind_label, vol_stylize_label, t, tf};
 use crate::inspector::{ComponentEditOut, ComponentInspector, InspectorUiState};
 use crate::living_world_tools::{CHEM_BRUSH_ELEMENTS, element_label, element_ring_color};
 use engine_anim::{AnimParamValue, AnimPlayerComp, BoneDef, BoneSocketComp, SkeletonComp, SkeletonRig};
@@ -158,7 +159,7 @@ impl ComponentInspector for TransformInspector {
         world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let mut tr = bp.transform;
+        let mut tf = bp.transform;
         let mut changed = false;
 
         egui::Grid::new(("ue5_transform_grid", id.0))
@@ -166,61 +167,73 @@ impl ComponentInspector for TransformInspector {
             .spacing([6.0, 4.0])
             .show(ui, |ui| {
                 // Location
-                ui.label(egui::RichText::new("Location").size(11.5).color(crate::theme::TEXT_MUTED));
+                ui.label(
+                    egui::RichText::new(t("inspector.transform.location") /* Location */)
+                        .size(11.5)
+                        .color(crate::theme::TEXT_MUTED),
+                );
                 ui.horizontal(|ui| {
-                    changed |= drag_vec3_ue5(ui, &mut tr.pos, 0.04);
+                    changed |= drag_vec3_ue5(ui, &mut tf.pos, 0.04);
                 });
-                let pos_dirty = tr.pos != [0.0, 0.0, 0.0];
+                let pos_dirty = tf.pos != [0.0, 0.0, 0.0];
                 if ui
                     .add_enabled(
                         pos_dirty,
                         egui::Button::new(egui::RichText::new("↺").size(11.0))
                             .frame(false),
                     )
-                    .on_hover_text("Reset Location to (0, 0, 0)")
+                    .on_hover_text(t("inspector.transform.reset_location_0_0_0") /* Reset Location to (0, 0, 0) */)
                     .clicked()
                 {
-                    tr.pos = [0.0, 0.0, 0.0];
+                    tf.pos = [0.0, 0.0, 0.0];
                     changed = true;
                 }
                 ui.end_row();
 
                 // Rotation
-                ui.label(egui::RichText::new("Rotation").size(11.5).color(crate::theme::TEXT_MUTED));
+                ui.label(
+                    egui::RichText::new(t("inspector.transform.rotation") /* Rotation */)
+                        .size(11.5)
+                        .color(crate::theme::TEXT_MUTED),
+                );
                 ui.horizontal(|ui| {
-                    changed |= drag_vec3_ue5(ui, &mut tr.rot_deg, 1.0);
+                    changed |= drag_vec3_ue5(ui, &mut tf.rot_deg, 1.0);
                 });
-                let rot_dirty = tr.rot_deg != [0.0, 0.0, 0.0];
+                let rot_dirty = tf.rot_deg != [0.0, 0.0, 0.0];
                 if ui
                     .add_enabled(
                         rot_dirty,
                         egui::Button::new(egui::RichText::new("↺").size(11.0))
                             .frame(false),
                     )
-                    .on_hover_text("Reset Rotation to (0, 0, 0)")
+                    .on_hover_text(t("inspector.transform.reset_rotation_0_0_0") /* Reset Rotation to (0, 0, 0) */)
                     .clicked()
                 {
-                    tr.rot_deg = [0.0, 0.0, 0.0];
+                    tf.rot_deg = [0.0, 0.0, 0.0];
                     changed = true;
                 }
                 ui.end_row();
 
                 // Scale
-                ui.label(egui::RichText::new("Scale").size(11.5).color(crate::theme::TEXT_MUTED));
+                ui.label(
+                    egui::RichText::new(t("inspector.transform.scale") /* Scale */)
+                        .size(11.5)
+                        .color(crate::theme::TEXT_MUTED),
+                );
                 ui.horizontal(|ui| {
-                    changed |= drag_vec3_ue5(ui, &mut tr.scale, 0.02);
+                    changed |= drag_vec3_ue5(ui, &mut tf.scale, 0.02);
                 });
-                let scl_dirty = tr.scale != [1.0, 1.0, 1.0];
+                let scl_dirty = tf.scale != [1.0, 1.0, 1.0];
                 if ui
                     .add_enabled(
                         scl_dirty,
                         egui::Button::new(egui::RichText::new("↺").size(11.0))
                             .frame(false),
                     )
-                    .on_hover_text("Reset Scale to (1, 1, 1)")
+                    .on_hover_text(t("inspector.transform.reset_scale_1_1_1") /* Reset Scale to (1, 1, 1) */)
                     .clicked()
                 {
-                    tr.scale = [1.0, 1.0, 1.0];
+                    tf.scale = [1.0, 1.0, 1.0];
                     changed = true;
                 }
                 ui.end_row();
@@ -228,13 +241,13 @@ impl ComponentInspector for TransformInspector {
 
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            if ui.small_button("Reset All").clicked() {
-                tr = Transform::default();
+            if ui.small_button(t("common.reset_all") /* Reset All */).clicked() {
+                tf = Transform::default();
                 changed = true;
             }
             if bp.parent.is_some() {
                 if let Some(wp) = world_pos {
-                    ui.weak(format!("World: ({:.2}, {:.2}, {:.2})", wp.x, wp.y, wp.z));
+                    ui.weak(crate::i18n::tf("inspector.transform.world_x_y_z", &[("x", &format!("{:.2}", wp.x)), ("y", &format!("{:.2}", wp.y)), ("z", &format!("{:.2}", wp.z))]) /* World: ({x}, {y}, {z}) */);
                 }
             }
         });
@@ -242,7 +255,7 @@ impl ComponentInspector for TransformInspector {
         if changed {
             ComponentEditOut {
                 patch: Some(EntityPatch {
-                    transform: Some(tr),
+                    transform: Some(tf),
                     ..Default::default()
                 }),
                 coalesce_key: Some(format!("tr:{}", id.0)),
@@ -290,21 +303,21 @@ impl ComponentInspector for SplatAssetRefInspector {
         let mut changed = false;
         let mut discrete = false;
         let mut mat_footprint_override: Option<FootprintShape> = None;
-        ui.label(format!("Asset ID: #{}", sa.asset.0));
+        ui.label(tf("inspector.splat_asset_ref.asset_id_asset", &[("asset", &sa.asset.0)]) /* Asset ID: #{asset} */);
         if let Some(ref uri) = sa.source_uri {
             ui.small(format!("URI: {uri}"));
         } else {
-            ui.small("No external file attached");
+            ui.small(t("inspector.splat_asset_ref.no_external_file_attached") /* No external file attached */);
         }
         ui.horizontal(|ui| {
             if ui
-                .button("📂 Browse 3D / 3DGS...")
-                .on_hover_text("Attach .glb, .gltf, .obj, .stl, .vox, .spz, .compressed.ply, .ply, .splat, .bin, .spxg2, or .fbx")
+                .button(t("inspector.splat_asset_ref.browse_3d_3dgs") /* 📂 Browse 3D / 3DGS... */)
+                .on_hover_text(t("inspector.splat_asset_ref.attach_glb_gltf_obj_stl") /* Attach .glb, .gltf, .obj, .stl, .vox, .spz, .compressed.ply, .ply, .splat, .bin, .spxg2, or .fbx */)
                 .clicked()
             {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter(
-                        "3D & 3DGS Assets",
+                        t("inspector.splat_asset_ref.n_3d_3dgs_assets") /* 3D & 3DGS Assets */,
                         &[
                             "glb", "gltf", "obj", "stl", "vox", "spz", "gsz", "ply", "splat",
                             "bin", "spxg2", "fbx",
@@ -320,30 +333,114 @@ impl ComponentInspector for SplatAssetRefInspector {
             }
             if let Some(ref uri) = sa.source_uri {
                 if ui
-                    .button("🔄 Re-import")
-                    .on_hover_text("Invalidate cache and reload this asset from disk with current import settings")
+                    .button(t("inspector.splat_asset_ref.re_import") /* 🔄 Re-import */)
+                    .on_hover_text(t("inspector.splat_asset_ref.invalidate_cache_reload_this_asset") /* Invalidate cache and reload this asset from disk with current import settings */)
                     .clicked()
                 {
                     ui_state.pending_reimport_uri = Some(uri.clone());
                 }
             }
-            ui.menu_button("💾 Export ▾", |ui| {
+            ui.menu_button(t("inspector.splat_asset_ref.export") /* 💾 Export ▾ */, |ui| {
                 use engine_assets::codecs::{AssetFormat, GltfExportMode};
                 let choices: &[(&str, AssetFormat, Option<GltfExportMode>, &str, &str)] = &[
-                    ("SplaX SPXG v2 Streamable (.spxg2)", AssetFormat::SpxgV2, None, "spxg2", "SPXG v2 (.spxg2)"),
-                    ("glTF Binary — Surface Nets Watertight Mesh (.glb)", AssetFormat::Glb, Some(GltfExportMode::SurfaceNetsMesh), "glb", "glTF Binary (.glb)"),
-                    ("glTF Binary — Triangle Mesh (.glb)", AssetFormat::Glb, Some(GltfExportMode::TriangleMesh), "glb", "glTF Binary (.glb)"),
-                    ("glTF Binary — KHR_gaussian_splatting (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplat), "glb", "glTF Binary (.glb)"),
-                    ("glTF Binary — KHR_gs + SPZ v3 (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplatSpz), "glb", "glTF Binary (.glb)"),
-                    ("Niantic SPZ v3 (.spz)", AssetFormat::Spz, None, "spz", "Niantic SPZ (.spz)"),
-                    ("PlayCanvas Compressed PLY (.compressed.ply)", AssetFormat::CompressedPly, None, "compressed.ply", "Compressed PLY (.compressed.ply)"),
-                    ("Standard 3DGS PLY (.ply)", AssetFormat::Ply, None, "ply", "3DGS PLY (.ply)"),
-                    ("Antimatter15 Splat (.splat)", AssetFormat::DotSplat, None, "splat", "Splat (.splat)"),
-                    ("Wavefront OBJ (.obj)", AssetFormat::Obj, None, "obj", "Wavefront OBJ (.obj)"),
-                    ("STL Triangle Mesh (.stl)", AssetFormat::Stl, None, "stl", "Binary STL (.stl)"),
-                    ("MagicaVoxel VOX (.vox)", AssetFormat::Vox, None, "vox", "MagicaVoxel (.vox)"),
-                    ("glTF JSON (.gltf)", AssetFormat::Gltf, None, "gltf", "glTF JSON (.gltf)"),
-                    ("SplaX / Ink Raw (.bin)", AssetFormat::InkRaw, None, "bin", "Raw 64B (.bin)"),
+                    (
+                        t("inspector.splat_asset_ref.splax_spxg_v2_streamable_spxg2") /* SplaX SPXG v2 Streamable (.spxg2) */,
+                        AssetFormat::SpxgV2,
+                        None,
+                        "spxg2",
+                        "SPXG v2 (.spxg2)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.gltf_binary_surface_nets_watertight") /* glTF Binary — Surface Nets Watertight Mesh (.glb) */,
+                        AssetFormat::Glb,
+                        Some(GltfExportMode::SurfaceNetsMesh),
+                        "glb",
+                        "glTF Binary (.glb)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.gltf_binary_triangle_mesh_glb") /* glTF Binary — Triangle Mesh (.glb) */,
+                        AssetFormat::Glb,
+                        Some(GltfExportMode::TriangleMesh),
+                        "glb",
+                        "glTF Binary (.glb)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.gltf_binary_khr_gaussian_splatting") /* glTF Binary — KHR_gaussian_splatting (.glb) */,
+                        AssetFormat::Glb,
+                        Some(GltfExportMode::GaussianSplat),
+                        "glb",
+                        "glTF Binary (.glb)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.gltf_binary_khr_gs_spz") /* glTF Binary — KHR_gs + SPZ v3 (.glb) */,
+                        AssetFormat::Glb,
+                        Some(GltfExportMode::GaussianSplatSpz),
+                        "glb",
+                        "glTF Binary (.glb)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.niantic_spz_v3_spz") /* Niantic SPZ v3 (.spz) */,
+                        AssetFormat::Spz,
+                        None,
+                        "spz",
+                        "Niantic SPZ (.spz)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.playcanvas_compressed_ply_compressed_ply") /* PlayCanvas Compressed PLY (.compressed.ply) */,
+                        AssetFormat::CompressedPly,
+                        None,
+                        "compressed.ply",
+                        "Compressed PLY (.compressed.ply)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.standard_3dgs_ply_ply") /* Standard 3DGS PLY (.ply) */,
+                        AssetFormat::Ply,
+                        None,
+                        "ply",
+                        "3DGS PLY (.ply)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.antimatter15_splat_splat") /* Antimatter15 Splat (.splat) */,
+                        AssetFormat::DotSplat,
+                        None,
+                        "splat",
+                        "Splat (.splat)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.wavefront_obj_obj") /* Wavefront OBJ (.obj) */,
+                        AssetFormat::Obj,
+                        None,
+                        "obj",
+                        "Wavefront OBJ (.obj)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.stl_triangle_mesh_stl") /* STL Triangle Mesh (.stl) */,
+                        AssetFormat::Stl,
+                        None,
+                        "stl",
+                        "Binary STL (.stl)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.magicavoxel_vox_vox") /* MagicaVoxel VOX (.vox) */,
+                        AssetFormat::Vox,
+                        None,
+                        "vox",
+                        "MagicaVoxel (.vox)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.gltf_json_gltf") /* glTF JSON (.gltf) */,
+                        AssetFormat::Gltf,
+                        None,
+                        "gltf",
+                        "glTF JSON (.gltf)",
+                    ),
+                    (
+                        t("inspector.splat_asset_ref.splax_ink_raw_bin") /* SplaX / Ink Raw (.bin) */,
+                        AssetFormat::InkRaw,
+                        None,
+                        "bin",
+                        "Raw 64B (.bin)",
+                    ),
                 ];
                 for &(label, fmt, gmode, ext, filter_label) in choices {
                     if ui.button(label).clicked() {
@@ -365,8 +462,8 @@ impl ComponentInspector for SplatAssetRefInspector {
         ui.horizontal(|ui| {
             let mut has_res = sa.import_res.is_some();
             if ui
-                .checkbox(&mut has_res, "Import Res")
-                .on_hover_text("Override sampling spacing for triangle meshes (.glb/.obj) and .vox models")
+                .checkbox(&mut has_res, t("inspector.splat_asset_ref.import_res") /* Import Res */)
+                .on_hover_text(t("inspector.splat_asset_ref.override_sampling_spacing_triangle_meshes") /* Override sampling spacing for triangle meshes (.glb/.obj) and .vox models */)
                 .changed()
             {
                 sa.import_res = if has_res { Some(0.08) } else { None };
@@ -392,8 +489,8 @@ impl ComponentInspector for SplatAssetRefInspector {
         ui.horizontal(|ui| {
             let mut has_cap = sa.max_splats.is_some();
             if ui
-                .checkbox(&mut has_cap, "Max Splats")
-                .on_hover_text("Limit maximum splats generated when sampling dense triangle meshes")
+                .checkbox(&mut has_cap, t("inspector.splat_asset_ref.max_splats") /* Max Splats */)
+                .on_hover_text(t("inspector.splat_asset_ref.limit_maximum_splats_generated_when") /* Limit maximum splats generated when sampling dense triangle meshes */)
                 .changed()
             {
                 sa.max_splats = if has_cap { Some(50_000) } else { None };
@@ -412,8 +509,11 @@ impl ComponentInspector for SplatAssetRefInspector {
             }
         });
         if ui
-            .checkbox(&mut sa.stylize_pixel, "Stylize Pixel (HardDisc)")
-            .on_hover_text("Apply Ink/SplaX crisp pixel-art disc footprints when importing triangle meshes")
+            .checkbox(
+                &mut sa.stylize_pixel,
+                t("inspector.splat_asset_ref.stylize_pixel_harddisc") /* Stylize Pixel (HardDisc) */,
+            )
+            .on_hover_text(t("inspector.splat_asset_ref.apply_ink_splax_crisp_pixel") /* Apply Ink/SplaX crisp pixel-art disc footprints when importing triangle meshes */)
             .changed()
         {
             sa.asset = engine_core::render_settings::AssetId::INVALID;
@@ -427,8 +527,11 @@ impl ComponentInspector for SplatAssetRefInspector {
         }
         let mut aniso = sa.anisotropic_fit.unwrap_or(true);
         if ui
-            .checkbox(&mut aniso, "Anisotropic Ellipse Fit")
-            .on_hover_text("Align Gaussian covariance along triangle longest edges for crisper silhouettes")
+            .checkbox(
+                &mut aniso,
+                t("inspector.splat_asset_ref.anisotropic_ellipse_fit") /* Anisotropic Ellipse Fit */,
+            )
+            .on_hover_text(t("inspector.splat_asset_ref.align_gaussian_covariance_along_triangle") /* Align Gaussian covariance along triangle longest edges for crisper silhouettes */)
             .changed()
         {
             sa.anisotropic_fit = Some(aniso);
@@ -437,7 +540,7 @@ impl ComponentInspector for SplatAssetRefInspector {
             discrete = true;
         }
         ui.horizontal(|ui| {
-            ui.label("Unit Scale");
+            ui.label(t("inspector.splat_asset_ref.unit_scale") /* Unit Scale */);
             let mut us = sa.unit_scale.unwrap_or(1.0);
             if ui
                 .add(egui::DragValue::new(&mut us).speed(0.01).range(0.001..=100.0).fixed_decimals(3))
@@ -449,16 +552,16 @@ impl ComponentInspector for SplatAssetRefInspector {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Pivot");
+            ui.label(t("inspector.splat_asset_ref.pivot") /* Pivot */);
             let cur_piv = sa
                 .pivot_mode
                 .as_deref()
                 .unwrap_or("keep_origin")
                 .to_string();
             for (key, lbl) in [
-                ("keep_origin", "Origin"),
-                ("center", "Center"),
-                ("bottom_center", "Bottom"),
+                ("keep_origin", t("inspector.splat_asset_ref.origin") /* Origin */),
+                ("center", t("inspector.splat_asset_ref.center") /* Center */),
+                ("bottom_center", t("inspector.splat_asset_ref.bottom") /* Bottom */),
             ] {
                 if ui.selectable_label(cur_piv == key, lbl).clicked() {
                     sa.pivot_mode = if key == "keep_origin" { None } else { Some(key.to_string()) };
@@ -469,9 +572,13 @@ impl ComponentInspector for SplatAssetRefInspector {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Up Axis");
+            ui.label(t("inspector.splat_asset_ref.up_axis") /* Up Axis */);
             let cur_up = sa.up_axis.as_deref().unwrap_or("auto").to_string();
-            for (key, lbl) in [("auto", "Auto"), ("y_up", "Y-Up"), ("z_up", "Z-Up")] {
+            for (key, lbl) in [
+                ("auto", t("common.auto") /* Auto */),
+                ("y_up", t("inspector.splat_asset_ref.y_up") /* Y-Up */),
+                ("z_up", t("inspector.splat_asset_ref.z_up") /* Z-Up */),
+            ] {
                 if ui.selectable_label(cur_up == key, lbl).clicked() {
                     sa.up_axis = if key == "auto" { None } else { Some(key.to_string()) };
                     sa.asset = engine_core::render_settings::AssetId::INVALID;
@@ -538,15 +645,18 @@ impl ComponentInspector for CsgGroupInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
-        ui.small("Child ProceduralSdf nodes are jointly CSG-evaluated and cached as one group asset.");
+        ui.small(t("inspector.csg_group.child_proceduralsdf_nodes_jointly_csg") /* Child ProceduralSdf nodes are jointly CSG-evaluated and cached as one group asset. */);
         let mut has_res = cg.resolution.is_some();
-        if ui.checkbox(&mut has_res, "Custom Resolution Override").changed() {
+        if ui
+            .checkbox(&mut has_res, t("inspector.csg_group.custom_resolution_override") /* Custom Resolution Override */)
+            .changed()
+        {
             cg.resolution = if has_res { Some(0.11) } else { None };
             changed = true;
         }
         if let Some(ref mut r) = cg.resolution {
             changed |= ui
-                .add(egui::Slider::new(r, 0.05..=0.28).text("Group Res"))
+                .add(egui::Slider::new(r, 0.05..=0.28).text(t("inspector.csg_group.group_res") /* Group Res */))
                 .changed();
         }
         if changed {
@@ -610,30 +720,36 @@ impl ComponentInspector for ProceduralSdfInspector {
         let cur_shape_name = sdf_shape_label(&s.shape);
         let cur_ext = s.shape.local_half_extents();
         let approx_r = cur_ext.x.max(cur_ext.y).max(cur_ext.z).max(0.1);
+        let shape_choices: &[(&str, &str)] = &[
+            ("Sphere", t("common.sphere") /* Sphere */),
+            ("Box", t("inspector.procedural_sdf.box") /* Box */),
+            ("RoundBox", t("inspector.procedural_sdf.roundbox") /* RoundBox */),
+            ("Cylinder", t("common.cylinder") /* Cylinder */),
+            ("Capsule", t("inspector.procedural_sdf.capsule") /* Capsule */),
+            ("Torus", t("inspector.procedural_sdf.torus") /* Torus */),
+            ("Cone", t("inspector.procedural_sdf.cone") /* Cone */),
+            ("Ellipsoid", t("inspector.procedural_sdf.ellipsoid") /* Ellipsoid */),
+            ("RoundedCone", t("inspector.procedural_sdf.roundedcone") /* RoundedCone */),
+            ("HexPrism", t("inspector.procedural_sdf.hexprism") /* HexPrism */),
+            ("Pyramid", t("inspector.procedural_sdf.pyramid") /* Pyramid */),
+            ("Link", t("inspector.procedural_sdf.link") /* Link */),
+            ("SplineTube", t("inspector.procedural_sdf.splinetube") /* SplineTube */),
+            ("LatheProfile", t("inspector.procedural_sdf.latheprofile") /* LatheProfile */),
+            ("ExtrudePolygon", t("inspector.procedural_sdf.extrudepolygon") /* ExtrudePolygon */),
+            ("SplineSweep", t("inspector.procedural_sdf.splinesweep") /* SplineSweep */),
+            ("TextExtrude", t("inspector.procedural_sdf.textextrude") /* TextExtrude */),
+        ];
+        let cur_shape_disp = shape_choices
+            .iter()
+            .find(|(k, _)| *k == cur_shape_name)
+            .map(|(_, d)| *d)
+            .unwrap_or(cur_shape_name);
         egui::ComboBox::from_id_salt(("sdf_shape", id.0))
-            .selected_text(cur_shape_name)
+            .selected_text(cur_shape_disp)
             .show_ui(ui, |ui| {
-                for name in [
-                    "Sphere",
-                    "Box",
-                    "RoundBox",
-                    "Cylinder",
-                    "Capsule",
-                    "Torus",
-                    "Cone",
-                    "Ellipsoid",
-                    "RoundedCone",
-                    "HexPrism",
-                    "Pyramid",
-                    "Link",
-                    "SplineTube",
-                    "LatheProfile",
-                    "ExtrudePolygon",
-                    "SplineSweep",
-                    "TextExtrude",
-                ] {
+                for &(name, disp) in shape_choices {
                     if ui
-                        .selectable_label(cur_shape_name == name, name)
+                        .selectable_label(cur_shape_name == name, disp)
                         .clicked()
                         && cur_shape_name != name
                     {
@@ -747,12 +863,12 @@ impl ComponentInspector for ProceduralSdfInspector {
         match &mut s.shape {
             SdfShape::Sphere { radius } => {
                 changed |= ui
-                    .add(egui::Slider::new(radius, 0.05..=4.0).text("Radius"))
+                    .add(egui::Slider::new(radius, 0.05..=4.0).text(t("common.radius") /* Radius */))
                     .changed();
             }
             SdfShape::Box { half_extents } => {
                 ui.horizontal(|ui| {
-                    ui.label("Half Ext");
+                    ui.label(t("inspector.procedural_sdf.half_ext") /* Half Ext */);
                     changed |= drag_vec3_clamped(ui, half_extents, 0.02, 0.03..=6.0);
                 });
             }
@@ -761,11 +877,11 @@ impl ComponentInspector for ProceduralSdfInspector {
                 radius,
             } => {
                 ui.horizontal(|ui| {
-                    ui.label("Half Ext");
+                    ui.label(t("inspector.procedural_sdf.half_ext") /* Half Ext */);
                     changed |= drag_vec3_clamped(ui, half_extents, 0.02, 0.03..=6.0);
                 });
                 changed |= ui
-                    .add(egui::Slider::new(radius, 0.0..=1.0).text("Bevel R"))
+                    .add(egui::Slider::new(radius, 0.0..=1.0).text(t("inspector.procedural_sdf.bevel_r") /* Bevel R */))
                     .changed();
             }
             SdfShape::Cylinder {
@@ -781,10 +897,10 @@ impl ComponentInspector for ProceduralSdfInspector {
                 half_height,
             } => {
                 changed |= ui
-                    .add(egui::Slider::new(radius, 0.04..=4.0).text("Radius"))
+                    .add(egui::Slider::new(radius, 0.04..=4.0).text(t("common.radius") /* Radius */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(half_height, 0.04..=4.0).text("Half H"))
+                    .add(egui::Slider::new(half_height, 0.04..=4.0).text(t("inspector.procedural_sdf.half_h") /* Half H */))
                     .changed();
             }
             SdfShape::Torus {
@@ -792,54 +908,54 @@ impl ComponentInspector for ProceduralSdfInspector {
                 minor_radius,
             } => {
                 changed |= ui
-                    .add(egui::Slider::new(major_radius, 0.1..=4.0).text("Major R"))
+                    .add(egui::Slider::new(major_radius, 0.1..=4.0).text(t("inspector.procedural_sdf.major_r") /* Major R */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(minor_radius, 0.03..=1.5).text("Minor R"))
+                    .add(egui::Slider::new(minor_radius, 0.03..=1.5).text(t("inspector.procedural_sdf.minor_r") /* Minor R */))
                     .changed();
             }
             SdfShape::Cone { radius, height } => {
                 changed |= ui
-                    .add(egui::Slider::new(radius, 0.05..=4.0).text("Radius"))
+                    .add(egui::Slider::new(radius, 0.05..=4.0).text(t("common.radius") /* Radius */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(height, 0.08..=6.0).text("Height"))
+                    .add(egui::Slider::new(height, 0.08..=6.0).text(t("common.height") /* Height */))
                     .changed();
             }
             SdfShape::Ellipsoid { radii } => {
                 ui.horizontal(|ui| {
-                    ui.label("Radii");
+                    ui.label(t("inspector.procedural_sdf.radii") /* Radii */);
                     changed |= drag_vec3_clamped(ui, radii, 0.02, 0.04..=5.0);
                 });
             }
             SdfShape::RoundedCone { r1, r2, height } => {
                 changed |= ui
-                    .add(egui::Slider::new(r1, 0.03..=3.0).text("Bottom R1"))
+                    .add(egui::Slider::new(r1, 0.03..=3.0).text(t("inspector.procedural_sdf.bottom_r1") /* Bottom R1 */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(r2, 0.03..=3.0).text("Top R2"))
+                    .add(egui::Slider::new(r2, 0.03..=3.0).text(t("inspector.procedural_sdf.top_r2") /* Top R2 */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(height, 0.08..=6.0).text("Height"))
+                    .add(egui::Slider::new(height, 0.08..=6.0).text(t("common.height") /* Height */))
                     .changed();
             }
             SdfShape::Pyramid { half_width, height } => {
                 changed |= ui
-                    .add(egui::Slider::new(half_width, 0.05..=4.0).text("Half Width"))
+                    .add(egui::Slider::new(half_width, 0.05..=4.0).text(t("inspector.procedural_sdf.half_width") /* Half Width */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(height, 0.08..=6.0).text("Height"))
+                    .add(egui::Slider::new(height, 0.08..=6.0).text(t("common.height") /* Height */))
                     .changed();
             }
             SdfShape::Link { length, r1, r2 } => {
                 changed |= ui
-                    .add(egui::Slider::new(length, 0.0..=3.0).text("Link Len"))
+                    .add(egui::Slider::new(length, 0.0..=3.0).text(t("inspector.procedural_sdf.link_len") /* Link Len */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(r1, 0.06..=3.0).text("Major R1"))
+                    .add(egui::Slider::new(r1, 0.06..=3.0).text(t("inspector.procedural_sdf.major_r1") /* Major R1 */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(r2, 0.02..=1.2).text("Tube R2"))
+                    .add(egui::Slider::new(r2, 0.02..=1.2).text(t("inspector.procedural_sdf.tube_r2") /* Tube R2 */))
                     .changed();
             }
             SdfShape::SplineTube {
@@ -847,12 +963,12 @@ impl ComponentInspector for ProceduralSdfInspector {
                 radii,
                 closed,
             } => {
-                if ui.checkbox(closed, "Closed Loop").changed() {
+                if ui.checkbox(closed, t("inspector.procedural_sdf.closed_loop") /* Closed Loop */).changed() {
                     changed = true;
                     discrete = true;
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("Arch").clicked() {
+                    if ui.small_button(t("inspector.procedural_sdf.arch") /* Arch */).clicked() {
                         *points = vec![
                             [-0.65, 0.0, 0.0],
                             [-0.35, 0.65, 0.12],
@@ -864,7 +980,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                         changed = true;
                         discrete = true;
                     }
-                    if ui.small_button("Ring").clicked() {
+                    if ui.small_button(t("inspector.procedural_sdf.ring") /* Ring */).clicked() {
                         *points = vec![
                             [0.5, 0.0, 0.0],
                             [0.0, 0.0, 0.5],
@@ -876,7 +992,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                         changed = true;
                         discrete = true;
                     }
-                    if ui.small_button("+ Point").clicked() && points.len() < 32 {
+                    if ui.small_button(t("inspector.procedural_sdf.point") /* + Point */).clicked() && points.len() < 32 {
                         let last = points.last().copied().unwrap_or([0.0; 3]);
                         points.push([last[0] + 0.3, last[1] + 0.2, last[2]]);
                         radii.push(radii.last().copied().unwrap_or(0.12));
@@ -885,7 +1001,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                     }
                 });
                 let mut remove_idx = None;
-                egui::CollapsingHeader::new(format!("Control Points ({})", points.len()))
+                egui::CollapsingHeader::new(tf("inspector.procedural_sdf.control_points_points_count", &[("points_count", &points.len())]) /* Control Points ({points_count}) */)
                     .id_salt(("spline_pts", id.0))
                     .default_open(false)
                     .show(ui, |ui| {
@@ -930,7 +1046,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                     changed = true;
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("Goblet").clicked() {
+                    if ui.small_button(t("inspector.procedural_sdf.goblet") /* Goblet */).clicked() {
                         *points = vec![
                             [0.36, -0.55],
                             [0.10, -0.42],
@@ -942,7 +1058,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                         changed = true;
                         discrete = true;
                     }
-                    if ui.small_button("Vase").clicked() {
+                    if ui.small_button(t("inspector.procedural_sdf.vase") /* Vase */).clicked() {
                         *points = vec![
                             [0.24, -0.55],
                             [0.44, -0.10],
@@ -952,7 +1068,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                         changed = true;
                         discrete = true;
                     }
-                    if ui.small_button("+ Point").clicked() && points.len() < 32 {
+                    if ui.small_button(t("inspector.procedural_sdf.point_2") /* + Point */).clicked() && points.len() < 32 {
                         let last = points.last().copied().unwrap_or([0.25, 0.0]);
                         points.push([last[0], (last[1] + 0.2).clamp(-4.0, 4.0)]);
                         changed = true;
@@ -960,7 +1076,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                     }
                 });
                 let mut remove_idx = None;
-                egui::CollapsingHeader::new(format!("Profile Points ({})", points.len()))
+                egui::CollapsingHeader::new(tf("inspector.procedural_sdf.profile_points_points_count", &[("points_count", &points.len())]) /* Profile Points ({points_count}) */)
                     .id_salt(("lathe_pts", id.0))
                     .default_open(false)
                     .show(ui, |ui| {
@@ -1001,10 +1117,10 @@ impl ComponentInspector for ProceduralSdfInspector {
                 bevel,
             } => {
                 changed |= ui
-                    .add(egui::Slider::new(half_depth, 0.02..=2.5).text("Half Depth"))
+                    .add(egui::Slider::new(half_depth, 0.02..=2.5).text(t("inspector.procedural_sdf.half_depth") /* Half Depth */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(bevel, 0.0..=0.5).text("Bevel"))
+                    .add(egui::Slider::new(bevel, 0.0..=0.5).text(t("inspector.procedural_sdf.bevel") /* Bevel */))
                     .changed();
                 if crate::profile_canvas::draw_profile_canvas_2d(
                     ui,
@@ -1016,7 +1132,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                     changed = true;
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("Star").clicked() {
+                    if ui.small_button(t("inspector.procedural_sdf.star") /* Star */).clicked() {
                         *points = vec![
                             [0.0, 0.55],
                             [0.16, 0.18],
@@ -1032,7 +1148,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                         changed = true;
                         discrete = true;
                     }
-                    if ui.small_button("Shield").clicked() {
+                    if ui.small_button(t("inspector.procedural_sdf.shield") /* Shield */).clicked() {
                         *points = vec![
                             [-0.42, 0.50],
                             [0.42, 0.50],
@@ -1043,7 +1159,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                         changed = true;
                         discrete = true;
                     }
-                    if ui.small_button("+ Vertex").clicked() && points.len() < 32 {
+                    if ui.small_button(t("inspector.procedural_sdf.vertex") /* + Vertex */).clicked() && points.len() < 32 {
                         let last = points.last().copied().unwrap_or([0.2, 0.2]);
                         points.push([last[0] * 0.8 + 0.1, last[1] * 0.8]);
                         changed = true;
@@ -1051,7 +1167,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                     }
                 });
                 let mut remove_idx = None;
-                egui::CollapsingHeader::new(format!("Polygon Vertices ({})", points.len()))
+                egui::CollapsingHeader::new(tf("inspector.procedural_sdf.polygon_vertices_points_count", &[("points_count", &points.len())]) /* Polygon Vertices ({points_count}) */)
                     .id_salt(("poly_pts", id.0))
                     .default_open(false)
                     .show(ui, |ui| {
@@ -1091,13 +1207,9 @@ impl ComponentInspector for ProceduralSdfInspector {
                 cap_ends,
                 ..
             } => {
-                changed |= ui.checkbox(&mut spline.closed, "Closed Loop").changed();
-                changed |= ui.checkbox(cap_ends, "Cap Ends").changed();
-                ui.small(format!(
-                    "SplineSweep: {} control points ({:?})",
-                    spline.points.len(),
-                    spline.kind
-                ));
+                changed |= ui.checkbox(&mut spline.closed, t("inspector.procedural_sdf.closed_loop") /* Closed Loop */).changed();
+                changed |= ui.checkbox(cap_ends, t("inspector.procedural_sdf.cap_ends") /* Cap Ends */).changed();
+                ui.small(tf("inspector.procedural_sdf.splinesweep_points_count_control_points", &[("points_count", &spline.points.len()), ("kind", &format!("{:?}", spline.kind))]) /* SplineSweep: {points_count} control points ({kind}) */);
             }
             SdfShape::TextExtrude {
                 text,
@@ -1109,14 +1221,14 @@ impl ComponentInspector for ProceduralSdfInspector {
                 align,
             } => {
                 ui.horizontal(|ui| {
-                    ui.label("Text:");
+                    ui.label(t("inspector.procedural_sdf.text") /* Text: */);
                     if ui.text_edit_singleline(text).changed() {
                         changed = true;
                         discrete = true;
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Font:");
+                    ui.label(t("inspector.procedural_sdf.font") /* Font: */);
                     let mut fp_str = font_path.clone().unwrap_or_default();
                     if ui.text_edit_singleline(&mut fp_str).changed() {
                         *font_path = if fp_str.trim().is_empty() {
@@ -1127,9 +1239,13 @@ impl ComponentInspector for ProceduralSdfInspector {
                         changed = true;
                         discrete = true;
                     }
-                    if ui.small_button("📂").on_hover_text("Pick .ttf/.otf font").clicked() {
+                    if ui
+                        .small_button("📂")
+                        .on_hover_text(t("inspector.procedural_sdf.pick_ttf_otf_font") /* Pick .ttf/.otf font */)
+                        .clicked()
+                    {
                         if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Font", &["ttf", "otf"])
+                            .add_filter(t("inspector.procedural_sdf.font_2") /* Font */, &["ttf", "otf"])
                             .pick_file()
                         {
                             *font_path = Some(p.display().to_string());
@@ -1138,18 +1254,18 @@ impl ComponentInspector for ProceduralSdfInspector {
                         }
                     }
                 });
-                changed |= ui.add(egui::Slider::new(size, 0.1..=6.0).text("Size")).changed();
-                changed |= ui.add(egui::Slider::new(depth, 0.02..=2.0).text("Depth")).changed();
-                changed |= ui.add(egui::Slider::new(bevel, 0.0..=0.2).text("Bevel")).changed();
+                changed |= ui.add(egui::Slider::new(size, 0.1..=6.0).text(t("inspector.procedural_sdf.size") /* Size */)).changed();
+                changed |= ui.add(egui::Slider::new(depth, 0.02..=2.0).text(t("inspector.procedural_sdf.depth") /* Depth */)).changed();
+                changed |= ui.add(egui::Slider::new(bevel, 0.0..=0.2).text(t("inspector.procedural_sdf.bevel") /* Bevel */)).changed();
                 changed |= ui
-                    .add(egui::Slider::new(letter_spacing, -0.2..=0.8).text("Spacing"))
+                    .add(egui::Slider::new(letter_spacing, -0.2..=0.8).text(t("inspector.procedural_sdf.spacing") /* Spacing */))
                     .changed();
                 ui.horizontal(|ui| {
-                    ui.label("Align:");
+                    ui.label(t("inspector.procedural_sdf.align") /* Align: */);
                     for (a, lbl) in [
-                        (engine_splat::text_sdf::TextAlign::Left, "Left"),
-                        (engine_splat::text_sdf::TextAlign::Center, "Center"),
-                        (engine_splat::text_sdf::TextAlign::Right, "Right"),
+                        (engine_splat::text_sdf::TextAlign::Left, t("inspector.procedural_sdf.left") /* Left */),
+                        (engine_splat::text_sdf::TextAlign::Center, t("inspector.procedural_sdf.center") /* Center */),
+                        (engine_splat::text_sdf::TextAlign::Right, t("inspector.procedural_sdf.right") /* Right */),
                     ] {
                         if ui.selectable_label(*align == a, lbl).clicked() {
                             *align = a;
@@ -1162,21 +1278,27 @@ impl ComponentInspector for ProceduralSdfInspector {
         }
 
         ui.horizontal(|ui| {
-            ui.label("CSG:");
+            ui.label(t("inspector.procedural_sdf.csg") /* CSG: */);
             let op_name = csg_op_label(s.op);
+            let op_choices: &[(&str, &str)] = &[
+                ("Union", t("inspector.procedural_sdf.union") /* Union */),
+                ("Subtract", t("inspector.procedural_sdf.subtract") /* Subtract */),
+                ("Intersect", t("inspector.procedural_sdf.intersect") /* Intersect */),
+                ("SmoothUnion", t("inspector.procedural_sdf.smoothunion") /* SmoothUnion */),
+                ("SmoothSubtract", t("inspector.procedural_sdf.smoothsubtract") /* SmoothSubtract */),
+                ("SmoothIntersect", t("inspector.procedural_sdf.smoothintersect") /* SmoothIntersect */),
+            ];
+            let op_disp = op_choices
+                .iter()
+                .find(|(k, _)| *k == op_name)
+                .map(|(_, d)| *d)
+                .unwrap_or(op_name);
             egui::ComboBox::from_id_salt(("csg_op", id.0))
-                .selected_text(op_name)
+                .selected_text(op_disp)
                 .width(132.0)
                 .show_ui(ui, |ui| {
-                    for name in [
-                        "Union",
-                        "Subtract",
-                        "Intersect",
-                        "SmoothUnion",
-                        "SmoothSubtract",
-                        "SmoothIntersect",
-                    ] {
-                        if ui.selectable_label(op_name == name, name).clicked() && op_name != name {
+                    for &(name, disp) in op_choices {
+                        if ui.selectable_label(op_name == name, disp).clicked() && op_name != name {
                             s.op = match name {
                                 "Union" => CsgOp::Union,
                                 "Subtract" => CsgOp::Subtract,
@@ -1205,49 +1327,55 @@ impl ComponentInspector for ProceduralSdfInspector {
         // ── Composable SDF Modifiers Stack (9 operators) ──
         ui.separator();
         ui.horizontal(|ui| {
-            ui.strong(format!("Modifiers ({}/{})", s.modifiers.len(), MAX_SDF_MODIFIERS));
+            ui.strong(tf("inspector.procedural_sdf.modifiers_modifiers_count_max_sdf", &[("modifiers_count", &s.modifiers.len()), ("max_sdf_modifiers", &MAX_SDF_MODIFIERS)]) /* Modifiers ({modifiers_count}/{max_sdf_modifiers}) */);
             if s.modifiers.len() < MAX_SDF_MODIFIERS {
-                ui.menu_button("+ Add ▾", |ui| {
+                ui.menu_button(t("inspector.procedural_sdf.add") /* + Add ▾ */, |ui| {
                     let presets: &[(&str, SdfModifier)] = &[
                         (
-                            "Mirror (Symmetry)",
+                            t("inspector.procedural_sdf.mirror_symmetry") /* Mirror (Symmetry) */,
                             SdfModifier::Mirror {
                                 axes: [true, false, false],
                                 offset: [0.0; 3],
                             },
                         ),
                         (
-                            "Twist",
+                            t("inspector.procedural_sdf.twist") /* Twist */,
                             SdfModifier::Twist {
                                 axis: SdfAxis::Y,
                                 strength: 1.2,
                             },
                         ),
                         (
-                            "Bend",
+                            t("inspector.procedural_sdf.bend") /* Bend */,
                             SdfModifier::Bend {
                                 axis: SdfAxis::Y,
                                 curvature: 0.5,
                             },
                         ),
                         (
-                            "Taper",
+                            t("inspector.procedural_sdf.taper") /* Taper */,
                             SdfModifier::Taper {
                                 axis: SdfAxis::Y,
                                 factor: 0.35,
                             },
                         ),
-                        ("OnionShell (Hollow)", SdfModifier::OnionShell { thickness: 0.08 }),
-                        ("Round (Fillet)", SdfModifier::Round { radius: 0.06 }),
                         (
-                            "RepeatFinite (Grid)",
+                            t("inspector.procedural_sdf.onionshell_hollow") /* OnionShell (Hollow) */,
+                            SdfModifier::OnionShell { thickness: 0.08 },
+                        ),
+                        (
+                            t("inspector.procedural_sdf.round_fillet") /* Round (Fillet) */,
+                            SdfModifier::Round { radius: 0.06 },
+                        ),
+                        (
+                            t("inspector.procedural_sdf.repeatfinite_grid") /* RepeatFinite (Grid) */,
                             SdfModifier::RepeatFinite {
                                 spacing: [0.9, 0.9, 0.9],
                                 count: [2, 1, 1],
                             },
                         ),
                         (
-                            "RadialArray (Polar)",
+                            t("inspector.procedural_sdf.radialarray_polar") /* RadialArray (Polar) */,
                             SdfModifier::RadialArray {
                                 axis: SdfAxis::Y,
                                 count: 6,
@@ -1255,7 +1383,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                             },
                         ),
                         (
-                            "DisplaceNoise (Organic)",
+                            t("inspector.procedural_sdf.displacenoise_organic") /* DisplaceNoise (Organic) */,
                             SdfModifier::DisplaceNoise {
                                 amplitude: 0.06,
                                 frequency: 3.5,
@@ -1264,7 +1392,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                             },
                         ),
                         (
-                            "VoxelSurface (Ink Voxel)",
+                            t("inspector.procedural_sdf.voxelsurface_ink_voxel") /* VoxelSurface (Ink Voxel) */,
                             SdfModifier::VoxelSurface {
                                 style: engine_splat::sdf::VoxelSurfaceStyle::Cubes,
                                 cell_size: 0.16,
@@ -1272,7 +1400,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                             },
                         ),
                         (
-                            "FacetedSurface (Low-Poly)",
+                            t("inspector.procedural_sdf.facetedsurface_low_poly") /* FacetedSurface (Low-Poly) */,
                             SdfModifier::FacetedSurface {
                                 facet_size: 0.28,
                                 angular_quant_deg: 30.0,
@@ -1290,7 +1418,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                     }
                 });
             }
-            if !s.modifiers.is_empty() && ui.small_button("Clear").clicked() {
+            if !s.modifiers.is_empty() && ui.small_button(t("inspector.procedural_sdf.clear") /* Clear */).clicked() {
                 s.modifiers.clear();
                 changed = true;
                 discrete = true;
@@ -1324,7 +1452,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Offset");
+                            ui.label(t("inspector.procedural_sdf.offset") /* Offset */);
                             changed |= drag_vec3_clamped(ui, offset, 0.02, -4.0..=4.0);
                         });
                     }
@@ -1334,7 +1462,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                             discrete = true;
                         }
                         changed |= ui
-                            .add(egui::Slider::new(strength, -8.0..=8.0).text("Strength"))
+                            .add(egui::Slider::new(strength, -8.0..=8.0).text(t("common.strength") /* Strength */))
                             .changed();
                     }
                     SdfModifier::Bend { axis, curvature } => {
@@ -1343,7 +1471,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                             discrete = true;
                         }
                         changed |= ui
-                            .add(egui::Slider::new(curvature, -4.0..=4.0).text("Curvature"))
+                            .add(egui::Slider::new(curvature, -4.0..=4.0).text(t("inspector.procedural_sdf.curvature") /* Curvature */))
                             .changed();
                     }
                     SdfModifier::Taper { axis, factor } => {
@@ -1352,26 +1480,26 @@ impl ComponentInspector for ProceduralSdfInspector {
                             discrete = true;
                         }
                         changed |= ui
-                            .add(egui::Slider::new(factor, -2.5..=2.5).text("Factor"))
+                            .add(egui::Slider::new(factor, -2.5..=2.5).text(t("inspector.procedural_sdf.factor") /* Factor */))
                             .changed();
                     }
                     SdfModifier::OnionShell { thickness } => {
                         changed |= ui
-                            .add(egui::Slider::new(thickness, 0.01..=1.0).text("Thickness"))
+                            .add(egui::Slider::new(thickness, 0.01..=1.0).text(t("inspector.procedural_sdf.thickness") /* Thickness */))
                             .changed();
                     }
                     SdfModifier::Round { radius } => {
                         changed |= ui
-                            .add(egui::Slider::new(radius, 0.0..=0.8).text("Radius"))
+                            .add(egui::Slider::new(radius, 0.0..=0.8).text(t("inspector.procedural_sdf.radius") /* Radius */))
                             .changed();
                     }
                     SdfModifier::RepeatFinite { spacing, count } => {
                         ui.horizontal(|ui| {
-                            ui.label("Space");
+                            ui.label(t("inspector.procedural_sdf.space") /* Space */);
                             changed |= drag_vec3_clamped(ui, spacing, 0.02, 0.05..=8.0);
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Count");
+                            ui.label(t("inspector.procedural_sdf.count") /* Count */);
                             for (ax, lbl) in [(0, "X:"), (1, "Y:"), (2, "Z:")] {
                                 changed |= ui
                                     .add(
@@ -1393,10 +1521,10 @@ impl ComponentInspector for ProceduralSdfInspector {
                             discrete = true;
                         }
                         changed |= ui
-                            .add(egui::Slider::new(count, 1..=32).text("Count"))
+                            .add(egui::Slider::new(count, 1..=32).text(t("inspector.procedural_sdf.count") /* Count */))
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(radius_offset, -2.0..=4.0).text("Radius Off"))
+                            .add(egui::Slider::new(radius_offset, -2.0..=4.0).text(t("inspector.procedural_sdf.radius_off") /* Radius Off */))
                             .changed();
                     }
                     SdfModifier::DisplaceNoise {
@@ -1406,17 +1534,17 @@ impl ComponentInspector for ProceduralSdfInspector {
                         seed,
                     } => {
                         changed |= ui
-                            .add(egui::Slider::new(amplitude, 0.0..=0.5).text("Amplitude"))
+                            .add(egui::Slider::new(amplitude, 0.0..=0.5).text(t("inspector.procedural_sdf.amplitude") /* Amplitude */))
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(frequency, 0.2..=20.0).text("Frequency"))
+                            .add(egui::Slider::new(frequency, 0.2..=20.0).text(t("inspector.procedural_sdf.frequency") /* Frequency */))
                             .changed();
                         ui.horizontal(|ui| {
                             changed |= ui
-                                .add(egui::Slider::new(octaves, 1..=5).text("Octaves"))
+                                .add(egui::Slider::new(octaves, 1..=5).text(t("inspector.procedural_sdf.octaves") /* Octaves */))
                                 .changed();
                             changed |= ui
-                                .add(egui::DragValue::new(seed).prefix("Seed:"))
+                                .add(egui::DragValue::new(seed).prefix(t("common.seed") /* Seed: */))
                                 .changed();
                         });
                     }
@@ -1426,12 +1554,12 @@ impl ComponentInspector for ProceduralSdfInspector {
                         bevel,
                     } => {
                         ui.horizontal(|ui| {
-                            ui.label("Style:");
+                            ui.label(t("inspector.procedural_sdf.style") /* Style: */);
                             for (st, lbl) in [
-                                (engine_splat::sdf::VoxelSurfaceStyle::Cubes, "Cubes"),
-                                (engine_splat::sdf::VoxelSurfaceStyle::Columns, "Columns"),
-                                (engine_splat::sdf::VoxelSurfaceStyle::Slabs, "Slabs"),
-                                (engine_splat::sdf::VoxelSurfaceStyle::Relief, "Relief"),
+                                (engine_splat::sdf::VoxelSurfaceStyle::Cubes, t("inspector.procedural_sdf.cubes") /* Cubes */),
+                                (engine_splat::sdf::VoxelSurfaceStyle::Columns, t("inspector.procedural_sdf.columns") /* Columns */),
+                                (engine_splat::sdf::VoxelSurfaceStyle::Slabs, t("inspector.procedural_sdf.slabs") /* Slabs */),
+                                (engine_splat::sdf::VoxelSurfaceStyle::Relief, t("inspector.procedural_sdf.relief") /* Relief */),
                             ] {
                                 if ui.selectable_label(*style == st, lbl).clicked() {
                                     *style = st;
@@ -1441,10 +1569,10 @@ impl ComponentInspector for ProceduralSdfInspector {
                             }
                         });
                         changed |= ui
-                            .add(egui::Slider::new(cell_size, 0.04..=1.0).text("Cell Size"))
+                            .add(egui::Slider::new(cell_size, 0.04..=1.0).text(t("inspector.procedural_sdf.cell_size") /* Cell Size */))
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(bevel, 0.0..=0.15).text("Bevel"))
+                            .add(egui::Slider::new(bevel, 0.0..=0.15).text(t("inspector.procedural_sdf.bevel") /* Bevel */))
                             .changed();
                     }
                     SdfModifier::FacetedSurface {
@@ -1453,16 +1581,16 @@ impl ComponentInspector for ProceduralSdfInspector {
                         ridge_darken,
                     } => {
                         changed |= ui
-                            .add(egui::Slider::new(facet_size, 0.06..=1.5).text("Facet Size"))
+                            .add(egui::Slider::new(facet_size, 0.06..=1.5).text(t("inspector.procedural_sdf.facet_size") /* Facet Size */))
                             .changed();
                         changed |= ui
                             .add(
                                 egui::Slider::new(angular_quant_deg, 10.0..=60.0)
-                                    .text("Angle Quant °"),
+                                    .text(t("inspector.procedural_sdf.angle_quant") /* Angle Quant ° */),
                             )
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(ridge_darken, 0.0..=0.6).text("Ridge Darken"))
+                            .add(egui::Slider::new(ridge_darken, 0.0..=0.6).text(t("inspector.procedural_sdf.ridge_darken") /* Ridge Darken */))
                             .changed();
                     }
                 }
@@ -1481,13 +1609,13 @@ impl ComponentInspector for ProceduralSdfInspector {
 
         ui.separator();
         changed |= ui
-            .add(egui::Slider::new(&mut s.splat_scale, 0.3..=2.0).text("Splat Scale"))
+            .add(egui::Slider::new(&mut s.splat_scale, 0.3..=2.0).text(t("inspector.procedural_sdf.splat_scale") /* Splat Scale */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut s.anisotropy, 0.05..=1.0).text("Anisotropy"))
+            .add(egui::Slider::new(&mut s.anisotropy, 0.05..=1.0).text(t("inspector.procedural_sdf.anisotropy") /* Anisotropy */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut s.jitter, 0.0..=1.0).text("Jitter"))
+            .add(egui::Slider::new(&mut s.jitter, 0.0..=1.0).text(t("inspector.procedural_sdf.jitter") /* Jitter */))
             .changed();
 
         if changed {
@@ -1555,14 +1683,16 @@ impl ComponentInspector for ParticleVolumeInspector {
         let mut changed = false;
 
         ui.horizontal(|ui| {
-            ui.label("Half Ext");
+            ui.label(t("inspector.particle_volume.half_ext") /* Half Ext */);
             changed |= drag_vec3_clamped(ui, &mut pv.half_extents, 0.02, 0.02..=6.0);
         });
 
         // Deferred particle count slider — commits & rebakes ONLY on drag release / focus loss!
         let count_draft = ui_state.emitter_count_draft.get_or_insert(pv.count);
-        let count_resp =
-            ui.add(egui::Slider::new(count_draft, 10..=4000).text("Count (release to rebake)"));
+        let count_resp = ui.add(
+            egui::Slider::new(count_draft, 10..=4000)
+                .text(t("inspector.particle_volume.count_release_to_rebake") /* Count (release to rebake) */),
+        );
         if !count_resp.dragged() && !count_resp.has_focus() {
             if (count_resp.drag_stopped() || count_resp.lost_focus() || count_resp.clicked())
                 && *count_draft != pv.count
@@ -1575,10 +1705,10 @@ impl ComponentInspector for ParticleVolumeInspector {
         }
 
         changed |= ui
-            .add(egui::Slider::new(&mut pv.radius, 0.02..=0.5).text("Radius"))
+            .add(egui::Slider::new(&mut pv.radius, 0.02..=0.5).text(t("inspector.particle_volume.radius") /* Radius */))
             .changed();
         ui.horizontal(|ui| {
-            ui.label("Seed:");
+            ui.label(t("inspector.particle_volume.seed") /* Seed: */);
             changed |= ui.add(egui::DragValue::new(&mut pv.seed)).changed();
         });
 
@@ -1643,7 +1773,10 @@ impl ComponentInspector for ClothSheetInspector {
         let mut changed = false;
 
         let cols_draft = ui_state.cloth_cols_draft.get_or_insert(c.cols);
-        let cols_resp = ui.add(egui::Slider::new(cols_draft, 3..=36).text("Cols (release)"));
+        let cols_resp = ui.add(
+            egui::Slider::new(cols_draft, 3..=36)
+                .text(t("inspector.cloth_sheet.cols_release") /* Cols (release) */),
+        );
         if !cols_resp.dragged() && !cols_resp.has_focus() {
             if (cols_resp.drag_stopped() || cols_resp.lost_focus() || cols_resp.clicked())
                 && *cols_draft != c.cols
@@ -1656,7 +1789,10 @@ impl ComponentInspector for ClothSheetInspector {
         }
 
         let rows_draft = ui_state.cloth_rows_draft.get_or_insert(c.rows);
-        let rows_resp = ui.add(egui::Slider::new(rows_draft, 3..=36).text("Rows (release)"));
+        let rows_resp = ui.add(
+            egui::Slider::new(rows_draft, 3..=36)
+                .text(t("inspector.cloth_sheet.rows_release") /* Rows (release) */),
+        );
         if !rows_resp.dragged() && !rows_resp.has_focus() {
             if (rows_resp.drag_stopped() || rows_resp.lost_focus() || rows_resp.clicked())
                 && *rows_draft != c.rows
@@ -1669,11 +1805,19 @@ impl ComponentInspector for ClothSheetInspector {
         }
 
         changed |= ui
-            .add(egui::Slider::new(&mut c.spacing, 0.04..=0.35).text("Spacing"))
+            .add(egui::Slider::new(&mut c.spacing, 0.04..=0.35).text(t("inspector.cloth_sheet.spacing") /* Spacing */))
             .changed();
 
+        let pin_label = |pm: ClothPinMode| -> &'static str {
+            match pm {
+                ClothPinMode::None => t("inspector.cloth_sheet.none") /* None */,
+                ClothPinMode::TopEdge => t("inspector.cloth_sheet.topedge") /* TopEdge */,
+                ClothPinMode::TopCorners => t("inspector.cloth_sheet.topcorners") /* TopCorners */,
+                ClothPinMode::LeftEdge => t("inspector.cloth_sheet.leftedge") /* LeftEdge */,
+            }
+        };
         egui::ComboBox::from_id_salt(("cloth_pin", id.0))
-            .selected_text(format!("{:?}", c.pin_mode))
+            .selected_text(pin_label(c.pin_mode))
             .show_ui(ui, |ui| {
                 for pm in [
                     ClothPinMode::None,
@@ -1682,19 +1826,28 @@ impl ComponentInspector for ClothSheetInspector {
                     ClothPinMode::LeftEdge,
                 ] {
                     changed |= ui
-                        .selectable_value(&mut c.pin_mode, pm, format!("{pm:?}"))
+                        .selectable_value(&mut c.pin_mode, pm, pin_label(pm))
                         .changed();
                 }
             });
 
         changed |= ui
-            .add(egui::Slider::new(&mut c.stretch_stiffness, 0.1..=1.0).text("Stretch"))
+            .add(
+                egui::Slider::new(&mut c.stretch_stiffness, 0.1..=1.0)
+                    .text(t("inspector.cloth_sheet.stretch") /* Stretch */),
+            )
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut c.bend_stiffness, 0.0..=0.8).text("Bend"))
+            .add(
+                egui::Slider::new(&mut c.bend_stiffness, 0.0..=0.8)
+                    .text(t("inspector.cloth_sheet.bend") /* Bend */),
+            )
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut c.tear_stretch_ratio, 0.0..=5.0).text("Tear Ratio"))
+            .add(
+                egui::Slider::new(&mut c.tear_stretch_ratio, 0.0..=5.0)
+                    .text(t("inspector.cloth_sheet.tear_ratio") /* Tear Ratio */),
+            )
             .changed();
 
         if changed {
@@ -1748,12 +1901,12 @@ impl ComponentInspector for PixelMaterialInspector {
         let mut changed = false;
 
         // ─── Group 1: UE 5.9 Surface PBR ───────────────────────────
-        ui.strong("Surface PBR (Zero-Rebake Live)");
+        ui.strong(t("inspector.pixel_material.surface_pbr_zero_rebake_live") /* Surface PBR (Zero-Rebake Live) */);
         ui.horizontal(|ui| {
-            ui.label("Base Color:");
+            ui.label(t("inspector.pixel_material.base_color") /* Base Color: */);
             changed |= ui.color_edit_button_srgb(&mut m.color).changed();
             let mut has_alt = m.color_alt.is_some();
-            if ui.checkbox(&mut has_alt, "Alt").changed() {
+            if ui.checkbox(&mut has_alt, t("inspector.pixel_material.alt") /* Alt */).changed() {
                 m.color_alt = if has_alt { Some(m.color) } else { None };
                 changed = true;
             }
@@ -1762,19 +1915,19 @@ impl ComponentInspector for PixelMaterialInspector {
             }
         });
         changed |= ui
-            .add(egui::Slider::new(&mut m.metallic, 0.0..=1.0).text("Metallic"))
+            .add(egui::Slider::new(&mut m.metallic, 0.0..=1.0).text(t("common.metallic") /* Metallic */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut m.roughness, 0.04..=1.0).text("Roughness"))
+            .add(egui::Slider::new(&mut m.roughness, 0.04..=1.0).text(t("common.roughness") /* Roughness */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut m.specular, 0.0..=1.0).text("Specular"))
+            .add(egui::Slider::new(&mut m.specular, 0.0..=1.0).text(t("inspector.pixel_material.specular") /* Specular */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut m.ao, 0.0..=1.0).text("Material AO"))
+            .add(egui::Slider::new(&mut m.ao, 0.0..=1.0).text(t("inspector.pixel_material.material_ao") /* Material AO */))
             .changed();
         ui.horizontal(|ui| {
-            ui.label("Emissive:");
+            ui.label(t("inspector.pixel_material.emissive") /* Emissive: */);
             let mut em_rgb = [
                 (m.emissive_color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
                 (m.emissive_color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -1793,32 +1946,47 @@ impl ComponentInspector for PixelMaterialInspector {
                     egui::DragValue::new(&mut m.emissive_intensity)
                         .speed(0.1)
                         .range(0.0..=50.0)
-                        .prefix("Int:"),
+                        .prefix(t("inspector.pixel_material.int") /* Int: */),
                 )
                 .changed();
         });
 
         // ─── Group 2: UE 5.9 Shading Model ─────────────────────────
         ui.separator();
-        ui.strong("Shading Model");
+        ui.strong(t("inspector.pixel_material.shading_model") /* Shading Model */);
+        let sm_label = |sm: ShadingModel| -> &'static str {
+            match sm {
+                ShadingModel::Unlit => t("common.unlit") /* Unlit */,
+                ShadingModel::DefaultLit => t("inspector.pixel_material.default_lit") /* Default Lit */,
+                ShadingModel::Subsurface => t("inspector.pixel_material.subsurface") /* Subsurface */,
+                ShadingModel::TwoSidedFoliage => {
+                    t("inspector.pixel_material.two_sided_foliage") /* Two-Sided Foliage */
+                }
+                ShadingModel::ClearCoat => t("inspector.pixel_material.clear_coat") /* Clear Coat */,
+                ShadingModel::Cloth => t("inspector.pixel_material.cloth_fuzz") /* Cloth (Fuzz) */,
+                ShadingModel::VolumetricMedia => {
+                    t("inspector.pixel_material.volumetric_media_3dgs") /* Volumetric Media (3DGS) */
+                }
+            }
+        };
         egui::ComboBox::from_id_salt(("mat_sm", id.0))
-            .selected_text(m.shading_model.label())
+            .selected_text(sm_label(m.shading_model))
             .show_ui(ui, |ui| {
                 for sm in ShadingModel::ALL {
                     changed |= ui
-                        .selectable_value(&mut m.shading_model, sm, sm.label())
+                        .selectable_value(&mut m.shading_model, sm, sm_label(sm))
                         .changed();
                 }
             });
         match m.shading_model {
             ShadingModel::ClearCoat => {
                 changed |= ui
-                    .add(egui::Slider::new(&mut m.clear_coat, 0.0..=1.0).text("Clear Coat"))
+                    .add(egui::Slider::new(&mut m.clear_coat, 0.0..=1.0).text(t("inspector.pixel_material.clear_coat_2") /* Clear Coat */))
                     .changed();
                 changed |= ui
                     .add(
                         egui::Slider::new(&mut m.clear_coat_roughness, 0.02..=1.0)
-                            .text("Coat Rough"),
+                            .text(t("inspector.pixel_material.coat_rough") /* Coat Rough */),
                     )
                     .changed();
             }
@@ -1826,18 +1994,18 @@ impl ComponentInspector for PixelMaterialInspector {
             | ShadingModel::TwoSidedFoliage
             | ShadingModel::Cloth => {
                 let lbl = if m.shading_model == ShadingModel::Cloth {
-                    "Fuzz Color:"
+                    t("inspector.pixel_material.fuzz_color") /* Fuzz Color: */
                 } else {
-                    "Subsurface:"
+                    t("inspector.pixel_material.subsurface_2") /* Subsurface: */
                 };
                 ui.horizontal(|ui| {
                     ui.label(lbl);
                     changed |= ui.color_edit_button_srgb(&mut m.subsurface_color).changed();
                 });
                 let op_lbl = if m.shading_model == ShadingModel::Cloth {
-                    "Cloth Weight"
+                    t("inspector.pixel_material.cloth_weight") /* Cloth Weight */
                 } else {
-                    "SSS Opacity"
+                    t("inspector.pixel_material.sss_opacity") /* SSS Opacity */
                 };
                 changed |= ui
                     .add(egui::Slider::new(&mut m.subsurface_opacity, 0.0..=1.0).text(op_lbl))
@@ -1845,56 +2013,56 @@ impl ComponentInspector for PixelMaterialInspector {
             }
             ShadingModel::VolumetricMedia => {
                 ui.separator();
-                ui.strong("Volumetric Gaussian Media");
+                ui.strong(t("inspector.pixel_material.volumetric_gaussian_media") /* Volumetric Gaussian Media */);
                 changed |= ui
-                    .add(egui::Slider::new(&mut m.vol_density, 0.05..=12.0).text("Density σt"))
+                    .add(egui::Slider::new(&mut m.vol_density, 0.05..=12.0).text(t("inspector.pixel_material.density_t") /* Density σt */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut m.vol_absorption, 0.0..=4.0).text("Absorption"))
+                    .add(egui::Slider::new(&mut m.vol_absorption, 0.0..=4.0).text(t("inspector.pixel_material.absorption") /* Absorption */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut m.vol_phase_g_fwd, -0.5..=0.95).text("HG Fwd g"))
+                    .add(egui::Slider::new(&mut m.vol_phase_g_fwd, -0.5..=0.95).text(t("inspector.pixel_material.hg_fwd_g") /* HG Fwd g */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut m.vol_phase_g_back, -0.8..=0.4).text("HG Back g"))
+                    .add(egui::Slider::new(&mut m.vol_phase_g_back, -0.8..=0.4).text(t("inspector.pixel_material.hg_back_g") /* HG Back g */))
                     .changed();
                 changed |= ui
                     .add(
                         egui::Slider::new(&mut m.vol_phase_lobe_blend, 0.0..=1.0)
-                            .text("Lobe Blend"),
+                            .text(t("inspector.pixel_material.lobe_blend") /* Lobe Blend */),
                     )
                     .changed();
                 changed |= ui
                     .add(
                         egui::Slider::new(&mut m.vol_multi_scatter, 0.0..=2.0)
-                            .text("Multi-Scatter"),
+                            .text(t("inspector.pixel_material.multi_scatter") /* Multi-Scatter */),
                     )
                     .changed();
                 changed |= ui
                     .add(
                         egui::Slider::new(&mut m.vol_blackbody_temp_k, 0.0..=6500.0)
-                            .text("Blackbody K"),
+                            .text(t("inspector.pixel_material.blackbody_k") /* Blackbody K */),
                     )
                     .changed();
                 changed |= ui
                     .add(
                         egui::Slider::new(&mut m.vol_blackbody_intensity, 0.0..=8.0)
-                            .text("Blackbody Int"),
+                            .text(t("inspector.pixel_material.blackbody_int") /* Blackbody Int */),
                     )
                     .changed();
                 ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut m.vol_cast_shadow, "Cast MBOIT").changed();
-                    changed |= ui.checkbox(&mut m.vol_receive_shadows, "Recv Shadows").changed();
+                    changed |= ui.checkbox(&mut m.vol_cast_shadow, t("inspector.pixel_material.cast_mboit") /* Cast MBOIT */).changed();
+                    changed |= ui.checkbox(&mut m.vol_receive_shadows, t("inspector.pixel_material.recv_shadows") /* Recv Shadows */).changed();
                 });
                 egui::ComboBox::from_id_salt(("mat_vol_stylize", id.0))
-                    .selected_text(format!("{:?}", m.vol_stylize_mode))
+                    .selected_text(vol_stylize_label(m.vol_stylize_mode))
                     .show_ui(ui, |ui| {
                         for sm in [
                             engine_core::render_settings::VolumeStylizeMode::SceneDefault,
                             engine_core::render_settings::VolumeStylizeMode::Pixelized,
                         ] {
                             changed |= ui
-                                .selectable_value(&mut m.vol_stylize_mode, sm, format!("{sm:?}"))
+                                .selectable_value(&mut m.vol_stylize_mode, sm, vol_stylize_label(sm))
                                 .changed();
                         }
                     });
@@ -1904,96 +2072,120 @@ impl ComponentInspector for PixelMaterialInspector {
 
         // ─── Group 3: Pixel Stylization ────────────────────────────
         ui.separator();
-        ui.strong("Pixel Stylization");
+        ui.strong(t("inspector.pixel_material.pixel_stylization") /* Pixel Stylization */);
+        let pal_label = |pm: MaterialPaletteMode| -> &'static str {
+            match pm {
+                MaterialPaletteMode::SceneDefault => t("inspector.pixel_material.scene_default") /* Scene Default */,
+                MaterialPaletteMode::ColorRamp => t("inspector.pixel_material.color_ramp_4_step") /* Color Ramp (4-Step) */,
+                MaterialPaletteMode::OklabPalette => t("inspector.pixel_material.oklab_palette") /* OKLab Palette */,
+                MaterialPaletteMode::TrueColor => t("inspector.pixel_material.true_color") /* True Color */,
+            }
+        };
         egui::ComboBox::from_id_salt(("mat_pal_mode", id.0))
-            .selected_text(m.palette_mode.label())
+            .selected_text(pal_label(m.palette_mode))
             .show_ui(ui, |ui| {
                 for pm in MaterialPaletteMode::ALL {
                     changed |= ui
-                        .selectable_value(&mut m.palette_mode, pm, pm.label())
+                        .selectable_value(&mut m.palette_mode, pm, pal_label(pm))
                         .changed();
                 }
             });
 
         ui.horizontal(|ui| {
-            ui.label("Ramp:");
+            ui.label(t("inspector.pixel_material.ramp") /* Ramp: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut m.ramp_id).range(0..=7))
                 .changed();
-            ui.label("Outline ID:");
+            ui.label(t("inspector.pixel_material.outline_id") /* Outline ID: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut m.outline_group_id).range(0..=65535))
                 .changed();
         });
 
         egui::ComboBox::from_id_salt(("mat_fp", id.0))
-            .selected_text(m.footprint.label())
+            .selected_text(footprint_shape_label(m.footprint))
             .show_ui(ui, |ui| {
                 for fp in FootprintShape::ALL {
                     changed |= ui
-                        .selectable_value(&mut m.footprint, fp, fp.label())
+                        .selectable_value(&mut m.footprint, fp, footprint_shape_label(fp))
                         .changed();
                 }
             });
 
         changed |= ui
-            .add(egui::Slider::new(&mut m.opacity, 0.05..=1.0).text("Opacity"))
+            .add(egui::Slider::new(&mut m.opacity, 0.05..=1.0).text(t("inspector.pixel_material.opacity") /* Opacity */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut m.color_noise, 0.0..=0.4).text("Color Noise"))
+            .add(egui::Slider::new(&mut m.color_noise, 0.0..=0.4).text(t("inspector.pixel_material.color_noise") /* Color Noise */))
             .changed();
 
-        ui.collapsing("Pixel Stylize Rules", |ui| {
-            egui::ComboBox::from_id_salt(("mat_dither_rule", id.0))
-                .selected_text(m.pixel_dither.label())
-                .show_ui(ui, |ui| {
-                    for rule in engine_core::render_settings::MaterialDitherRule::ALL {
-                        changed |= ui
-                            .selectable_value(&mut m.pixel_dither, rule, rule.label())
-                            .changed();
-                    }
-                });
-            let mut steps = m.pixel_shade_steps as i32;
-            if ui
-                .add(egui::Slider::new(&mut steps, 0..=16).text("Shade Steps (0=Default)"))
-                .changed()
-            {
-                m.pixel_shade_steps = if steps == 1 { 2 } else { steps.clamp(0, 16) as u8 };
-                changed = true;
-            }
-            egui::ComboBox::from_id_salt(("mat_lit_edge", id.0))
-                .selected_text(m.lit_edge_mode.label())
-                .show_ui(ui, |ui| {
-                    for lm in engine_core::render_settings::LitEdgeMode::ALL {
-                        changed |= ui
-                            .selectable_value(&mut m.lit_edge_mode, lm, lm.label())
-                            .changed();
-                    }
-                });
-            if m.lit_edge_mode != engine_core::render_settings::LitEdgeMode::Off {
-                ui.horizontal(|ui| {
-                    ui.label("Edge Warm Color");
-                    changed |= ui.color_edit_button_srgb(&mut m.lit_edge_color).changed();
-                });
-            }
-            changed |= ui
-                .add(egui::Slider::new(&mut m.edge_dither_fade, 0.0..=1.0).text("Silhouette Dither Fade"))
-                .changed();
-        });
+        egui::CollapsingHeader::new(t("inspector.pixel_material.pixel_stylize_rules") /* Pixel Stylize Rules */)
+            .id_salt(("mat_stylize_rules", id.0))
+            .show(ui, |ui| {
+                egui::ComboBox::from_id_salt(("mat_dither_rule", id.0))
+                    .selected_text(material_dither_rule_label(m.pixel_dither))
+                    .show_ui(ui, |ui| {
+                        for rule in engine_core::render_settings::MaterialDitherRule::ALL {
+                            changed |= ui
+                                .selectable_value(
+                                    &mut m.pixel_dither,
+                                    rule,
+                                    material_dither_rule_label(rule),
+                                )
+                                .changed();
+                        }
+                    });
+                let mut steps = m.pixel_shade_steps as i32;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut steps, 0..=16)
+                            .text(t("inspector.pixel_material.shade_steps_0_default") /* Shade Steps (0=Default) */),
+                    )
+                    .changed()
+                {
+                    m.pixel_shade_steps = if steps == 1 { 2 } else { steps.clamp(0, 16) as u8 };
+                    changed = true;
+                }
+                egui::ComboBox::from_id_salt(("mat_lit_edge", id.0))
+                    .selected_text(lit_edge_mode_label(m.lit_edge_mode))
+                    .show_ui(ui, |ui| {
+                        for lm in engine_core::render_settings::LitEdgeMode::ALL {
+                            changed |= ui
+                                .selectable_value(
+                                    &mut m.lit_edge_mode,
+                                    lm,
+                                    lit_edge_mode_label(lm),
+                                )
+                                .changed();
+                        }
+                    });
+                if m.lit_edge_mode != engine_core::render_settings::LitEdgeMode::Off {
+                    ui.horizontal(|ui| {
+                        ui.label(t("inspector.pixel_material.edge_warm_color") /* Edge Warm Color */);
+                        changed |= ui.color_edit_button_srgb(&mut m.lit_edge_color).changed();
+                    });
+                }
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut m.edge_dither_fade, 0.0..=1.0)
+                            .text(t("inspector.pixel_material.silhouette_dither_fade") /* Silhouette Dither Fade */),
+                    )
+                    .changed();
+            });
 
         if bp.has_comp("splat_asset") {
             changed |= ui
-                .checkbox(&mut m.tint_override, "Override Imported RGB")
+                .checkbox(&mut m.tint_override, t("inspector.pixel_material.override_imported_rgb") /* Override Imported RGB */)
                 .changed();
         }
 
         ui.horizontal(|ui| {
-            ui.label("Surface:");
+            ui.label(t("inspector.pixel_material.surface") /* Surface: */);
             let mut surf = m.surface_material.clone().unwrap_or_default();
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut surf)
-                        .hint_text("auto (stone/metal...)")
+                        .hint_text(t("inspector.pixel_material.auto_stone_metal") /* auto (stone/metal...) */)
                         .desired_width(130.0),
                 )
                 .changed()
@@ -2054,34 +2246,35 @@ impl ComponentInspector for MaterialPaletteInspector {
         };
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label(format!("Slots: {}", pal.entries.len()));
-            if ui.small_button("+ Add Slot").clicked() {
+            ui.label(tf("inspector.material_palette.slots_entries_count", &[("entries_count", &pal.entries.len())]) /* Slots: {entries_count} */);
+            if ui.small_button(t("inspector.material_palette.add_slot") /* + Add Slot */).clicked() {
                 pal.entries.push(PixelMaterialComp::default());
                 changed = true;
             }
-            if !pal.entries.is_empty() && ui.small_button("- Remove Last").clicked() {
+            if !pal.entries.is_empty() && ui.small_button(t("inspector.material_palette.remove_last") /* - Remove Last */).clicked() {
                 pal.entries.pop();
                 changed = true;
             }
         });
         for (idx, entry) in pal.entries.iter_mut().enumerate() {
             ui.push_id(("mat_pal_slot", idx), |ui| {
-                egui::CollapsingHeader::new(format!("Slot {idx} (#{:02X}{:02X}{:02X})", entry.color[0], entry.color[1], entry.color[2]))
+                egui::CollapsingHeader::new(tf("inspector.material_palette.slot_idx_r_g_b", &[("idx", &idx), ("r", &format!("{:02X}", entry.color[0])), ("g", &format!("{:02X}", entry.color[1])), ("b", &format!("{:02X}", entry.color[2]))]) /* Slot {idx} (#{r}{g}{b}) */)
+                    .id_salt(("mat_pal_hdr", id.0, idx))
                     .default_open(idx < 2)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Color:");
+                            ui.label(t("common.color") /* Color: */);
                             changed |= ui.color_edit_button_srgb(&mut entry.color).changed();
-                            changed |= ui.checkbox(&mut entry.tint_override, "Tint Override").changed();
+                            changed |= ui.checkbox(&mut entry.tint_override, t("inspector.material_palette.tint_override") /* Tint Override */).changed();
                         });
                         changed |= ui
-                            .add(egui::Slider::new(&mut entry.roughness, 0.04..=1.0).text("Roughness"))
+                            .add(egui::Slider::new(&mut entry.roughness, 0.04..=1.0).text(t("common.roughness") /* Roughness */))
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(&mut entry.metallic, 0.0..=1.0).text("Metallic"))
+                            .add(egui::Slider::new(&mut entry.metallic, 0.0..=1.0).text(t("common.metallic") /* Metallic */))
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(&mut entry.emissive_intensity, 0.0..=8.0).text("Emissive Int."))
+                            .add(egui::Slider::new(&mut entry.emissive_intensity, 0.0..=8.0).text(t("inspector.material_palette.emissive_int") /* Emissive Int. */))
                             .changed();
                     });
             });
@@ -2136,8 +2329,18 @@ impl ComponentInspector for ProceduralAnimInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
+        let anim_label = |m: AnimMode| -> &'static str {
+            match m {
+                AnimMode::Static => t("inspector.procedural_anim.static") /* Static */,
+                AnimMode::WindSway => t("inspector.procedural_anim.windsway") /* WindSway */,
+                AnimMode::BobFloat => t("inspector.procedural_anim.bobfloat") /* BobFloat */,
+                AnimMode::WaterFall => t("inspector.procedural_anim.waterfall") /* WaterFall */,
+                AnimMode::OrbitSwirl => t("inspector.procedural_anim.orbitswirl") /* OrbitSwirl */,
+                AnimMode::PulseBreath => t("inspector.procedural_anim.pulsebreath") /* PulseBreath */,
+            }
+        };
         egui::ComboBox::from_id_salt(("proc_anim", id.0))
-            .selected_text(format!("{:?}", a.mode))
+            .selected_text(anim_label(a.mode))
             .show_ui(ui, |ui| {
                 for m in [
                     AnimMode::Static,
@@ -2148,16 +2351,16 @@ impl ComponentInspector for ProceduralAnimInspector {
                     AnimMode::PulseBreath,
                 ] {
                     changed |= ui
-                        .selectable_value(&mut a.mode, m, format!("{m:?}"))
+                        .selectable_value(&mut a.mode, m, anim_label(m))
                         .changed();
                 }
             });
         if a.mode != AnimMode::Static {
             changed |= ui
-                .add(egui::Slider::new(&mut a.speed, 0.0..=8.0).text("Speed"))
+                .add(egui::Slider::new(&mut a.speed, 0.0..=8.0).text(t("inspector.procedural_anim.speed") /* Speed */))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(&mut a.range, 0.0..=2.0).text("Range"))
+                .add(egui::Slider::new(&mut a.range, 0.0..=2.0).text(t("inspector.procedural_anim.range") /* Range */))
                 .changed();
         }
         if changed {
@@ -2212,8 +2415,20 @@ impl ComponentInspector for MpmBodyInspector {
         };
         let mut changed = false;
 
+        let mpm_mat_label = |mat: MpmMaterialKind| -> &'static str {
+            match mat {
+                MpmMaterialKind::Elastic => t("inspector.mpm_body.elastic") /* Elastic */,
+                MpmMaterialKind::Fluid => t("inspector.mpm_body.fluid") /* Fluid */,
+                MpmMaterialKind::Sand => t("inspector.mpm_body.sand") /* Sand */,
+                MpmMaterialKind::Snow => t("inspector.mpm_body.snow") /* Snow */,
+                MpmMaterialKind::DynamicRigid => t("inspector.mpm_body.dynamicrigid") /* DynamicRigid */,
+                MpmMaterialKind::KinematicRigid => t("inspector.mpm_body.kinematicrigid") /* KinematicRigid */,
+                MpmMaterialKind::Cloth => t("inspector.mpm_body.cloth") /* Cloth */,
+                MpmMaterialKind::Smoke => t("inspector.mpm_body.smoke") /* Smoke */,
+            }
+        };
         egui::ComboBox::from_id_salt(("mpm_mat", id.0))
-            .selected_text(format!("{:?}", mpm.material))
+            .selected_text(mpm_mat_label(mpm.material))
             .show_ui(ui, |ui| {
                 for mat in [
                     MpmMaterialKind::Elastic,
@@ -2226,16 +2441,16 @@ impl ComponentInspector for MpmBodyInspector {
                     MpmMaterialKind::Smoke,
                 ] {
                     changed |= ui
-                        .selectable_value(&mut mpm.material, mat, format!("{mat:?}"))
+                        .selectable_value(&mut mpm.material, mat, mpm_mat_label(mat))
                         .changed();
                 }
             });
 
         changed |= ui
-            .add(egui::Slider::new(&mut mpm.density, 0.2..=5.0).text("Density"))
+            .add(egui::Slider::new(&mut mpm.density, 0.2..=5.0).text(t("inspector.mpm_body.density") /* Density */))
             .changed();
         changed |= ui
-            .checkbox(&mut mpm.fill_interior, "Volumetric Interior Fill")
+            .checkbox(&mut mpm.fill_interior, t("inspector.mpm_body.volumetric_interior_fill") /* Volumetric Interior Fill */)
             .changed();
 
         if !matches!(
@@ -2243,43 +2458,43 @@ impl ComponentInspector for MpmBodyInspector {
             MpmMaterialKind::KinematicRigid | MpmMaterialKind::Cloth
         ) {
             changed |= ui
-                .add(egui::Slider::new(&mut mpm.youngs_modulus, 100.0..=20000.0).text("Young E"))
+                .add(egui::Slider::new(&mut mpm.youngs_modulus, 100.0..=20000.0).text(t("inspector.mpm_body.young_e") /* Young E */))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(&mut mpm.poissons_ratio, 0.05..=0.45).text("Poisson ν"))
+                .add(egui::Slider::new(&mut mpm.poissons_ratio, 0.05..=0.45).text(t("inspector.mpm_body.poisson") /* Poisson ν */))
                 .changed();
         }
 
         match mpm.material {
             MpmMaterialKind::Snow => {
                 changed |= ui
-                    .add(egui::Slider::new(&mut mpm.yield_compress, 0.005..=0.15).text("Yield Comp"))
+                    .add(egui::Slider::new(&mut mpm.yield_compress, 0.005..=0.15).text(t("inspector.mpm_body.yield_comp") /* Yield Comp */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut mpm.yield_stretch, 0.002..=0.08).text("Yield Stretch"))
+                    .add(egui::Slider::new(&mut mpm.yield_stretch, 0.002..=0.08).text(t("inspector.mpm_body.yield_stretch") /* Yield Stretch */))
                     .changed();
             }
             MpmMaterialKind::Sand => {
                 changed |= ui
                     .add(
                         egui::Slider::new(&mut mpm.friction_angle_deg, 10.0..=55.0)
-                            .text("Friction °"),
+                            .text(t("inspector.mpm_body.friction") /* Friction ° */),
                     )
                     .changed();
             }
             MpmMaterialKind::KinematicRigid => {
                 ui.separator();
-                ui.label("Kinematic Motion");
+                ui.label(t("inspector.mpm_body.kinematic_motion") /* Kinematic Motion */);
                 ui.horizontal(|ui| {
-                    ui.label("Lin Vel");
+                    ui.label(t("inspector.mpm_body.lin_vel") /* Lin Vel */);
                     changed |= drag_vec3(ui, &mut mpm.kinematic_vel, 0.05);
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Osc Amp");
+                    ui.label(t("inspector.mpm_body.osc_amp") /* Osc Amp */);
                     changed |= drag_vec3(ui, &mut mpm.kinematic_osc_amp, 0.05);
                 });
                 changed |= ui
-                    .add(egui::Slider::new(&mut mpm.kinematic_osc_freq, 0.0..=10.0).text("Osc Freq"))
+                    .add(egui::Slider::new(&mut mpm.kinematic_osc_freq, 0.0..=10.0).text(t("inspector.mpm_body.osc_freq") /* Osc Freq */))
                     .changed();
             }
             _ => {}
@@ -2287,7 +2502,7 @@ impl ComponentInspector for MpmBodyInspector {
 
         if mpm.material != MpmMaterialKind::KinematicRigid {
             ui.horizontal(|ui| {
-                ui.label("Init Vel");
+                ui.label(t("inspector.mpm_body.init_vel") /* Init Vel */);
                 changed |= drag_vec3(ui, &mut mpm.initial_velocity, 0.05);
             });
         }
@@ -2345,9 +2560,17 @@ impl ComponentInspector for ForceFieldInspector {
         };
         let mut changed = false;
 
-        changed |= ui.checkbox(&mut ff.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut ff.enabled, t("common.enabled") /* Enabled */).changed();
+        let ff_label = |k: ForceFieldKind| -> &'static str {
+            match k {
+                ForceFieldKind::Wind => t("inspector.force_field.wind") /* Wind */,
+                ForceFieldKind::Vortex => t("inspector.force_field.vortex") /* Vortex */,
+                ForceFieldKind::RadialExplosion => t("inspector.force_field.radialexplosion") /* RadialExplosion */,
+                ForceFieldKind::GravityZone => t("inspector.force_field.gravityzone") /* GravityZone */,
+            }
+        };
         egui::ComboBox::from_id_salt(("ff_kind", id.0))
-            .selected_text(format!("{:?}", ff.kind))
+            .selected_text(ff_label(ff.kind))
             .show_ui(ui, |ui| {
                 for k in [
                     ForceFieldKind::Wind,
@@ -2356,19 +2579,19 @@ impl ComponentInspector for ForceFieldInspector {
                     ForceFieldKind::GravityZone,
                 ] {
                     changed |= ui
-                        .selectable_value(&mut ff.kind, k, format!("{k:?}"))
+                        .selectable_value(&mut ff.kind, k, ff_label(k))
                         .changed();
                 }
             });
         changed |= ui
-            .add(egui::Slider::new(&mut ff.strength, -30.0..=30.0).text("Strength"))
+            .add(egui::Slider::new(&mut ff.strength, -30.0..=30.0).text(t("common.strength") /* Strength */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut ff.radius, 0.4..=25.0).text("Radius"))
+            .add(egui::Slider::new(&mut ff.radius, 0.4..=25.0).text(t("inspector.force_field.radius") /* Radius */))
             .changed();
         if matches!(ff.kind, ForceFieldKind::Wind | ForceFieldKind::GravityZone) {
             ui.horizontal(|ui| {
-                ui.label("Dir");
+                ui.label(t("inspector.force_field.dir") /* Dir */);
                 changed |= drag_vec3(ui, &mut ff.direction, 0.05);
             });
         }
@@ -2421,26 +2644,26 @@ impl ComponentInspector for DirectionalLightInspector {
         let mut light_changed = false;
         let mut angle_changed = false;
 
-        light_changed |= ui.checkbox(&mut dl.enabled, "Enabled").changed();
+        light_changed |= ui.checkbox(&mut dl.enabled, t("common.enabled") /* Enabled */).changed();
 
         let (mut az_deg, mut el_deg) = sun_angles_from_transform(&bp.transform);
         angle_changed |= ui
-            .add(egui::Slider::new(&mut az_deg, -180.0..=180.0).text("Sun Azimuth °"))
-            .on_hover_text("Synced 2-way with Transform Y rotation")
+            .add(egui::Slider::new(&mut az_deg, -180.0..=180.0).text(t("inspector.directional_light.sun_azimuth") /* Sun Azimuth ° */))
+            .on_hover_text(t("inspector.directional_light.synced_2_way_transform_y") /* Synced 2-way with Transform Y rotation */)
             .changed();
         angle_changed |= ui
-            .add(egui::Slider::new(&mut el_deg, 5.0..=89.0).text("Sun Elevation °"))
-            .on_hover_text("Synced 2-way with Transform X rotation")
+            .add(egui::Slider::new(&mut el_deg, 5.0..=89.0).text(t("inspector.directional_light.sun_elevation") /* Sun Elevation ° */))
+            .on_hover_text(t("inspector.directional_light.synced_2_way_transform_x") /* Synced 2-way with Transform X rotation */)
             .changed();
 
         light_changed |= ui
-            .add(egui::Slider::new(&mut dl.intensity, 0.0..=1.5).text("Relight Intensity"))
+            .add(egui::Slider::new(&mut dl.intensity, 0.0..=1.5).text(t("inspector.directional_light.relight_intensity") /* Relight Intensity */))
             .changed();
         light_changed |= ui
-            .add(egui::Slider::new(&mut dl.ambient, 0.0..=1.0).text("Ambient"))
+            .add(egui::Slider::new(&mut dl.ambient, 0.0..=1.0).text(t("inspector.directional_light.ambient") /* Ambient */))
             .changed();
         ui.horizontal(|ui| {
-            ui.label("Tint:");
+            ui.label(t("inspector.directional_light.tint") /* Tint: */);
             let mut rgb = [
                 (dl.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
                 (dl.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -2456,22 +2679,22 @@ impl ComponentInspector for DirectionalLightInspector {
             }
         });
         light_changed |= ui
-            .checkbox(&mut dl.cast_shadows, "Cast Shadows (Cluster-BVH RT)")
-            .on_hover_text("Directional sun shadows use 2-level Cluster-BVH Ray-Gaussian tracing.")
+            .checkbox(&mut dl.cast_shadows, t("inspector.directional_light.cast_shadows_cluster_bvh_rt") /* Cast Shadows (Cluster-BVH RT) */)
+            .on_hover_text(t("inspector.directional_light.directional_sun_shadows_use_2") /* Directional sun shadows use 2-level Cluster-BVH Ray-Gaussian tracing. */)
             .changed();
         if dl.cast_shadows {
             light_changed |= ui
-                .add(egui::Slider::new(&mut dl.shadow_bias, 0.0..=0.10).text("Depth Bias (t_min)"))
-                .on_hover_text("Minimum ray t_min along sun direction (overrides RenderSettings when non-default).")
+                .add(egui::Slider::new(&mut dl.shadow_bias, 0.0..=0.10).text(t("inspector.directional_light.depth_bias_t_min") /* Depth Bias (t_min) */))
+                .on_hover_text(t("inspector.directional_light.minimum_ray_t_min_along") /* Minimum ray t_min along sun direction (overrides RenderSettings when non-default). */)
                 .changed();
             light_changed |= ui
-                .add(egui::Slider::new(&mut dl.normal_bias, 0.0..=2.0).text("Normal Bias"))
-                .on_hover_text("Ray origin offset along surface normal (overrides RenderSettings when non-default).")
+                .add(egui::Slider::new(&mut dl.normal_bias, 0.0..=2.0).text(t("inspector.directional_light.normal_bias") /* Normal Bias */))
+                .on_hover_text(t("inspector.directional_light.ray_origin_offset_along_surface") /* Ray origin offset along surface normal (overrides RenderSettings when non-default). */)
                 .changed();
             let mut pcss_override = dl.pcss_light_size.is_some();
             if ui
-                .checkbox(&mut pcss_override, "Override RT Sun Light Size")
-                .on_hover_text("Override sun cone angular softness (0.0 = deterministic hard rays, zero temporal jitter).")
+                .checkbox(&mut pcss_override, t("inspector.directional_light.override_rt_sun_light_size") /* Override RT Sun Light Size */)
+                .on_hover_text(t("inspector.directional_light.override_sun_cone_angular_softness") /* Override sun cone angular softness (0.0 = deterministic hard rays, zero temporal jitter). */)
                 .changed()
             {
                 dl.pcss_light_size = if pcss_override { Some(0.05) } else { None };
@@ -2479,26 +2702,26 @@ impl ComponentInspector for DirectionalLightInspector {
             }
             if let Some(ref mut sz) = dl.pcss_light_size {
                 light_changed |= ui
-                    .add(egui::Slider::new(sz, 0.0..=2.0).text("RT Sun Light Size"))
+                    .add(egui::Slider::new(sz, 0.0..=2.0).text(t("inspector.directional_light.rt_sun_light_size") /* RT Sun Light Size */))
                     .changed();
             }
             ui.add_enabled(
                 false,
-                egui::Slider::new(&mut dl.cascade_count, 1..=2).text("Cascades (Legacy CSM)"),
+                egui::Slider::new(&mut dl.cascade_count, 1..=2).text(t("inspector.directional_light.cascades_legacy_csm") /* Cascades (Legacy CSM) */),
             )
-            .on_disabled_hover_text("Legacy CSM field retained for scene compatibility; directional shadows now use Cluster-BVH RT.");
+            .on_disabled_hover_text(t("inspector.directional_light.legacy_csm_field_retained_scene") /* Legacy CSM field retained for scene compatibility; directional shadows now use Cluster-BVH RT. */);
         }
         ui.separator();
-        ui.strong("Gobo / Light Cookie");
+        ui.strong(t("inspector.directional_light.gobo_light_cookie") /* Gobo / Light Cookie */);
         ui.horizontal(|ui| {
             ui.label("URI:");
             light_changed |= ui.text_edit_singleline(&mut dl.cookie_uri).changed();
         });
         light_changed |= ui
-            .add(egui::Slider::new(&mut dl.cookie_strength, 0.0..=1.0).text("Cookie Strength"))
+            .add(egui::Slider::new(&mut dl.cookie_strength, 0.0..=1.0).text(t("inspector.directional_light.cookie_strength") /* Cookie Strength */))
             .changed();
         ui.horizontal(|ui| {
-            ui.label("Scale:");
+            ui.label(t("inspector.directional_light.scale") /* Scale: */);
             light_changed |= ui
                 .add(egui::DragValue::new(&mut dl.cookie_scale[0]).speed(0.05).range(0.01..=64.0))
                 .changed();
@@ -2507,7 +2730,7 @@ impl ComponentInspector for DirectionalLightInspector {
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Scroll:");
+            ui.label(t("inspector.directional_light.scroll") /* Scroll: */);
             light_changed |= ui
                 .add(egui::DragValue::new(&mut dl.cookie_scroll[0]).speed(0.02))
                 .changed();
@@ -2516,7 +2739,7 @@ impl ComponentInspector for DirectionalLightInspector {
                 .changed();
         });
         light_changed |= ui
-            .add(egui::Slider::new(&mut dl.cookie_rotation_deg, -180.0..=180.0).text("Cookie Rot °"))
+            .add(egui::Slider::new(&mut dl.cookie_rotation_deg, -180.0..=180.0).text(t("inspector.directional_light.cookie_rot") /* Cookie Rot ° */))
             .changed();
         let preview_tr = if angle_changed {
             transform_with_sun_angles(&bp.transform, az_deg, el_deg)
@@ -2527,10 +2750,7 @@ impl ComponentInspector for DirectionalLightInspector {
             .to_mat4()
             .transform_vector3(Vec3::Z)
             .normalize_or_zero();
-        ui.small(format!(
-            "Sun Dir: ({:.2}, {:.2}, {:.2})",
-            sun.x, sun.y, sun.z
-        ));
+        ui.small(tf("inspector.directional_light.sun_dir_x_y_z", &[("x", &format!("{:.2}", sun.x)), ("y", &format!("{:.2}", sun.y)), ("z", &format!("{:.2}", sun.z))]) /* Sun Dir: ({x}, {y}, {z}) */);
 
         if light_changed || angle_changed {
             let mut patch = EntityPatch {
@@ -2589,27 +2809,27 @@ impl ComponentInspector for PointLightInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
-        changed |= ui.checkbox(&mut pl.enabled, "Enabled").changed();
-        changed |= edit_rgb_f32(ui, "Color:", &mut pl.color);
+        changed |= ui.checkbox(&mut pl.enabled, t("common.enabled") /* Enabled */).changed();
+        changed |= edit_rgb_f32(ui, t("common.color") /* Color: */, &mut pl.color);
         changed |= ui
-            .add(egui::Slider::new(&mut pl.intensity, 0.0..=60.0).text("Intensity"))
+            .add(egui::Slider::new(&mut pl.intensity, 0.0..=60.0).text(t("common.intensity") /* Intensity */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut pl.radius, 0.2..=40.0).text("Atten Radius"))
+            .add(egui::Slider::new(&mut pl.radius, 0.2..=40.0).text(t("inspector.point_light.atten_radius") /* Atten Radius */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut pl.source_radius, 0.0..=2.0).text("Source Radius"))
+            .add(egui::Slider::new(&mut pl.source_radius, 0.0..=2.0).text(t("inspector.point_light.source_radius") /* Source Radius */))
             .changed();
         changed |= ui
-            .checkbox(&mut pl.use_inverse_squared, "Inverse-Squared Falloff")
+            .checkbox(&mut pl.use_inverse_squared, t("inspector.point_light.inverse_squared_falloff") /* Inverse-Squared Falloff */)
             .changed();
         if !pl.use_inverse_squared {
             changed |= ui
-                .add(egui::Slider::new(&mut pl.falloff_exponent, 0.5..=8.0).text("Falloff Exp"))
+                .add(egui::Slider::new(&mut pl.falloff_exponent, 0.5..=8.0).text(t("inspector.point_light.falloff_exp") /* Falloff Exp */))
                 .changed();
         }
         changed |= ui
-            .checkbox(&mut pl.cast_shadows, "Cast Cube Shadows (Atlas)")
+            .checkbox(&mut pl.cast_shadows, t("inspector.point_light.cast_cube_shadows_atlas") /* Cast Cube Shadows (Atlas) */)
             .changed();
 
         if changed {
@@ -2658,32 +2878,32 @@ impl ComponentInspector for SpotLightInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
-        changed |= ui.checkbox(&mut sl.enabled, "Enabled").changed();
-        changed |= edit_rgb_f32(ui, "Color:", &mut sl.color);
+        changed |= ui.checkbox(&mut sl.enabled, t("common.enabled") /* Enabled */).changed();
+        changed |= edit_rgb_f32(ui, t("common.color") /* Color: */, &mut sl.color);
         changed |= ui
-            .add(egui::Slider::new(&mut sl.intensity, 0.0..=80.0).text("Intensity"))
+            .add(egui::Slider::new(&mut sl.intensity, 0.0..=80.0).text(t("common.intensity") /* Intensity */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut sl.radius, 0.5..=50.0).text("Range"))
+            .add(egui::Slider::new(&mut sl.radius, 0.5..=50.0).text(t("inspector.spot_light.range") /* Range */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut sl.inner_cone_deg, 1.0..=80.0).text("Inner Cone °"))
+            .add(egui::Slider::new(&mut sl.inner_cone_deg, 1.0..=80.0).text(t("inspector.spot_light.inner_cone") /* Inner Cone ° */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut sl.outer_cone_deg, 2.0..=88.0).text("Outer Cone °"))
+            .add(egui::Slider::new(&mut sl.outer_cone_deg, 2.0..=88.0).text(t("inspector.spot_light.outer_cone") /* Outer Cone ° */))
             .changed();
         if sl.inner_cone_deg > sl.outer_cone_deg - 0.5 {
             sl.outer_cone_deg = (sl.inner_cone_deg + 0.5).min(88.0);
         }
         changed |= ui
-            .add(egui::Slider::new(&mut sl.source_radius, 0.0..=2.0).text("Source Radius"))
+            .add(egui::Slider::new(&mut sl.source_radius, 0.0..=2.0).text(t("inspector.spot_light.source_radius") /* Source Radius */))
             .changed();
         changed |= ui
-            .checkbox(&mut sl.cast_shadows, "Cast Spot Shadow (Atlas)")
+            .checkbox(&mut sl.cast_shadows, t("inspector.spot_light.cast_spot_shadow_atlas") /* Cast Spot Shadow (Atlas) */)
             .changed();
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label("Gobo / Cookie URI:");
+            ui.label(t("inspector.spot_light.gobo_cookie_uri") /* Gobo / Cookie URI: */);
             changed |= ui
                 .add(
                     egui::TextEdit::singleline(&mut sl.cookie_uri)
@@ -2696,7 +2916,7 @@ impl ComponentInspector for SpotLightInspector {
             changed |= ui
                 .add(
                     egui::Slider::new(&mut sl.cookie_rotation_deg, 0.0..=360.0)
-                        .text("Gobo Rotation °"),
+                        .text(t("inspector.spot_light.gobo_rotation") /* Gobo Rotation ° */),
                 )
                 .changed();
         }
@@ -2748,102 +2968,108 @@ impl ComponentInspector for RectLightInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
-        changed |= ui.checkbox(&mut rl.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut rl.enabled, t("common.enabled") /* Enabled */).changed();
 
+        let area_shape_label = |sh: AreaLightShape| -> &'static str {
+            match sh {
+                AreaLightShape::Rect => t("inspector.rect_light.rect") /* Rect */,
+                AreaLightShape::Disk => t("inspector.rect_light.disk") /* Disk */,
+                AreaLightShape::Tube => t("inspector.rect_light.tube") /* Tube */,
+            }
+        };
         ui.horizontal(|ui| {
-            ui.label("Shape:");
+            ui.label(t("inspector.rect_light.shape") /* Shape: */);
             egui::ComboBox::from_id_salt(("area_shape", id.0))
-                .selected_text(match rl.shape {
-                    AreaLightShape::Rect => "Rect",
-                    AreaLightShape::Disk => "Disk",
-                    AreaLightShape::Tube => "Tube",
-                })
+                .selected_text(area_shape_label(rl.shape))
                 .show_ui(ui, |ui| {
-                    changed |= ui.selectable_value(&mut rl.shape, AreaLightShape::Rect, "Rect").changed();
-                    changed |= ui.selectable_value(&mut rl.shape, AreaLightShape::Disk, "Disk").changed();
-                    changed |= ui.selectable_value(&mut rl.shape, AreaLightShape::Tube, "Tube").changed();
+                    changed |= ui.selectable_value(&mut rl.shape, AreaLightShape::Rect, area_shape_label(AreaLightShape::Rect)).changed();
+                    changed |= ui.selectable_value(&mut rl.shape, AreaLightShape::Disk, area_shape_label(AreaLightShape::Disk)).changed();
+                    changed |= ui.selectable_value(&mut rl.shape, AreaLightShape::Tube, area_shape_label(AreaLightShape::Tube)).changed();
                 });
         });
 
-        changed |= edit_rgb_f32(ui, "Color:", &mut rl.color);
+        changed |= edit_rgb_f32(ui, t("common.color") /* Color: */, &mut rl.color);
         changed |= ui
-            .add(egui::Slider::new(&mut rl.intensity, 0.0..=50.0).text("Intensity"))
+            .add(egui::Slider::new(&mut rl.intensity, 0.0..=50.0).text(t("common.intensity") /* Intensity */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut rl.radius, 0.5..=60.0).text("Range"))
+            .add(egui::Slider::new(&mut rl.radius, 0.5..=60.0).text(t("inspector.rect_light.range") /* Range */))
             .changed();
 
         match rl.shape {
             AreaLightShape::Rect => {
                 changed |= ui
-                    .add(egui::Slider::new(&mut rl.width, 0.05..=20.0).text("Width"))
+                    .add(egui::Slider::new(&mut rl.width, 0.05..=20.0).text(t("common.width") /* Width */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut rl.height, 0.05..=20.0).text("Height"))
+                    .add(egui::Slider::new(&mut rl.height, 0.05..=20.0).text(t("common.height") /* Height */))
                     .changed();
             }
             AreaLightShape::Disk => {
                 changed |= ui
-                    .add(egui::Slider::new(&mut rl.width, 0.05..=20.0).text("Diameter X"))
+                    .add(egui::Slider::new(&mut rl.width, 0.05..=20.0).text(t("inspector.rect_light.diameter_x") /* Diameter X */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut rl.height, 0.05..=20.0).text("Diameter Y"))
+                    .add(egui::Slider::new(&mut rl.height, 0.05..=20.0).text(t("inspector.rect_light.diameter_y") /* Diameter Y */))
                     .changed();
             }
             AreaLightShape::Tube => {
                 changed |= ui
-                    .add(egui::Slider::new(&mut rl.width, 0.1..=20.0).text("Length"))
+                    .add(egui::Slider::new(&mut rl.width, 0.1..=20.0).text(t("inspector.rect_light.length") /* Length */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut rl.tube_radius, 0.01..=2.0).text("Tube Radius"))
+                    .add(egui::Slider::new(&mut rl.tube_radius, 0.01..=2.0).text(t("inspector.rect_light.tube_radius") /* Tube Radius */))
                     .changed();
             }
         }
 
         if rl.shape != AreaLightShape::Tube {
-            changed |= ui.checkbox(&mut rl.two_sided, "Two-Sided").changed();
+            changed |= ui.checkbox(&mut rl.two_sided, t("inspector.rect_light.two_sided") /* Two-Sided */).changed();
             changed |= ui
-                .add(egui::Slider::new(&mut rl.barn_door_angle_deg, 10.0..=88.0).text("Barn Door Angle"))
+                .add(egui::Slider::new(&mut rl.barn_door_angle_deg, 10.0..=88.0).text(t("inspector.rect_light.barn_door_angle") /* Barn Door Angle */))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(&mut rl.barn_door_length, 0.0..=4.0).text("Barn Door Length"))
+                .add(egui::Slider::new(&mut rl.barn_door_length, 0.0..=4.0).text(t("inspector.rect_light.barn_door_length") /* Barn Door Length */))
                 .changed();
         }
 
-        changed |= ui.checkbox(&mut rl.cast_shadows, "Cast Shadows").changed();
+        changed |= ui.checkbox(&mut rl.cast_shadows, t("inspector.rect_light.cast_shadows") /* Cast Shadows */).changed();
+        let area_shadow_label = |sm: AreaLightShadowMode| -> &'static str {
+            match sm {
+                AreaLightShadowMode::Auto => t("inspector.rect_light.auto_atlas_voxel") /* Auto (Atlas + Voxel) */,
+                AreaLightShadowMode::AtlasPcss => t("inspector.rect_light.atlas_soft_pcss") /* Atlas Soft PCSS */,
+                AreaLightShadowMode::VoxelCone => t("inspector.rect_light.surfel_voxel_cone") /* Surfel Voxel Cone */,
+                AreaLightShadowMode::None => t("inspector.rect_light.none") /* None */,
+            }
+        };
         ui.horizontal(|ui| {
-            ui.label("Shadow Mode:");
+            ui.label(t("inspector.rect_light.shadow_mode") /* Shadow Mode: */);
             egui::ComboBox::from_id_salt(("area_shadow_mode", id.0))
-                .selected_text(match rl.shadow_mode {
-                    AreaLightShadowMode::Auto => "Auto (Atlas + Voxel)",
-                    AreaLightShadowMode::AtlasPcss => "Atlas Soft PCSS",
-                    AreaLightShadowMode::VoxelCone => "Surfel Voxel Cone",
-                    AreaLightShadowMode::None => "None",
-                })
+                .selected_text(area_shadow_label(rl.shadow_mode))
                 .show_ui(ui, |ui| {
                     changed |= ui
-                        .selectable_value(&mut rl.shadow_mode, AreaLightShadowMode::Auto, "Auto (Atlas + Voxel)")
+                        .selectable_value(&mut rl.shadow_mode, AreaLightShadowMode::Auto, area_shadow_label(AreaLightShadowMode::Auto))
                         .changed();
                     changed |= ui
-                        .selectable_value(&mut rl.shadow_mode, AreaLightShadowMode::AtlasPcss, "Atlas Soft PCSS")
+                        .selectable_value(&mut rl.shadow_mode, AreaLightShadowMode::AtlasPcss, area_shadow_label(AreaLightShadowMode::AtlasPcss))
                         .changed();
                     changed |= ui
-                        .selectable_value(&mut rl.shadow_mode, AreaLightShadowMode::VoxelCone, "Surfel Voxel Cone")
+                        .selectable_value(&mut rl.shadow_mode, AreaLightShadowMode::VoxelCone, area_shadow_label(AreaLightShadowMode::VoxelCone))
                         .changed();
                     changed |= ui
-                        .selectable_value(&mut rl.shadow_mode, AreaLightShadowMode::None, "None")
+                        .selectable_value(&mut rl.shadow_mode, AreaLightShadowMode::None, area_shadow_label(AreaLightShadowMode::None))
                         .changed();
                 });
         });
         if rl.shadow_mode != AreaLightShadowMode::None {
             changed |= ui
-                .add(egui::Slider::new(&mut rl.voxel_shadow_strength, 0.0..=1.0).text("Voxel Shadow Strength"))
+                .add(egui::Slider::new(&mut rl.voxel_shadow_strength, 0.0..=1.0).text(t("inspector.rect_light.voxel_shadow_strength") /* Voxel Shadow Strength */))
                 .changed();
         }
 
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label("Texture / Video URI:");
+            ui.label(t("inspector.rect_light.texture_video_uri") /* Texture / Video URI: */);
             changed |= ui
                 .add(
                     egui::TextEdit::singleline(&mut rl.texture_uri)
@@ -2853,11 +3079,11 @@ impl ComponentInspector for RectLightInspector {
                 .changed();
         });
         if rl.texture_uri.trim().is_empty() && bp.has_comp("video_source") {
-            ui.small("↳ Auto-linked to same-entity VideoSourceComp");
+            ui.small(t("inspector.rect_light.auto_linked_same_entity_videosourcecomp") /* ↳ Auto-linked to same-entity VideoSourceComp */);
         }
         if !rl.texture_uri.trim().is_empty() || bp.has_comp("video_source") {
             ui.horizontal(|ui| {
-                ui.label("UV Scale:");
+                ui.label(t("inspector.rect_light.uv_scale") /* UV Scale: */);
                 changed |= ui
                     .add(egui::DragValue::new(&mut rl.texture_uv_scale[0]).speed(0.05).prefix("U:"))
                     .changed();
@@ -2868,19 +3094,19 @@ impl ComponentInspector for RectLightInspector {
         }
 
         changed |= ui
-            .checkbox(&mut rl.visible_to_camera, "Visible to Camera (Emissive)")
+            .checkbox(&mut rl.visible_to_camera, t("inspector.rect_light.visible_to_camera_emissive") /* Visible to Camera (Emissive) */)
             .changed();
         if rl.visible_to_camera {
             changed |= ui
                 .add(
                     egui::Slider::new(&mut rl.camera_visibility_scale, 0.0..=10.0)
-                        .text("Camera Brightness"),
+                        .text(t("inspector.rect_light.camera_brightness") /* Camera Brightness */),
                 )
                 .changed();
             changed |= ui
                 .add(
                     egui::Slider::new(&mut rl.softbox_vignette, 0.0..=1.0)
-                        .text("Softbox Vignette"),
+                        .text(t("inspector.rect_light.softbox_vignette") /* Softbox Vignette */),
                 )
                 .changed();
         }
@@ -2931,22 +3157,28 @@ impl ComponentInspector for SkyLightInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
-        changed |= ui.checkbox(&mut sky.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut sky.enabled, t("common.enabled") /* Enabled */).changed();
+        let sky_mode_label = |m: SkyLightMode| -> &'static str {
+            match m {
+                SkyLightMode::ThreeStopGradient => t("inspector.sky_light.threestopgradient") /* ThreeStopGradient */,
+                SkyLightMode::ProceduralAtmosphere => t("inspector.sky_light.proceduralatmosphere") /* ProceduralAtmosphere */,
+            }
+        };
         egui::ComboBox::from_id_salt(("sky_mode", id.0))
-            .selected_text(format!("{:?}", sky.mode))
+            .selected_text(sky_mode_label(sky.mode))
             .show_ui(ui, |ui| {
                 for m in [SkyLightMode::ThreeStopGradient, SkyLightMode::ProceduralAtmosphere] {
                     changed |= ui
-                        .selectable_value(&mut sky.mode, m, format!("{m:?}"))
+                        .selectable_value(&mut sky.mode, m, sky_mode_label(m))
                         .changed();
                 }
             });
         changed |= ui
-            .add(egui::Slider::new(&mut sky.intensity, 0.0..=3.0).text("Intensity"))
+            .add(egui::Slider::new(&mut sky.intensity, 0.0..=3.0).text(t("inspector.sky_light.intensity") /* Intensity */))
             .changed();
-        changed |= edit_rgb_f32(ui, "Zenith:", &mut sky.zenith_color);
-        changed |= edit_rgb_f32(ui, "Horizon:", &mut sky.horizon_color);
-        changed |= edit_rgb_f32(ui, "Ground:", &mut sky.ground_color);
+        changed |= edit_rgb_f32(ui, t("inspector.sky_light.zenith") /* Zenith: */, &mut sky.zenith_color);
+        changed |= edit_rgb_f32(ui, t("inspector.sky_light.horizon") /* Horizon: */, &mut sky.horizon_color);
+        changed |= edit_rgb_f32(ui, t("inspector.sky_light.ground") /* Ground: */, &mut sky.ground_color);
 
         if changed {
             ComponentEditOut {
@@ -3001,14 +3233,22 @@ impl ComponentInspector for CameraInspector {
         let mut aligned_transform: Option<Transform> = None;
 
         ui.add_enabled_ui(!is_playing, |ui| {
-            changed |= ui.checkbox(&mut cam.is_primary, "Primary Game Camera").changed();
+            changed |= ui.checkbox(&mut cam.is_primary, t("inspector.camera.primary_game_camera") /* Primary Game Camera */).changed();
             ui.horizontal(|ui| {
-                ui.label("Projection:");
+                ui.label(t("inspector.camera.projection") /* Projection: */);
                 changed |= ui
-                    .radio_value(&mut cam.projection, ProjectionMode::Orthographic, "Ortho")
+                    .radio_value(
+                        &mut cam.projection,
+                        ProjectionMode::Orthographic,
+                        projection_mode_label(ProjectionMode::Orthographic),
+                    )
                     .changed();
                 changed |= ui
-                    .radio_value(&mut cam.projection, ProjectionMode::Perspective, "Persp")
+                    .radio_value(
+                        &mut cam.projection,
+                        ProjectionMode::Perspective,
+                        projection_mode_label(ProjectionMode::Perspective),
+                    )
                     .changed();
             });
             match cam.projection {
@@ -3016,27 +3256,27 @@ impl ComponentInspector for CameraInspector {
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut cam.ortho_half_height, 0.4..=25.0)
-                                .text("Ortho Half-H"),
+                                .text(t("inspector.camera.ortho_half_h") /* Ortho Half-H */),
                         )
                         .changed();
                 }
                 ProjectionMode::Perspective => {
                     changed |= ui
-                        .add(egui::Slider::new(&mut cam.fov_y_deg, 18.0..=100.0).text("FOV Y °"))
+                        .add(egui::Slider::new(&mut cam.fov_y_deg, 18.0..=100.0).text(t("inspector.camera.fov_y") /* FOV Y ° */))
                         .changed();
                 }
             }
             changed |= ui
-                .add(egui::Slider::new(&mut cam.focus_distance, 0.5..=60.0).text("Focus Dist"))
+                .add(egui::Slider::new(&mut cam.focus_distance, 0.5..=60.0).text(t("inspector.camera.focus_dist") /* Focus Dist */))
                 .changed();
             ui.horizontal(|ui| {
-                ui.label("Clip:");
+                ui.label(t("inspector.camera.clip") /* Clip: */);
                 changed |= ui
                     .add(
                         egui::DragValue::new(&mut cam.near)
                             .speed(0.05)
                             .range(0.01..=50.0)
-                            .prefix("Near:"),
+                            .prefix(t("inspector.camera.near") /* Near: */),
                     )
                     .changed();
                 changed |= ui
@@ -3044,7 +3284,7 @@ impl ComponentInspector for CameraInspector {
                         egui::DragValue::new(&mut cam.far)
                             .speed(1.0)
                             .range(2.0..=500.0)
-                            .prefix("Far:"),
+                            .prefix(t("inspector.camera.far") /* Far: */),
                     )
                     .changed();
             });
@@ -3053,19 +3293,17 @@ impl ComponentInspector for CameraInspector {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!is_playing, egui::Button::new("📷 Align to Viewport"))
-                .on_hover_text(
-                    "Copy the free Editor Viewport camera position, angle, and projection into this Camera entity",
-                )
+                .add_enabled(!is_playing, egui::Button::new(t("inspector.camera.align_to_viewport") /* 📷 Align to Viewport */))
+                .on_hover_text(t("inspector.camera.copy_free_editor_viewport_camera") /* Copy the free Editor Viewport camera position, angle, and projection into this Camera entity */)
                 .clicked()
             {
-                let (tr, new_cam) = camera_transform_and_comp_from_orbit(
+                let (aligned_tr, new_cam) = camera_transform_and_comp_from_orbit(
                     &ui_state.viewport_ctx.editor_camera,
                     &cam,
                     ui_state.viewport_ctx.parent_global,
                     bp.transform.scale,
                 );
-                aligned_transform = Some(tr);
+                aligned_transform = Some(aligned_tr);
                 cam = new_cam;
                 changed = true;
             }
@@ -3077,12 +3315,12 @@ impl ComponentInspector for CameraInspector {
             if ui
                 .add_enabled(
                     is_active_primary,
-                    egui::SelectableLabel::new(is_this_previewed, "👁 Preview"),
+                    egui::SelectableLabel::new(is_this_previewed, t("inspector.camera.preview") /* 👁 Preview */),
                 )
                 .on_hover_text(if is_active_primary {
-                    "Toggle live Viewport preview through this Camera entity"
+                    t("inspector.camera.toggle_live_viewport_preview_through") /* Toggle live Viewport preview through this Camera entity */
                 } else {
-                    "Activate this entity and make it the active Primary Game Camera to preview"
+                    t("inspector.camera.activate_this_entity_make_it") /* Activate this entity and make it the active Primary Game Camera to preview */
                 })
                 .clicked()
             {
@@ -3149,7 +3387,7 @@ impl ComponentInspector for AbilitySystemInspector {
             if let Some(snap) = ui_state.viewport_ctx.gas_snapshot.clone() {
                 ui.colored_label(
                     egui::Color32::from_rgb(110, 235, 145),
-                    "● Live GAS Debugger (Play Mode)",
+                    t("inspector.ability_system.live_gas_debugger_play_mode") /* ● Live GAS Debugger (Play Mode) */,
                 );
 
                 // Health & Mana visual bars
@@ -3194,9 +3432,9 @@ impl ComponentInspector for AbilitySystemInspector {
                     .striped(true)
                     .num_columns(3)
                     .show(ui, |ui| {
-                        ui.strong("Attribute");
-                        ui.strong("Base");
-                        ui.strong("Current");
+                        ui.strong(t("inspector.ability_system.attribute") /* Attribute */);
+                        ui.strong(t("inspector.ability_system.base") /* Base */);
+                        ui.strong(t("inspector.ability_system.current") /* Current */);
                         ui.end_row();
                         for (name, &(base, cur)) in &snap.attributes {
                             ui.label(name);
@@ -3219,9 +3457,9 @@ impl ComponentInspector for AbilitySystemInspector {
 
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong("Tags:");
+                    ui.strong(t("inspector.ability_system.tags") /* Tags: */);
                     if snap.active_tags.is_empty() {
-                        ui.weak("(none)");
+                        ui.weak(t("inspector.ability_system.none") /* (none) */);
                     } else {
                         for (t, cnt) in &snap.active_tags {
                             let col = if t.starts_with("State.Debuff") {
@@ -3243,8 +3481,8 @@ impl ComponentInspector for AbilitySystemInspector {
                         .iter()
                         .any(|(t, _)| t == "State.Debuff.Stun");
                     if ui
-                        .small_button("+ Loose Stun")
-                        .on_hover_text("Add loose State.Debuff.Stun tag to test ability interruption")
+                        .small_button(t("inspector.ability_system.loose_stun") /* + Loose Stun */)
+                        .on_hover_text(t("inspector.ability_system.add_loose_state_debuff_stun") /* Add loose State.Debuff.Stun tag to test ability interruption */)
                         .clicked()
                     {
                         ui_state.pending_extra_commands.push((
@@ -3257,8 +3495,8 @@ impl ComponentInspector for AbilitySystemInspector {
                     }
                     if has_stun
                         && ui
-                            .small_button("- Loose Stun")
-                            .on_hover_text("Remove loose State.Debuff.Stun tag (GE-granted stuns expire with their effect)")
+                            .small_button(t("inspector.ability_system.loose_stun_2") /* - Loose Stun */)
+                            .on_hover_text(t("inspector.ability_system.remove_loose_state_debuff_stun") /* Remove loose State.Debuff.Stun tag (GE-granted stuns expire with their effect) */)
                             .clicked()
                     {
                         ui_state.pending_extra_commands.push((
@@ -3273,7 +3511,7 @@ impl ComponentInspector for AbilitySystemInspector {
 
                 if !snap.active_effects.is_empty() {
                     ui.add_space(4.0);
-                    ui.strong("Active Effects:");
+                    ui.strong(t("inspector.ability_system.active_effects") /* Active Effects: */);
                     for eff in &snap.active_effects {
                         ui.horizontal(|ui| {
                             let label = if eff.infinite {
@@ -3288,7 +3526,7 @@ impl ComponentInspector for AbilitySystemInspector {
                             if eff.inhibited {
                                 ui.colored_label(
                                     egui::Color32::from_rgb(190, 160, 90),
-                                    "[INHIBITED]",
+                                    t("inspector.ability_system.inhibited") /* [INHIBITED] */,
                                 );
                             }
                         });
@@ -3301,7 +3539,7 @@ impl ComponentInspector for AbilitySystemInspector {
 
                 if !snap.granted_abilities.is_empty() {
                     ui.add_space(4.0);
-                    ui.strong("Granted Abilities:");
+                    ui.strong(t("inspector.ability_system.granted_abilities") /* Granted Abilities: */);
                     for ab in &snap.granted_abilities {
                         ui.horizontal(|ui| {
                             if let Some(ref key) = ab.input_key {
@@ -3316,12 +3554,9 @@ impl ComponentInspector for AbilitySystemInspector {
                                 |ui| {
                                     let btn = ui.add_enabled(
                                         ab.can_activate,
-                                        egui::Button::new("▶ Activate").small(),
+                                        egui::Button::new(t("inspector.ability_system.activate") /* ▶ Activate */).small(),
                                     );
-                                    let tip = ab
-                                        .failure_reason
-                                        .as_deref()
-                                        .unwrap_or("Activate GameplayAbility now");
+                                    let tip = ab.failure_reason.as_deref().unwrap_or(t("inspector.ability_system.activate_gameplayability_now") /* Activate GameplayAbility now */);
                                     if btn.on_hover_text(tip).clicked() {
                                         ui_state.pending_extra_commands.push((
                                             EngineCommand::GasActivateAbility {
@@ -3341,7 +3576,7 @@ impl ComponentInspector for AbilitySystemInspector {
                                 egui::ProgressBar::new(frac)
                                     .fill(egui::Color32::from_rgb(235, 175, 65))
                                     .desired_height(12.0)
-                                    .text(format!("CD {:.1}s", ab.cooldown_remaining)),
+                                    .text(tf("inspector.ability_system.cd_cooldown_remaining_s", &[("cooldown_remaining", &format!("{:.1}", ab.cooldown_remaining))]) /* CD {cooldown_remaining}s */),
                             );
                         }
                     }
@@ -3352,7 +3587,7 @@ impl ComponentInspector for AbilitySystemInspector {
 
         // ── Edit Mode Authoring UI ──
         let mut changed = false;
-        ui.strong("Initial Attributes:");
+        ui.strong(t("inspector.ability_system.initial_attributes") /* Initial Attributes: */);
         let attr_names: Vec<String> = asc.attributes.attributes.keys().cloned().collect();
         for name in attr_names {
             if let Some(mut base_val) = asc.attributes.get_base(&name) {
@@ -3371,11 +3606,11 @@ impl ComponentInspector for AbilitySystemInspector {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut ui_state.new_attr_name_draft)
-                    .hint_text("Attr name")
+                    .hint_text(t("inspector.ability_system.attr_name") /* Attr name */)
                     .desired_width(90.0),
             );
             ui.add(egui::DragValue::new(&mut ui_state.new_attr_val_draft).speed(1.0));
-            if ui.small_button("+ Attr").clicked() {
+            if ui.small_button(t("inspector.ability_system.attr") /* + Attr */).clicked() {
                 let k = ui_state.new_attr_name_draft.trim().to_string();
                 if !k.is_empty() {
                     asc.attributes.define(k, ui_state.new_attr_val_draft, None);
@@ -3387,7 +3622,7 @@ impl ComponentInspector for AbilitySystemInspector {
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Initial Tags:");
+            ui.strong(t("inspector.ability_system.initial_tags") /* Initial Tags: */);
             let mut rm_idx = None;
             for (idx, t) in asc.initial_tags.iter().enumerate() {
                 if ui.small_button(format!("{} ×", t.0)).clicked() {
@@ -3415,8 +3650,8 @@ impl ComponentInspector for AbilitySystemInspector {
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.strong(format!("Granted Abilities ({}):", asc.granted_abilities.len()));
-            if ui.small_button("+ Ability").clicked() {
+            ui.strong(tf("inspector.ability_system.granted_abilities_granted_abilities_count", &[("granted_abilities_count", &asc.granted_abilities.len())]) /* Granted Abilities ({granted_abilities_count}): */);
+            if ui.small_button(t("inspector.ability_system.ability") /* + Ability */).clicked() {
                 let mut idx = asc.granted_abilities.len() + 1;
                 while asc
                     .granted_abilities
@@ -3445,7 +3680,7 @@ impl ComponentInspector for AbilitySystemInspector {
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut key_buf)
-                            .hint_text("Key")
+                            .hint_text(t("inspector.ability_system.key") /* Key */)
                             .desired_width(34.0),
                     )
                     .changed()
@@ -3543,12 +3778,12 @@ impl ComponentInspector for ScriptInspector {
 
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!is_playing, |ui| {
-                changed |= ui.checkbox(&mut sc.enabled, "Enabled").changed();
+                changed |= ui.checkbox(&mut sc.enabled, t("common.enabled") /* Enabled */).changed();
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .small_button("🔄 Hot Reload")
-                    .on_hover_text("Reload this Luau script module immediately")
+                    .small_button(t("inspector.script.hot_reload") /* 🔄 Hot Reload */)
+                    .on_hover_text(t("inspector.script.reload_this_luau_script_module") /* Reload this Luau script module immediately */)
                     .clicked()
                 {
                     ui_state.pending_extra_commands.push((
@@ -3563,17 +3798,17 @@ impl ComponentInspector for ScriptInspector {
 
         ui.add_enabled_ui(!is_playing, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Module:");
+                ui.label(t("inspector.script.module") /* Module: */);
                 changed |= ui
                     .add(egui::TextEdit::singleline(&mut sc.script_path).desired_width(140.0))
                     .changed();
                 if ui
-                    .small_button("Browse...")
-                    .on_hover_text("Pick a .luau script under scripts/")
+                    .small_button(t("common.browse") /* Browse... */)
+                    .on_hover_text(t("inspector.script.pick_luau_script_under_scripts") /* Pick a .luau script under scripts/ */)
                     .clicked()
                 {
-                    let mut dialog =
-                        rfd::FileDialog::new().add_filter("Luau Scripts", &["luau", "lua"]);
+                    let mut dialog = rfd::FileDialog::new()
+                        .add_filter(t("inspector.script.luau_scripts") /* Luau Scripts */, &["luau", "lua"]);
                     if std::path::Path::new("scripts").is_dir() {
                         dialog = dialog.set_directory("scripts");
                     }
@@ -3595,7 +3830,7 @@ impl ComponentInspector for ScriptInspector {
             });
 
             ui.add_space(4.0);
-            ui.strong("Exposed Params:");
+            ui.strong(t("inspector.script.exposed_params") /* Exposed Params: */);
             let param_keys: Vec<String> = sc.params.keys().cloned().collect();
             let mut rm_param: Option<String> = None;
             for k in param_keys {
@@ -3631,15 +3866,15 @@ impl ComponentInspector for ScriptInspector {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut ui_state.new_param_name_draft)
-                        .hint_text("param")
+                        .hint_text(t("inspector.script.param") /* param */)
                         .desired_width(68.0),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut ui_state.new_param_val_draft)
-                        .hint_text("val")
+                        .hint_text(t("inspector.script.val") /* val */)
                         .desired_width(64.0),
                 );
-                if ui.small_button("+ Param").clicked() {
+                if ui.small_button(t("inspector.script.param_2") /* + Param */).clicked() {
                     let k = ui_state.new_param_name_draft.trim().to_string();
                     let raw = ui_state.new_param_val_draft.trim().to_string();
                     if !k.is_empty() {
@@ -3721,7 +3956,7 @@ impl ComponentInspector for SkeletonInspector {
         let mut changed = false;
 
         ui.horizontal(|ui| {
-            ui.label("Rig");
+            ui.label(t("inspector.skeleton.rig") /* Rig */);
             if ui
                 .add(egui::TextEdit::singleline(&mut sk.rig.name).desired_width(120.0))
                 .changed()
@@ -3731,22 +3966,16 @@ impl ComponentInspector for SkeletonInspector {
         });
         ui.horizontal(|ui| {
             changed |= ui
-                .checkbox(&mut sk.skinned, "GPU Skinned Splats")
-                .on_hover_text("Enable continuous WGSL Linear Blend Skinning pass on this entity's splats")
+                .checkbox(&mut sk.skinned, t("inspector.skeleton.gpu_skinned_splats") /* GPU Skinned Splats */)
+                .on_hover_text(t("inspector.skeleton.enable_continuous_wgsl_linear_blend") /* Enable continuous WGSL Linear Blend Skinning pass on this entity's splats */)
                 .changed();
-            changed |= ui.checkbox(&mut sk.show_gizmos, "Show Gizmos").changed();
+            changed |= ui.checkbox(&mut sk.show_gizmos, t("inspector.skeleton.show_gizmos") /* Show Gizmos */).changed();
         });
 
-        ui.weak(format!(
-            "Bones: {} | Sockets: {} | WeightZones: {} | IK: {}",
-            sk.rig.bones.len(),
-            sk.rig.sockets.len(),
-            sk.rig.weight_zones.len(),
-            sk.ik_targets.len()
-        ));
+        ui.weak(tf("inspector.skeleton.bones_bones_count_sockets_sockets", &[("bones_count", &sk.rig.bones.len()), ("sockets_count", &sk.rig.sockets.len()), ("weight_zones_count", &sk.rig.weight_zones.len()), ("ik_targets_count", &sk.ik_targets.len())]) /* Bones: {bones_count} | Sockets: {sockets_count} | WeightZones: {weight_zones_count} | IK: {ik_targets_count} */);
 
         // Bone hierarchy overview
-        egui::CollapsingHeader::new(format!("Bone Hierarchy ({})", sk.rig.bones.len()))
+        egui::CollapsingHeader::new(tf("inspector.skeleton.bone_hierarchy_bones_count", &[("bones_count", &sk.rig.bones.len())]) /* Bone Hierarchy ({bones_count}) */)
             .id_salt(("skel_bones", id.0))
             .default_open(false)
             .show(ui, |ui| {
@@ -3761,7 +3990,7 @@ impl ComponentInspector for SkeletonInspector {
                         tags.push_str(&format!(" → [{bound}]"));
                     }
                     if bone.spring.is_some() {
-                        tags.push_str(" 🌊Spring");
+                        tags.push_str(t("inspector.skeleton.spring") /* 🌊Spring */);
                     }
                     ui.small(format!("#{bi} {} (← {parent_lbl}){tags}", bone.name));
                 }
@@ -3769,7 +3998,7 @@ impl ComponentInspector for SkeletonInspector {
 
         // Sockets summary
         if !sk.rig.sockets.is_empty() {
-            egui::CollapsingHeader::new(format!("Sockets ({})", sk.rig.sockets.len()))
+            egui::CollapsingHeader::new(tf("inspector.skeleton.sockets_sockets_count", &[("sockets_count", &sk.rig.sockets.len())]) /* Sockets ({sockets_count}) */)
                 .id_salt(("skel_sockets", id.0))
                 .default_open(false)
                 .show(ui, |ui| {
@@ -3784,7 +4013,7 @@ impl ComponentInspector for SkeletonInspector {
 
         // Editable IK target weights & toggles
         if !sk.ik_targets.is_empty() {
-            egui::CollapsingHeader::new(format!("Two-Bone IK ({})", sk.ik_targets.len()))
+            egui::CollapsingHeader::new(tf("inspector.skeleton.two_bone_ik_ik_targets", &[("ik_targets_count", &sk.ik_targets.len())]) /* Two-Bone IK ({ik_targets_count}) */)
                 .id_salt(("skel_ik", id.0))
                 .default_open(false)
                 .show(ui, |ui| {
@@ -3799,7 +4028,7 @@ impl ComponentInspector for SkeletonInspector {
                                 .changed();
                         });
                         ui.horizontal(|ui| {
-                            ui.weak("Target");
+                            ui.weak(t("inspector.skeleton.target") /* Target */);
                             changed |= drag_vec3(ui, &mut ik.target_world, 0.03);
                         });
                     }
@@ -3863,7 +4092,7 @@ impl ComponentInspector for AnimPlayerInspector {
                 egui::Frame::group(ui.style())
                     .inner_margin(egui::Margin::same(5))
                     .show(ui, |ui| {
-                        ui.strong("🎬 Live Animation Debugger");
+                        ui.strong(t("inspector.anim_player.live_animation_debugger") /* 🎬 Live Animation Debugger */);
                         let frac = if snap.clip_duration.is_finite()
                             && snap.state_time.is_finite()
                             && snap.clip_duration > 1e-4
@@ -3875,7 +4104,7 @@ impl ComponentInspector for AnimPlayerInspector {
                         ui.horizontal(|ui| {
                             ui.colored_label(
                                 egui::Color32::from_rgb(100, 230, 150),
-                                format!("State: {}", snap.current_state),
+                                tf("inspector.anim_player.state_current_state", &[("current_state", &snap.current_state)]) /* State: {current_state} */,
                             );
                             ui.weak(format!(
                                 "({} {:.2}/{:.2}s)",
@@ -3884,21 +4113,18 @@ impl ComponentInspector for AnimPlayerInspector {
                         });
                         ui.add(egui::ProgressBar::new(frac).show_percentage());
                         if let Some(ref cf) = snap.crossfading_from {
-                            ui.small(format!("Crossfading ← {cf}"));
+                            ui.small(tf("inspector.anim_player.crossfading_cf", &[("cf", &cf)]) /* Crossfading ← {cf} */);
                         }
                         if !snap.active_layers.is_empty() {
                             for layer in &snap.active_layers {
-                                ui.small(format!(
-                                    "Layer '{}': {} (w={:.2}, t={:.2}s)",
-                                    layer.name, layer.clip_name, layer.weight, layer.time
-                                ));
+                                ui.small(tf("inspector.anim_player.layer_name_clip_name_w", &[("name", &layer.name), ("clip_name", &layer.clip_name), ("weight", &format!("{:.2}", layer.weight)), ("time", &format!("{:.2}", layer.time))]) /* Layer '{name}': {clip_name} (w={weight}, t={time}s) */);
                             }
                         }
 
                         // Quick clip / state play buttons
                         if !ap.clips.is_empty() {
                             ui.horizontal_wrapped(|ui| {
-                                ui.weak("Play:");
+                                ui.weak(t("inspector.anim_player.play") /* Play: */);
                                 for clip in &ap.clips {
                                     if ui.small_button(&clip.name).clicked() {
                                         ui_state.pending_extra_commands.push((
@@ -3917,7 +4143,7 @@ impl ComponentInspector for AnimPlayerInspector {
                         // Live State Machine Parameters
                         if !snap.params.is_empty() {
                             ui.separator();
-                            ui.weak("Live Parameters:");
+                            ui.weak(t("inspector.anim_player.live_parameters") /* Live Parameters: */);
                             for (k, v) in &snap.params {
                                 ui.horizontal(|ui| {
                                     match v {
@@ -3970,7 +4196,10 @@ impl ComponentInspector for AnimPlayerInspector {
                                             }
                                         }
                                         AnimParamValue::Trigger(_) => {
-                                            if ui.small_button(format!("⚡ Trigger {k}")).clicked() {
+                                            if ui
+                                                .small_button(tf("inspector.anim_player.trigger_k", &[("k", &k)]) /* ⚡ Trigger {k} */)
+                                                .clicked()
+                                            {
                                                 ui_state.pending_extra_commands.push((
                                                     EngineCommand::AnimSetParam {
                                                         entity: id,
@@ -3993,22 +4222,22 @@ impl ComponentInspector for AnimPlayerInspector {
         // ── Authoring Settings (Edit Mode) ──
         ui.add_enabled_ui(!is_playing, |ui| {
             ui.horizontal(|ui| {
-                changed |= ui.checkbox(&mut ap.enabled, "Enabled").changed();
-                changed |= ui.checkbox(&mut ap.playing, "Auto Play").changed();
+                changed |= ui.checkbox(&mut ap.enabled, t("common.enabled") /* Enabled */).changed();
+                changed |= ui.checkbox(&mut ap.playing, t("common.auto_play") /* Auto Play */).changed();
             });
             changed |= ui
                 .add(
                     egui::Slider::new(&mut ap.speed, 0.0..=3.0)
-                        .text("Speed")
+                        .text(t("inspector.anim_player.speed") /* Speed */)
                         .fixed_decimals(2),
                 )
                 .changed();
 
             // Stepped Pixel FPS selector
             ui.horizontal_wrapped(|ui| {
-                ui.label("Pixel FPS:");
+                ui.label(t("inspector.anim_player.pixel_fps") /* Pixel FPS: */);
                 for &(lbl, preset) in &[
-                    ("Smooth", None),
+                    (t("common.smooth") /* Smooth */, None),
                     ("24", Some(24.0)),
                     ("15", Some(15.0)),
                     ("12", Some(12.0)),
@@ -4026,34 +4255,35 @@ impl ComponentInspector for AnimPlayerInspector {
                 }
             });
             changed |= ui
-                .checkbox(&mut ap.smooth_root_motion, "Smooth Root Motion")
-                .on_hover_text("Keep root translation smooth at display FPS while stepping limb rotations")
+                .checkbox(&mut ap.smooth_root_motion, t("inspector.anim_player.smooth_root_motion") /* Smooth Root Motion */)
+                .on_hover_text(t("inspector.anim_player.keep_root_translation_smooth_display") /* Keep root translation smooth at display FPS while stepping limb rotations */)
                 .changed();
 
             // Default clip selector
             if !ap.clips.is_empty() {
-                let selected_txt = ap
-                    .default_clip
-                    .as_deref()
-                    .unwrap_or("(auto / state machine)");
-                egui::ComboBox::from_label("Default Clip")
-                    .selected_text(selected_txt)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(ap.default_clip.is_none(), "(auto / state machine)")
-                            .clicked()
-                        {
-                            ap.default_clip = None;
-                            changed = true;
-                        }
-                        for c in &ap.clips {
-                            let is_cur = ap.default_clip.as_deref() == Some(c.name.as_str());
-                            if ui.selectable_label(is_cur, &c.name).clicked() {
-                                ap.default_clip = Some(c.name.clone());
+                let auto_lbl = t("inspector.anim_player.auto_state_machine") /* (auto / state machine) */;
+                let selected_txt = ap.default_clip.as_deref().unwrap_or(auto_lbl).to_string();
+                ui.horizontal(|ui| {
+                    ui.label(t("inspector.anim_player.default_clip") /* Default Clip */);
+                    egui::ComboBox::from_id_salt(("anim_default_clip", id.0))
+                        .selected_text(selected_txt)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(ap.default_clip.is_none(), auto_lbl)
+                                .clicked()
+                            {
+                                ap.default_clip = None;
                                 changed = true;
                             }
-                        }
-                    });
+                            for c in &ap.clips {
+                                let is_cur = ap.default_clip.as_deref() == Some(c.name.as_str());
+                                if ui.selectable_label(is_cur, &c.name).clicked() {
+                                    ap.default_clip = Some(c.name.clone());
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
             }
 
             let sm_count = ap
@@ -4061,11 +4291,7 @@ impl ComponentInspector for AnimPlayerInspector {
                 .as_ref()
                 .map(|sm| sm.states.len())
                 .unwrap_or(0);
-            ui.weak(format!(
-                "Clips: {} | States: {} | Open Timeline tab to scrub & inspect tracks",
-                ap.clips.len(),
-                sm_count
-            ));
+            ui.weak(tf("inspector.anim_player.clips_clips_count_states_sm", &[("clips_count", &ap.clips.len()), ("sm_count", &sm_count)]) /* Clips: {clips_count} | States: {sm_count} | Open Timeline tab to scrub & inspect tracks */);
         });
 
         if !is_playing && changed {
@@ -4116,41 +4342,47 @@ impl ComponentInspector for BoneSocketInspector {
         let mut changed = false;
 
         let skels = &ui_state.viewport_ctx.skeleton_entities;
+        let auto_ancestor_lbl = t("inspector.bone_socket.auto_ancestor") /* (Auto Ancestor) */;
         let selected_skel_lbl = match bs.skeleton_entity {
-            None => "(Auto Ancestor)".to_string(),
+            None => auto_ancestor_lbl.to_string(),
             Some(sid) => skels
                 .iter()
                 .find(|(eid, _, _)| eid.0 == sid)
                 .map(|(eid, name, _)| format!("#{} {name}", eid.0))
-                .unwrap_or_else(|| format!("#{sid} (missing)")),
+                .unwrap_or_else(|| {
+                    tf("inspector.bone_socket.sid_missing", &[("sid", &sid)]) /* #{sid} (missing) */
+                }),
         };
-        egui::ComboBox::from_label("Skeleton")
-            .selected_text(selected_skel_lbl)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(bs.skeleton_entity.is_none(), "(Auto Ancestor)")
-                    .clicked()
-                    && bs.skeleton_entity.is_some()
-                {
-                    bs.skeleton_entity = None;
-                    changed = true;
-                }
-                for (eid, name, _) in skels {
-                    let is_sel = bs.skeleton_entity == Some(eid.0);
+        ui.horizontal(|ui| {
+            ui.label(t("inspector.bone_socket.skeleton") /* Skeleton */);
+            egui::ComboBox::from_id_salt(("bone_socket_skel", id.0))
+                .selected_text(selected_skel_lbl)
+                .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(is_sel, format!("#{} {name}", eid.0))
+                        .selectable_label(bs.skeleton_entity.is_none(), auto_ancestor_lbl)
                         .clicked()
-                        && !is_sel
+                        && bs.skeleton_entity.is_some()
                     {
-                        bs.skeleton_entity = Some(eid.0);
+                        bs.skeleton_entity = None;
                         changed = true;
                     }
-                }
-            });
+                    for (eid, name, _) in skels {
+                        let is_sel = bs.skeleton_entity == Some(eid.0);
+                        if ui
+                            .selectable_label(is_sel, format!("#{} {name}", eid.0))
+                            .clicked()
+                            && !is_sel
+                        {
+                            bs.skeleton_entity = Some(eid.0);
+                            changed = true;
+                        }
+                    }
+                });
+        });
 
         // Socket / Bone name edit + quick suggestions from matching skeleton
         ui.horizontal(|ui| {
-            ui.label("Socket");
+            ui.label(t("inspector.bone_socket.socket") /* Socket */);
             if ui
                 .add(egui::TextEdit::singleline(&mut bs.socket_name).desired_width(120.0))
                 .changed()
@@ -4173,7 +4405,7 @@ impl ComponentInspector for BoneSocketInspector {
         if let Some(targets) = suggested_targets {
             if !targets.is_empty() {
                 egui::ComboBox::from_id_salt(("bone_socket_pick", id.0))
-                    .selected_text("Pick socket / bone...")
+                    .selected_text(t("inspector.bone_socket.pick_socket_bone") /* Pick socket / bone... */)
                     .show_ui(ui, |ui| {
                         for t in targets {
                             if ui.selectable_label(bs.socket_name == *t, t).clicked()
@@ -4188,15 +4420,15 @@ impl ComponentInspector for BoneSocketInspector {
         }
 
         ui.horizontal(|ui| {
-            ui.label("Pos");
+            ui.label(t("inspector.bone_socket.pos") /* Pos */);
             changed |= drag_vec3(ui, &mut bs.local_pos, 0.02);
         });
         ui.horizontal(|ui| {
-            ui.label("Rot");
+            ui.label(t("inspector.bone_socket.rot") /* Rot */);
             changed |= drag_vec3(ui, &mut bs.local_rot_deg, 1.0);
         });
         ui.horizontal(|ui| {
-            ui.label("Scl");
+            ui.label(t("inspector.bone_socket.scl") /* Scl */);
             changed |= drag_vec3(ui, &mut bs.local_scale, 0.02);
         });
 
@@ -4248,27 +4480,15 @@ impl ComponentInspector for TerrainInspector {
         let snap = tc.inspect_snapshot();
         let mut changed = false;
 
-        ui.small(format!(
-            "Grid: {}x{} ({}x{} chunks, {:.2}x{:.2}m) | H: [{:.2}, {:.2}] | Edits: {} | Splines: {}",
-            snap.grid_x,
-            snap.grid_z,
-            snap.chunk_counts[0],
-            snap.chunk_counts[1],
-            snap.world_size[0],
-            snap.world_size[1],
-            snap.min_height,
-            snap.max_height,
-            snap.edited_vertex_count,
-            snap.spline_count
-        ));
+        ui.small(tf("inspector.terrain.grid_grid_x_x_grid", &[("grid_x", &snap.grid_x), ("grid_z", &snap.grid_z), ("chunk_counts_0", &snap.chunk_counts[0]), ("chunk_counts_1", &snap.chunk_counts[1]), ("world_size_0", &format!("{:.2}", snap.world_size[0])), ("world_size_1", &format!("{:.2}", snap.world_size[1])), ("min_height", &format!("{:.2}", snap.min_height)), ("max_height", &format!("{:.2}", snap.max_height)), ("edited_vertex_count", &snap.edited_vertex_count), ("spline_count", &snap.spline_count)]) /* Grid: {grid_x}x{grid_z} ({chunk_counts_0}x{chunk_counts_1} chunks, {world_size_0}x{world_size_1}m) | H: [{min_height}, {max_height}] | Edits: {edited_vertex_count} | Splines: {spline_count} */);
 
         let is_playing = ui_state.viewport_ctx.is_playing;
         let mut discrete_edit = false;
 
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button("🔄 Regenerate")
-                .on_hover_text("Clear manual sculpt deltas and regenerate from seed & generator params")
+                .button(t("inspector.terrain.regenerate") /* 🔄 Regenerate */)
+                .on_hover_text(t("inspector.terrain.clear_manual_sculpt_deltas_regenerate") /* Clear manual sculpt deltas and regenerate from seed & generator params */)
                 .clicked()
                 && !is_playing
             {
@@ -4281,8 +4501,8 @@ impl ComponentInspector for TerrainInspector {
                 ));
             }
             if ui
-                .button("🎨 Reclassify Biomes")
-                .on_hover_text("Re-run automatic slope/elevation biome assignment over sculpted heights")
+                .button(t("inspector.terrain.reclassify_biomes") /* 🎨 Reclassify Biomes */)
+                .on_hover_text(t("inspector.terrain.re_run_automatic_slope_elevation") /* Re-run automatic slope/elevation biome assignment over sculpted heights */)
                 .clicked()
                 && !is_playing
             {
@@ -4290,7 +4510,7 @@ impl ComponentInspector for TerrainInspector {
                     .pending_extra_commands
                     .push((EngineCommand::TerrainReclassifyBiomes { entity: id }, None));
             }
-            if ui.small_button("+ River").clicked() && !is_playing {
+            if ui.small_button(t("inspector.terrain.river") /* + River */).clicked() && !is_playing {
                 let half = (snap.world_size[0] * 0.42).max(1.5);
                 ui_state.pending_extra_commands.push((
                     EngineCommand::TerrainAddSpline {
@@ -4310,7 +4530,7 @@ impl ComponentInspector for TerrainInspector {
                     None,
                 ));
             }
-            if ui.small_button("+ Road").clicked() && !is_playing {
+            if ui.small_button(t("inspector.terrain.road") /* + Road */).clicked() && !is_playing {
                 let half = (snap.world_size[0] * 0.42).max(1.5);
                 ui_state.pending_extra_commands.push((
                     EngineCommand::TerrainAddSpline {
@@ -4334,15 +4554,16 @@ impl ComponentInspector for TerrainInspector {
 
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label("Seed");
+            ui.label(t("inspector.terrain.seed") /* Seed */);
             changed |= ui
                 .add(egui::DragValue::new(&mut tc.config.seed).speed(1))
                 .changed();
-            ui.label("Grid");
+            ui.label(t("inspector.terrain.grid") /* Grid */);
             let draft_id = egui::Id::new(("terrain_grid_draft", id.0));
             let (mut gx, mut gz) = ui.data_mut(|d| {
                 *d.get_temp_mut_or_insert_with(draft_id, || (tc.config.grid_x, tc.config.grid_z))
             });
+            let resize_tip = t("inspector.terrain.release_resize_regenerate_terrain_clears") /* Release to resize & regenerate terrain (clears manual vertex deltas) */;
             let rx = ui
                 .add(
                     egui::DragValue::new(&mut gx)
@@ -4350,7 +4571,7 @@ impl ComponentInspector for TerrainInspector {
                         .range(8..=192)
                         .prefix("X:"),
                 )
-                .on_hover_text("Release to resize & regenerate terrain (clears manual vertex deltas)");
+                .on_hover_text(resize_tip);
             let rz = ui
                 .add(
                     egui::DragValue::new(&mut gz)
@@ -4358,7 +4579,7 @@ impl ComponentInspector for TerrainInspector {
                         .range(8..=192)
                         .prefix("Z:"),
                 )
-                .on_hover_text("Release to resize & regenerate terrain (clears manual vertex deltas)");
+                .on_hover_text(resize_tip);
             let active_drag_or_focus =
                 rx.dragged() || rx.has_focus() || rz.dragged() || rz.has_focus();
             if !active_drag_or_focus {
@@ -4389,7 +4610,7 @@ impl ComponentInspector for TerrainInspector {
             ui.data_mut(|d| d.insert_temp(draft_id, (gx, gz)));
         });
         ui.horizontal(|ui| {
-            ui.label("Cell");
+            ui.label(t("inspector.terrain.cell") /* Cell */);
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut tc.config.cell_size)
@@ -4397,7 +4618,7 @@ impl ComponentInspector for TerrainInspector {
                         .range(0.08..=1.5),
                 )
                 .changed();
-            ui.label("Amp");
+            ui.label(t("inspector.terrain.amp") /* Amp */);
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut tc.config.amplitude)
@@ -4405,7 +4626,7 @@ impl ComponentInspector for TerrainInspector {
                         .range(0.0..=12.0),
                 )
                 .changed();
-            ui.label("Freq");
+            ui.label(t("inspector.terrain.freq") /* Freq */);
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut tc.config.frequency)
@@ -4415,7 +4636,7 @@ impl ComponentInspector for TerrainInspector {
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Ridge");
+            ui.label(t("inspector.terrain.ridge") /* Ridge */);
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut tc.config.ridge_weight)
@@ -4423,7 +4644,7 @@ impl ComponentInspector for TerrainInspector {
                         .range(0.0..=1.0),
                 )
                 .changed();
-            ui.label("Island");
+            ui.label(t("inspector.terrain.island") /* Island */);
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut tc.config.island_falloff)
@@ -4431,7 +4652,7 @@ impl ComponentInspector for TerrainInspector {
                         .range(0.0..=1.0),
                 )
                 .changed();
-            ui.label("Erosion");
+            ui.label(t("inspector.terrain.erosion") /* Erosion */);
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut tc.config.erosion_iterations)
@@ -4442,7 +4663,7 @@ impl ComponentInspector for TerrainInspector {
         });
         ui.horizontal(|ui| {
             let mut has_terrace = tc.config.terrace_steps.is_some();
-            if ui.checkbox(&mut has_terrace, "Terraces").changed() {
+            if ui.checkbox(&mut has_terrace, t("inspector.terrain.terraces") /* Terraces */).changed() {
                 tc.config.terrace_steps = if has_terrace { Some(6) } else { None };
                 changed = true;
             }
@@ -4452,7 +4673,7 @@ impl ComponentInspector for TerrainInspector {
                     .changed();
             }
             let mut has_water = tc.config.water_level.is_some();
-            if ui.checkbox(&mut has_water, "Water").changed() {
+            if ui.checkbox(&mut has_water, t("inspector.terrain.water") /* Water */).changed() {
                 tc.config.water_level = if has_water { Some(-0.2) } else { None };
                 changed = true;
             }
@@ -4464,7 +4685,7 @@ impl ComponentInspector for TerrainInspector {
         });
         ui.horizontal(|ui| {
             changed |= ui
-                .checkbox(&mut tc.config.contour_enabled, "Contour Ribbon")
+                .checkbox(&mut tc.config.contour_enabled, t("inspector.terrain.contour_ribbon") /* Contour Ribbon */)
                 .changed();
             if tc.config.contour_enabled {
                 changed |= ui
@@ -4477,12 +4698,12 @@ impl ComponentInspector for TerrainInspector {
                     .changed();
             }
             changed |= ui
-                .checkbox(&mut tc.config.cliff_fill_enabled, "Cliff Fill")
+                .checkbox(&mut tc.config.cliff_fill_enabled, t("inspector.terrain.cliff_fill") /* Cliff Fill */)
                 .changed();
         });
         ui.horizontal(|ui| {
             changed |= ui
-                .checkbox(&mut tc.config.scatter_enabled, "Scatter")
+                .checkbox(&mut tc.config.scatter_enabled, t("inspector.terrain.scatter") /* Scatter */)
                 .changed();
             if tc.config.scatter_enabled {
                 changed |= ui
@@ -4490,11 +4711,11 @@ impl ComponentInspector for TerrainInspector {
                         egui::DragValue::new(&mut tc.config.scatter_density)
                             .speed(0.05)
                             .range(0.0..=2.5)
-                            .prefix("Dens:"),
+                            .prefix(t("inspector.terrain.dens") /* Dens: */),
                     )
                     .changed();
             }
-            ui.label("Splat×");
+            ui.label(t("inspector.terrain.splat") /* Splat× */);
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut tc.config.splat_scale)
@@ -4504,14 +4725,15 @@ impl ComponentInspector for TerrainInspector {
                 .changed();
         });
 
-        egui::CollapsingHeader::new(format!("Interactive Trails (active={})", snap.active_trail_count))
+        egui::CollapsingHeader::new(tf("inspector.terrain.interactive_trails_active_active_trail", &[("active_trail_count", &snap.active_trail_count)]) /* Interactive Trails (active={active_trail_count}) */)
+            .id_salt(("terrain_trails", id.0))
             .default_open(false)
             .show(ui, |ui| {
                 changed |= ui
-                    .checkbox(&mut tc.trails_config.enabled, "Enable GPU TerrainTrails")
+                    .checkbox(&mut tc.trails_config.enabled, t("inspector.terrain.enable_gpu_terraintrails") /* Enable GPU TerrainTrails */)
                     .changed();
                 ui.horizontal(|ui| {
-                    ui.label("Decay(s)");
+                    ui.label(t("inspector.terrain.decay_s") /* Decay(s) */);
                     changed |= ui
                         .add(
                             egui::DragValue::new(&mut tc.trails_config.decay_seconds)
@@ -4519,7 +4741,7 @@ impl ComponentInspector for TerrainInspector {
                                 .range(0.5..=30.0),
                         )
                         .changed();
-                    ui.label("RippleSpd");
+                    ui.label(t("inspector.terrain.ripplespd") /* RippleSpd */);
                     changed |= ui
                         .add(
                             egui::DragValue::new(&mut tc.trails_config.ripple_speed)
@@ -4530,7 +4752,8 @@ impl ComponentInspector for TerrainInspector {
                 });
             });
 
-        egui::CollapsingHeader::new(format!("Biomes ({})", tc.biomes.len()))
+        egui::CollapsingHeader::new(tf("inspector.terrain.biomes_biomes_count", &[("biomes_count", &tc.biomes.len())]) /* Biomes ({biomes_count}) */)
+            .id_salt(("terrain_biomes", id.0))
             .default_open(false)
             .show(ui, |ui| {
                 for (i, b) in tc.biomes.iter_mut().enumerate() {
@@ -4544,7 +4767,8 @@ impl ComponentInspector for TerrainInspector {
             });
 
         if !tc.splines.is_empty() {
-            egui::CollapsingHeader::new(format!("Splines ({})", tc.splines.len()))
+            egui::CollapsingHeader::new(tf("inspector.terrain.splines_splines_count", &[("splines_count", &tc.splines.len())]) /* Splines ({splines_count}) */)
+                .id_salt(("terrain_splines", id.0))
                 .default_open(false)
                 .show(ui, |ui| {
                     let mut remove_idx = None;
@@ -4627,7 +4851,7 @@ impl ComponentInspector for PcgWorldInspector {
 
         // Recipe Name (commit on focus loss / Enter)
         ui.horizontal(|ui| {
-            ui.label("Recipe:");
+            ui.label(t("inspector.pcg_world.recipe") /* Recipe: */);
             let name_id = ui.make_persistent_id(("pcg_recipe_name", id.0));
             if !ui.memory(|m| m.has_focus(name_id))
                 && ui_state.pcg_recipe_name_draft != pcg.recipe.name
@@ -4651,11 +4875,11 @@ impl ComponentInspector for PcgWorldInspector {
 
         // Seed + Zone coordinate controls
         ui.horizontal(|ui| {
-            ui.label("Seed:");
+            ui.label(t("common.seed") /* Seed: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut pcg.recipe.seed).speed(1))
                 .changed();
-            ui.label("Zone:");
+            ui.label(t("inspector.pcg_world.zone") /* Zone: */);
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut pcg.recipe.zone.qx)
@@ -4698,24 +4922,14 @@ impl ComponentInspector for PcgWorldInspector {
             .filter(|n| matches!(n, PcgNode::WatershedRiver { .. }))
             .count();
 
-        ui.small(format!(
-            "Grid: {}x{} ({:.2}m) | Nodes: {} | Climate: {} | Biomes: {} | Rivers: {} | Rules: {}",
-            pcg.recipe.grid_x,
-            pcg.recipe.grid_z,
-            pcg.recipe.cell_size,
-            pcg.recipe.nodes.len(),
-            climate_nodes,
-            biome_count,
-            river_nodes,
-            grammar_rules,
-        ));
+        ui.small(tf("inspector.pcg_world.grid_grid_x_x_grid", &[("grid_x", &pcg.recipe.grid_x), ("grid_z", &pcg.recipe.grid_z), ("cell_size", &format!("{:.2}", pcg.recipe.cell_size)), ("nodes_count", &pcg.recipe.nodes.len()), ("climate_nodes", &climate_nodes), ("biome_count", &biome_count), ("river_nodes", &river_nodes), ("grammar_rules", &grammar_rules)]) /* Grid: {grid_x}x{grid_z} ({cell_size}m) | Nodes: {nodes_count} | Climate: {climate_nodes} | Biomes: {biome_count} | Rivers: {river_nodes} | Rules: {grammar_rules} */);
         if pcg.last_compiled_hash != 0 {
-            ui.weak(format!("Compiled Hash: 0x{:016X}", pcg.last_compiled_hash));
+            ui.weak(tf("inspector.pcg_world.compiled_hash_0x_last_compiled", &[("last_compiled_hash", &format!("{:016X}", pcg.last_compiled_hash))]) /* Compiled Hash: 0x{last_compiled_hash} */);
         }
 
         ui.horizontal(|ui| {
             if ui
-                .checkbox(&mut pcg.auto_compile_on_load, "Auto-Compile on Load")
+                .checkbox(&mut pcg.auto_compile_on_load, t("inspector.pcg_world.auto_compile_on_load") /* Auto-Compile on Load */)
                 .changed()
             {
                 changed = true;
@@ -4725,10 +4939,8 @@ impl ComponentInspector for PcgWorldInspector {
 
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button("🌍 Recompile World")
-                .on_hover_text(
-                    "Deterministically compile this PCG recipe into Terrain, Chemistry Field, and Destructible Landmarks",
-                )
+                .button(t("inspector.pcg_world.recompile_world") /* 🌍 Recompile World */)
+                .on_hover_text(t("inspector.pcg_world.deterministically_compile_this_pcg_recipe") /* Deterministically compile this PCG recipe into Terrain, Chemistry Field, and Destructible Landmarks */)
                 .clicked()
                 && !is_playing
             {
@@ -4742,8 +4954,8 @@ impl ComponentInspector for PcgWorldInspector {
                 ));
             }
             if ui
-                .small_button("+ Additive Compile")
-                .on_hover_text("Compile recipe into the existing scene without clearing other entities")
+                .small_button(t("inspector.pcg_world.additive_compile") /* + Additive Compile */)
+                .on_hover_text(t("inspector.pcg_world.compile_recipe_into_existing_scene") /* Compile recipe into the existing scene without clearing other entities */)
                 .clicked()
                 && !is_playing
             {
@@ -4823,46 +5035,34 @@ impl ComponentInspector for EnvironmentFieldInspector {
         let mut discrete_edit = false;
 
         // Grid dimensions & temperature stats
-        ui.small(format!(
-            "Grid: {}x{} ({:.2}m cell, {:.1}x{:.1}m) | Steps: {} | Overrides: {}",
-            snap.grid_x,
-            snap.grid_z,
-            snap.cell_size,
-            snap.world_size[0],
-            snap.world_size[1],
-            snap.step_count,
-            snap.sparse_override_count,
-        ));
-        ui.small(format!(
-            "Temp: [{:.1}°C, {:.1}°C] (avg {:.1}°C) | Max Updraft: {:.2}",
-            snap.min_temp_c, snap.max_temp_c, snap.avg_temp_c, snap.max_updraft_y,
-        ));
+        ui.small(tf("inspector.environment_field.grid_grid_x_x_grid", &[("grid_x", &snap.grid_x), ("grid_z", &snap.grid_z), ("cell_size", &format!("{:.2}", snap.cell_size)), ("world_size_0", &format!("{:.1}", snap.world_size[0])), ("world_size_1", &format!("{:.1}", snap.world_size[1])), ("step_count", &snap.step_count), ("sparse_override_coun", &snap.sparse_override_count)]) /* Grid: {grid_x}x{grid_z} ({cell_size}m cell, {world_size_0}x{world_size_1}m) | Steps: {step_count} | Overrides: {sparse_override_coun} */);
+        ui.small(tf("inspector.environment_field.temp_min_temp_c_c", &[("min_temp_c", &format!("{:.1}", snap.min_temp_c)), ("max_temp_c", &format!("{:.1}", snap.max_temp_c)), ("avg_temp_c", &format!("{:.1}", snap.avg_temp_c)), ("max_updraft_y", &format!("{:.2}", snap.max_updraft_y))]) /* Temp: [{min_temp_c}°C, {max_temp_c}°C] (avg {avg_temp_c}°C) | Max Updraft: {max_updraft_y} */);
 
         // Active elemental cell counters
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(
                 element_ring_color(ElementKind::Fire),
-                format!("🔥 Burn: {}", snap.active_burn_cells),
+                tf("inspector.environment_field.burn_active_burn_cells", &[("active_burn_cells", &snap.active_burn_cells)]) /* 🔥 Burn: {active_burn_cells} */,
             );
             ui.colored_label(
                 egui::Color32::from_rgb(175, 170, 175),
-                format!("⬛ Char: {}", snap.charred_cells),
+                tf("inspector.environment_field.char_charred_cells", &[("charred_cells", &snap.charred_cells)]) /* ⬛ Char: {charred_cells} */,
             );
             ui.colored_label(
                 element_ring_color(ElementKind::Water),
-                format!("💧 Wet: {}", snap.wet_cells),
+                tf("inspector.environment_field.wet_wet_cells", &[("wet_cells", &snap.wet_cells)]) /* 💧 Wet: {wet_cells} */,
             );
             ui.colored_label(
                 element_ring_color(ElementKind::Frost),
-                format!("❄ Frost: {}", snap.frozen_cells),
+                tf("inspector.environment_field.frost_frozen_cells", &[("frozen_cells", &snap.frozen_cells)]) /* ❄ Frost: {frozen_cells} */,
             );
             ui.colored_label(
                 element_ring_color(ElementKind::Electricity),
-                format!("⚡ Charge: {}", snap.charged_cells),
+                tf("inspector.environment_field.charge_charged_cells", &[("charged_cells", &snap.charged_cells)]) /* ⚡ Charge: {charged_cells} */,
             );
             ui.colored_label(
                 element_ring_color(ElementKind::Oil),
-                format!("🛢 Oil: {}", snap.oil_cells),
+                tf("inspector.environment_field.oil_oil_cells", &[("oil_cells", &snap.oil_cells)]) /* 🛢 Oil: {oil_cells} */,
             );
         });
 
@@ -4871,12 +5071,12 @@ impl ComponentInspector for EnvironmentFieldInspector {
         // Edit-mode configuration (Enable toggle + Wind XZ sliders)
         ui.add_enabled_ui(!is_playing, |ui| {
             ui.horizontal(|ui| {
-                if ui.checkbox(&mut ef.enabled, "Enabled").changed() {
+                if ui.checkbox(&mut ef.enabled, t("common.enabled") /* Enabled */).changed() {
                     changed = true;
                     discrete_edit = true;
                 }
                 if ui
-                    .checkbox(&mut ef.seed_from_scene_terrain, "Seed from Terrain")
+                    .checkbox(&mut ef.seed_from_scene_terrain, t("inspector.environment_field.seed_from_terrain") /* Seed from Terrain */)
                     .changed()
                 {
                     changed = true;
@@ -4887,24 +5087,24 @@ impl ComponentInspector for EnvironmentFieldInspector {
             changed |= ui
                 .add(
                     egui::Slider::new(&mut ef.config.base_wind_xz[0], -10.0..=10.0)
-                        .text("Wind X")
+                        .text(t("inspector.environment_field.wind_x") /* Wind X */)
                         .clamping(egui::SliderClamping::Always),
                 )
                 .changed();
             changed |= ui
                 .add(
                     egui::Slider::new(&mut ef.config.base_wind_xz[1], -10.0..=10.0)
-                        .text("Wind Z")
+                        .text(t("inspector.environment_field.wind_z") /* Wind Z */)
                         .clamping(egui::SliderClamping::Always),
                 )
                 .changed();
 
-            egui::CollapsingHeader::new("Field Dimensions & Rates")
+            egui::CollapsingHeader::new(t("inspector.environment_field.field_dimensions_rates") /* Field Dimensions & Rates */)
                 .id_salt(("env_field_rates", id.0))
                 .default_open(false)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Grid:");
+                        ui.label(t("inspector.environment_field.grid") /* Grid: */);
                         changed |= ui
                             .add(
                                 egui::DragValue::new(&mut ef.config.grid_x)
@@ -4926,32 +5126,32 @@ impl ComponentInspector for EnvironmentFieldInspector {
                                 egui::DragValue::new(&mut ef.config.cell_size)
                                     .speed(0.01)
                                     .range(0.08..=2.0)
-                                    .prefix("Cell:"),
+                                    .prefix(t("inspector.environment_field.cell") /* Cell: */),
                             )
                             .changed();
                     });
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut ef.config.fire_spread_rate, 0.0..=4.0)
-                                .text("Fire Spread"),
+                                .text(t("inspector.environment_field.fire_spread") /* Fire Spread */),
                         )
                         .changed();
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut ef.config.wind_advection, 0.0..=2.5)
-                                .text("Wind Advect"),
+                                .text(t("inspector.environment_field.wind_advect") /* Wind Advect */),
                         )
                         .changed();
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut ef.config.cooling_rate, 0.02..=2.0)
-                                .text("Cooling"),
+                                .text(t("inspector.environment_field.cooling") /* Cooling */),
                         )
                         .changed();
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut ef.config.ecology_regrowth_rate, 0.0..=0.5)
-                                .text("Regrowth"),
+                                .text(t("inspector.environment_field.regrowth") /* Regrowth */),
                         )
                         .changed();
                 });
@@ -4968,8 +5168,8 @@ impl ComponentInspector for EnvironmentFieldInspector {
 
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button("⏭ Step 10 Ticks")
-                .on_hover_text("Advance cellular chemistry simulation by 10 ticks")
+                .button(t("inspector.environment_field.step_10_ticks") /* ⏭ Step 10 Ticks */)
+                .on_hover_text(t("inspector.environment_field.advance_cellular_chemistry_simulation_10") /* Advance cellular chemistry simulation by 10 ticks */)
                 .clicked()
             {
                 ui_state.pending_extra_commands.push((
@@ -4984,16 +5184,17 @@ impl ComponentInspector for EnvironmentFieldInspector {
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.small("Quick Inject:");
+            ui.small(t("inspector.environment_field.quick_inject") /* Quick Inject: */);
             for el in CHEM_BRUSH_ELEMENTS {
                 if ui
                     .small_button(
                         egui::RichText::new(element_label(el)).color(element_ring_color(el)),
                     )
-                    .on_hover_text(format!(
-                        "Test-inject {:?} at ({:.1}, {:.1}) radius=1.5",
-                        el, center_xz[0], center_xz[1]
-                    ))
+                    .on_hover_text({
+                        let cx = center_xz[0];
+                        let cz = center_xz[1];
+                        tf("inspector.environment_field.test_inject_el_cx_cz", &[("el", &format!("{:?}", el)), ("cx", &format!("{:.1}", cx)), ("cz", &format!("{:.1}", cz))]) /* Test-inject {el} at ({cx}, {cz}) radius=1.5 */
+                    })
                     .clicked()
                 {
                     ui_state.pending_extra_commands.push((
@@ -5047,16 +5248,7 @@ fn voxel_recipe_kind_label(recipe: &VoxelRecipe) -> &'static str {
 }
 
 fn footprint_label(fp: FootprintShape) -> &'static str {
-    match fp {
-        FootprintShape::SoftGaussian => "SoftGaussian",
-        FootprintShape::HardDisc => "HardDisc",
-        FootprintShape::Square => "Square",
-        FootprintShape::Diamond => "Diamond",
-        FootprintShape::Chip => "Chip",
-        FootprintShape::Cross => "Cross",
-        FootprintShape::Star => "Star",
-        FootprintShape::Wedge => "Wedge",
-    }
+    footprint_shape_label(fp)
 }
 
 fn anchor_policy_label(policy: &AnchorPolicy) -> &'static str {
@@ -5111,22 +5303,28 @@ impl ComponentInspector for DestructibleVoxelInspector {
 
         // Recipe selector & dimensions
         let cur_recipe = voxel_recipe_kind_label(&dv.recipe);
+        let recipe_choices: &[(&str, &str)] = &[
+            ("Watchtower", t("inspector.destructible_voxel.watchtower") /* Watchtower */),
+            ("WoodenBridge", t("inspector.destructible_voxel.woodenbridge") /* WoodenBridge */),
+            ("StoneWall", t("inspector.destructible_voxel.stonewall") /* StoneWall */),
+            ("CrateStack", t("inspector.destructible_voxel.cratestack") /* CrateStack */),
+            ("OilBarrel", t("inspector.destructible_voxel.oilbarrel") /* OilBarrel */),
+            ("Custom (Compressed)", t("inspector.destructible_voxel.custom_compressed") /* Custom (Compressed) */),
+            ("Vox Asset", t("inspector.destructible_voxel.vox_asset") /* Vox Asset */),
+        ];
+        let cur_recipe_disp = recipe_choices
+            .iter()
+            .find(|(k, _)| *k == cur_recipe)
+            .map(|(_, d)| *d)
+            .unwrap_or(cur_recipe);
         ui.horizontal(|ui| {
-            ui.label("Recipe:");
+            ui.label(t("inspector.destructible_voxel.recipe") /* Recipe: */);
             egui::ComboBox::from_id_salt(("destruct_recipe_combo", id.0))
-                .selected_text(cur_recipe)
+                .selected_text(cur_recipe_disp)
                 .width(135.0)
                 .show_ui(ui, |ui| {
-                    for name in [
-                        "Watchtower",
-                        "WoodenBridge",
-                        "StoneWall",
-                        "CrateStack",
-                        "OilBarrel",
-                        "Custom (Compressed)",
-                        "Vox Asset",
-                    ] {
-                        if ui.selectable_label(cur_recipe == name, name).clicked()
+                    for &(name, disp) in recipe_choices {
+                        if ui.selectable_label(cur_recipe == name, disp).clicked()
                             && cur_recipe != name
                         {
                             dv.recipe = match name {
@@ -5195,7 +5393,7 @@ impl ComponentInspector for DestructibleVoxelInspector {
         } = dv.recipe
         {
             ui.horizontal(|ui| {
-                ui.label("Asset URI:");
+                ui.label(t("inspector.destructible_voxel.asset_uri") /* Asset URI: */);
                 if ui
                     .add_enabled(!is_playing, egui::TextEdit::singleline(uri).desired_width(155.0))
                     .changed()
@@ -5204,7 +5402,7 @@ impl ComponentInspector for DestructibleVoxelInspector {
                 }
                 if ui
                     .add_enabled(!is_playing, egui::Button::new("..."))
-                    .on_hover_text("Pick an external MagicaVoxel .vox file to link")
+                    .on_hover_text(t("inspector.destructible_voxel.pick_external_magicavoxel_vox_file") /* Pick an external MagicaVoxel .vox file to link */)
                     .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new()
@@ -5221,7 +5419,7 @@ impl ComponentInspector for DestructibleVoxelInspector {
                 if ui
                     .add_enabled(
                         !is_playing,
-                        egui::Checkbox::new(preserve_palette, "Preserve Palette"),
+                        egui::Checkbox::new(preserve_palette, t("inspector.destructible_voxel.preserve_palette") /* Preserve Palette */),
                     )
                     .changed()
                 {
@@ -5229,15 +5427,21 @@ impl ComponentInspector for DestructibleVoxelInspector {
                     discrete_edit = true;
                 }
                 if ui
-                    .add_enabled(!is_playing && !uri.trim().is_empty(), egui::Button::new("🔄 Reload Asset"))
-                    .on_hover_text("Re-read external .vox from disk while keeping entity palette & damage overrides")
+                    .add_enabled(
+                        !is_playing && !uri.trim().is_empty(),
+                        egui::Button::new(t("inspector.destructible_voxel.reload_asset") /* 🔄 Reload Asset */),
+                    )
+                    .on_hover_text(t("inspector.destructible_voxel.re_read_external_vox_from") /* Re-read external .vox from disk while keeping entity palette & damage overrides */)
                     .clicked()
                 {
                     ui_state.pending_reload_destruct_asset = Some(id);
                 }
                 if ui
-                    .add_enabled(!is_playing && !uri.trim().is_empty(), egui::Button::new("📦 Bake Inline"))
-                    .on_hover_text("Snapshot external .vox & palette into self-contained compressed inline voxels (Undoable)")
+                    .add_enabled(
+                        !is_playing && !uri.trim().is_empty(),
+                        egui::Button::new(t("inspector.destructible_voxel.bake_inline") /* 📦 Bake Inline */),
+                    )
+                    .on_hover_text(t("inspector.destructible_voxel.snapshot_external_vox_palette_into") /* Snapshot external .vox & palette into self-contained compressed inline voxels (Undoable) */)
                     .clicked()
                 {
                     ui_state.pending_bake_destruct_inline = Some(id);
@@ -5247,15 +5451,7 @@ impl ComponentInspector for DestructibleVoxelInspector {
         }
 
         // Solid voxel stats & Structural Integrity progress bar (0%..100%)
-        ui.small(format!(
-            "Solid Voxels: {} / {} | Mass: {:.1} | Gen: {} | Overrides: {} | Palette: {}",
-            snap.current_solid_count,
-            snap.initial_solid_count,
-            snap.total_mass,
-            snap.generation,
-            snap.override_count,
-            snap.custom_material_count,
-        ));
+        ui.small(tf("inspector.destructible_voxel.solid_voxels_current_solid_count", &[("current_solid_count", &snap.current_solid_count), ("initial_solid_count", &snap.initial_solid_count), ("total_mass", &format!("{:.1}", snap.total_mass)), ("generation", &snap.generation), ("override_count", &snap.override_count), ("custom_material_coun", &snap.custom_material_count)]) /* Solid Voxels: {current_solid_count} / {initial_solid_count} | Mass: {total_mass} | Gen: {generation} | Overrides: {override_count} | Palette: {custom_material_coun} */);
 
         let integrity = if snap.integrity.is_finite() {
             snap.integrity.clamp(0.0, 1.0)
@@ -5271,7 +5467,7 @@ impl ComponentInspector for DestructibleVoxelInspector {
         };
         ui.add(
             egui::ProgressBar::new(integrity)
-                .text(format!("Structural Integrity: {:.0}%", integrity * 100.0))
+                .text(tf("inspector.destructible_voxel.structural_integrity_integrity", &[("integrity", &format!("{:.0}", integrity * 100.0))]) /* Structural Integrity: {integrity}% */)
                 .fill(bar_color),
         );
 
@@ -5281,21 +5477,29 @@ impl ComponentInspector for DestructibleVoxelInspector {
         changed |= ui
             .add(
                 egui::Slider::new(&mut dv.voxel_size, 0.04..=1.0)
-                    .text("Voxel Size")
+                    .text(t("inspector.destructible_voxel.voxel_size") /* Voxel Size */)
                     .clamping(egui::SliderClamping::Always),
             )
             .changed();
 
         // Anchor Policy selector
         let cur_anchor = anchor_policy_label(&dv.anchor_policy);
+        let anchor_disp = match cur_anchor {
+            "BottomLayer" => t("inspector.destructible_voxel.bottomlayer") /* BottomLayer */,
+            "NoneFreeFloating" => t("inspector.destructible_voxel.nonefreefloating") /* NoneFreeFloating */,
+            _ => t("inspector.destructible_voxel.explicitcoords") /* ExplicitCoords */,
+        };
         ui.horizontal(|ui| {
-            ui.label("Anchor Policy:");
+            ui.label(t("inspector.destructible_voxel.anchor_policy") /* Anchor Policy: */);
             egui::ComboBox::from_id_salt(("destruct_anchor_combo", id.0))
-                .selected_text(cur_anchor)
+                .selected_text(anchor_disp)
                 .width(145.0)
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(cur_anchor == "BottomLayer", "BottomLayer")
+                        .selectable_label(
+                            cur_anchor == "BottomLayer",
+                            t("inspector.destructible_voxel.bottomlayer") /* BottomLayer */,
+                        )
                         .clicked()
                         && cur_anchor != "BottomLayer"
                     {
@@ -5304,7 +5508,10 @@ impl ComponentInspector for DestructibleVoxelInspector {
                         discrete_edit = true;
                     }
                     if ui
-                        .selectable_label(cur_anchor == "NoneFreeFloating", "NoneFreeFloating")
+                        .selectable_label(
+                            cur_anchor == "NoneFreeFloating",
+                            t("inspector.destructible_voxel.nonefreefloating") /* NoneFreeFloating */,
+                        )
                         .clicked()
                         && cur_anchor != "NoneFreeFloating"
                     {
@@ -5313,7 +5520,10 @@ impl ComponentInspector for DestructibleVoxelInspector {
                         discrete_edit = true;
                     }
                     if ui
-                        .selectable_label(cur_anchor == "ExplicitCoords", "ExplicitCoords")
+                        .selectable_label(
+                            cur_anchor == "ExplicitCoords",
+                            t("inspector.destructible_voxel.explicitcoords") /* ExplicitCoords */,
+                        )
                         .clicked()
                         && cur_anchor != "ExplicitCoords"
                     {
@@ -5329,7 +5539,7 @@ impl ComponentInspector for DestructibleVoxelInspector {
         // Micro-debris threshold
         let mut micro = dv.micro_debris_threshold.min(64) as u32;
         if ui
-            .add(egui::Slider::new(&mut micro, 0..=64).text("Micro-Debris Thresh"))
+            .add(egui::Slider::new(&mut micro, 0..=64).text(t("inspector.destructible_voxel.micro_debris_thresh") /* Micro-Debris Thresh */))
             .changed()
         {
             dv.micro_debris_threshold = micro as usize;
@@ -5365,11 +5575,7 @@ impl ComponentInspector for DestructibleVoxelInspector {
             }
         }
 
-        egui::CollapsingHeader::new(format!(
-            "🎨 Material Palette ({} slots, {} custom)",
-            visible_slots.len(),
-            dv.palette.len()
-        ))
+        egui::CollapsingHeader::new(tf("inspector.destructible_voxel.material_palette_visible_slots_count", &[("visible_slots_count", &visible_slots.len()), ("palette_count", &dv.palette.len())]) /* 🎨 Material Palette ({visible_slots_count} slots, {palette_count} custom) */)
         .id_salt(("destruct_palette_hdr", id.0))
         .default_open(!dv.palette.is_empty())
         .show(ui, |ui| {
@@ -5402,18 +5608,15 @@ impl ComponentInspector for DestructibleVoxelInspector {
                     });
                     if ui
                         .add(btn)
-                        .on_hover_text(format!(
-                            "Slot #{sid}: {} ({:?})\nHardness: {:.2} | Density: {:.2} | Flamm: {:.2}",
-                            def.name, def.base_kind, def.hardness, def.density, def.flammability
-                        ))
+                        .on_hover_text(tf("inspector.destructible_voxel.slot_sid_name_base_kind", &[("sid", &sid), ("name", &def.name), ("base_kind", &format!("{:?}", def.base_kind)), ("hardness", &format!("{:.2}", def.hardness)), ("density", &format!("{:.2}", def.density)), ("flammability", &format!("{:.2}", def.flammability))]) /* Slot #{sid}: {name} ({base_kind})\nHardness: {hardness} | Density: {density} | Flamm: {flammability} */)
                         .clicked()
                     {
                         ui_state.destruct_selected_slot = sid;
                     }
                 }
                 if ui
-                    .add_enabled(!is_playing, egui::Button::new("+ Custom"))
-                    .on_hover_text("Allocate a new custom material slot (8..=255)")
+                    .add_enabled(!is_playing, egui::Button::new(t("inspector.destructible_voxel.custom") /* + Custom */))
+                    .on_hover_text(t("inspector.destructible_voxel.allocate_new_custom_material_slot") /* Allocate a new custom material slot (8..=255) */)
                     .clicked()
                 {
                     let mut next_slot = None;
@@ -5459,11 +5662,11 @@ impl ComponentInspector for DestructibleVoxelInspector {
                 let mut slot_discrete = false;
 
                 ui.horizontal(|ui| {
-                    ui.strong(format!("Slot #{sel_slot}"));
+                    ui.strong(tf("inspector.destructible_voxel.slot_sel_slot", &[("sel_slot", &sel_slot)]) /* Slot #{sel_slot} */);
                     if dv.palette.get(sel_slot).is_some()
                         && ui
-                            .add_enabled(!is_playing, egui::Button::new("Reset Slot").small())
-                            .on_hover_text("Remove entity-level override for this slot")
+                            .add_enabled(!is_playing, egui::Button::new(t("inspector.destructible_voxel.reset_slot") /* Reset Slot */).small())
+                            .on_hover_text(t("inspector.destructible_voxel.remove_entity_level_override_this") /* Remove entity-level override for this slot */)
                             .clicked()
                     {
                         dv.palette.remove(sel_slot);
@@ -5474,7 +5677,7 @@ impl ComponentInspector for DestructibleVoxelInspector {
 
                 ui.add_enabled_ui(!is_playing, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Name:");
+                        ui.label(t("inspector.destructible_voxel.name") /* Name: */);
                         if ui
                             .add(egui::TextEdit::singleline(&mut def.name).desired_width(130.0))
                             .changed()
@@ -5482,10 +5685,22 @@ impl ComponentInspector for DestructibleVoxelInspector {
                             slot_changed = true;
                         }
                     });
+                    let vox_mat_label = |k: VoxelMaterialKind| -> &'static str {
+                        match k {
+                            VoxelMaterialKind::Empty => t("inspector.destructible_voxel.empty") /* Empty */,
+                            VoxelMaterialKind::Stone => t("inspector.destructible_voxel.stone") /* Stone */,
+                            VoxelMaterialKind::Wood => t("inspector.destructible_voxel.wood") /* Wood */,
+                            VoxelMaterialKind::Brick => t("inspector.destructible_voxel.brick") /* Brick */,
+                            VoxelMaterialKind::Metal => t("inspector.destructible_voxel.metal") /* Metal */,
+                            VoxelMaterialKind::Ice => t("inspector.destructible_voxel.ice") /* Ice */,
+                            VoxelMaterialKind::Glass => t("inspector.destructible_voxel.glass") /* Glass */,
+                            VoxelMaterialKind::Explosive => t("inspector.destructible_voxel.explosive") /* Explosive */,
+                        }
+                    };
                     ui.horizontal(|ui| {
-                        ui.label("Base Kind:");
+                        ui.label(t("inspector.destructible_voxel.base_kind") /* Base Kind: */);
                         egui::ComboBox::from_id_salt(("destruct_mat_base", id.0, sel_slot))
-                            .selected_text(format!("{:?}", def.base_kind))
+                            .selected_text(vox_mat_label(def.base_kind))
                             .width(105.0)
                             .show_ui(ui, |ui| {
                                 for k in [
@@ -5498,7 +5713,7 @@ impl ComponentInspector for DestructibleVoxelInspector {
                                     VoxelMaterialKind::Explosive,
                                 ] {
                                     if ui
-                                        .selectable_label(def.base_kind == k, format!("{k:?}"))
+                                        .selectable_label(def.base_kind == k, vox_mat_label(k))
                                         .clicked()
                                         && def.base_kind != k
                                     {
@@ -5511,17 +5726,17 @@ impl ComponentInspector for DestructibleVoxelInspector {
                     });
 
                     ui.horizontal(|ui| {
-                        ui.label("Outer:");
+                        ui.label(t("inspector.destructible_voxel.outer") /* Outer: */);
                         if ui.color_edit_button_srgb(&mut def.color).changed() {
                             slot_changed = true;
                         }
-                        ui.label("Inner:");
+                        ui.label(t("inspector.destructible_voxel.inner") /* Inner: */);
                         if ui.color_edit_button_srgb(&mut def.inner_color).changed() {
                             slot_changed = true;
                         }
                         if ui
-                            .button("Auto")
-                            .on_hover_text("Derive fractured inner color from outer RGB")
+                            .button(t("common.auto") /* Auto */)
+                            .on_hover_text(t("inspector.destructible_voxel.derive_fractured_inner_color_from") /* Derive fractured inner color from outer RGB */)
                             .clicked()
                         {
                             def.inner_color = derive_inner_color(def.color);
@@ -5533,39 +5748,39 @@ impl ComponentInspector for DestructibleVoxelInspector {
                     slot_changed |= ui
                         .add(
                             egui::Slider::new(&mut def.hardness, 0.05..=20.0)
-                                .text("Hardness")
+                                .text(t("inspector.destructible_voxel.hardness") /* Hardness */)
                                 .clamping(egui::SliderClamping::Always),
                         )
                         .changed();
                     slot_changed |= ui
                         .add(
                             egui::Slider::new(&mut def.density, 0.05..=20.0)
-                                .text("Density")
+                                .text(t("inspector.destructible_voxel.density") /* Density */)
                                 .clamping(egui::SliderClamping::Always),
                         )
                         .changed();
                     slot_changed |= ui
                         .add(
                             egui::Slider::new(&mut def.flammability, 0.0..=1.0)
-                                .text("Flammability")
+                                .text(t("inspector.destructible_voxel.flammability") /* Flammability */)
                                 .clamping(egui::SliderClamping::Always),
                         )
                         .changed();
                     slot_changed |= ui
                         .add(
                             egui::Slider::new(&mut def.conductivity, 0.0..=1.0)
-                                .text("Conductivity")
+                                .text(t("inspector.destructible_voxel.conductivity") /* Conductivity */)
                                 .clamping(egui::SliderClamping::Always),
                         )
                         .changed();
-                    if ui.checkbox(&mut def.meltable, "Meltable by Heat").changed() {
+                    if ui.checkbox(&mut def.meltable, t("inspector.destructible_voxel.meltable_by_heat") /* Meltable by Heat */).changed() {
                         slot_changed = true;
                         slot_discrete = true;
                     }
                     slot_changed |= ui
                         .add(
                             egui::Slider::new(&mut def.explosive_radius, 0.0..=12.0)
-                                .text("Explosive Radius")
+                                .text(t("inspector.destructible_voxel.explosive_radius") /* Explosive Radius */)
                                 .suffix(" m")
                                 .clamping(egui::SliderClamping::Always),
                         )
@@ -5574,13 +5789,13 @@ impl ComponentInspector for DestructibleVoxelInspector {
                         slot_changed |= ui
                             .add(
                                 egui::Slider::new(&mut def.explosive_power, 0.5..=20.0)
-                                    .text("Explosive Power")
+                                    .text(t("inspector.destructible_voxel.explosive_power") /* Explosive Power */)
                                     .clamping(egui::SliderClamping::Always),
                             )
                             .changed();
                     }
                     ui.horizontal(|ui| {
-                        ui.label("Footprint:");
+                        ui.label(t("inspector.destructible_voxel.footprint") /* Footprint: */);
                         egui::ComboBox::from_id_salt(("destruct_mat_fp", id.0, sel_slot))
                             .selected_text(footprint_label(def.footprint))
                             .width(105.0)
@@ -5608,7 +5823,7 @@ impl ComponentInspector for DestructibleVoxelInspector {
                             });
                         let mut ramp_u32 = def.ramp_id as u32;
                         if ui
-                            .add(egui::DragValue::new(&mut ramp_u32).range(0..=7).prefix("Ramp "))
+                            .add(egui::DragValue::new(&mut ramp_u32).range(0..=7).prefix(t("inspector.destructible_voxel.ramp") /* Ramp */))
                             .changed()
                         {
                             def.ramp_id = ramp_u32 as u8;
@@ -5618,14 +5833,14 @@ impl ComponentInspector for DestructibleVoxelInspector {
                     slot_changed |= ui
                         .add(
                             egui::Slider::new(&mut def.splat_density, 0.1..=1.0)
-                                .text("Splat Density")
+                                .text(t("inspector.destructible_voxel.splat_density") /* Splat Density */)
                                 .clamping(egui::SliderClamping::Always),
                         )
                         .changed();
                     slot_changed |= ui
                         .add(
                             egui::Slider::new(&mut def.color_jitter, 0.0..=0.2)
-                                .text("Color Jitter")
+                                .text(t("inspector.destructible_voxel.color_jitter") /* Color Jitter */)
                                 .clamping(egui::SliderClamping::Always),
                         )
                         .changed();
@@ -5644,8 +5859,8 @@ impl ComponentInspector for DestructibleVoxelInspector {
         // Reset Voxels + MagicaVoxel .vox Bidirectional Interop buttons
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button("🔄 Reset Voxels")
-                .on_hover_text("Clear all carved damage overrides and restore intact recipe voxels")
+                .button(t("inspector.destructible_voxel.reset_voxels") /* 🔄 Reset Voxels */)
+                .on_hover_text(t("inspector.destructible_voxel.clear_all_carved_damage_overrides") /* Clear all carved damage overrides and restore intact recipe voxels */)
                 .clicked()
                 && !is_playing
             {
@@ -5657,15 +5872,15 @@ impl ComponentInspector for DestructibleVoxelInspector {
                 dv.recipe,
                 VoxelRecipe::SparseCompressed { .. } | VoxelRecipe::AssetRef { .. }
             ) && ui
-                .add_enabled(!is_playing, egui::Button::new("📦 Convert to Custom"))
-                .on_hover_text("Snapshot this procedural recipe into an editable compressed custom voxel grid")
+                .add_enabled(!is_playing, egui::Button::new(t("inspector.destructible_voxel.convert_to_custom") /* 📦 Convert to Custom */))
+                .on_hover_text(t("inspector.destructible_voxel.snapshot_this_procedural_recipe_into") /* Snapshot this procedural recipe into an editable compressed custom voxel grid */)
                 .clicked()
             {
                 ui_state.pending_bake_destruct_inline = Some(id);
             }
             if ui
-                .add_enabled(!is_playing, egui::Button::new("📥 Import .vox..."))
-                .on_hover_text("Load a MagicaVoxel .vox model directly into this destructible voxel grid (preserves 255-color palette & SPXM materials)")
+                .add_enabled(!is_playing, egui::Button::new(t("inspector.destructible_voxel.import_vox") /* 📥 Import .vox... */))
+                .on_hover_text(t("inspector.destructible_voxel.load_magicavoxel_vox_model_directly") /* Load a MagicaVoxel .vox model directly into this destructible voxel grid (preserves 255-color palette & SPXM materials) */)
                 .clicked()
             {
                 if let Some(p) = rfd::FileDialog::new()
@@ -5686,11 +5901,11 @@ impl ComponentInspector for DestructibleVoxelInspector {
                             dv.sparse_overrides.clear();
                             changed = true;
                             discrete_edit = true;
-                            ui_state.pending_status_message = Some(format!(
-                                "Imported MagicaVoxel '{}' into destructible grid ({} custom palette slots)",
-                                p.file_name().and_then(|s| s.to_str()).unwrap_or("model.vox"),
-                                dv.palette.len()
-                            ));
+                            let fname = p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("model.vox");
+                            ui_state.pending_status_message = Some(tf("inspector.destructible_voxel.imported_magicavoxel_fname_into_destructible", &[("fname", &fname), ("palette_count", &dv.palette.len())]) /* Imported MagicaVoxel '{fname}' into destructible grid ({palette_count} custom palette slots) */);
                         }
                         Err(err) => {
                             ui_state.pending_status_message = Some(err);
@@ -5699,8 +5914,8 @@ impl ComponentInspector for DestructibleVoxelInspector {
                 }
             }
             if ui
-                .button("📤 Export .vox...")
-                .on_hover_text("Losslessly export this destructible voxel grid to MagicaVoxel .vox")
+                .button(t("inspector.destructible_voxel.export_vox") /* 📤 Export .vox... */)
+                .on_hover_text(t("inspector.destructible_voxel.losslessly_export_this_destructible_voxel") /* Losslessly export this destructible voxel grid to MagicaVoxel .vox */)
                 .clicked()
             {
                 if let Some(mut p) = rfd::FileDialog::new()
@@ -5773,21 +5988,17 @@ impl ComponentInspector for SplatPaintLayerInspector {
         let mut discrete = false;
 
         ui.horizontal(|ui| {
-            if ui.checkbox(&mut layer.enabled, "Enabled").changed() {
+            if ui.checkbox(&mut layer.enabled, t("common.enabled") /* Enabled */).changed() {
                 changed = true;
                 discrete = true;
             }
-            ui.weak(format!(
-                "Ops: {} | PBR Slots: {}",
-                layer.ops.len(),
-                layer.palette.len()
-            ));
+            ui.weak(tf("inspector.splat_paint_layer.ops_ops_count_pbr_slots", &[("ops_count", &layer.ops.len()), ("palette_count", &layer.palette.len())]) /* Ops: {ops_count} | PBR Slots: {palette_count} */);
         });
 
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!is_playing, egui::Button::new("+ Top Moss"))
-                .on_hover_text("Apply non-destructive upward-facing moss coat (Slot 5: Velvet Moss)")
+                .add_enabled(!is_playing, egui::Button::new(t("inspector.splat_paint_layer.top_moss") /* + Top Moss */))
+                .on_hover_text(t("inspector.splat_paint_layer.apply_non_destructive_upward_facing") /* Apply non-destructive upward-facing moss coat (Slot 5: Velvet Moss) */)
                 .clicked()
             {
                 let slot = if layer.palette.len() >= 5 { Some(5) } else { None };
@@ -5813,8 +6024,8 @@ impl ComponentInspector for SplatPaintLayerInspector {
                 ));
             }
             if ui
-                .add_enabled(!is_playing, egui::Button::new("+ Snow Coat"))
-                .on_hover_text("Apply non-destructive upward-facing frosted snow coat (Slot 4)")
+                .add_enabled(!is_playing, egui::Button::new(t("inspector.splat_paint_layer.snow_coat") /* + Snow Coat */))
+                .on_hover_text(t("inspector.splat_paint_layer.apply_non_destructive_upward_facing_2") /* Apply non-destructive upward-facing frosted snow coat (Slot 4) */)
                 .clicked()
             {
                 let slot = if layer.palette.len() >= 4 { Some(4) } else { None };
@@ -5842,7 +6053,7 @@ impl ComponentInspector for SplatPaintLayerInspector {
             if ui
                 .add_enabled(
                     !is_playing && !layer.ops.is_empty(),
-                    egui::Button::new("🧹 Clear All Paint"),
+                    egui::Button::new(t("inspector.splat_paint_layer.clear_all_paint") /* 🧹 Clear All Paint */),
                 )
                 .clicked()
             {
@@ -5854,9 +6065,32 @@ impl ComponentInspector for SplatPaintLayerInspector {
 
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!is_playing, |ui| {
-                ui.menu_button("🧱 K.surface Pattern", |ui| {
+                ui.menu_button(t("inspector.splat_paint_layer.k_surface_pattern") /* 🧱 K.surface Pattern */, |ui| {
                     for &preset in engine_splat::paint::SurfacePatternPreset::ALL {
-                        if ui.button(preset.label()).clicked() {
+                        let pat_lbl = match preset {
+                            engine_splat::paint::SurfacePatternPreset::MasonryBrick => {
+                                t("inspector.splat_paint_layer.masonry_brick") /* Masonry Brick */
+                            }
+                            engine_splat::paint::SurfacePatternPreset::RoofTiles => {
+                                t("inspector.splat_paint_layer.roof_tiles") /* Roof Tiles */
+                            }
+                            engine_splat::paint::SurfacePatternPreset::WoodGrain => {
+                                t("inspector.splat_paint_layer.wood_grain") /* Wood Grain */
+                            }
+                            engine_splat::paint::SurfacePatternPreset::BrushedMetal => {
+                                t("inspector.splat_paint_layer.brushed_metal") /* Brushed Metal */
+                            }
+                            engine_splat::paint::SurfacePatternPreset::CreviceMoss => {
+                                t("inspector.splat_paint_layer.crevice_moss") /* Crevice Moss */
+                            }
+                            engine_splat::paint::SurfacePatternPreset::ClothStitch => {
+                                t("inspector.splat_paint_layer.cloth_stitch") /* Cloth Stitch */
+                            }
+                            engine_splat::paint::SurfacePatternPreset::CombedFur => {
+                                t("inspector.splat_paint_layer.combed_fur") /* Combed Fur */
+                            }
+                        };
+                        if ui.button(pat_lbl).clicked() {
                             let (c1, c2, aniso) = match preset {
                                 engine_splat::paint::SurfacePatternPreset::MasonryBrick => ([158, 86, 68], [202, 194, 182], 0.0),
                                 engine_splat::paint::SurfacePatternPreset::RoofTiles => ([168, 76, 54], [108, 46, 36], 0.0),
@@ -5887,8 +6121,8 @@ impl ComponentInspector for SplatPaintLayerInspector {
                     }
                 });
                 if ui
-                    .small_button("✂ Plane Slice")
-                    .on_hover_text("Add non-destructive horizontal half-space plane slice (keeps Y >= 0)")
+                    .small_button(t("inspector.splat_paint_layer.plane_slice") /* ✂ Plane Slice */)
+                    .on_hover_text(t("inspector.splat_paint_layer.add_non_destructive_horizontal_half") /* Add non-destructive horizontal half-space plane slice (keeps Y >= 0) */)
                     .clicked()
                 {
                     ui_state.pending_extra_commands.push((
@@ -5907,8 +6141,8 @@ impl ComponentInspector for SplatPaintLayerInspector {
                     ));
                 }
                 if ui
-                    .small_button("📦 Crop AABB")
-                    .on_hover_text("Add non-destructive local bounding-box crop [-1.5..1.5]")
+                    .small_button(t("inspector.splat_paint_layer.crop_aabb") /* 📦 Crop AABB */)
+                    .on_hover_text(t("inspector.splat_paint_layer.add_non_destructive_local_bounding") /* Add non-destructive local bounding-box crop [-1.5..1.5] */)
                     .clicked()
                 {
                     ui_state.pending_extra_commands.push((
@@ -5930,21 +6164,16 @@ impl ComponentInspector for SplatPaintLayerInspector {
         });
 
         let mut remove_op: Option<usize> = None;
-        egui::CollapsingHeader::new(format!("Paint Operations ({})", layer.ops.len()))
+        egui::CollapsingHeader::new(tf("inspector.splat_paint_layer.paint_operations_ops_count", &[("ops_count", &layer.ops.len())]) /* Paint Operations ({ops_count}) */)
             .id_salt(("paint_ops", id.0))
             .default_open(false)
             .show(ui, |ui| {
                 if layer.ops.is_empty() {
-                    ui.weak("No paint ops yet. Switch viewport tab to '🎨 Splat Paint' to brush or stamp.");
+                    ui.weak(t("inspector.splat_paint_layer.no_paint_ops_yet_switch") /* No paint ops yet. Switch viewport tab to '🎨 Splat Paint' to brush or stamp. */);
                 }
                 for (i, op) in layer.ops.iter().enumerate() {
                     let summary = match op {
-                        PaintOp::Stroke { dabs, style } => format!(
-                            "Stroke ({} dabs, slot={:?}, {:?})",
-                            dabs.len(),
-                            style.material_slot,
-                            style.blend
-                        ),
+                        PaintOp::Stroke { dabs, style } => tf("inspector.splat_paint_layer.stroke_dabs_count_dabs_slot", &[("dabs_count", &dabs.len()), ("material_slot", &format!("{:?}", style.material_slot)), ("blend", &format!("{:?}", style.blend))]) /* Stroke ({dabs_count} dabs, slot={material_slot}, {blend}) */,
                         PaintOp::ProjectionDecal {
                             builtin_stamp,
                             source_uri,
@@ -5955,25 +6184,17 @@ impl ComponentInspector for SplatPaintLayerInspector {
                                 .as_deref()
                                 .or_else(|| builtin_stamp.map(|s| s.label()))
                                 .unwrap_or("Stamp");
-                            format!("Decal ({src}, slot={material_slot:?})")
+                            tf("inspector.splat_paint_layer.decal_src_slot_material_slot", &[("src", &src), ("material_slot", &format!("{:?}", material_slot))]) /* Decal ({src}, slot={material_slot}) */
                         }
                         PaintOp::SurfaceCoat {
                             min_dot,
                             material_slot,
                             ..
-                        } => format!("SurfaceCoat (dot>={min_dot:.2}, slot={material_slot:?})"),
-                        PaintOp::ProceduralPattern { preset, scale, .. } => {
-                            format!("K.surface {} (scale={scale:.1})", preset.label())
-                        }
-                        PaintOp::FlowDirection { dabs, anisotropy, .. } => {
-                            format!("S.brush Flow ({} dabs, aniso={anisotropy:.1})", dabs.len())
-                        }
-                        PaintOp::CropSlice { use_aabb, use_plane, .. } => {
-                            format!("CropSlice (aabb={use_aabb}, plane={use_plane})")
-                        }
-                        PaintOp::SculptDisplace { kind, radius, .. } => {
-                            format!("SplatSculpt ({kind:?}, r={radius:.2})")
-                        }
+                        } => tf("inspector.splat_paint_layer.surfacecoat_dot_min_dot_slot", &[("min_dot", &format!("{:.2}", min_dot)), ("material_slot", &format!("{:?}", material_slot))]) /* SurfaceCoat (dot>={min_dot}, slot={material_slot}) */,
+                        PaintOp::ProceduralPattern { preset, scale, .. } => tf("inspector.splat_paint_layer.k_surface_label_scale_scale", &[("label", &preset.label()), ("scale", &format!("{:.1}", scale))]) /* K.surface {label} (scale={scale}) */,
+                        PaintOp::FlowDirection { dabs, anisotropy, .. } => tf("inspector.splat_paint_layer.s_brush_flow_dabs_count", &[("dabs_count", &dabs.len()), ("anisotropy", &format!("{:.1}", anisotropy))]) /* S.brush Flow ({dabs_count} dabs, aniso={anisotropy}) */,
+                        PaintOp::CropSlice { use_aabb, use_plane, .. } => tf("inspector.splat_paint_layer.cropslice_aabb_use_aabb_plane", &[("use_aabb", &use_aabb), ("use_plane", &use_plane)]) /* CropSlice (aabb={use_aabb}, plane={use_plane}) */,
+                        PaintOp::SculptDisplace { kind, radius, .. } => tf("inspector.splat_paint_layer.splatsculpt_kind_r_radius", &[("kind", &format!("{:?}", kind)), ("radius", &format!("{:.2}", radius))]) /* SplatSculpt ({kind}, r={radius}) */,
                     };
                     ui.horizontal(|ui| {
                         ui.small(format!("#{}: {summary}", i + 1));
@@ -5991,12 +6212,14 @@ impl ComponentInspector for SplatPaintLayerInspector {
             discrete = true;
         }
 
-        egui::CollapsingHeader::new(format!("PBR Paint Palette ({} slots)", layer.palette.len()))
+        egui::CollapsingHeader::new(tf("inspector.splat_paint_layer.pbr_paint_palette_palette_count", &[("palette_count", &layer.palette.len())]) /* PBR Paint Palette ({palette_count} slots) */)
             .id_salt(("paint_pal", id.0))
             .default_open(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if layer.palette.len() < MAX_PAINT_PALETTE && ui.small_button("+ Add Slot").clicked() {
+                    if layer.palette.len() < MAX_PAINT_PALETTE
+                        && ui.small_button(t("inspector.splat_paint_layer.add_slot") /* + Add Slot */).clicked()
+                    {
                         let next_idx = layer.palette.len() + 1;
                         layer.palette.push(PaintMaterialPreset {
                             name: format!("Custom Slot {next_idx}"),
@@ -6014,7 +6237,7 @@ impl ComponentInspector for SplatPaintLayerInspector {
                         changed = true;
                         discrete = true;
                     }
-                    if ui.small_button("Reset Defaults").clicked() {
+                    if ui.small_button(t("inspector.splat_paint_layer.reset_defaults") /* Reset Defaults */).clicked() {
                         layer.palette = PaintMaterialPreset::default_palette();
                         changed = true;
                         discrete = true;
@@ -6023,12 +6246,12 @@ impl ComponentInspector for SplatPaintLayerInspector {
                 let mut remove_slot: Option<usize> = None;
                 for (si, slot) in layer.palette.iter_mut().enumerate() {
                     let slot_num = si + 1;
-                    egui::CollapsingHeader::new(format!("Slot {slot_num}: {}", slot.name))
+                    egui::CollapsingHeader::new(tf("inspector.splat_paint_layer.slot_slot_num_name", &[("slot_num", &slot_num), ("name", &slot.name)]) /* Slot {slot_num}: {name} */)
                         .id_salt(("paint_slot", id.0, si))
                         .default_open(false)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label("Name:");
+                                ui.label(t("inspector.splat_paint_layer.name") /* Name: */);
                                 if ui.text_edit_singleline(&mut slot.name).changed() {
                                     changed = true;
                                 }
@@ -6037,41 +6260,41 @@ impl ComponentInspector for SplatPaintLayerInspector {
                                 }
                             });
                             changed |= ui
-                                .add(egui::Slider::new(&mut slot.metallic, 0.0..=1.0).text("Metallic"))
+                                .add(egui::Slider::new(&mut slot.metallic, 0.0..=1.0).text(t("common.metallic") /* Metallic */))
                                 .changed();
                             changed |= ui
-                                .add(egui::Slider::new(&mut slot.roughness, 0.04..=1.0).text("Roughness"))
+                                .add(egui::Slider::new(&mut slot.roughness, 0.04..=1.0).text(t("common.roughness") /* Roughness */))
                                 .changed();
                             changed |= ui
                                 .add(
                                     egui::Slider::new(&mut slot.emissive_intensity, 0.0..=12.0)
-                                        .text("Emissive Int"),
+                                        .text(t("inspector.splat_paint_layer.emissive_int") /* Emissive Int */),
                                 )
                                 .changed();
                             if slot.emissive_intensity > 0.0 {
-                                changed |= edit_rgb_f32(ui, "Emissive RGB", &mut slot.emissive_color);
+                                changed |= edit_rgb_f32(ui, t("inspector.splat_paint_layer.emissive_rgb") /* Emissive RGB */, &mut slot.emissive_color);
                             }
                             changed |= ui
-                                .add(egui::Slider::new(&mut slot.clearcoat, 0.0..=1.0).text("ClearCoat"))
+                                .add(egui::Slider::new(&mut slot.clearcoat, 0.0..=1.0).text(t("inspector.splat_paint_layer.clearcoat") /* ClearCoat */))
                                 .changed();
                             let sm_label = match slot.shading_model {
-                                0 => "Unlit",
-                                1 => "DefaultLit",
-                                2 => "Subsurface",
-                                3 => "TwoSidedFoliage",
-                                4 => "ClearCoat",
-                                _ => "Cloth",
+                                0 => t("common.unlit") /* Unlit */,
+                                1 => t("inspector.splat_paint_layer.defaultlit") /* DefaultLit */,
+                                2 => t("inspector.splat_paint_layer.subsurface") /* Subsurface */,
+                                3 => t("inspector.splat_paint_layer.twosidedfoliage") /* TwoSidedFoliage */,
+                                4 => t("inspector.splat_paint_layer.clearcoat_2") /* ClearCoat */,
+                                _ => t("inspector.splat_paint_layer.cloth") /* Cloth */,
                             };
                             egui::ComboBox::from_id_salt(("paint_sm", id.0, si))
                                 .selected_text(sm_label)
                                 .show_ui(ui, |ui| {
                                     for (v, lbl) in [
-                                        (0u8, "Unlit"),
-                                        (1, "DefaultLit"),
-                                        (2, "Subsurface"),
-                                        (3, "TwoSidedFoliage"),
-                                        (4, "ClearCoat"),
-                                        (5, "Cloth"),
+                                        (0u8, t("common.unlit") /* Unlit */),
+                                        (1, t("inspector.splat_paint_layer.defaultlit") /* DefaultLit */),
+                                        (2, t("inspector.splat_paint_layer.subsurface") /* Subsurface */),
+                                        (3, t("inspector.splat_paint_layer.twosidedfoliage") /* TwoSidedFoliage */),
+                                        (4, t("inspector.splat_paint_layer.clearcoat_2") /* ClearCoat */),
+                                        (5, t("inspector.splat_paint_layer.cloth") /* Cloth */),
                                     ] {
                                         if ui.selectable_label(slot.shading_model == v, lbl).clicked() {
                                             slot.shading_model = v;
@@ -6146,10 +6369,10 @@ impl ComponentInspector for SpriteExtrudeInspector {
         let mut discrete = false;
 
         ui.horizontal_wrapped(|ui| {
-            ui.label("Source:");
+            ui.label(t("inspector.sprite_extrude.source") /* Source: */);
             egui::ComboBox::from_id_salt(("sprite_builtin", id.0))
                 .selected_text(if sp.source_uri.is_some() {
-                    "Custom PNG"
+                    t("inspector.sprite_extrude.custom_png") /* Custom PNG */
                 } else {
                     sp.builtin_sprite.label()
                 })
@@ -6167,9 +6390,9 @@ impl ComponentInspector for SpriteExtrudeInspector {
                         }
                     }
                 });
-            if ui.small_button("📂 Browse PNG...").clicked() {
+            if ui.small_button(t("inspector.sprite_extrude.browse_png") /* 📂 Browse PNG... */).clicked() {
                 if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("PNG Sprite", &["png"])
+                    .add_filter(t("inspector.sprite_extrude.png_sprite") /* PNG Sprite */, &["png"])
                     .pick_file()
                 {
                     sp.source_uri = Some(p.to_string_lossy().replace('\\', "/"));
@@ -6177,7 +6400,7 @@ impl ComponentInspector for SpriteExtrudeInspector {
                     discrete = true;
                 }
             }
-            if sp.source_uri.is_some() && ui.small_button("Clear PNG").clicked() {
+            if sp.source_uri.is_some() && ui.small_button(t("inspector.sprite_extrude.clear_png") /* Clear PNG */).clicked() {
                 sp.source_uri = None;
                 changed = true;
                 discrete = true;
@@ -6193,14 +6416,25 @@ impl ComponentInspector for SpriteExtrudeInspector {
             SpriteExtrudeProfile::Inflated { .. } => "Inflated (EDT Pillow)",
             SpriteExtrudeProfile::Heightmap { .. } => "Heightmap",
         };
+        let prof_choices: &[(&str, &str)] = &[
+            ("Flat", t("inspector.sprite_extrude.flat") /* Flat */),
+            ("Beveled", t("inspector.sprite_extrude.beveled") /* Beveled */),
+            ("Inflated (EDT Pillow)", t("inspector.sprite_extrude.inflated_edt_pillow") /* Inflated (EDT Pillow) */),
+            ("Heightmap", t("inspector.sprite_extrude.heightmap") /* Heightmap */),
+        ];
+        let prof_disp = prof_choices
+            .iter()
+            .find(|(k, _)| *k == prof_name)
+            .map(|(_, d)| *d)
+            .unwrap_or(prof_name);
         ui.horizontal(|ui| {
-            ui.label("Profile:");
+            ui.label(t("inspector.sprite_extrude.profile") /* Profile: */);
             egui::ComboBox::from_id_salt(("sprite_prof", id.0))
-                .selected_text(prof_name)
+                .selected_text(prof_disp)
                 .width(148.0)
                 .show_ui(ui, |ui| {
-                    for name in ["Flat", "Beveled", "Inflated (EDT Pillow)", "Heightmap"] {
-                        if ui.selectable_label(prof_name == name, name).clicked() && prof_name != name {
+                    for &(name, disp) in prof_choices {
+                        if ui.selectable_label(prof_name == name, disp).clicked() && prof_name != name {
                             sp.profile = match name {
                                 "Flat" => SpriteExtrudeProfile::Flat { depth_layers: 3 },
                                 "Beveled" => SpriteExtrudeProfile::Beveled {
@@ -6227,7 +6461,7 @@ impl ComponentInspector for SpriteExtrudeInspector {
         match &mut sp.profile {
             SpriteExtrudeProfile::Flat { depth_layers } => {
                 changed |= ui
-                    .add(egui::Slider::new(depth_layers, 1..=32).text("Depth Layers"))
+                    .add(egui::Slider::new(depth_layers, 1..=32).text(t("inspector.sprite_extrude.depth_layers") /* Depth Layers */))
                     .changed();
             }
             SpriteExtrudeProfile::Beveled {
@@ -6235,10 +6469,10 @@ impl ComponentInspector for SpriteExtrudeInspector {
                 bevel_layers,
             } => {
                 changed |= ui
-                    .add(egui::Slider::new(depth_layers, 1..=32).text("Depth Layers"))
+                    .add(egui::Slider::new(depth_layers, 1..=32).text(t("inspector.sprite_extrude.depth_layers") /* Depth Layers */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(bevel_layers, 0..=8).text("Bevel Layers"))
+                    .add(egui::Slider::new(bevel_layers, 0..=8).text(t("inspector.sprite_extrude.bevel_layers") /* Bevel Layers */))
                     .changed();
             }
             SpriteExtrudeProfile::Inflated {
@@ -6246,10 +6480,10 @@ impl ComponentInspector for SpriteExtrudeInspector {
                 roundness,
             } => {
                 changed |= ui
-                    .add(egui::Slider::new(max_depth_layers, 2..=32).text("Max Depth"))
+                    .add(egui::Slider::new(max_depth_layers, 2..=32).text(t("inspector.sprite_extrude.max_depth") /* Max Depth */))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(roundness, 0.1..=2.0).text("Roundness"))
+                    .add(egui::Slider::new(roundness, 0.1..=2.0).text(t("inspector.sprite_extrude.roundness") /* Roundness */))
                     .changed();
             }
             SpriteExtrudeProfile::Heightmap {
@@ -6258,9 +6492,9 @@ impl ComponentInspector for SpriteExtrudeInspector {
                 mirror_back,
             } => {
                 ui.horizontal(|ui| {
-                    if ui.small_button("📂 Heightmap PNG...").clicked() {
+                    if ui.small_button(t("inspector.sprite_extrude.heightmap_png") /* 📂 Heightmap PNG... */).clicked() {
                         if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Heightmap PNG", &["png"])
+                            .add_filter(t("inspector.sprite_extrude.heightmap_png_2") /* Heightmap PNG */, &["png"])
                             .pick_file()
                         {
                             *height_uri = Some(p.to_string_lossy().replace('\\', "/"));
@@ -6268,42 +6502,42 @@ impl ComponentInspector for SpriteExtrudeInspector {
                             discrete = true;
                         }
                     }
-                    if height_uri.is_some() && ui.small_button("Clear").clicked() {
+                    if height_uri.is_some() && ui.small_button(t("inspector.sprite_extrude.clear") /* Clear */).clicked() {
                         *height_uri = None;
                         changed = true;
                         discrete = true;
                     }
                 });
                 if let Some(h) = height_uri.as_deref() {
-                    ui.small(format!("Height: {h}"));
+                    ui.small(tf("inspector.sprite_extrude.height_h", &[("h", &h)]) /* Height: {h} */);
                 }
                 changed |= ui
-                    .add(egui::Slider::new(max_depth_layers, 1..=32).text("Max Depth"))
+                    .add(egui::Slider::new(max_depth_layers, 1..=32).text(t("inspector.sprite_extrude.max_depth") /* Max Depth */))
                     .changed();
-                changed |= ui.checkbox(mirror_back, "Mirror Back").changed();
+                changed |= ui.checkbox(mirror_back, t("inspector.sprite_extrude.mirror_back") /* Mirror Back */).changed();
             }
         }
 
         changed |= ui
-            .add(egui::Slider::new(&mut sp.pixel_size, 0.02..=0.50).text("Pixel Size"))
+            .add(egui::Slider::new(&mut sp.pixel_size, 0.02..=0.50).text(t("inspector.sprite_extrude.pixel_size") /* Pixel Size */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut sp.alpha_threshold, 1..=255).text("Alpha Thresh"))
+            .add(egui::Slider::new(&mut sp.alpha_threshold, 1..=255).text(t("inspector.sprite_extrude.alpha_thresh") /* Alpha Thresh */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut sp.side_darken, 0.35..=1.0).text("Side Darken"))
+            .add(egui::Slider::new(&mut sp.side_darken, 0.35..=1.0).text(t("inspector.sprite_extrude.side_darken") /* Side Darken */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut sp.outline_darken, 0.0..=0.6).text("Edge Darken"))
+            .add(egui::Slider::new(&mut sp.outline_darken, 0.0..=0.6).text(t("inspector.sprite_extrude.edge_darken") /* Edge Darken */))
             .changed();
 
         ui.horizontal(|ui| {
-            ui.label("Footprint:");
+            ui.label(t("inspector.sprite_extrude.footprint") /* Footprint: */);
             egui::ComboBox::from_id_salt(("sprite_fp", id.0))
-                .selected_text(sp.footprint.label())
+                .selected_text(footprint_shape_label(sp.footprint))
                 .show_ui(ui, |ui| {
                     for fp in FootprintShape::ALL {
-                        if ui.selectable_label(sp.footprint == fp, fp.label()).clicked() {
+                        if ui.selectable_label(sp.footprint == fp, footprint_shape_label(fp)).clicked() {
                             sp.footprint = fp;
                             changed = true;
                             discrete = true;
@@ -6312,11 +6546,11 @@ impl ComponentInspector for SpriteExtrudeInspector {
                 });
         });
         ui.horizontal(|ui| {
-            ui.label("Ramp:");
+            ui.label(t("inspector.sprite_extrude.ramp") /* Ramp: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut sp.ramp_id).range(0..=255))
                 .changed();
-            ui.label("Outline Grp:");
+            ui.label(t("inspector.sprite_extrude.outline_grp") /* Outline Grp: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut sp.outline_group_id))
                 .changed();
@@ -6326,11 +6560,9 @@ impl ComponentInspector for SpriteExtrudeInspector {
         if ui
             .add_enabled(
                 !is_playing,
-                egui::Button::new("💥 Convert to Destructible Voxel"),
+                egui::Button::new(t("inspector.sprite_extrude.convert_to_destructible_voxel") /* 💥 Convert to Destructible Voxel */),
             )
-            .on_hover_text(
-                "Convert this 2D extruded pixel sprite into a live DestructibleVoxelComp (Undoable)!",
-            )
+            .on_hover_text(t("inspector.sprite_extrude.convert_this_2d_extruded_pixel") /* Convert this 2D extruded pixel sprite into a live DestructibleVoxelComp (Undoable)! */)
             .clicked()
         {
             ui_state.pending_extra_commands.push((
@@ -6393,38 +6625,41 @@ impl ComponentInspector for VolumeInspector {
         let mut changed = false;
 
         ui.add_enabled_ui(!is_playing, |ui| {
-            changed |= ui.checkbox(&mut vc.enabled, "Enabled").changed();
+            changed |= ui.checkbox(&mut vc.enabled, t("common.enabled") /* Enabled */).changed();
             ui.horizontal(|ui| {
-                ui.label("Preset:");
-                if ui.small_button("Smoke").clicked() {
+                ui.label(t("common.preset") /* Preset: */);
+                if ui.small_button(t("inspector.volume.smoke") /* Smoke */).clicked() {
                     vc = VolumeComp::smoke_preset();
                     changed = true;
                 }
-                if ui.small_button("Fire").clicked() {
+                if ui.small_button(t("inspector.volume.fire") /* Fire */).clicked() {
                     vc = VolumeComp::fire_preset();
                     changed = true;
                 }
-                if ui.small_button("Cloud").clicked() {
+                if ui.small_button(t("inspector.volume.cloud") /* Cloud */).clicked() {
                     vc = VolumeComp::cloud_preset();
                     changed = true;
                 }
-                if ui.small_button("Fluid Sim").clicked() {
+                if ui.small_button(t("inspector.volume.fluid_sim") /* Fluid Sim */).clicked() {
                     vc = VolumeComp::fluid_sim_preset();
                     changed = true;
                 }
             });
 
             let src_label = match &vc.source {
-                VolumeSourceKind::Procedural { .. } => "Procedural SDF/FBM",
-                VolumeSourceKind::SparseAsset { .. } => "Sparse .cvol Asset",
-                VolumeSourceKind::FluidSim { .. } => "GPU 3D Fluid Sim",
-                VolumeSourceKind::MpmInject { .. } => "MLS-MPM Particle Inject",
+                VolumeSourceKind::Procedural { .. } => t("inspector.volume.procedural_sdf_fbm") /* Procedural SDF/FBM */,
+                VolumeSourceKind::SparseAsset { .. } => t("inspector.volume.sparse_cvol_asset") /* Sparse .cvol Asset */,
+                VolumeSourceKind::FluidSim { .. } => t("inspector.volume.gpu_3d_fluid_sim") /* GPU 3D Fluid Sim */,
+                VolumeSourceKind::MpmInject { .. } => t("inspector.volume.mls_mpm_particle_inject") /* MLS-MPM Particle Inject */,
             };
             egui::ComboBox::from_id_salt(("vol_src", id.0))
                 .selected_text(src_label)
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(matches!(vc.source, VolumeSourceKind::Procedural { .. }), "Procedural SDF/FBM")
+                        .selectable_label(
+                            matches!(vc.source, VolumeSourceKind::Procedural { .. }),
+                            t("inspector.volume.procedural_sdf_fbm") /* Procedural SDF/FBM */,
+                        )
                         .clicked()
                     {
                         vc.source = VolumeSourceKind::Procedural {
@@ -6437,21 +6672,30 @@ impl ComponentInspector for VolumeInspector {
                         changed = true;
                     }
                     if ui
-                        .selectable_label(matches!(vc.source, VolumeSourceKind::SparseAsset { .. }), "Sparse .cvol Asset")
+                        .selectable_label(
+                            matches!(vc.source, VolumeSourceKind::SparseAsset { .. }),
+                            t("inspector.volume.sparse_cvol_asset") /* Sparse .cvol Asset */,
+                        )
                         .clicked()
                     {
                         vc.source = VolumeComp::smoke_preset().source;
                         changed = true;
                     }
                     if ui
-                        .selectable_label(matches!(vc.source, VolumeSourceKind::FluidSim { .. }), "GPU 3D Fluid Sim")
+                        .selectable_label(
+                            matches!(vc.source, VolumeSourceKind::FluidSim { .. }),
+                            t("inspector.volume.gpu_3d_fluid_sim") /* GPU 3D Fluid Sim */,
+                        )
                         .clicked()
                     {
                         vc.source = VolumeComp::fluid_sim_preset().source;
                         changed = true;
                     }
                     if ui
-                        .selectable_label(matches!(vc.source, VolumeSourceKind::MpmInject { .. }), "MLS-MPM Particle Inject")
+                        .selectable_label(
+                            matches!(vc.source, VolumeSourceKind::MpmInject { .. }),
+                            t("inspector.volume.mls_mpm_particle_inject") /* MLS-MPM Particle Inject */,
+                        )
                         .clicked()
                     {
                         vc.source = VolumeSourceKind::MpmInject {
@@ -6471,20 +6715,28 @@ impl ComponentInspector for VolumeInspector {
                     scroll_vel,
                     edge_softness,
                 } => {
+                    let proc_sh_lbl = |sh: VolumeProceduralShape| -> &'static str {
+                        match sh {
+                            VolumeProceduralShape::Sphere => t("common.sphere") /* Sphere */,
+                            VolumeProceduralShape::Box => t("common.box") /* Box */,
+                            VolumeProceduralShape::Cylinder => t("common.cylinder") /* Cylinder */,
+                            VolumeProceduralShape::Plume => t("inspector.volume.rising_plume") /* Rising Plume */,
+                        }
+                    };
                     egui::ComboBox::from_id_salt(("vol_proc_shape", id.0))
-                        .selected_text(format!("{shape:?}"))
+                        .selected_text(proc_sh_lbl(*shape))
                         .show_ui(ui, |ui| {
                             for sh in VolumeProceduralShape::ALL {
                                 changed |= ui
-                                    .selectable_value(shape, sh, sh.label())
+                                    .selectable_value(shape, sh, proc_sh_lbl(sh))
                                     .changed();
                             }
                         });
-                    changed |= ui.add(egui::Slider::new(fbm_octaves, 0..=4).text("FBM Octaves")).changed();
-                    changed |= ui.add(egui::Slider::new(fbm_scale, 0.5..=12.0).text("FBM Scale")).changed();
-                    changed |= ui.add(egui::Slider::new(edge_softness, 0.04..=0.5).text("Edge Softness")).changed();
+                    changed |= ui.add(egui::Slider::new(fbm_octaves, 0..=4).text(t("inspector.volume.fbm_octaves") /* FBM Octaves */)).changed();
+                    changed |= ui.add(egui::Slider::new(fbm_scale, 0.5..=12.0).text(t("inspector.volume.fbm_scale") /* FBM Scale */)).changed();
+                    changed |= ui.add(egui::Slider::new(edge_softness, 0.04..=0.5).text(t("inspector.volume.edge_softness") /* Edge Softness */)).changed();
                     ui.horizontal(|ui| {
-                        ui.label("Scroll:");
+                        ui.label(t("inspector.volume.scroll") /* Scroll: */);
                         changed |= drag_vec3(ui, scroll_vel, 0.05);
                     });
                 }
@@ -6499,11 +6751,23 @@ impl ComponentInspector for VolumeInspector {
                     ui.horizontal(|ui| {
                         ui.label(".cvol URI:");
                         changed |= ui
-                            .add(egui::TextEdit::singleline(uri).hint_text("(procedural preset)").desired_width(130.0))
+                            .add(
+                                egui::TextEdit::singleline(uri)
+                                    .hint_text(t("inspector.volume.procedural_preset") /* (procedural preset) */)
+                                    .desired_width(130.0),
+                            )
                             .changed();
                     });
+                    let vpk_lbl = |pk: engine_volume::VolumePresetKind| -> &'static str {
+                        match pk {
+                            engine_volume::VolumePresetKind::SmokePlume => t("inspector.volume.smokeplume") /* SmokePlume */,
+                            engine_volume::VolumePresetKind::CumulusCloud => t("inspector.volume.cumuluscloud") /* CumulusCloud */,
+                            engine_volume::VolumePresetKind::ExplosionFireball => t("inspector.volume.explosionfireball") /* ExplosionFireball */,
+                            engine_volume::VolumePresetKind::ToxicMist => t("inspector.volume.toxicmist") /* ToxicMist */,
+                        }
+                    };
                     egui::ComboBox::from_id_salt(("vol_preset", id.0))
-                        .selected_text(format!("{preset:?}"))
+                        .selected_text(vpk_lbl(*preset))
                         .show_ui(ui, |ui| {
                             for pk in [
                                 engine_volume::VolumePresetKind::SmokePlume,
@@ -6511,12 +6775,12 @@ impl ComponentInspector for VolumeInspector {
                                 engine_volume::VolumePresetKind::ExplosionFireball,
                                 engine_volume::VolumePresetKind::ToxicMist,
                             ] {
-                                changed |= ui.selectable_value(preset, pk, format!("{pk:?}")).changed();
+                                changed |= ui.selectable_value(preset, pk, vpk_lbl(pk)).changed();
                             }
                         });
-                    changed |= ui.add(egui::Slider::new(bake_res, 16..=64).text("Bake Res")).changed();
-                    changed |= ui.add(egui::Slider::new(frame_rate, 1.0..=30.0).text("FPS")).changed();
-                    changed |= ui.checkbox(looping, "Loop Animation").changed();
+                    changed |= ui.add(egui::Slider::new(bake_res, 16..=64).text(t("inspector.volume.bake_res") /* Bake Res */)).changed();
+                    changed |= ui.add(egui::Slider::new(frame_rate, 1.0..=30.0).text(t("inspector.volume.fps") /* FPS */)).changed();
+                    changed |= ui.checkbox(looping, t("inspector.volume.loop_animation") /* Loop Animation */).changed();
                 }
                 VolumeSourceKind::FluidSim {
                     buoyancy,
@@ -6526,93 +6790,95 @@ impl ComponentInspector for VolumeInspector {
                     emitter_radius,
                     ..
                 } => {
-                    changed |= ui.add(egui::Slider::new(buoyancy, 0.0..=8.0).text("Buoyancy")).changed();
-                    changed |= ui.add(egui::Slider::new(vorticity, 0.0..=6.0).text("Vorticity")).changed();
-                    changed |= ui.add(egui::Slider::new(dissipation, 0.85..=0.999).text("Dissipation")).changed();
-                    changed |= ui.add(egui::Slider::new(fuel_rate, 0.0..=2.5).text("Fuel Rate")).changed();
-                    changed |= ui.add(egui::Slider::new(emitter_radius, 0.08..=0.45).text("Emitter Radius")).changed();
+                    changed |= ui.add(egui::Slider::new(buoyancy, 0.0..=8.0).text(t("inspector.volume.buoyancy") /* Buoyancy */)).changed();
+                    changed |= ui.add(egui::Slider::new(vorticity, 0.0..=6.0).text(t("inspector.volume.vorticity") /* Vorticity */)).changed();
+                    changed |= ui.add(egui::Slider::new(dissipation, 0.85..=0.999).text(t("inspector.volume.dissipation") /* Dissipation */)).changed();
+                    changed |= ui.add(egui::Slider::new(fuel_rate, 0.0..=2.5).text(t("inspector.volume.fuel_rate") /* Fuel Rate */)).changed();
+                    changed |= ui.add(egui::Slider::new(emitter_radius, 0.08..=0.45).text(t("inspector.volume.emitter_radius") /* Emitter Radius */)).changed();
                 }
                 VolumeSourceKind::MpmInject {
                     splat_radius,
                     inject_density,
                     ..
                 } => {
-                    changed |= ui.add(egui::Slider::new(splat_radius, 0.08..=0.8).text("Splat Radius")).changed();
-                    changed |= ui.add(egui::Slider::new(inject_density, 0.1..=4.0).text("Inject Density")).changed();
+                    changed |= ui.add(egui::Slider::new(splat_radius, 0.08..=0.8).text(t("inspector.volume.splat_radius") /* Splat Radius */)).changed();
+                    changed |= ui.add(egui::Slider::new(inject_density, 0.1..=4.0).text(t("inspector.volume.inject_density") /* Inject Density */)).changed();
                 }
             }
 
             ui.separator();
-            changed |= edit_rgb_f32(ui, "Albedo", &mut vc.albedo);
-            changed |= ui.add(egui::Slider::new(&mut vc.density_scale, 0.0..=10.0).text("Density")).changed();
-            changed |= ui.add(egui::Slider::new(&mut vc.absorption_scale, 0.1..=4.0).text("Absorption")).changed();
-            changed |= edit_rgb_f32(ui, "Emissive", &mut vc.emissive_color);
-            changed |= ui.add(egui::Slider::new(&mut vc.emissive_intensity, 0.0..=10.0).text("Emissive Int.")).changed();
-            changed |= ui.add(egui::Slider::new(&mut vc.blackbody_temp_k, 0.0..=6500.0).text("Blackbody K")).changed();
-            changed |= ui.add(egui::Slider::new(&mut vc.blackbody_intensity, 0.0..=10.0).text("Blackbody Int.")).changed();
+            changed |= edit_rgb_f32(ui, t("inspector.volume.albedo") /* Albedo */, &mut vc.albedo);
+            changed |= ui.add(egui::Slider::new(&mut vc.density_scale, 0.0..=10.0).text(t("inspector.volume.density") /* Density */)).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.absorption_scale, 0.1..=4.0).text(t("inspector.volume.absorption") /* Absorption */)).changed();
+            changed |= edit_rgb_f32(ui, t("inspector.volume.emissive") /* Emissive */, &mut vc.emissive_color);
+            changed |= ui.add(egui::Slider::new(&mut vc.emissive_intensity, 0.0..=10.0).text(t("inspector.volume.emissive_int") /* Emissive Int. */)).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.blackbody_temp_k, 0.0..=6500.0).text(t("inspector.volume.blackbody_k") /* Blackbody K */)).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.blackbody_intensity, 0.0..=10.0).text(t("inspector.volume.blackbody_int") /* Blackbody Int. */)).changed();
 
             ui.separator();
-            changed |= ui.add(egui::Slider::new(&mut vc.phase_g_forward, -0.85..=0.85).text("Phase g Fwd")).changed();
-            changed |= ui.add(egui::Slider::new(&mut vc.phase_g_back, -0.85..=0.85).text("Phase g Back")).changed();
-            changed |= ui.add(egui::Slider::new(&mut vc.phase_lobe_blend, 0.0..=1.0).text("Lobe Blend")).changed();
-            changed |= ui.add(egui::Slider::new(&mut vc.multi_scatter_strength, 0.0..=1.0).text("Multi-Scatter")).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.phase_g_forward, -0.85..=0.85).text(t("inspector.volume.phase_g_fwd") /* Phase g Fwd */)).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.phase_g_back, -0.85..=0.85).text(t("inspector.volume.phase_g_back") /* Phase g Back */)).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.phase_lobe_blend, 0.0..=1.0).text(t("inspector.volume.lobe_blend") /* Lobe Blend */)).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.multi_scatter_strength, 0.0..=1.0).text(t("inspector.volume.multi_scatter") /* Multi-Scatter */)).changed();
 
             ui.separator();
-            changed |= ui.checkbox(&mut vc.cast_volumetric_shadow, "Cast Volumetric Shadow").changed();
-            changed |= ui.checkbox(&mut vc.receive_shadows, "Receive Shadows").changed();
+            changed |= ui.checkbox(&mut vc.cast_volumetric_shadow, t("inspector.volume.cast_volumetric_shadow") /* Cast Volumetric Shadow */).changed();
+            changed |= ui.checkbox(&mut vc.receive_shadows, t("inspector.volume.receive_shadows") /* Receive Shadows */).changed();
             egui::ComboBox::from_id_salt(("vol_stylize", id.0))
-                .selected_text(vc.stylize_mode.label())
+                .selected_text(vol_stylize_label(vc.stylize_mode))
                 .show_ui(ui, |ui| {
                     for sm in VolumeStylizeMode::ALL {
-                        changed |= ui.selectable_value(&mut vc.stylize_mode, sm, sm.label()).changed();
+                        changed |= ui.selectable_value(&mut vc.stylize_mode, sm, vol_stylize_label(sm)).changed();
                     }
                 });
 
             ui.separator();
-            ui.collapsing("Iridescent Multi-Band Clouds", |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("+ Add Band Stop").clicked() && vc.band_palette.len() < 4 {
-                        let preset = match vc.band_palette.len() {
-                            0 => [1.0, 0.45, 0.72, 1.0],
-                            1 => [0.35, 0.88, 1.0, 1.0],
-                            2 => [0.98, 0.85, 0.35, 1.0],
-                            _ => [0.65, 0.55, 1.0, 1.0],
-                        };
-                        vc.band_palette.push(preset);
-                        changed = true;
-                    }
-                    if ui.button("Clear Bands").clicked() && !vc.band_palette.is_empty() {
-                        vc.band_palette.clear();
-                        changed = true;
+            egui::CollapsingHeader::new(t("inspector.volume.iridescent_multi_band_clouds") /* Iridescent Multi-Band Clouds */)
+                .id_salt(("vol_bands", id.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button(t("inspector.volume.add_band_stop") /* + Add Band Stop */).clicked() && vc.band_palette.len() < 4 {
+                            let preset = match vc.band_palette.len() {
+                                0 => [1.0, 0.45, 0.72, 1.0],
+                                1 => [0.35, 0.88, 1.0, 1.0],
+                                2 => [0.98, 0.85, 0.35, 1.0],
+                                _ => [0.65, 0.55, 1.0, 1.0],
+                            };
+                            vc.band_palette.push(preset);
+                            changed = true;
+                        }
+                        if ui.button(t("inspector.volume.clear_bands") /* Clear Bands */).clicked() && !vc.band_palette.is_empty() {
+                            vc.band_palette.clear();
+                            changed = true;
+                        }
+                    });
+                    if !vc.band_palette.is_empty() {
+                        changed |= ui
+                            .add(egui::Slider::new(&mut vc.band_softness, 0.05..=1.0).text(t("inspector.volume.band_softness") /* Band Softness */))
+                            .changed();
+                        for (bi, stop) in vc.band_palette.iter_mut().enumerate() {
+                            ui.push_id(bi, |ui| {
+                                ui.horizontal(|ui| {
+                                    let mut rgb = [stop[0], stop[1], stop[2]];
+                                    if ui.color_edit_button_rgb(&mut rgb).changed() {
+                                        stop[0] = rgb[0];
+                                        stop[1] = rgb[1];
+                                        stop[2] = rgb[2];
+                                        changed = true;
+                                    }
+                                    changed |= ui
+                                        .add(egui::DragValue::new(&mut stop[3]).speed(0.05).range(0.0..=3.0).prefix(t("inspector.volume.w") /* W: */))
+                                        .changed();
+                                    if bi < 4 {
+                                        changed |= ui
+                                            .add(egui::DragValue::new(&mut vc.band_flow_speeds[bi]).speed(0.02).range(-2.0..=2.0).prefix(t("inspector.volume.spd") /* Spd: */))
+                                            .changed();
+                                    }
+                                });
+                            });
+                        }
                     }
                 });
-                if !vc.band_palette.is_empty() {
-                    changed |= ui
-                        .add(egui::Slider::new(&mut vc.band_softness, 0.05..=1.0).text("Band Softness"))
-                        .changed();
-                    for (bi, stop) in vc.band_palette.iter_mut().enumerate() {
-                        ui.push_id(bi, |ui| {
-                            ui.horizontal(|ui| {
-                                let mut rgb = [stop[0], stop[1], stop[2]];
-                                if ui.color_edit_button_rgb(&mut rgb).changed() {
-                                    stop[0] = rgb[0];
-                                    stop[1] = rgb[1];
-                                    stop[2] = rgb[2];
-                                    changed = true;
-                                }
-                                changed |= ui
-                                    .add(egui::DragValue::new(&mut stop[3]).speed(0.05).range(0.0..=3.0).prefix("W:"))
-                                    .changed();
-                                if bi < 4 {
-                                    changed |= ui
-                                        .add(egui::DragValue::new(&mut vc.band_flow_speeds[bi]).speed(0.02).range(-2.0..=2.0).prefix("Spd:"))
-                                        .changed();
-                                }
-                            });
-                        });
-                    }
-                }
-            });
         });
 
         if !is_playing && changed {
@@ -6759,24 +7025,24 @@ fn csg_op_label(op: CsgOp) -> &'static str {
 
 fn sdf_modifier_label(m: &SdfModifier) -> &'static str {
     match m {
-        SdfModifier::Mirror { .. } => "Mirror",
-        SdfModifier::Twist { .. } => "Twist",
-        SdfModifier::Bend { .. } => "Bend",
-        SdfModifier::Taper { .. } => "Taper",
-        SdfModifier::OnionShell { .. } => "OnionShell",
-        SdfModifier::Round { .. } => "Round",
-        SdfModifier::RepeatFinite { .. } => "RepeatFinite",
-        SdfModifier::RadialArray { .. } => "RadialArray",
-        SdfModifier::DisplaceNoise { .. } => "DisplaceNoise",
-        SdfModifier::VoxelSurface { .. } => "VoxelSurface",
-        SdfModifier::FacetedSurface { .. } => "FacetedSurface",
+        SdfModifier::Mirror { .. } => t("inspector.volume.mirror") /* Mirror */,
+        SdfModifier::Twist { .. } => t("inspector.volume.twist") /* Twist */,
+        SdfModifier::Bend { .. } => t("inspector.volume.bend") /* Bend */,
+        SdfModifier::Taper { .. } => t("inspector.volume.taper") /* Taper */,
+        SdfModifier::OnionShell { .. } => t("inspector.volume.onionshell") /* OnionShell */,
+        SdfModifier::Round { .. } => t("inspector.volume.round") /* Round */,
+        SdfModifier::RepeatFinite { .. } => t("inspector.volume.repeatfinite") /* RepeatFinite */,
+        SdfModifier::RadialArray { .. } => t("inspector.volume.radialarray") /* RadialArray */,
+        SdfModifier::DisplaceNoise { .. } => t("inspector.volume.displacenoise") /* DisplaceNoise */,
+        SdfModifier::VoxelSurface { .. } => t("inspector.volume.voxelsurface") /* VoxelSurface */,
+        SdfModifier::FacetedSurface { .. } => t("inspector.volume.facetedsurface") /* FacetedSurface */,
     }
 }
 
 fn edit_sdf_axis(ui: &mut egui::Ui, salt: impl std::hash::Hash, axis: &mut SdfAxis) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label("Axis:");
+        ui.label(t("inspector.volume.axis") /* Axis: */);
         let lbl = match *axis {
             SdfAxis::X => "X",
             SdfAxis::Y => "Y",
@@ -6842,37 +7108,51 @@ impl ComponentInspector for CharacterControllerInspector {
             if let Some(ref snap) = ui_state.viewport_ctx.char_snapshot {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let status = if snap.grounded { "GROUNDED" } else { "AIRBORNE" };
+                        let status = if snap.grounded {
+                            t("inspector.character_controller.grounded") /* GROUNDED */
+                        } else {
+                            t("inspector.character_controller.airborne") /* AIRBORNE */
+                        };
                         let col = if snap.grounded {
                             egui::Color32::from_rgb(95, 240, 140)
                         } else {
                             egui::Color32::from_rgb(255, 195, 72)
                         };
                         ui.colored_label(col, status);
-                        ui.label(format!("Speed: {:.2} m/s", snap.horizontal_speed));
+                        ui.label(tf("inspector.character_controller.speed_horizontal_speed_m_s", &[("horizontal_speed", &format!("{:.2}", snap.horizontal_speed))]) /* Speed: {horizontal_speed} m/s */);
                     });
-                    ui.small(format!(
-                        "Vel: ({:.2}, {:.2}, {:.2}) | Ground: {:?}",
-                        snap.velocity[0], snap.velocity[1], snap.velocity[2], snap.ground_entity
-                    ));
+                    ui.small(tf("inspector.character_controller.vel_x_y_z_ground", &[("x", &format!("{:.2}", snap.velocity[0])), ("y", &format!("{:.2}", snap.velocity[1])), ("z", &format!("{:.2}", snap.velocity[2])), ("ground_entity", &format!("{:?}", snap.ground_entity))]) /* Vel: ({x}, {y}, {z}) | Ground: {ground_entity} */);
                 });
                 ui.add_space(4.0);
             }
         }
 
         ui.add_enabled_ui(!is_playing, |ui| {
-            discrete_changed |= ui.checkbox(&mut cc.enabled, "Enabled").changed();
+            discrete_changed |= ui.checkbox(&mut cc.enabled, t("common.enabled") /* Enabled */).changed();
+            let kcc_mode_lbl = |m: CharacterControlMode| -> &'static str {
+                match m {
+                    CharacterControlMode::PlayerInput => {
+                        t("inspector.character_controller.playerinput_wasd_space") /* PlayerInput (WASD/Space) */
+                    }
+                    CharacterControlMode::NavAgent => {
+                        t("inspector.character_controller.navagent_ai_pathing") /* NavAgent (AI Pathing) */
+                    }
+                    CharacterControlMode::ScriptOnly => {
+                        t("inspector.character_controller.scriptonly_luau") /* ScriptOnly (Luau) */
+                    }
+                }
+            };
             ui.horizontal(|ui| {
-                ui.label("Mode:");
+                ui.label(t("inspector.character_controller.mode") /* Mode: */);
                 egui::ComboBox::from_id_salt(("kcc_mode", id.0))
-                    .selected_text(cc.control_mode.label())
+                    .selected_text(kcc_mode_lbl(cc.control_mode))
                     .show_ui(ui, |ui| {
                         for m in [
                             CharacterControlMode::PlayerInput,
                             CharacterControlMode::NavAgent,
                             CharacterControlMode::ScriptOnly,
                         ] {
-                            if ui.selectable_label(cc.control_mode == m, m.label()).clicked()
+                            if ui.selectable_label(cc.control_mode == m, kcc_mode_lbl(m)).clicked()
                                 && cc.control_mode != m
                             {
                                 cc.control_mode = m;
@@ -6882,7 +7162,7 @@ impl ComponentInspector for CharacterControllerInspector {
                     });
             });
             ui.horizontal(|ui| {
-                ui.label("Capsule R/H:");
+                ui.label(t("inspector.character_controller.capsule_r_h") /* Capsule R/H: */);
                 continuous_changed |= ui
                     .add(egui::DragValue::new(&mut cc.radius).speed(0.01).range(0.08..=3.0))
                     .changed();
@@ -6891,7 +7171,7 @@ impl ComponentInspector for CharacterControllerInspector {
                     .changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Speed / Sprint:");
+                ui.label(t("inspector.character_controller.speed_sprint") /* Speed / Sprint: */);
                 continuous_changed |= ui
                     .add(egui::DragValue::new(&mut cc.move_speed).speed(0.1).range(0.1..=30.0))
                     .changed();
@@ -6904,7 +7184,7 @@ impl ComponentInspector for CharacterControllerInspector {
                     .changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Jump / Gravity:");
+                ui.label(t("inspector.character_controller.jump_gravity") /* Jump / Gravity: */);
                 continuous_changed |= ui
                     .add(egui::DragValue::new(&mut cc.jump_speed).speed(0.1).range(0.0..=30.0))
                     .changed();
@@ -6913,7 +7193,7 @@ impl ComponentInspector for CharacterControllerInspector {
                     .changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Slope° / Step:");
+                ui.label(t("inspector.character_controller.slope_step") /* Slope° / Step: */);
                 continuous_changed |= ui
                     .add(
                         egui::DragValue::new(&mut cc.max_slope_deg)
@@ -6926,9 +7206,9 @@ impl ComponentInspector for CharacterControllerInspector {
                     .changed();
             });
             ui.horizontal(|ui| {
-                discrete_changed |= ui.checkbox(&mut cc.auto_drive_anim, "Anim Sync").changed();
-                discrete_changed |= ui.checkbox(&mut cc.interact_chemistry, "Chem").changed();
-                discrete_changed |= ui.checkbox(&mut cc.emit_terrain_trails, "Trails").changed();
+                discrete_changed |= ui.checkbox(&mut cc.auto_drive_anim, t("inspector.character_controller.anim_sync") /* Anim Sync */).changed();
+                discrete_changed |= ui.checkbox(&mut cc.interact_chemistry, t("inspector.character_controller.chem") /* Chem */).changed();
+                discrete_changed |= ui.checkbox(&mut cc.emit_terrain_trails, t("inspector.character_controller.trails") /* Trails */).changed();
             });
         });
 
@@ -6998,15 +7278,14 @@ impl ComponentInspector for TriggerVolumeInspector {
                     } else {
                         egui::Color32::from_rgb(175, 195, 215)
                     };
+                    let exhausted_suffix = if snap.exhausted {
+                        t("inspector.trigger_volume.exhausted") /* [EXHAUSTED] */
+                    } else {
+                        ""
+                    };
                     ui.colored_label(
                         col,
-                        format!(
-                            "Overlapping: {} | Fired: {} | CD: {:.2}s{}",
-                            snap.overlapping_entities.len(),
-                            snap.trigger_count,
-                            snap.cooldown_remaining,
-                            if snap.exhausted { " [EXHAUSTED]" } else { "" }
-                        ),
+                        tf("inspector.trigger_volume.overlapping_overlapping_entities_count_fired", &[("overlapping_entities_count", &snap.overlapping_entities.len()), ("trigger_count", &snap.trigger_count), ("cooldown_remaining", &format!("{:.2}", snap.cooldown_remaining)), ("exhausted_suffix", &exhausted_suffix)]) /* Overlapping: {overlapping_entities_count} | Fired: {trigger_count} | CD: {cooldown_remaining}s{exhausted_suffix} */,
                     );
                 });
                 ui.add_space(4.0);
@@ -7014,25 +7293,31 @@ impl ComponentInspector for TriggerVolumeInspector {
         }
 
         ui.add_enabled_ui(!is_playing, |ui| {
-            discrete_changed |= ui.checkbox(&mut tv.enabled, "Enabled").changed();
+            discrete_changed |= ui.checkbox(&mut tv.enabled, t("common.enabled") /* Enabled */).changed();
             ui.horizontal(|ui| {
-                ui.label("Shape:");
+                ui.label(t("inspector.trigger_volume.shape") /* Shape: */);
                 let cur_lbl = match tv.shape {
                     TriggerShape::Box { .. } => "Box",
                     TriggerShape::Sphere { .. } => "Sphere",
                     TriggerShape::Capsule { .. } => "Capsule",
                     TriggerShape::Cylinder { .. } => "Cylinder",
                 };
+                let trig_disp = match cur_lbl {
+                    "Box" => t("common.box") /* Box */,
+                    "Sphere" => t("common.sphere") /* Sphere */,
+                    "Capsule" => t("inspector.trigger_volume.capsule") /* Capsule */,
+                    _ => t("common.cylinder") /* Cylinder */,
+                };
                 egui::ComboBox::from_id_salt(("trig_shape", id.0))
-                    .selected_text(cur_lbl)
+                    .selected_text(trig_disp)
                     .show_ui(ui, |ui| {
-                        for (lbl, next_shape) in [
-                            ("Box", TriggerShape::Box { half_extents: [0.85, 0.75, 0.85] }),
-                            ("Sphere", TriggerShape::Sphere { radius: 1.0 }),
-                            ("Capsule", TriggerShape::Capsule { radius: 0.6, half_height: 0.8 }),
-                            ("Cylinder", TriggerShape::Cylinder { radius: 0.85, half_height: 0.75 }),
+                        for (lbl, disp, next_shape) in [
+                            ("Box", t("common.box") /* Box */, TriggerShape::Box { half_extents: [0.85, 0.75, 0.85] }),
+                            ("Sphere", t("common.sphere") /* Sphere */, TriggerShape::Sphere { radius: 1.0 }),
+                            ("Capsule", t("inspector.trigger_volume.capsule") /* Capsule */, TriggerShape::Capsule { radius: 0.6, half_height: 0.8 }),
+                            ("Cylinder", t("common.cylinder") /* Cylinder */, TriggerShape::Cylinder { radius: 0.85, half_height: 0.75 }),
                         ] {
-                            if ui.selectable_label(cur_lbl == lbl, lbl).clicked() && cur_lbl != lbl {
+                            if ui.selectable_label(cur_lbl == lbl, disp).clicked() && cur_lbl != lbl {
                                 tv.shape = next_shape;
                                 discrete_changed = true;
                             }
@@ -7042,7 +7327,7 @@ impl ComponentInspector for TriggerVolumeInspector {
             match &mut tv.shape {
                 TriggerShape::Box { half_extents } => {
                     ui.horizontal(|ui| {
-                        ui.label("Half Extents:");
+                        ui.label(t("inspector.trigger_volume.half_extents") /* Half Extents: */);
                         for c in half_extents.iter_mut() {
                             continuous_changed |= ui
                                 .add(egui::DragValue::new(c).speed(0.02).range(0.05..=50.0))
@@ -7052,7 +7337,7 @@ impl ComponentInspector for TriggerVolumeInspector {
                 }
                 TriggerShape::Sphere { radius } => {
                     ui.horizontal(|ui| {
-                        ui.label("Radius:");
+                        ui.label(t("inspector.trigger_volume.radius") /* Radius: */);
                         continuous_changed |= ui
                             .add(egui::DragValue::new(radius).speed(0.02).range(0.05..=50.0))
                             .changed();
@@ -7063,7 +7348,7 @@ impl ComponentInspector for TriggerVolumeInspector {
                     half_height,
                 } => {
                     ui.horizontal(|ui| {
-                        ui.label("Radius / HalfH:");
+                        ui.label(t("inspector.trigger_volume.radius_halfh") /* Radius / HalfH: */);
                         continuous_changed |= ui
                             .add(egui::DragValue::new(radius).speed(0.02).range(0.05..=50.0))
                             .changed();
@@ -7077,7 +7362,7 @@ impl ComponentInspector for TriggerVolumeInspector {
                     half_height,
                 } => {
                     ui.horizontal(|ui| {
-                        ui.label("Radius / HalfH:");
+                        ui.label(t("inspector.trigger_volume.radius_halfh") /* Radius / HalfH: */);
                         continuous_changed |= ui
                             .add(egui::DragValue::new(radius).speed(0.02).range(0.05..=50.0))
                             .changed();
@@ -7088,23 +7373,21 @@ impl ComponentInspector for TriggerVolumeInspector {
                 }
             }
             ui.horizontal(|ui| {
-                discrete_changed |= ui.checkbox(&mut tv.one_shot, "One-Shot").changed();
-                discrete_changed |= ui.checkbox(&mut tv.detect_all_entities, "Detect All").changed();
+                discrete_changed |= ui.checkbox(&mut tv.one_shot, t("inspector.trigger_volume.one_shot") /* One-Shot */).changed();
+                discrete_changed |= ui.checkbox(&mut tv.detect_all_entities, t("inspector.trigger_volume.detect_all") /* Detect All */).changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Cooldown (s):");
+                ui.label(t("inspector.trigger_volume.cooldown_s") /* Cooldown (s): */);
                 continuous_changed |= ui
                     .add(egui::DragValue::new(&mut tv.cooldown).speed(0.05).range(0.0..=300.0))
                     .changed();
             });
-            ui.small(format!(
-                "Filter Tags: {} (dispatches Luau on_trigger_enter/stay/exit)",
-                if tv.filter_tags.is_empty() {
-                    "(any dynamic actor)".to_string()
-                } else {
-                    tv.filter_tags.join(", ")
-                }
-            ));
+            let filter_tags_disp = if tv.filter_tags.is_empty() {
+                t("inspector.trigger_volume.any_dynamic_actor") /* (any dynamic actor) */.to_string()
+            } else {
+                tv.filter_tags.join(", ")
+            };
+            ui.small(tf("inspector.trigger_volume.filter_tags_filter_tags_disp", &[("filter_tags_disp", &filter_tags_disp)]) /* Filter Tags: {filter_tags_disp} (dispatches Luau on_trigger_enter/stay/exit) */);
         });
 
         if !is_playing && (continuous_changed || discrete_changed) {
@@ -7166,8 +7449,8 @@ impl ComponentInspector for NavGridInspector {
 
         ui.horizontal(|ui| {
             if ui
-                .small_button("🧭 Bake NavGrid")
-                .on_hover_text("Bake 2.5D layered walkable spans from Terrain + SDF + Destructible Voxels")
+                .small_button(t("inspector.nav_grid.bake_navgrid") /* 🧭 Bake NavGrid */)
+                .on_hover_text(t("inspector.nav_grid.bake_2_5d_layered_walkable") /* Bake 2.5D layered walkable spans from Terrain + SDF + Destructible Voxels */)
                 .clicked()
             {
                 ui_state.pending_extra_commands.push((
@@ -7179,22 +7462,19 @@ impl ComponentInspector for NavGridInspector {
                 ));
             }
             if let Some(ref snap) = ui_state.viewport_ctx.nav_grid_snapshot {
-                ui.small(format!(
-                    "{}×{} | {} spans | gen #{}",
-                    snap.width, snap.depth, snap.walkable_spans, snap.generation
-                ));
+                ui.small(tf("inspector.nav_grid.width_depth_walkable_spans_spans", &[("width", &snap.width), ("depth", &snap.depth), ("walkable_spans", &snap.walkable_spans), ("generation", &snap.generation)]) /* {width}×{depth} | {walkable_spans} spans | gen #{generation} */);
             }
         });
 
         ui.add_enabled_ui(!is_playing, |ui| {
             ui.horizontal(|ui| {
-                discrete_changed |= ui.checkbox(&mut ng.enabled, "Enabled").changed();
+                discrete_changed |= ui.checkbox(&mut ng.enabled, t("common.enabled") /* Enabled */).changed();
                 discrete_changed |= ui
-                    .checkbox(&mut ng.auto_bake_on_play, "Auto-Bake on Play")
+                    .checkbox(&mut ng.auto_bake_on_play, t("inspector.nav_grid.auto_bake_on_play") /* Auto-Bake on Play */)
                     .changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Bounds Min XZ:");
+                ui.label(t("inspector.nav_grid.bounds_min_xz") /* Bounds Min XZ: */);
                 continuous_changed |= ui
                     .add(egui::DragValue::new(&mut ng.bounds_min[0]).speed(0.1))
                     .changed();
@@ -7203,7 +7483,7 @@ impl ComponentInspector for NavGridInspector {
                     .changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Bounds Max XZ:");
+                ui.label(t("inspector.nav_grid.bounds_max_xz") /* Bounds Max XZ: */);
                 continuous_changed |= ui
                     .add(egui::DragValue::new(&mut ng.bounds_max[0]).speed(0.1))
                     .changed();
@@ -7212,7 +7492,7 @@ impl ComponentInspector for NavGridInspector {
                     .changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Cell / Agent R:");
+                ui.label(t("inspector.nav_grid.cell_agent_r") /* Cell / Agent R: */);
                 continuous_changed |= ui
                     .add(egui::DragValue::new(&mut ng.cell_size).speed(0.02).range(0.15..=4.0))
                     .changed();
@@ -7221,7 +7501,7 @@ impl ComponentInspector for NavGridInspector {
                     .changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Step / Slope° / Hazard:");
+                ui.label(t("inspector.nav_grid.step_slope_hazard") /* Step / Slope° / Hazard: */);
                 continuous_changed |= ui
                     .add(egui::DragValue::new(&mut ng.max_step_height).speed(0.02).range(0.05..=2.0))
                     .changed();
@@ -7237,9 +7517,12 @@ impl ComponentInspector for NavGridInspector {
                     .changed();
             });
             ui.horizontal(|ui| {
-                ui.small(format!("Off-Mesh Links: {}/64", ng.off_mesh_links.len()));
+                ui.small(tf("inspector.nav_grid.off_mesh_links_off_mesh", &[("off_mesh_links_count", &ng.off_mesh_links.len())]) /* Off-Mesh Links: {off_mesh_links_count}/64 */);
                 if ui
-                    .add_enabled(ng.off_mesh_links.len() < 64, egui::Button::new("+ Jump Link").small())
+                    .add_enabled(
+                        ng.off_mesh_links.len() < 64,
+                        egui::Button::new(t("inspector.nav_grid.jump_link") /* + Jump Link */).small(),
+                    )
                     .clicked()
                 {
                     ng.off_mesh_links.push(OffMeshLink {
@@ -7314,15 +7597,12 @@ impl ComponentInspector for NavAgentInspector {
             if let Some(ref snap) = ui_state.viewport_ctx.nav_agent_snapshot {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     let status_str = match snap.status {
-                        NavPathStatus::Idle => "IDLE",
-                        NavPathStatus::Moving => "MOVING",
-                        NavPathStatus::Arrived => "ARRIVED",
-                        NavPathStatus::Unreachable => "UNREACHABLE",
+                        NavPathStatus::Idle => t("inspector.nav_agent.idle") /* IDLE */,
+                        NavPathStatus::Moving => t("inspector.nav_agent.moving") /* MOVING */,
+                        NavPathStatus::Arrived => t("inspector.nav_agent.arrived") /* ARRIVED */,
+                        NavPathStatus::Unreachable => t("inspector.nav_agent.unreachable") /* UNREACHABLE */,
                     };
-                    ui.small(format!(
-                        "Status: {status_str} | Remaining WPs: {} | Patrol #{}",
-                        snap.remaining_waypoints, snap.patrol_index
-                    ));
+                    ui.small(tf("inspector.nav_agent.status_status_str_remaining_wps", &[("status_str", &status_str), ("remaining_waypoints", &snap.remaining_waypoints), ("patrol_index", &snap.patrol_index)]) /* Status: {status_str} | Remaining WPs: {remaining_waypoints} | Patrol #{patrol_index} */);
                 });
                 ui.add_space(4.0);
             }
@@ -7330,11 +7610,11 @@ impl ComponentInspector for NavAgentInspector {
 
         ui.add_enabled_ui(!is_playing, |ui| {
             ui.horizontal(|ui| {
-                discrete_changed |= ui.checkbox(&mut na.enabled, "Enabled").changed();
-                discrete_changed |= ui.checkbox(&mut na.avoid_hazards, "Avoid Hazards").changed();
+                discrete_changed |= ui.checkbox(&mut na.enabled, t("common.enabled") /* Enabled */).changed();
+                discrete_changed |= ui.checkbox(&mut na.avoid_hazards, t("inspector.nav_agent.avoid_hazards") /* Avoid Hazards */).changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Goal:");
+                ui.label(t("inspector.nav_agent.goal") /* Goal: */);
                 let cur_goal = match na.goal {
                     NavGoal::Idle => "Idle",
                     NavGoal::Point { .. } => "Point",
@@ -7342,14 +7622,22 @@ impl ComponentInspector for NavAgentInspector {
                     NavGoal::Patrol { .. } => "Patrol",
                     NavGoal::FollowSpline { .. } => "FollowSpline",
                 };
+                let goal_disp = match cur_goal {
+                    "Idle" => t("inspector.nav_agent.idle_2") /* Idle */,
+                    "Point" => t("inspector.nav_agent.point") /* Point */,
+                    "FollowEntity" => t("inspector.nav_agent.followentity") /* FollowEntity */,
+                    "Patrol" => t("inspector.nav_agent.patrol") /* Patrol */,
+                    _ => t("inspector.nav_agent.followspline") /* FollowSpline */,
+                };
                 egui::ComboBox::from_id_salt(("nav_agent_goal", id.0))
-                    .selected_text(cur_goal)
+                    .selected_text(goal_disp)
                     .show_ui(ui, |ui| {
-                        for (lbl, g) in [
-                            ("Idle", NavGoal::Idle),
-                            ("Point", NavGoal::Point { pos: [0.0, 0.0, 0.0] }),
+                        for (lbl, disp, g) in [
+                            ("Idle", t("inspector.nav_agent.idle_2") /* Idle */, NavGoal::Idle),
+                            ("Point", t("inspector.nav_agent.point") /* Point */, NavGoal::Point { pos: [0.0, 0.0, 0.0] }),
                             (
                                 "FollowEntity",
+                                t("inspector.nav_agent.followentity") /* FollowEntity */,
                                 NavGoal::FollowEntity {
                                     target_entity: 1,
                                     repath_distance: 0.65,
@@ -7357,6 +7645,7 @@ impl ComponentInspector for NavAgentInspector {
                             ),
                             (
                                 "Patrol",
+                                t("inspector.nav_agent.patrol") /* Patrol */,
                                 NavGoal::Patrol {
                                     waypoints: vec![[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
                                     loop_patrol: true,
@@ -7365,6 +7654,7 @@ impl ComponentInspector for NavAgentInspector {
                             ),
                             (
                                 "FollowSpline",
+                                t("inspector.nav_agent.followspline") /* FollowSpline */,
                                 NavGoal::FollowSpline {
                                     spline_entity: 1,
                                     loop_spline: true,
@@ -7372,7 +7662,7 @@ impl ComponentInspector for NavAgentInspector {
                                 },
                             ),
                         ] {
-                            if ui.selectable_label(cur_goal == lbl, lbl).clicked()
+                            if ui.selectable_label(cur_goal == lbl, disp).clicked()
                                 && cur_goal != lbl
                             {
                                 na.goal = g;
@@ -7385,7 +7675,7 @@ impl ComponentInspector for NavAgentInspector {
                 NavGoal::Idle => {}
                 NavGoal::Point { pos } => {
                     ui.horizontal(|ui| {
-                        ui.label("Target:");
+                        ui.label(t("inspector.nav_agent.target") /* Target: */);
                         continuous_changed |= drag_vec3(ui, pos, 0.05);
                     });
                 }
@@ -7394,7 +7684,7 @@ impl ComponentInspector for NavAgentInspector {
                     repath_distance,
                 } => {
                     ui.horizontal(|ui| {
-                        ui.label("Target ID / Repath:");
+                        ui.label(t("inspector.nav_agent.target_id_repath") /* Target ID / Repath: */);
                         continuous_changed |= ui
                             .add(egui::DragValue::new(target_entity).speed(1.0))
                             .changed();
@@ -7413,12 +7703,12 @@ impl ComponentInspector for NavAgentInspector {
                     wait_seconds,
                 } => {
                     ui.horizontal(|ui| {
-                        discrete_changed |= ui.checkbox(loop_patrol, "Loop").changed();
-                        ui.label("Wait:");
+                        discrete_changed |= ui.checkbox(loop_patrol, t("common.loop") /* Loop */).changed();
+                        ui.label(t("inspector.nav_agent.wait") /* Wait: */);
                         continuous_changed |= ui
                             .add(egui::DragValue::new(wait_seconds).speed(0.05).range(0.0..=30.0))
                             .changed();
-                        if ui.small_button("+ WP").clicked() && waypoints.len() < 256 {
+                        if ui.small_button(t("inspector.nav_agent.wp") /* + WP */).clicked() && waypoints.len() < 256 {
                             waypoints.push([0.0, 0.0, 0.0]);
                             discrete_changed = true;
                         }
@@ -7444,7 +7734,7 @@ impl ComponentInspector for NavAgentInspector {
                     lookahead_dist,
                 } => {
                     ui.horizontal(|ui| {
-                        ui.label("Spline ID / Lookahead:");
+                        ui.label(t("inspector.nav_agent.spline_id_lookahead") /* Spline ID / Lookahead: */);
                         continuous_changed |= ui
                             .add(egui::DragValue::new(spline_entity).speed(1.0))
                             .changed();
@@ -7455,12 +7745,12 @@ impl ComponentInspector for NavAgentInspector {
                                     .range(0.2..=20.0),
                             )
                             .changed();
-                        discrete_changed |= ui.checkbox(loop_spline, "Loop").changed();
+                        discrete_changed |= ui.checkbox(loop_spline, t("common.loop") /* Loop */).changed();
                     });
                 }
             }
             ui.horizontal(|ui| {
-                ui.label("Speed / Stop Dist:");
+                ui.label(t("inspector.nav_agent.speed_stop_dist") /* Speed / Stop Dist: */);
                 continuous_changed |= ui
                     .add(egui::DragValue::new(&mut na.speed).speed(0.1).range(0.1..=25.0))
                     .changed();
@@ -7473,7 +7763,7 @@ impl ComponentInspector for NavAgentInspector {
                     .changed();
             });
             ui.horizontal(|ui| {
-                ui.label("RVO Rad / Str:");
+                ui.label(t("inspector.nav_agent.rvo_rad_str") /* RVO Rad / Str: */);
                 continuous_changed |= ui
                     .add(
                         egui::DragValue::new(&mut na.avoidance_radius)
@@ -7546,30 +7836,30 @@ impl ComponentInspector for AudioListenerInspector {
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
         if let Some(ref rt) = ui_state.viewport_ctx.audio_listener_rt {
-            ui.small(format!(
-                "Room: {} | Vel: ({:.2}, {:.2}, {:.2}) | Wwise: {}",
-                rt.active_room_entity
-                    .map(|r| format!("#{r}"))
-                    .unwrap_or_else(|| "Outdoor".to_string()),
-                rt.velocity[0],
-                rt.velocity[1],
-                rt.velocity[2],
-                if rt.registered_in_wwise { "Reg" } else { "-" }
-            ));
+            let room_disp = rt
+                .active_room_entity
+                .map(|r| format!("#{r}"))
+                .unwrap_or_else(|| t("inspector.audio_listener.outdoor") /* Outdoor */.to_string());
+            let wwise_disp = if rt.registered_in_wwise {
+                t("inspector.audio_listener.reg") /* Reg */
+            } else {
+                "-"
+            };
+            ui.small(tf("inspector.audio_listener.room_room_disp_vel_x", &[("room_disp", &room_disp), ("x", &format!("{:.2}", rt.velocity[0])), ("y", &format!("{:.2}", rt.velocity[1])), ("z", &format!("{:.2}", rt.velocity[2])), ("wwise_disp", &wwise_disp)]) /* Room: {room_disp} | Vel: ({x}, {y}, {z}) | Wwise: {wwise_disp} */);
         }
 
         let mut continuous_changed = false;
         let mut discrete_changed = false;
         ui.add_enabled_ui(!is_playing, |ui| {
             ui.horizontal(|ui| {
-                discrete_changed |= ui.checkbox(&mut al.enabled, "Enabled").changed();
-                discrete_changed |= ui.checkbox(&mut al.is_primary, "Primary").changed();
+                discrete_changed |= ui.checkbox(&mut al.enabled, t("common.enabled") /* Enabled */).changed();
+                discrete_changed |= ui.checkbox(&mut al.is_primary, t("inspector.audio_listener.primary") /* Primary */).changed();
                 discrete_changed |= ui
-                    .checkbox(&mut al.doppler_tracking, "Doppler")
+                    .checkbox(&mut al.doppler_tracking, t("inspector.audio_listener.doppler") /* Doppler */)
                     .changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Gain (dB):");
+                ui.label(t("inspector.audio_listener.gain_db") /* Gain (dB): */);
                 continuous_changed |= ui
                     .add(egui::Slider::new(&mut al.gain_db, -40.0..=12.0))
                     .changed();
@@ -7640,8 +7930,8 @@ impl ComponentInspector for AudioSourceInspector {
                 .map(str::to_string)
                 .unwrap_or_else(|| default_event_for_stream(&src.stream).to_string());
             if ui
-                .button("▶ Test Play")
-                .on_hover_text(format!("Post '{preview_ev}' at this entity's 3D position"))
+                .button(t("inspector.audio_source.test_play") /* ▶ Test Play */)
+                .on_hover_text(tf("inspector.audio_source.post_preview_ev_this_entity", &[("preview_ev", &preview_ev)]) /* Post '{preview_ev}' at this entity's 3D position */)
                 .clicked()
             {
                 ui_state.pending_extra_commands.push((
@@ -7653,7 +7943,7 @@ impl ComponentInspector for AudioSourceInspector {
                     None,
                 ));
             }
-            if ui.button("⏹ Stop All").clicked() {
+            if ui.button(t("inspector.audio_source.stop_all") /* ⏹ Stop All */).clicked() {
                 ui_state
                     .pending_extra_commands
                     .push((EngineCommand::AudioStopAll, None));
@@ -7668,17 +7958,18 @@ impl ComponentInspector for AudioSourceInspector {
                 } else {
                     egui::Color32::from_rgb(155, 162, 178)
                 };
+                let rm = rt
+                    .current_room_entity
+                    .map(|r| format!("#{r}"))
+                    .unwrap_or_else(|| "-".to_string());
+                let play_state = if rt.is_playing {
+                    t("inspector.audio_source.live") /* LIVE */
+                } else {
+                    t("inspector.audio_source.idle") /* IDLE */
+                };
                 ui.colored_label(
                     col,
-                    format!(
-                        "{} | Obs:{:.2} Occ:{:.2} Rm:{}",
-                        if rt.is_playing { "LIVE" } else { "IDLE" },
-                        obs,
-                        occ,
-                        rt.current_room_entity
-                            .map(|r| format!("#{r}"))
-                            .unwrap_or_else(|| "-".to_string())
-                    ),
+                    tf("inspector.audio_source.play_state_obs_obs_occ", &[("play_state", &play_state), ("obs", &format!("{:.2}", obs)), ("occ", &format!("{:.2}", occ)), ("rm", &rm)]) /* {play_state} | Obs:{obs} Occ:{occ} Rm:{rm} */,
                 );
             }
         });
@@ -7687,10 +7978,10 @@ impl ComponentInspector for AudioSourceInspector {
         let mut discrete_changed = false;
         ui.add_enabled_ui(!is_playing, |ui| {
             ui.horizontal(|ui| {
-                discrete_changed |= ui.checkbox(&mut src.enabled, "Enabled").changed();
+                discrete_changed |= ui.checkbox(&mut src.enabled, t("common.enabled") /* Enabled */).changed();
                 discrete_changed |= ui.checkbox(&mut src.is_3d, "3D").changed();
-                discrete_changed |= ui.checkbox(&mut src.looping, "Loop").changed();
-                discrete_changed |= ui.checkbox(&mut src.play_on_start, "Autoplay").changed();
+                discrete_changed |= ui.checkbox(&mut src.looping, t("common.loop") /* Loop */).changed();
+                discrete_changed |= ui.checkbox(&mut src.play_on_start, t("inspector.audio_source.autoplay") /* Autoplay */).changed();
             });
 
             // Stream source kind
@@ -7699,13 +7990,21 @@ impl ComponentInspector for AudioSourceInspector {
                 AudioStreamSource::File { .. } => "Audio File (symphonia)",
                 AudioStreamSource::Randomizer { .. } => "Randomizer",
             };
+            let stream_disp = match stream_kind {
+                "Procedural Synth" => t("inspector.audio_source.procedural_synth") /* Procedural Synth */,
+                "Audio File (symphonia)" => t("inspector.audio_source.audio_file_symphonia") /* Audio File (symphonia) */,
+                _ => t("inspector.audio_source.randomizer") /* Randomizer */,
+            };
             ui.horizontal(|ui| {
-                ui.label("Stream:");
+                ui.label(t("inspector.audio_source.stream") /* Stream: */);
                 egui::ComboBox::from_id_salt(("audio_src_stream_kind", id.0))
-                    .selected_text(stream_kind)
+                    .selected_text(stream_disp)
                     .show_ui(ui, |ui| {
                         if ui
-                            .selectable_label(stream_kind == "Procedural Synth", "Procedural Synth")
+                            .selectable_label(
+                                stream_kind == "Procedural Synth",
+                                t("inspector.audio_source.procedural_synth") /* Procedural Synth */,
+                            )
                             .clicked()
                             && stream_kind != "Procedural Synth"
                         {
@@ -7717,7 +8016,7 @@ impl ComponentInspector for AudioSourceInspector {
                         if ui
                             .selectable_label(
                                 stream_kind == "Audio File (symphonia)",
-                                "Audio File (symphonia)",
+                                t("inspector.audio_source.audio_file_symphonia") /* Audio File (symphonia) */,
                             )
                             .clicked()
                             && stream_kind != "Audio File (symphonia)"
@@ -7726,7 +8025,10 @@ impl ComponentInspector for AudioSourceInspector {
                             discrete_changed = true;
                         }
                         if ui
-                            .selectable_label(stream_kind == "Randomizer", "Randomizer")
+                            .selectable_label(
+                                stream_kind == "Randomizer",
+                                t("inspector.audio_source.randomizer") /* Randomizer */,
+                            )
                             .clicked()
                             && stream_kind != "Randomizer"
                         {
@@ -7745,7 +8047,7 @@ impl ComponentInspector for AudioSourceInspector {
             match &mut src.stream {
                 AudioStreamSource::Procedural { preset } => {
                     ui.horizontal(|ui| {
-                        ui.label("Preset:");
+                        ui.label(t("common.preset") /* Preset: */);
                         egui::ComboBox::from_id_salt(("audio_src_synth", id.0))
                             .selected_text(preset.label())
                             .show_ui(ui, |ui| {
@@ -7770,7 +8072,7 @@ impl ComponentInspector for AudioSourceInspector {
                         }
                         if ui.small_button("📂...").clicked() {
                             if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("Audio Files", &["wav", "ogg", "mp3", "flac", "m4a"])
+                                .add_filter(t("inspector.audio_source.audio_files") /* Audio Files */, &["wav", "ogg", "mp3", "flac", "m4a"])
                                 .pick_file()
                             {
                                 *uri = p.display().to_string();
@@ -7785,8 +8087,8 @@ impl ComponentInspector for AudioSourceInspector {
                     volume_jitter_db,
                 } => {
                     ui.horizontal(|ui| {
-                        ui.small(format!("{} variants", variants.len()));
-                        ui.label("Pitch ±");
+                        ui.small(tf("inspector.audio_source.variants_count_variants", &[("variants_count", &variants.len())]) /* {variants_count} variants */);
+                        ui.label(t("inspector.audio_source.pitch") /* Pitch ± */);
                         continuous_changed |= ui
                             .add(egui::DragValue::new(pitch_jitter).speed(0.01).range(0.0..=0.5))
                             .changed();
@@ -7804,7 +8106,7 @@ impl ComponentInspector for AudioSourceInspector {
 
             // Bus & Gain / Pitch
             ui.horizontal(|ui| {
-                ui.label("Bus:");
+                ui.label(t("inspector.audio_source.bus") /* Bus: */);
                 egui::ComboBox::from_id_salt(("audio_src_bus", id.0))
                     .width(86.0)
                     .selected_text(&src.bus)
@@ -7816,25 +8118,34 @@ impl ComponentInspector for AudioSourceInspector {
                             }
                         }
                     });
-                ui.label("Vol dB:");
+                ui.label(t("inspector.audio_source.vol_db") /* Vol dB: */);
                 continuous_changed |= ui
                     .add(egui::DragValue::new(&mut src.volume_db).speed(0.25).range(-60.0..=12.0))
                     .changed();
-                ui.label("Pitch:");
+                ui.label(t("inspector.audio_source.pitch_2") /* Pitch: */);
                 continuous_changed |= ui
                     .add(egui::DragValue::new(&mut src.pitch_scale).speed(0.02).range(0.2..=3.0))
                     .changed();
             });
 
             if src.is_3d {
-                egui::CollapsingHeader::new("3D Spatial & Obstruction")
+                egui::CollapsingHeader::new(t("inspector.audio_source.n_3d_spatial_obstruction") /* 3D Spatial & Obstruction */)
                     .id_salt(("audio_src_3d", id.0))
                     .default_open(false)
                     .show(ui, |ui| {
+                        let atten_lbl = |a: AttenuationModel| -> &'static str {
+                            match a {
+                                AttenuationModel::InverseDistance => t("inspector.audio_source.inversedistance") /* InverseDistance */,
+                                AttenuationModel::InverseSquare => t("inspector.audio_source.inversesquare") /* InverseSquare */,
+                                AttenuationModel::Logarithmic => t("inspector.audio_source.logarithmic") /* Logarithmic */,
+                                AttenuationModel::Linear => t("inspector.audio_source.linear") /* Linear */,
+                                AttenuationModel::Disabled => t("inspector.audio_source.disabled") /* Disabled */,
+                            }
+                        };
                         ui.horizontal(|ui| {
-                            ui.label("Rolloff:");
+                            ui.label(t("inspector.audio_source.rolloff") /* Rolloff: */);
                             egui::ComboBox::from_id_salt(("audio_src_atten", id.0))
-                                .selected_text(format!("{:?}", src.attenuation))
+                                .selected_text(atten_lbl(src.attenuation))
                                 .show_ui(ui, |ui| {
                                     for a in [
                                         AttenuationModel::InverseDistance,
@@ -7847,14 +8158,14 @@ impl ComponentInspector for AudioSourceInspector {
                                             .selectable_value(
                                                 &mut src.attenuation,
                                                 a,
-                                                format!("{a:?}"),
+                                                atten_lbl(a),
                                             )
                                             .changed();
                                     }
                                 });
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Min / Max Dist:");
+                            ui.label(t("inspector.audio_source.min_max_dist") /* Min / Max Dist: */);
                             continuous_changed |= ui
                                 .add(
                                     egui::DragValue::new(&mut src.min_distance)
@@ -7871,7 +8182,7 @@ impl ComponentInspector for AudioSourceInspector {
                                 .changed();
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Cone In / Out:");
+                            ui.label(t("inspector.audio_source.cone_in_out") /* Cone In / Out: */);
                             continuous_changed |= ui
                                 .add(
                                     egui::DragValue::new(&mut src.cone_inner_deg)
@@ -7889,14 +8200,14 @@ impl ComponentInspector for AudioSourceInspector {
                         });
                         ui.horizontal(|ui| {
                             discrete_changed |= ui
-                                .checkbox(&mut src.enable_obstruction, "3-Source Obstruction")
+                                .checkbox(&mut src.enable_obstruction, t("inspector.audio_source.n_3_source_obstruction") /* 3-Source Obstruction */)
                                 .changed();
                             discrete_changed |= ui
                                 .checkbox(&mut src.enable_spatial_audio, "Wwise SpatialAudio")
                                 .changed();
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Doppler:");
+                            ui.label(t("inspector.audio_source.doppler") /* Doppler: */);
                             continuous_changed |= ui
                                 .add(egui::Slider::new(&mut src.doppler_factor, 0.0..=2.0))
                                 .changed();
@@ -7905,13 +8216,13 @@ impl ComponentInspector for AudioSourceInspector {
             }
 
             // Wwise Event / Stop Event / AuxBus / Switches / RTPCs
-            egui::CollapsingHeader::new("Wwise Middleware Bindings")
+            egui::CollapsingHeader::new(t("inspector.audio_source.wwise_middleware_bindings") /* Wwise Middleware Bindings */)
                 .id_salt(("audio_src_wwise", id.0))
                 .default_open(true)
                 .show(ui, |ui| {
                     let mut ev_str = src.wwise_event.clone().unwrap_or_default();
                     ui.horizontal(|ui| {
-                        ui.label("Event:");
+                        ui.label(t("inspector.audio_source.event") /* Event: */);
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut ev_str)
@@ -7931,7 +8242,7 @@ impl ComponentInspector for AudioSourceInspector {
                             .width(24.0)
                             .selected_text("▾")
                             .show_ui(ui, |ui| {
-                                if ui.selectable_label(src.wwise_event.is_none(), "(None)").clicked() {
+                                if ui.selectable_label(src.wwise_event.is_none(), t("inspector.audio_source.none") /* (None) */).clicked() {
                                     src.wwise_event = None;
                                     discrete_changed = true;
                                 }
@@ -7951,7 +8262,7 @@ impl ComponentInspector for AudioSourceInspector {
                     });
                     let mut stop_str = src.wwise_stop_event.clone().unwrap_or_default();
                     ui.horizontal(|ui| {
-                        ui.label("Stop Event:");
+                        ui.label(t("inspector.audio_source.stop_event") /* Stop Event: */);
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut stop_str)
@@ -7973,7 +8284,7 @@ impl ComponentInspector for AudioSourceInspector {
                         let mut rm_sw: Option<String> = None;
                         for (g, st) in &src.wwise_switches {
                             ui.horizontal(|ui| {
-                                ui.small(format!("Switch: {g} = {st}"));
+                                ui.small(tf("inspector.audio_source.switch_g_st", &[("g", &g), ("st", &st)]) /* Switch: {g} = {st} */);
                                 if ui.small_button("×").clicked() {
                                     rm_sw = Some(g.clone());
                                 }
@@ -7988,14 +8299,14 @@ impl ComponentInspector for AudioSourceInspector {
                         ui.add(
                             egui::TextEdit::singleline(&mut ui_state.audio_new_sw_group)
                                 .desired_width(68.0)
-                                .hint_text("Group"),
+                                .hint_text(t("inspector.audio_source.group") /* Group */),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut ui_state.audio_new_sw_state)
                                 .desired_width(68.0)
-                                .hint_text("State"),
+                                .hint_text(t("inspector.audio_source.state") /* State */),
                         );
-                        if ui.small_button("+ Sw").clicked()
+                        if ui.small_button(t("inspector.audio_source.sw") /* + Sw */).clicked()
                             && !ui_state.audio_new_sw_group.trim().is_empty()
                             && !ui_state.audio_new_sw_state.trim().is_empty()
                         {
@@ -8037,7 +8348,7 @@ impl ComponentInspector for AudioSourceInspector {
                         ui.add(
                             egui::TextEdit::singleline(&mut ui_state.audio_new_rtpc_name)
                                 .desired_width(82.0)
-                                .hint_text("RTPC name"),
+                                .hint_text(t("inspector.audio_source.rtpc_name") /* RTPC name */),
                         );
                         ui.add(
                             egui::DragValue::new(&mut ui_state.audio_new_rtpc_val)
@@ -8141,24 +8452,21 @@ impl ComponentInspector for AudioRoomInspector {
         let is_playing = ui_state.viewport_ctx.is_playing;
         if let Some(ref rt) = ui_state.viewport_ctx.audio_room_rt {
             let portal_lbl = if !room.portal_enabled {
-                "No Portal"
+                t("inspector.audio_room.no_portal") /* No Portal */
             } else if rt.effective_portal_opening >= 0.5 {
-                "Portal OPEN"
+                t("inspector.audio_room.portal_open") /* Portal OPEN */
             } else {
-                "Portal CLOSED"
+                t("inspector.audio_room.portal_closed") /* Portal CLOSED */
             };
-            ui.small(format!(
-                "Occupants: {} | {portal_lbl} ({:.2})",
-                rt.occupant_count, rt.effective_portal_opening
-            ));
+            ui.small(tf("inspector.audio_room.occupants_occupant_count_portal_lbl", &[("occupant_count", &rt.occupant_count), ("portal_lbl", &portal_lbl), ("effective_portal_ope", &format!("{:.2}", rt.effective_portal_opening))]) /* Occupants: {occupant_count} | {portal_lbl} ({effective_portal_ope}) */);
         }
 
         let mut continuous_changed = false;
         let mut discrete_changed = false;
         ui.add_enabled_ui(!is_playing, |ui| {
             ui.horizontal(|ui| {
-                discrete_changed |= ui.checkbox(&mut room.enabled, "Enabled").changed();
-                ui.label("Priority:");
+                discrete_changed |= ui.checkbox(&mut room.enabled, t("common.enabled") /* Enabled */).changed();
+                ui.label(t("inspector.audio_room.priority") /* Priority: */);
                 continuous_changed |= ui.add(egui::DragValue::new(&mut room.priority)).changed();
             });
 
@@ -8167,12 +8475,19 @@ impl ComponentInspector for AudioRoomInspector {
                 AudioRoomShape::Box { .. } => "Box",
                 AudioRoomShape::Sphere { .. } => "Sphere",
             };
+            let shape_disp = if shape_lbl == "Box" {
+                t("common.box") /* Box */
+            } else {
+                t("common.sphere") /* Sphere */
+            };
             ui.horizontal(|ui| {
-                ui.label("Shape:");
+                ui.label(t("inspector.audio_room.shape") /* Shape: */);
                 egui::ComboBox::from_id_salt(("audio_room_shape", id.0))
-                    .selected_text(shape_lbl)
+                    .selected_text(shape_disp)
                     .show_ui(ui, |ui| {
-                        if ui.selectable_label(shape_lbl == "Box", "Box").clicked()
+                        if ui
+                            .selectable_label(shape_lbl == "Box", t("common.box") /* Box */)
+                            .clicked()
                             && shape_lbl != "Box"
                         {
                             room.shape = AudioRoomShape::Box {
@@ -8180,7 +8495,9 @@ impl ComponentInspector for AudioRoomInspector {
                             };
                             discrete_changed = true;
                         }
-                        if ui.selectable_label(shape_lbl == "Sphere", "Sphere").clicked()
+                        if ui
+                            .selectable_label(shape_lbl == "Sphere", t("common.sphere") /* Sphere */)
+                            .clicked()
                             && shape_lbl != "Sphere"
                         {
                             room.shape = AudioRoomShape::Sphere { radius: 4.5 };
@@ -8191,13 +8508,13 @@ impl ComponentInspector for AudioRoomInspector {
             match &mut room.shape {
                 AudioRoomShape::Box { half_extents } => {
                     ui.horizontal(|ui| {
-                        ui.label("Half Ext:");
+                        ui.label(t("inspector.audio_room.half_ext") /* Half Ext: */);
                         continuous_changed |= drag_vec3(ui, half_extents, 0.1);
                     });
                 }
                 AudioRoomShape::Sphere { radius } => {
                     ui.horizontal(|ui| {
-                        ui.label("Radius:");
+                        ui.label(t("inspector.audio_room.radius") /* Radius: */);
                         continuous_changed |= ui
                             .add(egui::DragValue::new(radius).speed(0.1).range(0.3..=200.0))
                             .changed();
@@ -8206,11 +8523,21 @@ impl ComponentInspector for AudioRoomInspector {
             }
 
             // Reverb Preset + Freeverb params
+            let reverb_lbl = |p: AudioReverbPreset| -> &'static str {
+                match p {
+                    AudioReverbPreset::StoneHall => t("inspector.audio_room.stonehall") /* StoneHall */,
+                    AudioReverbPreset::Cathedral => t("inspector.audio_room.cathedral") /* Cathedral */,
+                    AudioReverbPreset::Cave => t("inspector.audio_room.cave") /* Cave */,
+                    AudioReverbPreset::Courtyard => t("inspector.audio_room.courtyard") /* Courtyard */,
+                    AudioReverbPreset::SmallRoom => t("inspector.audio_room.smallroom") /* SmallRoom */,
+                    AudioReverbPreset::Custom => t("inspector.audio_room.custom") /* Custom */,
+                }
+            };
             ui.horizontal(|ui| {
-                ui.label("Reverb:");
+                ui.label(t("inspector.audio_room.reverb") /* Reverb: */);
                 let prev = room.reverb_preset;
                 egui::ComboBox::from_id_salt(("audio_room_preset", id.0))
-                    .selected_text(format!("{:?}", room.reverb_preset))
+                    .selected_text(reverb_lbl(room.reverb_preset))
                     .show_ui(ui, |ui| {
                         for p in [
                             AudioReverbPreset::StoneHall,
@@ -8220,7 +8547,7 @@ impl ComponentInspector for AudioRoomInspector {
                             AudioReverbPreset::SmallRoom,
                             AudioReverbPreset::Custom,
                         ] {
-                            ui.selectable_value(&mut room.reverb_preset, p, format!("{p:?}"));
+                            ui.selectable_value(&mut room.reverb_preset, p, reverb_lbl(p));
                         }
                     });
                 if room.reverb_preset != prev {
@@ -8232,16 +8559,16 @@ impl ComponentInspector for AudioRoomInspector {
                 }
             });
             continuous_changed |= ui
-                .add(egui::Slider::new(&mut room.room_size, 0.05..=0.98).text("Room Size"))
+                .add(egui::Slider::new(&mut room.room_size, 0.05..=0.98).text(t("inspector.audio_room.room_size") /* Room Size */))
                 .changed();
             continuous_changed |= ui
-                .add(egui::Slider::new(&mut room.damping, 0.0..=0.98).text("Damping"))
+                .add(egui::Slider::new(&mut room.damping, 0.0..=0.98).text(t("inspector.audio_room.damping") /* Damping */))
                 .changed();
             continuous_changed |= ui
-                .add(egui::Slider::new(&mut room.wet_mix, 0.0..=1.0).text("Wet Mix"))
+                .add(egui::Slider::new(&mut room.wet_mix, 0.0..=1.0).text(t("inspector.audio_room.wet_mix") /* Wet Mix */))
                 .changed();
             continuous_changed |= ui
-                .add(egui::Slider::new(&mut room.wall_occlusion, 0.0..=1.0).text("Wall Occlusion"))
+                .add(egui::Slider::new(&mut room.wall_occlusion, 0.0..=1.0).text(t("inspector.audio_room.wall_occlusion") /* Wall Occlusion */))
                 .changed();
             ui.horizontal(|ui| {
                 ui.label("Wwise AuxBus:");
@@ -8256,28 +8583,28 @@ impl ComponentInspector for AudioRoomInspector {
             // Spatial Portal section
             ui.separator();
             discrete_changed |= ui
-                .checkbox(&mut room.portal_enabled, "Enable Spatial Portal (AkPortal)")
+                .checkbox(&mut room.portal_enabled, t("inspector.audio_room.enable_spatial_portal_akportal") /* Enable Spatial Portal (AkPortal) */)
                 .changed();
             if room.portal_enabled {
                 ui.horizontal(|ui| {
-                    ui.label("Portal Offset:");
+                    ui.label(t("inspector.audio_room.portal_offset") /* Portal Offset: */);
                     continuous_changed |= drag_vec3(ui, &mut room.portal_local_offset, 0.05);
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Portal Ext:");
+                    ui.label(t("inspector.audio_room.portal_ext") /* Portal Ext: */);
                     continuous_changed |= drag_vec3(ui, &mut room.portal_half_extents, 0.05);
                 });
                 continuous_changed |= ui
-                    .add(egui::Slider::new(&mut room.portal_opening, 0.0..=1.0).text("Manual Opening"))
+                    .add(egui::Slider::new(&mut room.portal_opening, 0.0..=1.0).text(t("inspector.audio_room.manual_opening") /* Manual Opening */))
                     .changed();
                 let mut door_str = room.portal_linked_door_name.clone().unwrap_or_default();
                 ui.horizontal(|ui| {
-                    ui.label("Linked Door:");
+                    ui.label(t("inspector.audio_room.linked_door") /* Linked Door: */);
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut door_str)
                                 .desired_width(120.0)
-                                .hint_text("e.g. CrystalGate"),
+                                .hint_text(t("inspector.audio_room.e_g_crystalgate") /* e.g. CrystalGate */),
                         )
                         .changed()
                     {
@@ -8347,25 +8674,30 @@ impl ComponentInspector for AudioBankInspector {
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
         if let Some(ref rt) = ui_state.viewport_ctx.audio_bank_rt {
-            ui.small(format!(
-                "Loaded Banks: {} | Manifest Events: {}",
-                if rt.loaded_banks.is_empty() {
-                    "-".to_string()
-                } else {
-                    rt.loaded_banks.join(", ")
-                },
-                rt.manifest_event_count
-            ));
+            let banks_str = if rt.loaded_banks.is_empty() {
+                "-".to_string()
+            } else {
+                rt.loaded_banks.join(", ")
+            };
+            ui.small(tf("inspector.audio_bank.loaded_banks_banks_str_manifest", &[("banks_str", &banks_str), ("manifest_event_count", &rt.manifest_event_count)]) /* Loaded Banks: {banks_str} | Manifest Events: {manifest_event_count} */);
         }
 
         let mut continuous_changed = false;
         let mut discrete_changed = false;
         ui.add_enabled_ui(!is_playing, |ui| {
+            let backend_lbl = |b: AudioBackendKind| -> &'static str {
+                match b {
+                    AudioBackendKind::Auto => t("inspector.audio_bank.auto") /* Auto */,
+                    AudioBackendKind::Native => t("inspector.audio_bank.native") /* Native */,
+                    AudioBackendKind::Wwise => "Wwise",
+                    AudioBackendKind::Null => t("inspector.audio_bank.null") /* Null */,
+                }
+            };
             ui.horizontal(|ui| {
-                discrete_changed |= ui.checkbox(&mut bank.enabled, "Enabled").changed();
-                ui.label("Backend:");
+                discrete_changed |= ui.checkbox(&mut bank.enabled, t("common.enabled") /* Enabled */).changed();
+                ui.label(t("inspector.audio_bank.backend") /* Backend: */);
                 egui::ComboBox::from_id_salt(("audio_bank_backend", id.0))
-                    .selected_text(format!("{:?}", bank.backend_preference))
+                    .selected_text(backend_lbl(bank.backend_preference))
                     .show_ui(ui, |ui| {
                         for b in [
                             AudioBackendKind::Auto,
@@ -8374,14 +8706,14 @@ impl ComponentInspector for AudioBankInspector {
                             AudioBackendKind::Null,
                         ] {
                             discrete_changed |= ui
-                                .selectable_value(&mut bank.backend_preference, b, format!("{b:?}"))
+                                .selectable_value(&mut bank.backend_preference, b, backend_lbl(b))
                                 .changed();
                         }
                     });
             });
 
             ui.horizontal(|ui| {
-                ui.label("SoundBanks:");
+                ui.label(t("inspector.audio_bank.soundbanks") /* SoundBanks: */);
                 if ui
                     .add(egui::TextEdit::singleline(&mut bank.soundbanks_root).desired_width(145.0))
                     .changed()
@@ -8390,7 +8722,7 @@ impl ComponentInspector for AudioBankInspector {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Manifest:");
+                ui.label(t("inspector.audio_bank.manifest") /* Manifest: */);
                 let mut mstr = bank.manifest_path.clone().unwrap_or_default();
                 if ui
                     .add(
@@ -8409,7 +8741,7 @@ impl ComponentInspector for AudioBankInspector {
                 }
                 if ui.small_button("📂...").clicked() {
                     if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Wwise Manifest", &["json", "h", "hpp"])
+                        .add_filter(t("inspector.audio_bank.wwise_manifest") /* Wwise Manifest */, &["json", "h", "hpp"])
                         .pick_file()
                     {
                         bank.manifest_path = Some(p.display().to_string());
@@ -8420,15 +8752,15 @@ impl ComponentInspector for AudioBankInspector {
 
             ui.horizontal(|ui| {
                 discrete_changed |= ui
-                    .checkbox(&mut bank.profiler_enabled, "Wwise Profiler")
+                    .checkbox(&mut bank.profiler_enabled, t("inspector.audio_bank.wwise_profiler") /* Wwise Profiler */)
                     .changed();
-                ui.label("Port:");
+                ui.label(t("inspector.audio_bank.port") /* Port: */);
                 continuous_changed |= ui.add(egui::DragValue::new(&mut bank.profiler_port)).changed();
             });
 
             // Preload SoundBanks list
             ui.horizontal_wrapped(|ui| {
-                ui.small(format!("Init: {} | Preload:", bank.init_bank));
+                ui.small(tf("inspector.audio_bank.init_init_bank_preload", &[("init_bank", &bank.init_bank)]) /* Init: {init_bank} | Preload: */);
                 let mut rm_idx: Option<usize> = None;
                 for (i, b) in bank.preload_banks.iter().enumerate() {
                     ui.small(b);
@@ -8447,7 +8779,7 @@ impl ComponentInspector for AudioBankInspector {
                         .desired_width(110.0)
                         .hint_text("Main.bnk"),
                 );
-                if ui.small_button("+ Bank").clicked()
+                if ui.small_button(t("inspector.audio_bank.bank") /* + Bank */).clicked()
                     && !ui_state.audio_new_bank_name.trim().is_empty()
                 {
                     let name = ui_state.audio_new_bank_name.trim().to_string();
@@ -8464,11 +8796,7 @@ impl ComponentInspector for AudioBankInspector {
             });
 
             // Godot Bus Layout & quick DSP effect add/toggle
-            egui::CollapsingHeader::new(format!(
-                "Godot Bus Layout ({} buses, {} mapped events)",
-                bank.bus_layout.buses.len(),
-                bank.event_map.len()
-            ))
+            egui::CollapsingHeader::new(tf("inspector.audio_bank.godot_bus_layout_buses_count", &[("buses_count", &bank.bus_layout.buses.len()), ("event_map_count", &bank.event_map.len())]) /* Godot Bus Layout ({buses_count} buses, {event_map_count} mapped events) */)
             .id_salt(("audio_bank_buses", id.0))
             .default_open(false)
             .show(ui, |ui| {
@@ -8478,8 +8806,8 @@ impl ComponentInspector for AudioBankInspector {
                         continuous_changed |= ui
                             .add(egui::DragValue::new(&mut b.volume_db).speed(0.2).range(-60.0..=12.0).suffix(" dB"))
                             .changed();
-                        discrete_changed |= ui.checkbox(&mut b.mute, "M").changed();
-                        discrete_changed |= ui.checkbox(&mut b.solo, "S").changed();
+                        discrete_changed |= ui.checkbox(&mut b.mute, "M").on_hover_text(t("inspector.audio_bank.mute") /* Mute */).changed();
+                        discrete_changed |= ui.checkbox(&mut b.solo, "S").on_hover_text(t("inspector.audio_bank.solo") /* Solo */).changed();
                         if ui.small_button("+ LPF").clicked() && b.effects.len() < 8 {
                             b.effects.push(AudioEffectDef::Filter {
                                 mode: FilterMode::LowPass,
@@ -8489,7 +8817,7 @@ impl ComponentInspector for AudioBankInspector {
                             });
                             discrete_changed = true;
                         }
-                        if ui.small_button("+ Rev").clicked() && b.effects.len() < 8 {
+                        if ui.small_button(t("inspector.audio_bank.rev") /* + Rev */).clicked() && b.effects.len() < 8 {
                             b.effects.push(AudioEffectDef::Reverb {
                                 room_size: 0.68,
                                 damping: 0.45,
@@ -8618,9 +8946,9 @@ impl ComponentInspector for CustomDataInspector {
             ui.add(
                 egui::TextEdit::singleline(&mut new_key)
                     .desired_width(110.0)
-                    .hint_text("new_key"),
+                    .hint_text(t("inspector.custom_data.new_key") /* new_key */),
             );
-            if ui.small_button("+ Add Entry").clicked() {
+            if ui.small_button(t("inspector.custom_data.add_entry") /* + Add Entry */).clicked() {
                 let key = if new_key.trim().is_empty() {
                     format!("key_{}", data.values.len() + 1)
                 } else {
@@ -8687,13 +9015,13 @@ impl ComponentInspector for PrefabRefInspector {
         };
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label("Source URI");
+            ui.label(t("inspector.prefab_ref.source_uri") /* Source URI */);
             if ui.text_edit_singleline(&mut pref.source_uri).changed() {
                 changed = true;
             }
         });
-        ui.small(format!("Overrides: {} field(s)", pref.overrides.len()));
-        if !pref.overrides.is_empty() && ui.small_button("Clear Overrides").clicked() {
+        ui.small(tf("inspector.prefab_ref.overrides_overrides_count_field_s", &[("overrides_count", &pref.overrides.len())]) /* Overrides: {overrides_count} field(s) */);
+        if !pref.overrides.is_empty() && ui.small_button(t("inspector.prefab_ref.clear_overrides") /* Clear Overrides */).clicked() {
             pref.overrides.clear();
             changed = true;
         }
@@ -8745,15 +9073,15 @@ impl ComponentInspector for ColliderLayerInspector {
         };
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label("Layer Bits");
+            ui.label(t("inspector.collider_layer.layer_bits") /* Layer Bits */);
             changed |= ui.add(egui::DragValue::new(&mut col.layer_bits)).changed();
-            ui.label("Mask Bits");
+            ui.label(t("inspector.collider_layer.mask_bits") /* Mask Bits */);
             changed |= ui.add(egui::DragValue::new(&mut col.mask_bits)).changed();
         });
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut col.solid, "Solid").changed();
-            changed |= ui.checkbox(&mut col.trigger_only, "Trigger Only").changed();
-            changed |= ui.checkbox(&mut col.affects_nav, "Affects Nav").changed();
+            changed |= ui.checkbox(&mut col.solid, t("inspector.collider_layer.solid") /* Solid */).changed();
+            changed |= ui.checkbox(&mut col.trigger_only, t("inspector.collider_layer.trigger_only") /* Trigger Only */).changed();
+            changed |= ui.checkbox(&mut col.affects_nav, t("inspector.collider_layer.affects_nav") /* Affects Nav */).changed();
         });
         if changed {
             ComponentEditOut {
@@ -8810,8 +9138,8 @@ impl ComponentInspector for UiCanvasInspector {
         };
         let mut changed = false;
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut canvas.enabled, "Enabled").changed();
-            ui.label("Layer Order");
+            changed |= ui.checkbox(&mut canvas.enabled, t("common.enabled") /* Enabled */).changed();
+            ui.label(t("inspector.ui_canvas.layer_order") /* Layer Order */);
             changed |= ui.add(egui::DragValue::new(&mut canvas.layer_order)).changed();
         });
         ui.separator();
@@ -8844,7 +9172,7 @@ impl ComponentInspector for UiCanvasInspector {
         }
         changed |= draw_ui_node_tree(ui, &mut canvas.root.children, 0);
         ui.horizontal(|ui| {
-            if ui.small_button("+ Label").clicked() {
+            if ui.small_button(t("inspector.ui_canvas.label") /* + Label */).clicked() {
                 let nid = format!("label_{}", canvas.root.children.len() + 1);
                 canvas.root.children.push(UiNode::label(
                     nid,
@@ -8854,7 +9182,7 @@ impl ComponentInspector for UiCanvasInspector {
                 ));
                 changed = true;
             }
-            if ui.small_button("+ Button").clicked() {
+            if ui.small_button(t("inspector.ui_canvas.button") /* + Button */).clicked() {
                 let nid = format!("btn_{}", canvas.root.children.len() + 1);
                 canvas.root.children.push(UiNode::button(
                     nid,
@@ -8865,7 +9193,7 @@ impl ComponentInspector for UiCanvasInspector {
                 ));
                 changed = true;
             }
-            if ui.small_button("+ Bar").clicked() {
+            if ui.small_button(t("inspector.ui_canvas.bar") /* + Bar */).clicked() {
                 let nid = format!("bar_{}", canvas.root.children.len() + 1);
                 canvas.root.children.push(UiNode::progress_bar(
                     nid,
@@ -8926,20 +9254,20 @@ impl ComponentInspector for PlayerInputInspector {
         };
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label("Player Index:");
+            ui.label(t("inspector.player_input.player_index") /* Player Index: */);
             let mut idx = pi.player_index;
             if ui.add(egui::DragValue::new(&mut idx).range(0..=3)).changed() {
                 pi.player_index = idx;
                 changed = true;
             }
-            changed |= ui.checkbox(&mut pi.auto_possess, "Auto Possess").changed();
+            changed |= ui.checkbox(&mut pi.auto_possess, t("inspector.player_input.auto_possess") /* Auto Possess */).changed();
             changed |= ui
-                .checkbox(&mut pi.block_when_ui_focused, "Block On UI")
+                .checkbox(&mut pi.block_when_ui_focused, t("inspector.player_input.block_on_ui") /* Block On UI */)
                 .changed();
         });
         ui.horizontal(|ui| {
             let mut custom_gp = pi.paired_gamepad_slot.is_some();
-            if ui.checkbox(&mut custom_gp, "Explicit Gamepad Slot").changed() {
+            if ui.checkbox(&mut custom_gp, t("inspector.player_input.explicit_gamepad_slot") /* Explicit Gamepad Slot */).changed() {
                 pi.paired_gamepad_slot = if custom_gp { Some(pi.player_index) } else { None };
                 changed = true;
             }
@@ -8948,7 +9276,7 @@ impl ComponentInspector for PlayerInputInspector {
             }
         });
         ui.horizontal(|ui| {
-            ui.label(format!("Default IMCs ({}):", pi.default_contexts.len()));
+            ui.label(tf("inspector.player_input.default_imcs_default_contexts_count", &[("default_contexts_count", &pi.default_contexts.len())]) /* Default IMCs ({default_contexts_count}): */);
             if ui.small_button("+ IMC").clicked() {
                 pi.default_contexts.push(engine_input::ContextBindingEntry {
                     context: "IMC_Gameplay".into(),
@@ -9021,9 +9349,16 @@ impl ComponentInspector for SplineInspector {
         };
         let mut changed = false;
         let mut discrete = false;
+        let curve_kind_lbl = |k: engine_curve::CurveKind| -> &'static str {
+            match k {
+                engine_curve::CurveKind::Polyline => t("inspector.spline.polyline") /* Polyline */,
+                engine_curve::CurveKind::CatmullRom => t("inspector.spline.catmullrom") /* CatmullRom */,
+                engine_curve::CurveKind::CubicBezier => t("inspector.spline.cubicbezier") /* CubicBezier */,
+            }
+        };
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt(("spline_kind", id.0))
-                .selected_text(format!("{:?}", sp.spline.kind))
+                .selected_text(curve_kind_lbl(sp.spline.kind))
                 .width(105.0)
                 .show_ui(ui, |ui| {
                     for k in [
@@ -9031,30 +9366,26 @@ impl ComponentInspector for SplineInspector {
                         engine_curve::CurveKind::CatmullRom,
                         engine_curve::CurveKind::CubicBezier,
                     ] {
-                        if ui.selectable_label(sp.spline.kind == k, format!("{k:?}")).clicked() {
+                        if ui.selectable_label(sp.spline.kind == k, curve_kind_lbl(k)).clicked() {
                             sp.spline.kind = k;
                             changed = true;
                             discrete = true;
                         }
                     }
                 });
-            if ui.checkbox(&mut sp.spline.closed, "Closed").changed() {
+            if ui.checkbox(&mut sp.spline.closed, t("inspector.spline.closed") /* Closed */).changed() {
                 changed = true;
                 discrete = true;
             }
-            if ui.checkbox(&mut sp.show_width_ribbon, "Ribbon").changed() {
+            if ui.checkbox(&mut sp.show_width_ribbon, t("inspector.spline.ribbon") /* Ribbon */).changed() {
                 changed = true;
                 discrete = true;
             }
         });
         let lut = sp.lut_readonly();
         ui.horizontal(|ui| {
-            ui.small(format!(
-                "Pts: {} | Len: {:.2}m",
-                sp.spline.points.len(),
-                lut.total_length
-            ));
-            if ui.small_button("+ Point").clicked() {
+            ui.small(tf("inspector.spline.pts_points_count_len_total", &[("points_count", &sp.spline.points.len()), ("total_length", &format!("{:.2}", lut.total_length))]) /* Pts: {points_count} | Len: {total_length}m */);
+            if ui.small_button(t("inspector.spline.point") /* + Point */).clicked() {
                 let last = sp
                     .spline
                     .points
@@ -9137,17 +9468,24 @@ impl ComponentInspector for SplineFollowerInspector {
         };
         let mut changed = false;
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut fol.enabled, "Enabled").changed();
-            ui.label("Spline ID:");
+            changed |= ui.checkbox(&mut fol.enabled, t("common.enabled") /* Enabled */).changed();
+            ui.label(t("inspector.spline_follower.spline_id") /* Spline ID: */);
             changed |= ui.add(egui::DragValue::new(&mut fol.spline_entity_id)).changed();
         });
+        let loop_mode_lbl = |lm: engine_curve::SplineLoopMode| -> &'static str {
+            match lm {
+                engine_curve::SplineLoopMode::Once => t("inspector.spline_follower.once") /* Once */,
+                engine_curve::SplineLoopMode::Loop => t("inspector.spline_follower.loop") /* Loop */,
+                engine_curve::SplineLoopMode::PingPong => t("inspector.spline_follower.pingpong") /* PingPong */,
+            }
+        };
         ui.horizontal(|ui| {
-            ui.label("Speed:");
+            ui.label(t("inspector.spline_follower.speed") /* Speed: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut fol.speed).speed(0.1).range(-100.0..=100.0))
                 .changed();
             egui::ComboBox::from_id_salt(("fol_loop", id.0))
-                .selected_text(format!("{:?}", fol.loop_mode))
+                .selected_text(loop_mode_lbl(fol.loop_mode))
                 .width(85.0)
                 .show_ui(ui, |ui| {
                     for lm in [
@@ -9155,7 +9493,7 @@ impl ComponentInspector for SplineFollowerInspector {
                         engine_curve::SplineLoopMode::Loop,
                         engine_curve::SplineLoopMode::PingPong,
                     ] {
-                        if ui.selectable_label(fol.loop_mode == lm, format!("{lm:?}")).clicked() {
+                        if ui.selectable_label(fol.loop_mode == lm, loop_mode_lbl(lm)).clicked() {
                             fol.loop_mode = lm;
                             changed = true;
                         }
@@ -9163,8 +9501,8 @@ impl ComponentInspector for SplineFollowerInspector {
                 });
         });
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut fol.orient_to_tangent, "Orient").changed();
-            changed |= ui.checkbox(&mut fol.apply_bank, "Bank").changed();
+            changed |= ui.checkbox(&mut fol.orient_to_tangent, t("inspector.spline_follower.orient") /* Orient */).changed();
+            changed |= ui.checkbox(&mut fol.apply_bank, t("inspector.spline_follower.bank") /* Bank */).changed();
         });
         if changed {
             fol.sanitize();
@@ -9216,11 +9554,11 @@ impl ComponentInspector for SplineSweepInspector {
         };
         let mut changed = false;
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut sw.enabled, "Enabled").changed();
-            changed |= ui.checkbox(&mut sw.cap_ends, "Cap Ends").changed();
+            changed |= ui.checkbox(&mut sw.enabled, t("common.enabled") /* Enabled */).changed();
+            changed |= ui.checkbox(&mut sw.cap_ends, t("inspector.spline_sweep.cap_ends") /* Cap Ends */).changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Step / Segs:");
+            ui.label(t("inspector.spline_sweep.step_segs") /* Step / Segs: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut sw.ring_step).speed(0.01).range(0.04..=2.0))
                 .changed();
@@ -9234,13 +9572,20 @@ impl ComponentInspector for SplineSweepInspector {
             engine_curve::SweepProfile::Ribbon { .. } => "Ribbon",
             engine_curve::SweepProfile::Polygon2D { .. } => "Polygon2D",
         };
+        let prof_disp = match cur_prof {
+            "Circle" => t("inspector.spline_sweep.circle") /* Circle */,
+            "RoundedRect" => t("inspector.spline_sweep.roundedrect") /* RoundedRect */,
+            "Ribbon" => t("inspector.spline_sweep.ribbon") /* Ribbon */,
+            _ => t("inspector.spline_sweep.polygon2d") /* Polygon2D */,
+        };
         egui::ComboBox::from_id_salt(("sweep_prof", id.0))
-            .selected_text(cur_prof)
+            .selected_text(prof_disp)
             .show_ui(ui, |ui| {
-                for (lbl, p) in [
-                    ("Circle", engine_curve::SweepProfile::Circle),
+                for (lbl, disp, p) in [
+                    ("Circle", t("inspector.spline_sweep.circle") /* Circle */, engine_curve::SweepProfile::Circle),
                     (
                         "RoundedRect",
+                        t("inspector.spline_sweep.roundedrect") /* RoundedRect */,
                         engine_curve::SweepProfile::RoundedRect {
                             aspect: 1.6,
                             corner_radius: 0.2,
@@ -9248,10 +9593,11 @@ impl ComponentInspector for SplineSweepInspector {
                     ),
                     (
                         "Ribbon",
+                        t("inspector.spline_sweep.ribbon") /* Ribbon */,
                         engine_curve::SweepProfile::Ribbon { thickness: 0.12 },
                     ),
                 ] {
-                    if ui.selectable_label(cur_prof == lbl, lbl).clicked() && cur_prof != lbl {
+                    if ui.selectable_label(cur_prof == lbl, disp).clicked() && cur_prof != lbl {
                         sw.profile = p;
                         changed = true;
                     }
@@ -9307,11 +9653,11 @@ impl ComponentInspector for VfxEmitterInspector {
         let mut changed = false;
         let mut discrete = false;
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut em.enabled, "Enabled").changed();
-            changed |= ui.checkbox(&mut em.auto_play, "Auto Play").changed();
+            changed |= ui.checkbox(&mut em.enabled, t("common.enabled") /* Enabled */).changed();
+            changed |= ui.checkbox(&mut em.auto_play, t("common.auto_play") /* Auto Play */).changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Recipe:");
+            ui.label(t("inspector.vfx_emitter.recipe") /* Recipe: */);
             changed |= ui
                 .add(egui::TextEdit::singleline(&mut em.recipe_uri).desired_width(150.0))
                 .changed();
@@ -9327,13 +9673,13 @@ impl ComponentInspector for VfxEmitterInspector {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Scale:");
+            ui.label(t("inspector.vfx_emitter.scale") /* Scale: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut em.scale).speed(0.05).range(0.05..=20.0))
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Offset:");
+            ui.label(t("inspector.vfx_emitter.offset") /* Offset: */);
             changed |= drag_vec3(ui, &mut em.local_offset, 0.02);
         });
         if changed {
@@ -9386,17 +9732,23 @@ impl ComponentInspector for RibbonTrailInspector {
         let mut changed = false;
         let mut discrete = false;
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut rib.enabled, "Enabled").changed();
-            changed |= ui.checkbox(&mut rib.emitting, "Emitting").changed();
+            changed |= ui.checkbox(&mut rib.enabled, t("common.enabled") /* Enabled */).changed();
+            changed |= ui.checkbox(&mut rib.emitting, t("inspector.ribbon_trail.emitting") /* Emitting */).changed();
         });
+        let rib_mode_lbl = |m: engine_vfx::RibbonRenderMode| -> &'static str {
+            match m {
+                engine_vfx::RibbonRenderMode::OpaquePixelSlash => t("inspector.ribbon_trail.opaquepixelslash") /* OpaquePixelSlash */,
+                engine_vfx::RibbonRenderMode::VolumetricGlow => t("inspector.ribbon_trail.volumetricglow") /* VolumetricGlow */,
+            }
+        };
         egui::ComboBox::from_id_salt(("rib_mode", id.0))
-            .selected_text(format!("{:?}", rib.render_mode))
+            .selected_text(rib_mode_lbl(rib.render_mode))
             .show_ui(ui, |ui| {
                 for m in [
                     engine_vfx::RibbonRenderMode::OpaquePixelSlash,
                     engine_vfx::RibbonRenderMode::VolumetricGlow,
                 ] {
-                    if ui.selectable_label(rib.render_mode == m, format!("{m:?}")).clicked() {
+                    if ui.selectable_label(rib.render_mode == m, rib_mode_lbl(m)).clicked() {
                         rib.render_mode = m;
                         changed = true;
                         discrete = true;
@@ -9404,34 +9756,34 @@ impl ComponentInspector for RibbonTrailInspector {
                 }
             });
         ui.horizontal(|ui| {
-            ui.label("Life(s):");
+            ui.label(t("inspector.ribbon_trail.life_s") /* Life(s): */);
             changed |= ui
                 .add(egui::DragValue::new(&mut rib.lifetime_sec).speed(0.02).range(0.02..=5.0))
                 .changed();
-            ui.label("Thick:");
+            ui.label(t("inspector.ribbon_trail.thick") /* Thick: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut rib.thickness).speed(0.005).range(0.005..=1.0))
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Base:");
+            ui.label(t("inspector.ribbon_trail.base") /* Base: */);
             changed |= drag_vec3(ui, &mut rib.base_offset_local, 0.02);
         });
         ui.horizontal(|ui| {
-            ui.label("Tip:");
+            ui.label(t("inspector.ribbon_trail.tip") /* Tip: */);
             changed |= drag_vec3(ui, &mut rib.tip_offset_local, 0.02);
         });
         ui.horizontal(|ui| {
-            ui.label("Emissive:");
+            ui.label(t("inspector.ribbon_trail.emissive") /* Emissive: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut rib.emissive_intensity).speed(0.1).range(0.0..=30.0))
                 .changed();
-            ui.label("Subdiv:");
+            ui.label(t("inspector.ribbon_trail.subdiv") /* Subdiv: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut rib.subdivisions_per_seg).range(1..=12))
                 .changed();
         });
-        egui::CollapsingHeader::new("Width Over Life")
+        egui::CollapsingHeader::new(t("inspector.ribbon_trail.width_over_life") /* Width Over Life */)
             .id_salt(("rib_wcurve", id.0))
             .default_open(false)
             .show(ui, |ui| {
@@ -9442,7 +9794,7 @@ impl ComponentInspector for RibbonTrailInspector {
                     72.0,
                 );
             });
-        egui::CollapsingHeader::new("Color Over Life")
+        egui::CollapsingHeader::new(t("inspector.ribbon_trail.color_over_life") /* Color Over Life */)
             .id_salt(("rib_cgrad", id.0))
             .default_open(false)
             .show(ui, |ui| {
@@ -9501,14 +9853,23 @@ impl ComponentInspector for SurfaceMaterialInspector {
         };
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label("Material:");
+            ui.label(t("inspector.surface_material.material") /* Material: */);
             changed |= ui
                 .add(egui::TextEdit::singleline(&mut sm.material).desired_width(140.0))
                 .changed();
         });
         ui.horizontal_wrapped(|ui| {
-            for tag in ["stone", "metal", "wood", "grass", "dirt", "water", "flesh", "ice"] {
-                if ui.small_button(tag).clicked() && sm.material != tag {
+            for (tag, disp) in [
+                ("stone", t("inspector.surface_material.stone") /* stone */),
+                ("metal", t("inspector.surface_material.metal") /* metal */),
+                ("wood", t("inspector.surface_material.wood") /* wood */),
+                ("grass", t("inspector.surface_material.grass") /* grass */),
+                ("dirt", t("inspector.surface_material.dirt") /* dirt */),
+                ("water", t("inspector.surface_material.water") /* water */),
+                ("flesh", t("inspector.surface_material.flesh") /* flesh */),
+                ("ice", t("inspector.surface_material.ice") /* ice */),
+            ] {
+                if ui.small_button(disp).clicked() && sm.material != tag {
                     sm.material = tag.to_string();
                     changed = true;
                 }
@@ -9564,29 +9925,29 @@ impl ComponentInspector for VirtualCameraInspector {
         };
         let mut changed = false;
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut vc.enabled, "Enabled").changed();
-            ui.label("Priority:");
+            changed |= ui.checkbox(&mut vc.enabled, t("common.enabled") /* Enabled */).changed();
+            ui.label(t("inspector.virtual_camera.priority") /* Priority: */);
             changed |= ui.add(egui::DragValue::new(&mut vc.priority)).changed();
-            ui.label("P#:");
+            ui.label(t("inspector.virtual_camera.p") /* P#: */);
             changed |= ui.add(egui::DragValue::new(&mut vc.player_index).range(0..=3)).changed();
         });
         ui.horizontal(|ui| {
-            ui.label("FOV:");
+            ui.label(t("inspector.virtual_camera.fov") /* FOV: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut vc.lens.fov_y_deg).speed(0.5).range(10.0..=140.0))
                 .changed();
-            ui.label("Roll°:");
+            ui.label(t("inspector.virtual_camera.roll") /* Roll°: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut vc.lens.roll_deg).speed(0.5).range(-180.0..=180.0))
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Blend(s):");
+            ui.label(t("inspector.virtual_camera.blend_s") /* Blend(s): */);
             changed |= ui
                 .add(egui::DragValue::new(&mut vc.blend_in.duration).speed(0.05).range(0.0..=10.0))
                 .changed();
             let mut has_sa = vc.spring_arm.is_some();
-            if ui.checkbox(&mut has_sa, "SpringArm").changed() {
+            if ui.checkbox(&mut has_sa, t("inspector.virtual_camera.springarm") /* SpringArm */).changed() {
                 vc.spring_arm = if has_sa {
                     Some(engine_cinematics::SpringArmConfig::default())
                 } else {
@@ -9597,11 +9958,11 @@ impl ComponentInspector for VirtualCameraInspector {
         });
         if let Some(ref mut sa) = vc.spring_arm {
             ui.horizontal(|ui| {
-                ui.label("Probe R:");
+                ui.label(t("inspector.virtual_camera.probe_r") /* Probe R: */);
                 changed |= ui
                     .add(egui::DragValue::new(&mut sa.probe_radius).speed(0.02).range(0.05..=2.0))
                     .changed();
-                ui.label("Min:");
+                ui.label(t("inspector.virtual_camera.min") /* Min: */);
                 changed |= ui
                     .add(egui::DragValue::new(&mut sa.min_dist).speed(0.05).range(0.15..=20.0))
                     .changed();
@@ -9656,13 +10017,13 @@ impl ComponentInspector for CameraBrainInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
-        changed |= ui.checkbox(&mut cb.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut cb.enabled, t("common.enabled") /* Enabled */).changed();
         ui.horizontal(|ui| {
-            ui.label("Default Blend(s):");
+            ui.label(t("inspector.camera_brain.default_blend_s") /* Default Blend(s): */);
             changed |= ui
                 .add(egui::DragValue::new(&mut cb.default_blend.duration).speed(0.05).range(0.0..=10.0))
                 .changed();
-            ui.label("Trauma Decay:");
+            ui.label(t("inspector.camera_brain.trauma_decay") /* Trauma Decay: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut cb.trauma_decay).speed(0.05).range(0.1..=10.0))
                 .changed();
@@ -9721,22 +10082,16 @@ impl ComponentInspector for SequencerInspector {
                 .changed();
         });
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut seq.auto_play, "Auto Play").changed();
-            ui.label("Rate:");
+            changed |= ui.checkbox(&mut seq.auto_play, t("common.auto_play") /* Auto Play */).changed();
+            ui.label(t("inspector.sequencer.rate") /* Rate: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut seq.play_rate).speed(0.05).range(-4.0..=4.0))
                 .changed();
         });
         if let Some(ref asset) = seq.inline_asset {
-            ui.small(format!(
-                "Inline: '{}' ({:.2}s, {:.0}fps, {} tracks)",
-                asset.name,
-                asset.duration,
-                asset.fps,
-                asset.tracks.len()
-            ));
+            ui.small(tf("inspector.sequencer.inline_name_duration_s_fps", &[("name", &asset.name), ("duration", &format!("{:.2}", asset.duration)), ("fps", &format!("{:.0}", asset.fps)), ("tracks_count", &asset.tracks.len())]) /* Inline: '{name}' ({duration}s, {fps}fps, {tracks_count} tracks) */);
         }
-        if ui.small_button("Load BossIntro Preset").clicked() {
+        if ui.small_button(t("inspector.sequencer.load_bossintro_preset") /* Load BossIntro Preset */).clicked() {
             seq.inline_asset = Some(engine_cinematics::SequenceAsset::preset_boss_intro());
             changed = true;
         }
@@ -9790,43 +10145,50 @@ impl ComponentInspector for WindFieldInspector {
         let mut changed = false;
 
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut wf.enabled, "Enabled").changed();
-            changed |= ui.checkbox(&mut wf.follow_focus, "Follow Focus").changed();
+            changed |= ui.checkbox(&mut wf.enabled, t("common.enabled") /* Enabled */).changed();
+            changed |= ui.checkbox(&mut wf.follow_focus, t("inspector.wind_field.follow_focus") /* Follow Focus */).changed();
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.label("Preset:");
-            if ui.small_button("Breeze").clicked() {
+            ui.label(t("common.preset") /* Preset: */);
+            if ui.small_button(t("inspector.wind_field.breeze") /* Breeze */).clicked() {
                 wf = engine_wind::WindFieldComp::calm_breeze();
                 changed = true;
             }
-            if ui.small_button("Gale").clicked() {
+            if ui.small_button(t("inspector.wind_field.gale") /* Gale */).clicked() {
                 wf = engine_wind::WindFieldComp::storm_gale();
                 changed = true;
             }
-            if ui.small_button("Vortex").clicked() {
+            if ui.small_button(t("inspector.wind_field.vortex") /* Vortex */).clicked() {
                 wf = engine_wind::WindFieldComp::tornado_vortex();
                 changed = true;
             }
-            if ui.small_button("Guiding").clicked() {
+            if ui.small_button(t("inspector.wind_field.guiding") /* Guiding */).clicked() {
                 wf = engine_wind::WindFieldComp::guiding_wind([0.0, 1.0, 12.0]);
                 changed = true;
             }
         });
 
         ui.horizontal(|ui| {
-            ui.label("Solver:");
+            ui.label(t("inspector.wind_field.solver") /* Solver: */);
+            let solver_lbl = |m: engine_wind::WindSolverMode| -> &'static str {
+                match m {
+                    engine_wind::WindSolverMode::Hybrid3dFluid => {
+                        t("inspector.wind_field.hybrid_3d_fluid_gow") /* Hybrid 3D Fluid (GoW) */
+                    }
+                    engine_wind::WindSolverMode::AnalyticalFast => {
+                        t("inspector.wind_field.analytical_fast") /* Analytical Fast */
+                    }
+                }
+            };
             egui::ComboBox::from_id_salt(format!("wind_solver_{}", id.0))
-                .selected_text(match wf.solver_mode {
-                    engine_wind::WindSolverMode::Hybrid3dFluid => "Hybrid 3D Fluid (GoW)",
-                    engine_wind::WindSolverMode::AnalyticalFast => "Analytical Fast",
-                })
+                .selected_text(solver_lbl(wf.solver_mode))
                 .show_ui(ui, |ui| {
                     if ui
                         .selectable_value(
                             &mut wf.solver_mode,
                             engine_wind::WindSolverMode::Hybrid3dFluid,
-                            "Hybrid 3D Fluid (GoW)",
+                            solver_lbl(engine_wind::WindSolverMode::Hybrid3dFluid),
                         )
                         .changed()
                     {
@@ -9836,7 +10198,7 @@ impl ComponentInspector for WindFieldInspector {
                         .selectable_value(
                             &mut wf.solver_mode,
                             engine_wind::WindSolverMode::AnalyticalFast,
-                            "Analytical Fast",
+                            solver_lbl(engine_wind::WindSolverMode::AnalyticalFast),
                         )
                         .changed()
                     {
@@ -9846,7 +10208,7 @@ impl ComponentInspector for WindFieldInspector {
         });
 
         ui.horizontal(|ui| {
-            ui.label("Dir:");
+            ui.label(t("inspector.wind_field.dir") /* Dir: */);
             for c in 0..3 {
                 changed |= ui
                     .add(
@@ -9858,17 +10220,17 @@ impl ComponentInspector for WindFieldInspector {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Speed:");
+            ui.label(t("inspector.wind_field.speed") /* Speed: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut wf.global_speed).speed(0.2).range(0.0..=40.0))
                 .changed();
-            ui.label("Gust:");
+            ui.label(t("inspector.wind_field.gust") /* Gust: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut wf.gust_strength).speed(0.15).range(0.0..=30.0))
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Turbulence:");
+            ui.label(t("inspector.wind_field.turbulence") /* Turbulence: */);
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut wf.turbulence_strength)
@@ -9876,23 +10238,23 @@ impl ComponentInspector for WindFieldInspector {
                         .range(0.0..=20.0),
                 )
                 .changed();
-            ui.label("Vorticity:");
+            ui.label(t("inspector.wind_field.vorticity") /* Vorticity: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut wf.vorticity).speed(0.1).range(0.0..=8.0))
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Voxel m:");
+            ui.label(t("inspector.wind_field.voxel_m") /* Voxel m: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut wf.voxel_size).speed(0.05).range(0.2..=4.0))
                 .changed();
-            ui.label("Jacobi:");
+            ui.label(t("inspector.wind_field.jacobi") /* Jacobi: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut wf.jacobi_iterations).range(0..=12))
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("MPM Drag:");
+            ui.label(t("inspector.wind_field.mpm_drag") /* MPM Drag: */);
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut wf.mpm_drag_strength)
@@ -9900,7 +10262,7 @@ impl ComponentInspector for WindFieldInspector {
                         .range(0.0..=15.0),
                 )
                 .changed();
-            ui.label("VFX Drag:");
+            ui.label(t("inspector.wind_field.vfx_drag") /* VFX Drag: */);
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut wf.vfx_drag_strength)
@@ -9911,18 +10273,18 @@ impl ComponentInspector for WindFieldInspector {
         });
         ui.horizontal(|ui| {
             changed |= ui
-                .checkbox(&mut wf.chemistry_coupling, "Chemistry Coupling")
+                .checkbox(&mut wf.chemistry_coupling, t("inspector.wind_field.chemistry_coupling") /* Chemistry Coupling */)
                 .changed();
             changed |= ui
-                .checkbox(&mut wf.audio_coupling, "Audio RTPC")
+                .checkbox(&mut wf.audio_coupling, t("inspector.wind_field.audio_rtpc") /* Audio RTPC */)
                 .changed();
         });
         ui.horizontal(|ui| {
             changed |= ui
-                .checkbox(&mut wf.show_wind_streaks, "Wind Streaks")
+                .checkbox(&mut wf.show_wind_streaks, t("inspector.wind_field.wind_streaks") /* Wind Streaks */)
                 .changed();
             changed |= ui
-                .checkbox(&mut wf.debug_draw_vectors, "Debug Vectors")
+                .checkbox(&mut wf.debug_draw_vectors, t("inspector.wind_field.debug_vectors") /* Debug Vectors */)
                 .changed();
         });
 
@@ -9976,15 +10338,25 @@ impl ComponentInspector for WindMotorInspector {
         let mut changed = false;
 
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut wm.enabled, "Enabled").changed();
+            changed |= ui.checkbox(&mut wm.enabled, t("common.enabled") /* Enabled */).changed();
             changed |= ui
-                .checkbox(&mut wm.auto_wake_from_motion, "Auto Wake")
+                .checkbox(&mut wm.auto_wake_from_motion, t("inspector.wind_motor.auto_wake") /* Auto Wake */)
                 .changed();
         });
+        let motor_kind_lbl = |k: engine_wind::WindMotorKind| -> &'static str {
+            match k {
+                engine_wind::WindMotorKind::Directional => t("inspector.wind_motor.directional") /* Directional */,
+                engine_wind::WindMotorKind::Omni => t("inspector.wind_motor.omni") /* Omni */,
+                engine_wind::WindMotorKind::Vortex => t("inspector.wind_motor.vortex") /* Vortex */,
+                engine_wind::WindMotorKind::Wake => t("inspector.wind_motor.wake") /* Wake */,
+                engine_wind::WindMotorKind::ThermalUpdraft => t("inspector.wind_motor.thermalupdraft") /* ThermalUpdraft */,
+                engine_wind::WindMotorKind::SplineFlow => t("inspector.wind_motor.splineflow") /* SplineFlow */,
+            }
+        };
         ui.horizontal(|ui| {
-            ui.label("Kind:");
+            ui.label(t("inspector.wind_motor.kind") /* Kind: */);
             egui::ComboBox::from_id_salt(format!("wind_motor_kind_{}", id.0))
-                .selected_text(format!("{:?}", wm.kind))
+                .selected_text(motor_kind_lbl(wm.kind))
                 .show_ui(ui, |ui| {
                     for k in [
                         engine_wind::WindMotorKind::Directional,
@@ -9995,7 +10367,7 @@ impl ComponentInspector for WindMotorInspector {
                         engine_wind::WindMotorKind::SplineFlow,
                     ] {
                         if ui
-                            .selectable_value(&mut wm.kind, k, format!("{k:?}"))
+                            .selectable_value(&mut wm.kind, k, motor_kind_lbl(k))
                             .changed()
                         {
                             changed = true;
@@ -10004,17 +10376,17 @@ impl ComponentInspector for WindMotorInspector {
                 });
         });
         ui.horizontal(|ui| {
-            ui.label("Strength:");
+            ui.label(t("inspector.wind_motor.strength") /* Strength: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut wm.strength).speed(0.25).range(-80.0..=80.0))
                 .changed();
-            ui.label("Falloff:");
+            ui.label(t("inspector.wind_motor.falloff") /* Falloff: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut wm.falloff_exp).speed(0.05).range(0.2..=6.0))
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Dir:");
+            ui.label(t("inspector.wind_motor.dir") /* Dir: */);
             for c in 0..3 {
                 changed |= ui
                     .add(
@@ -10028,7 +10400,7 @@ impl ComponentInspector for WindMotorInspector {
         match &mut wm.shape {
             engine_wind::WindMotorShape::Sphere { radius } => {
                 ui.horizontal(|ui| {
-                    ui.label("Sphere Radius:");
+                    ui.label(t("inspector.wind_motor.sphere_radius") /* Sphere Radius: */);
                     changed |= ui
                         .add(egui::DragValue::new(radius).speed(0.1).range(0.15..=60.0))
                         .changed();
@@ -10036,7 +10408,7 @@ impl ComponentInspector for WindMotorInspector {
             }
             engine_wind::WindMotorShape::Box { half_extents } => {
                 ui.horizontal(|ui| {
-                    ui.label("Box HalfExt:");
+                    ui.label(t("inspector.wind_motor.box_halfext") /* Box HalfExt: */);
                     for v in half_extents.iter_mut() {
                         changed |= ui
                             .add(egui::DragValue::new(v).speed(0.1).range(0.15..=60.0))
@@ -10046,11 +10418,11 @@ impl ComponentInspector for WindMotorInspector {
             }
             engine_wind::WindMotorShape::Cylinder { radius, height } => {
                 ui.horizontal(|ui| {
-                    ui.label("Cyl R:");
+                    ui.label(t("inspector.wind_motor.cyl_r") /* Cyl R: */);
                     changed |= ui
                         .add(egui::DragValue::new(radius).speed(0.1).range(0.15..=60.0))
                         .changed();
-                    ui.label("H:");
+                    ui.label(t("inspector.wind_motor.h") /* H: */);
                     changed |= ui
                         .add(egui::DragValue::new(height).speed(0.1).range(0.2..=80.0))
                         .changed();
@@ -10061,11 +10433,11 @@ impl ComponentInspector for WindMotorInspector {
                 half_height,
             } => {
                 ui.horizontal(|ui| {
-                    ui.label("Cap R:");
+                    ui.label(t("inspector.wind_motor.cap_r") /* Cap R: */);
                     changed |= ui
                         .add(egui::DragValue::new(radius).speed(0.1).range(0.15..=40.0))
                         .changed();
-                    ui.label("HH:");
+                    ui.label(t("inspector.wind_motor.hh") /* HH: */);
                     changed |= ui
                         .add(egui::DragValue::new(half_height).speed(0.1).range(0.0..=40.0))
                         .changed();
@@ -10074,7 +10446,7 @@ impl ComponentInspector for WindMotorInspector {
         }
         if wm.kind == engine_wind::WindMotorKind::Vortex {
             ui.horizontal(|ui| {
-                ui.label("Inward:");
+                ui.label(t("inspector.wind_motor.inward") /* Inward: */);
                 changed |= ui
                     .add(
                         egui::DragValue::new(&mut wm.vortex_inward_pull)
@@ -10082,7 +10454,7 @@ impl ComponentInspector for WindMotorInspector {
                             .range(-2.0..=2.0),
                     )
                     .changed();
-                ui.label("Updraft:");
+                ui.label(t("inspector.wind_motor.updraft") /* Updraft: */);
                 changed |= ui
                     .add(
                         egui::DragValue::new(&mut wm.vortex_updraft)
@@ -10144,47 +10516,47 @@ impl ComponentInspector for WindResponderInspector {
         let mut changed = false;
 
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut wr.enabled, "Enabled").changed();
+            changed |= ui.checkbox(&mut wr.enabled, t("common.enabled") /* Enabled */).changed();
             changed |= ui
-                .checkbox(&mut wr.preserve_length, "Arc Length Fix")
+                .checkbox(&mut wr.preserve_length, t("inspector.wind_responder.arc_length_fix") /* Arc Length Fix */)
                 .changed();
         });
         ui.horizontal(|ui| {
-            if ui.small_button("Tree").clicked() {
+            if ui.small_button(t("inspector.wind_responder.tree") /* Tree */).clicked() {
                 wr = engine_wind::WindResponderComp::tree_canopy();
                 changed = true;
             }
-            if ui.small_button("Grass").clicked() {
+            if ui.small_button(t("inspector.wind_responder.grass") /* Grass */).clicked() {
                 wr = engine_wind::WindResponderComp::grass_tuft();
                 changed = true;
             }
-            if ui.small_button("Lantern").clicked() {
+            if ui.small_button(t("inspector.wind_responder.lantern") /* Lantern */).clicked() {
                 wr = engine_wind::WindResponderComp::lantern_hanging();
                 changed = true;
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Stiffness:");
+            ui.label(t("inspector.wind_responder.stiffness") /* Stiffness: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut wr.stiffness).speed(0.5).range(1.0..=120.0))
                 .changed();
-            ui.label("Damping:");
+            ui.label(t("inspector.wind_responder.damping") /* Damping: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut wr.damping).speed(0.1).range(0.2..=30.0))
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Bend:");
+            ui.label(t("inspector.wind_responder.bend") /* Bend: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut wr.bend_scale).speed(0.02).range(0.0..=3.0))
                 .changed();
-            ui.label("Flutter:");
+            ui.label(t("inspector.wind_responder.flutter") /* Flutter: */);
             changed |= ui
                 .add(egui::DragValue::new(&mut wr.flutter_scale).speed(0.01).range(0.0..=1.5))
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Height Exp:");
+            ui.label(t("inspector.wind_responder.height_exp") /* Height Exp: */);
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut wr.height_exponent)
@@ -10193,7 +10565,7 @@ impl ComponentInspector for WindResponderInspector {
                 )
                 .changed();
             changed |= ui
-                .checkbox(&mut wr.auto_pivot_bottom, "Auto Bottom Pivot")
+                .checkbox(&mut wr.auto_pivot_bottom, t("inspector.wind_responder.auto_bottom_pivot") /* Auto Bottom Pivot */)
                 .changed();
         });
 
@@ -10243,22 +10615,22 @@ impl ComponentInspector for VideoSourceInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
-        changed |= ui.checkbox(&mut vs.playing, "Playing").changed();
+        changed |= ui.checkbox(&mut vs.playing, t("inspector.video_source.playing") /* Playing */).changed();
         ui.horizontal(|ui| {
-            ui.label("Target Slot:");
+            ui.label(t("inspector.video_source.target_slot") /* Target Slot: */);
             changed |= ui.text_edit_singleline(&mut vs.target_slot).changed();
         });
         match &mut vs.source {
             VideoSourceKind::ImageSequence { uri_pattern, fps, frame_count, looping } => {
                 ui.horizontal(|ui| {
-                    ui.label("Pattern:");
+                    ui.label(t("inspector.video_source.pattern") /* Pattern: */);
                     changed |= ui.text_edit_singleline(uri_pattern).changed();
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Frames/FPS:");
+                    ui.label(t("inspector.video_source.frames_fps") /* Frames/FPS: */);
                     changed |= ui.add(egui::DragValue::new(frame_count).range(1..=10000)).changed();
                     changed |= ui.add(egui::DragValue::new(fps).speed(0.5).range(1.0..=120.0)).changed();
-                    changed |= ui.checkbox(looping, "Loop").changed();
+                    changed |= ui.checkbox(looping, t("common.loop") /* Loop */).changed();
                 });
             }
             VideoSourceKind::AnimatedImage { uri, fps, looping }
@@ -10270,7 +10642,7 @@ impl ComponentInspector for VideoSourceInspector {
                 ui.horizontal(|ui| {
                     ui.label("FPS:");
                     changed |= ui.add(egui::DragValue::new(fps).speed(0.5).range(1.0..=120.0)).changed();
-                    changed |= ui.checkbox(looping, "Loop").changed();
+                    changed |= ui.checkbox(looping, t("common.loop") /* Loop */).changed();
                 });
             }
             VideoSourceKind::WebVideoElement { element_id } => {
@@ -10324,9 +10696,9 @@ impl ComponentInspector for CustomRenderPassInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
-        changed |= ui.checkbox(&mut cr.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut cr.enabled, t("common.enabled") /* Enabled */).changed();
         ui.horizontal(|ui| {
-            ui.label("Graph URI:");
+            ui.label(t("inspector.custom_render_pass.graph_uri") /* Graph URI: */);
             changed |= ui.text_edit_singleline(&mut cr.graph_uri).changed();
         });
         if changed {
@@ -10373,9 +10745,9 @@ impl ComponentInspector for DynamicSplatInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
-        changed |= ui.checkbox(&mut ds.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut ds.enabled, t("common.enabled") /* Enabled */).changed();
         ui.horizontal(|ui| {
-            ui.label("Capacity:");
+            ui.label(t("inspector.dynamic_splat.capacity") /* Capacity: */);
             changed |= ui.add(egui::DragValue::new(&mut ds.capacity).range(64..=262144)).changed();
         });
         if changed {
@@ -10425,10 +10797,20 @@ impl ComponentInspector for VegetationInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
+        let veg_kind_lbl = |k: VegetationKind| -> &'static str {
+            match k {
+                VegetationKind::Tree => t("inspector.vegetation.tree") /* Tree */,
+                VegetationKind::Bush => t("inspector.vegetation.bush") /* Bush */,
+                VegetationKind::GrassTuft => t("inspector.vegetation.grasstuft") /* GrassTuft */,
+                VegetationKind::Fern => t("inspector.vegetation.fern") /* Fern */,
+                VegetationKind::Flower => t("inspector.vegetation.flower") /* Flower */,
+                VegetationKind::SurfaceVine => t("inspector.vegetation.surfacevine") /* SurfaceVine */,
+            }
+        };
         ui.horizontal(|ui| {
-            ui.label("Kind:");
+            ui.label(t("inspector.vegetation.kind") /* Kind: */);
             egui::ComboBox::from_id_salt(("veg_kind", id.0))
-                .selected_text(format!("{:?}", veg.kind))
+                .selected_text(veg_kind_lbl(veg.kind))
                 .show_ui(ui, |ui| {
                     for k in [
                         VegetationKind::Tree,
@@ -10438,15 +10820,23 @@ impl ComponentInspector for VegetationInspector {
                         VegetationKind::Flower,
                         VegetationKind::SurfaceVine,
                     ] {
-                        changed |= ui.selectable_value(&mut veg.kind, k, format!("{k:?}")).changed();
+                        changed |= ui.selectable_value(&mut veg.kind, k, veg_kind_lbl(k)).changed();
                     }
                 });
         });
         if veg.kind == VegetationKind::Tree {
+            let canopy_lbl = |s: CanopyStyle| -> &'static str {
+                match s {
+                    CanopyStyle::BillowCloud => t("inspector.vegetation.billowcloud") /* BillowCloud */,
+                    CanopyStyle::ConiferTiers => t("inspector.vegetation.conifertiers") /* ConiferTiers */,
+                    CanopyStyle::WeepingWillow => t("inspector.vegetation.weepingwillow") /* WeepingWillow */,
+                    CanopyStyle::PalmFronds => t("inspector.vegetation.palmfronds") /* PalmFronds */,
+                }
+            };
             ui.horizontal(|ui| {
-                ui.label("Canopy:");
+                ui.label(t("inspector.vegetation.canopy") /* Canopy: */);
                 egui::ComboBox::from_id_salt(("veg_canopy", id.0))
-                    .selected_text(format!("{:?}", veg.canopy_style))
+                    .selected_text(canopy_lbl(veg.canopy_style))
                     .show_ui(ui, |ui| {
                         for s in [
                             CanopyStyle::BillowCloud,
@@ -10454,32 +10844,32 @@ impl ComponentInspector for VegetationInspector {
                             CanopyStyle::WeepingWillow,
                             CanopyStyle::PalmFronds,
                         ] {
-                            changed |= ui.selectable_value(&mut veg.canopy_style, s, format!("{s:?}")).changed();
+                            changed |= ui.selectable_value(&mut veg.canopy_style, s, canopy_lbl(s)).changed();
                         }
                     });
             });
         }
-        changed |= ui.add(egui::Slider::new(&mut veg.height, 0.3..=16.0).text("Height")).changed();
-        changed |= ui.add(egui::Slider::new(&mut veg.trunk_radius, 0.02..=1.2).text("Trunk R")).changed();
-        changed |= ui.add(egui::Slider::new(&mut veg.canopy_radius, 0.2..=8.0).text("Canopy R")).changed();
-        changed |= ui.add(egui::Slider::new(&mut veg.branch_levels, 1..=4).text("Branches")).changed();
-        changed |= ui.add(egui::Slider::new(&mut veg.leaf_density, 0.2..=2.5).text("Leaf Density")).changed();
-        changed |= ui.add(egui::Slider::new(&mut veg.wind_weight, 0.0..=0.5).text("Wind Sway")).changed();
-        changed |= ui.add(egui::Slider::new(&mut veg.splat_res, 0.03..=0.25).text("Splat Res")).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.height, 0.3..=16.0).text(t("common.height") /* Height */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.trunk_radius, 0.02..=1.2).text(t("inspector.vegetation.trunk_r") /* Trunk R */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.canopy_radius, 0.2..=8.0).text(t("inspector.vegetation.canopy_r") /* Canopy R */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.branch_levels, 1..=4).text(t("inspector.vegetation.branches") /* Branches */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.leaf_density, 0.2..=2.5).text(t("inspector.vegetation.leaf_density") /* Leaf Density */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.wind_weight, 0.0..=0.5).text(t("inspector.vegetation.wind_sway") /* Wind Sway */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.splat_res, 0.03..=0.25).text(t("common.splat_res") /* Splat Res */)).changed();
         ui.horizontal(|ui| {
-            ui.label("Seed:");
+            ui.label(t("common.seed") /* Seed: */);
             changed |= ui.add(egui::DragValue::new(&mut veg.seed)).changed();
-            if ui.small_button("🎲").clicked() {
+            if ui.small_button("🎲").on_hover_text(t("inspector.vegetation.randomize_seed") /* Randomize seed */).clicked() {
                 veg.seed = veg.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 changed = true;
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Bark:");
+            ui.label(t("inspector.vegetation.bark") /* Bark: */);
             changed |= ui.color_edit_button_srgb(&mut veg.bark_color).changed();
-            ui.label("Leaf:");
+            ui.label(t("inspector.vegetation.leaf") /* Leaf: */);
             changed |= ui.color_edit_button_srgb(&mut veg.leaf_color).changed();
-            ui.label("Tip:");
+            ui.label(t("inspector.vegetation.tip") /* Tip: */);
             changed |= ui.color_edit_button_srgb(&mut veg.leaf_tip_color).changed();
         });
         if changed {
@@ -10527,10 +10917,22 @@ impl ComponentInspector for GeoFormInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
+        let geo_kind_lbl = |k: GeoFormKind| -> &'static str {
+            match k {
+                GeoFormKind::LayeredRock => t("inspector.geo_form.layeredrock") /* LayeredRock */,
+                GeoFormKind::Boulder => t("inspector.geo_form.boulder") /* Boulder */,
+                GeoFormKind::BasaltColumns => t("inspector.geo_form.basaltcolumns") /* BasaltColumns */,
+                GeoFormKind::Stalactite => t("inspector.geo_form.stalactite") /* Stalactite */,
+                GeoFormKind::Icicle => t("inspector.geo_form.icicle") /* Icicle */,
+                GeoFormKind::CrystalCluster => t("inspector.geo_form.crystalcluster") /* CrystalCluster */,
+                GeoFormKind::SnowDrift => t("inspector.geo_form.snowdrift") /* SnowDrift */,
+                GeoFormKind::Frost => t("inspector.geo_form.frost") /* Frost */,
+            }
+        };
         ui.horizontal(|ui| {
-            ui.label("Kind:");
+            ui.label(t("inspector.geo_form.kind") /* Kind: */);
             egui::ComboBox::from_id_salt(("geo_kind", id.0))
-                .selected_text(format!("{:?}", geo.kind))
+                .selected_text(geo_kind_lbl(geo.kind))
                 .show_ui(ui, |ui| {
                     for k in [
                         GeoFormKind::LayeredRock,
@@ -10542,25 +10944,25 @@ impl ComponentInspector for GeoFormInspector {
                         GeoFormKind::SnowDrift,
                         GeoFormKind::Frost,
                     ] {
-                        changed |= ui.selectable_value(&mut geo.kind, k, format!("{k:?}")).changed();
+                        changed |= ui.selectable_value(&mut geo.kind, k, geo_kind_lbl(k)).changed();
                     }
                 });
         });
         ui.horizontal(|ui| {
-            ui.label("Size:");
+            ui.label(t("inspector.geo_form.size") /* Size: */);
             changed |= drag_vec3(ui, &mut geo.size, 0.05);
         });
-        changed |= ui.add(egui::Slider::new(&mut geo.strata_count, 1..=14).text("Strata / Shards")).changed();
-        changed |= ui.add(egui::Slider::new(&mut geo.detail_noise, 0.0..=0.8).text("Noise")).changed();
-        changed |= ui.add(egui::Slider::new(&mut geo.facet_sharpness, 0.0..=1.0).text("Facet")).changed();
-        changed |= ui.add(egui::Slider::new(&mut geo.snow_cap, 0.0..=1.0).text("Snow Cap")).changed();
-        changed |= ui.add(egui::Slider::new(&mut geo.splat_res, 0.03..=0.25).text("Splat Res")).changed();
+        changed |= ui.add(egui::Slider::new(&mut geo.strata_count, 1..=14).text(t("inspector.geo_form.strata_shards") /* Strata / Shards */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut geo.detail_noise, 0.0..=0.8).text(t("inspector.geo_form.noise") /* Noise */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut geo.facet_sharpness, 0.0..=1.0).text(t("inspector.geo_form.facet") /* Facet */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut geo.snow_cap, 0.0..=1.0).text(t("inspector.geo_form.snow_cap") /* Snow Cap */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut geo.splat_res, 0.03..=0.25).text(t("common.splat_res") /* Splat Res */)).changed();
         ui.horizontal(|ui| {
-            ui.label("Seed:");
+            ui.label(t("common.seed") /* Seed: */);
             changed |= ui.add(egui::DragValue::new(&mut geo.seed)).changed();
-            ui.label("Primary:");
+            ui.label(t("inspector.geo_form.primary") /* Primary: */);
             changed |= ui.color_edit_button_srgb(&mut geo.primary_color).changed();
-            ui.label("Secondary:");
+            ui.label(t("inspector.geo_form.secondary") /* Secondary: */);
             changed |= ui.color_edit_button_srgb(&mut geo.secondary_color).changed();
         });
         if changed {
@@ -10608,10 +11010,21 @@ impl ComponentInspector for ArchBuildInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
+        let arch_kind_lbl = |k: ArchKind| -> &'static str {
+            match k {
+                ArchKind::Stairs => t("inspector.arch_build.stairs") /* Stairs */,
+                ArchKind::Arch => t("inspector.arch_build.arch") /* Arch */,
+                ArchKind::Pillar => t("inspector.arch_build.pillar") /* Pillar */,
+                ArchKind::Fence => t("inspector.arch_build.fence") /* Fence */,
+                ArchKind::Roof => t("inspector.arch_build.roof") /* Roof */,
+                ArchKind::PipeRun => t("inspector.arch_build.piperun") /* PipeRun */,
+                ArchKind::Wall => t("inspector.arch_build.wall") /* Wall */,
+            }
+        };
         ui.horizontal(|ui| {
-            ui.label("Kind:");
+            ui.label(t("inspector.arch_build.kind") /* Kind: */);
             egui::ComboBox::from_id_salt(("arch_kind", id.0))
-                .selected_text(format!("{:?}", arch.kind))
+                .selected_text(arch_kind_lbl(arch.kind))
                 .show_ui(ui, |ui| {
                     for k in [
                         ArchKind::Stairs,
@@ -10622,29 +11035,26 @@ impl ComponentInspector for ArchBuildInspector {
                         ArchKind::PipeRun,
                         ArchKind::Wall,
                     ] {
-                        changed |= ui.selectable_value(&mut arch.kind, k, format!("{k:?}")).changed();
+                        changed |= ui.selectable_value(&mut arch.kind, k, arch_kind_lbl(k)).changed();
                     }
                 });
         });
-        changed |= ui.add(egui::Slider::new(&mut arch.width, 0.3..=16.0).text("Width")).changed();
-        changed |= ui.add(egui::Slider::new(&mut arch.height, 0.3..=16.0).text("Height")).changed();
-        changed |= ui.add(egui::Slider::new(&mut arch.depth, 0.12..=12.0).text("Depth")).changed();
-        changed |= ui.add(egui::Slider::new(&mut arch.segments, 2..=28).text("Segments")).changed();
-        changed |= ui.add(egui::Slider::new(&mut arch.thickness, 0.06..=2.0).text("Thickness")).changed();
-        changed |= ui.add(egui::Slider::new(&mut arch.relief_depth, 0.0..=0.15).text("Relief")).changed();
-        changed |= ui.add(egui::Slider::new(&mut arch.splat_res, 0.03..=0.25).text("Splat Res")).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.width, 0.3..=16.0).text(t("common.width") /* Width */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.height, 0.3..=16.0).text(t("common.height") /* Height */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.depth, 0.12..=12.0).text(t("inspector.arch_build.depth") /* Depth */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.segments, 2..=28).text(t("inspector.arch_build.segments") /* Segments */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.thickness, 0.06..=2.0).text(t("inspector.arch_build.thickness") /* Thickness */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.relief_depth, 0.0..=0.15).text(t("inspector.arch_build.relief") /* Relief */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.splat_res, 0.03..=0.25).text(t("common.splat_res") /* Splat Res */)).changed();
         ui.horizontal(|ui| {
-            ui.label("Body:");
+            ui.label(t("inspector.arch_build.body") /* Body: */);
             changed |= ui.color_edit_button_srgb(&mut arch.primary_color).changed();
-            ui.label("Trim:");
+            ui.label(t("inspector.arch_build.trim") /* Trim: */);
             changed |= ui.color_edit_button_srgb(&mut arch.trim_color).changed();
         });
         let sockets = arch.compute_sockets();
-        ui.small(format!(
-            "K.build Sockets ({}): {}",
-            sockets.len(),
-            sockets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
-        ));
+        let sock_list = sockets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
+        ui.small(tf("inspector.arch_build.k_build_sockets_sockets_count", &[("sockets_count", &sockets.len()), ("sock_list", &sock_list)]) /* K.build Sockets ({sockets_count}): {sock_list} */);
         if changed {
             ComponentEditOut {
                 patch: Some(EntityPatch::default().with_set("arch_build", &arch)),
@@ -10690,10 +11100,20 @@ impl ComponentInspector for CableAndClothInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
+        let cc_kind_lbl = |k: CableClothKind| -> &'static str {
+            match k {
+                CableClothKind::HangingRope => t("inspector.cable_cloth.hangingrope") /* HangingRope */,
+                CableClothKind::LightString => t("inspector.cable_cloth.lightstring") /* LightString */,
+                CableClothKind::Chain => t("inspector.cable_cloth.chain") /* Chain */,
+                CableClothKind::Banner => t("inspector.cable_cloth.banner") /* Banner */,
+                CableClothKind::Awning => t("inspector.cable_cloth.awning") /* Awning */,
+                CableClothKind::Cape => t("inspector.cable_cloth.cape") /* Cape */,
+            }
+        };
         ui.horizontal(|ui| {
-            ui.label("Kind:");
+            ui.label(t("inspector.cable_cloth.kind") /* Kind: */);
             egui::ComboBox::from_id_salt(("cc_kind", id.0))
-                .selected_text(format!("{:?}", cc.kind))
+                .selected_text(cc_kind_lbl(cc.kind))
                 .show_ui(ui, |ui| {
                     for k in [
                         CableClothKind::HangingRope,
@@ -10703,7 +11123,7 @@ impl ComponentInspector for CableAndClothInspector {
                         CableClothKind::Awning,
                         CableClothKind::Cape,
                     ] {
-                        changed |= ui.selectable_value(&mut cc.kind, k, format!("{k:?}")).changed();
+                        changed |= ui.selectable_value(&mut cc.kind, k, cc_kind_lbl(k)).changed();
                     }
                 });
         });
@@ -10712,30 +11132,30 @@ impl ComponentInspector for CableAndClothInspector {
             CableClothKind::HangingRope | CableClothKind::LightString | CableClothKind::Chain
         ) {
             ui.horizontal(|ui| {
-                ui.label("Start:");
+                ui.label(t("inspector.cable_cloth.start") /* Start: */);
                 changed |= drag_vec3(ui, &mut cc.start_pos, 0.05);
             });
             ui.horizontal(|ui| {
-                ui.label("End:");
+                ui.label(t("inspector.cable_cloth.end") /* End: */);
                 changed |= drag_vec3(ui, &mut cc.end_pos, 0.05);
             });
-            changed |= ui.add(egui::Slider::new(&mut cc.radius, 0.01..=0.20).text("Radius")).changed();
-            changed |= ui.add(egui::Slider::new(&mut cc.segments, 4..=64).text("Segments")).changed();
+            changed |= ui.add(egui::Slider::new(&mut cc.radius, 0.01..=0.20).text(t("common.radius") /* Radius */)).changed();
+            changed |= ui.add(egui::Slider::new(&mut cc.segments, 4..=64).text(t("inspector.cable_cloth.segments") /* Segments */)).changed();
             if cc.kind == CableClothKind::LightString {
-                changed |= ui.add(egui::Slider::new(&mut cc.bulb_count, 1..=24).text("Bulbs")).changed();
-                changed |= ui.add(egui::Slider::new(&mut cc.bulb_emissive, 0.0..=2.0).text("Glow")).changed();
+                changed |= ui.add(egui::Slider::new(&mut cc.bulb_count, 1..=24).text(t("inspector.cable_cloth.bulbs") /* Bulbs */)).changed();
+                changed |= ui.add(egui::Slider::new(&mut cc.bulb_emissive, 0.0..=2.0).text(t("inspector.cable_cloth.glow") /* Glow */)).changed();
             }
         } else {
-            changed |= ui.add(egui::Slider::new(&mut cc.cloth_width, 0.3..=8.0).text("Width")).changed();
-            changed |= ui.add(egui::Slider::new(&mut cc.cloth_height, 0.3..=8.0).text("Height")).changed();
+            changed |= ui.add(egui::Slider::new(&mut cc.cloth_width, 0.3..=8.0).text(t("common.width") /* Width */)).changed();
+            changed |= ui.add(egui::Slider::new(&mut cc.cloth_height, 0.3..=8.0).text(t("common.height") /* Height */)).changed();
         }
-        changed |= ui.add(egui::Slider::new(&mut cc.sag, 0.0..=4.0).text("Sag / Billow")).changed();
-        changed |= ui.add(egui::Slider::new(&mut cc.wind_sway, 0.0..=0.4).text("Wind Sway")).changed();
-        changed |= ui.add(egui::Slider::new(&mut cc.splat_res, 0.025..=0.20).text("Splat Res")).changed();
+        changed |= ui.add(egui::Slider::new(&mut cc.sag, 0.0..=4.0).text(t("inspector.cable_cloth.sag_billow") /* Sag / Billow */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut cc.wind_sway, 0.0..=0.4).text(t("inspector.cable_cloth.wind_sway") /* Wind Sway */)).changed();
+        changed |= ui.add(egui::Slider::new(&mut cc.splat_res, 0.025..=0.20).text(t("common.splat_res") /* Splat Res */)).changed();
         ui.horizontal(|ui| {
-            ui.label("Primary:");
+            ui.label(t("inspector.cable_cloth.primary") /* Primary: */);
             changed |= ui.color_edit_button_srgb(&mut cc.primary_color).changed();
-            ui.label("Accent:");
+            ui.label(t("inspector.cable_cloth.accent") /* Accent: */);
             changed |= ui.color_edit_button_srgb(&mut cc.accent_color).changed();
         });
         if changed {
@@ -10782,27 +11202,28 @@ impl ComponentInspector for CustomNormalMapInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
-        changed |= ui.checkbox(&mut comp.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut comp.enabled, t("common.enabled") /* Enabled */).changed();
         ui.horizontal(|ui| {
-            ui.label("Normal URI:");
+            ui.label(t("inspector.custom_normal_map.normal_uri") /* Normal URI: */);
             changed |= ui.text_edit_singleline(&mut comp.normal_map_uri).changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Space:");
+            ui.label(t("inspector.custom_normal_map.space") /* Space: */);
             egui::ComboBox::from_id_salt(("custom_nrm_space", id.0))
-                .selected_text(match comp.space {
-                    NormalMapSpace::ObjectSpace => "Object Space",
-                    NormalMapSpace::TangentSpace => "Tangent Space",
-                })
+                .selected_text(normal_map_space_label(comp.space))
                 .show_ui(ui, |ui| {
                     changed |= ui
-                        .selectable_value(&mut comp.space, NormalMapSpace::ObjectSpace, "Object Space")
+                        .selectable_value(
+                            &mut comp.space,
+                            NormalMapSpace::ObjectSpace,
+                            normal_map_space_label(NormalMapSpace::ObjectSpace),
+                        )
                         .changed();
                     changed |= ui
                         .selectable_value(
                             &mut comp.space,
                             NormalMapSpace::TangentSpace,
-                            "Tangent Space",
+                            normal_map_space_label(NormalMapSpace::TangentSpace),
                         )
                         .changed();
                 });
@@ -10814,17 +11235,29 @@ impl ComponentInspector for CustomNormalMapInspector {
         };
         let mut new_proj_kind = proj_kind;
         ui.horizontal(|ui| {
-            ui.label("Projection:");
+            ui.label(t("inspector.custom_normal_map.projection") /* Projection: */);
             egui::ComboBox::from_id_salt(("custom_nrm_proj", id.0))
                 .selected_text(match proj_kind {
-                    0 => "Planar Camera",
-                    1 => "Box Planar",
-                    _ => "Triplanar",
+                    0 => t("inspector.custom_normal_map.planar_camera") /* Planar Camera */,
+                    1 => t("inspector.custom_normal_map.box_planar") /* Box Planar */,
+                    _ => t("inspector.custom_normal_map.triplanar") /* Triplanar */,
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut new_proj_kind, 0, "Planar Camera");
-                    ui.selectable_value(&mut new_proj_kind, 1, "Box Planar");
-                    ui.selectable_value(&mut new_proj_kind, 2, "Triplanar");
+                    ui.selectable_value(
+                        &mut new_proj_kind,
+                        0,
+                        t("inspector.custom_normal_map.planar_camera") /* Planar Camera */,
+                    );
+                    ui.selectable_value(
+                        &mut new_proj_kind,
+                        1,
+                        t("inspector.custom_normal_map.box_planar") /* Box Planar */,
+                    );
+                    ui.selectable_value(
+                        &mut new_proj_kind,
+                        2,
+                        t("inspector.custom_normal_map.triplanar") /* Triplanar */,
+                    );
                 });
         });
         if new_proj_kind != proj_kind {
@@ -10849,17 +11282,17 @@ impl ComponentInspector for CustomNormalMapInspector {
             changed = true;
         }
         ui.horizontal(|ui| {
-            ui.label("Strength:");
+            ui.label(t("inspector.custom_normal_map.strength") /* Strength: */);
             changed |= ui
                 .add(egui::Slider::new(&mut comp.strength, 0.0..=2.0).fixed_decimals(2))
                 .changed();
         });
-        changed |= ui.checkbox(&mut comp.flip_y, "Flip Green (-Y / DirectX)").changed();
+        changed |= ui.checkbox(&mut comp.flip_y, t("inspector.custom_normal_map.flip_green_y_directx") /* Flip Green (-Y / DirectX) */).changed();
         changed |= ui
-            .checkbox(&mut comp.align_covariance, "Align Splat Covariance")
+            .checkbox(&mut comp.align_covariance, t("inspector.custom_normal_map.align_splat_covariance") /* Align Splat Covariance */)
             .changed();
         changed |= ui
-            .checkbox(&mut comp.preserve_crisp_normals, "Preserve Crisp Normals")
+            .checkbox(&mut comp.preserve_crisp_normals, t("inspector.custom_normal_map.preserve_crisp_normals") /* Preserve Crisp Normals */)
             .changed();
         if changed {
             ComponentEditOut {
@@ -10906,24 +11339,31 @@ impl ComponentInspector for SemanticMotionInspector {
         };
         let mut changed = false;
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut comp.enabled, "Enabled").changed();
+            changed |= ui.checkbox(&mut comp.enabled, t("common.enabled") /* Enabled */).changed();
             changed |= ui
-                .checkbox(&mut comp.preview_in_edit, "Preview in Edit")
+                .checkbox(&mut comp.preview_in_edit, t("inspector.semantic_motion.preview_in_edit") /* Preview in Edit */)
                 .changed();
         });
         let mut remove_idx = None;
         for (idx, rule) in comp.rules.iter_mut().enumerate() {
             ui.separator();
             ui.horizontal(|ui| {
-                ui.strong(format!("Slot {}", rule.slot));
+                ui.strong(tf("inspector.semantic_motion.slot_slot", &[("slot", &rule.slot)]) /* Slot {slot} */);
                 changed |= ui
                     .add(egui::DragValue::new(&mut rule.slot).range(0..=15))
                     .changed();
                 egui::ComboBox::from_id_salt(("sem_motion_kind", id.0, idx))
-                    .selected_text(rule.kind.label())
+                    .selected_text(semantic_motion_kind_label(rule.kind))
                     .show_ui(ui, |ui| {
                         for &kind in &SemanticMotionKind::ALL {
-                            if ui.selectable_value(&mut rule.kind, kind, kind.label()).changed() {
+                            if ui
+                                .selectable_value(
+                                    &mut rule.kind,
+                                    kind,
+                                    semantic_motion_kind_label(kind),
+                                )
+                                .changed()
+                            {
                                 changed = true;
                             }
                         }
@@ -10933,15 +11373,15 @@ impl ComponentInspector for SemanticMotionInspector {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Amp:");
+                ui.label(t("inspector.semantic_motion.amp") /* Amp: */);
                 changed |= ui
                     .add(egui::DragValue::new(&mut rule.amplitude).speed(0.005).range(0.0..=2.0))
                     .changed();
-                ui.label("Freq:");
+                ui.label(t("inspector.semantic_motion.freq") /* Freq: */);
                 changed |= ui
                     .add(egui::DragValue::new(&mut rule.frequency).speed(0.05).range(0.0..=12.0))
                     .changed();
-                ui.label("Wind:");
+                ui.label(t("inspector.semantic_motion.wind") /* Wind: */);
                 changed |= ui
                     .add(egui::DragValue::new(&mut rule.wind_coupling).speed(0.05).range(0.0..=4.0))
                     .changed();
@@ -10951,7 +11391,7 @@ impl ComponentInspector for SemanticMotionInspector {
             comp.rules.remove(idx);
             changed = true;
         }
-        if comp.rules.len() < 16 && ui.button("+ Add Semantic Rule").clicked() {
+        if comp.rules.len() < 16 && ui.button(t("inspector.semantic_motion.add_semantic_rule") /* + Add Semantic Rule */).clicked() {
             let next_slot = comp.rules.len() as u8;
             comp.rules.push(SemanticMotionRule::preset_for(
                 next_slot,
@@ -11008,20 +11448,35 @@ impl ComponentInspector for WaterBodyInspector {
         let mut changed = false;
 
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut wb.enabled, "Enabled").changed();
-            changed |= ui.checkbox(&mut wb.enable_splat_spray, "Foam & Spray").changed();
+            changed |= ui.checkbox(&mut wb.enabled, t("common.enabled") /* Enabled */).changed();
+            changed |= ui.checkbox(&mut wb.enable_splat_spray, t("inspector.water_body.foam_spray") /* Foam & Spray */).changed();
         });
         changed |= ui
-            .add(egui::Slider::new(&mut wb.splat_density, 0.25..=2.0).text("Splat Density"))
+            .add(egui::Slider::new(&mut wb.splat_density, 0.25..=2.0).text(t("inspector.water_body.splat_density") /* Splat Density */))
             .changed();
 
+        let water_kind_lbl = |k: engine_water::WaterKind| -> &'static str {
+            match k {
+                engine_water::WaterKind::Ocean => {
+                    t("inspector.water_body.ocean_infinite_cdlod_fft") /* Ocean (Infinite CDLOD + FFT) */
+                }
+                engine_water::WaterKind::Lake => t("inspector.water_body.lake_basin") /* Lake (Basin) */,
+                engine_water::WaterKind::River => {
+                    t("inspector.water_body.river_spline3d_flowmap") /* River (Spline3D FlowMap) */
+                }
+                engine_water::WaterKind::Pond => t("inspector.water_body.pond_canal") /* Pond / Canal */,
+                engine_water::WaterKind::Waterfall => {
+                    t("inspector.water_body.waterfall_4_stage") /* Waterfall (4-Stage) */
+                }
+            }
+        };
         ui.horizontal(|ui| {
-            ui.label("Kind:");
+            ui.label(t("inspector.water_body.kind") /* Kind: */);
             egui::ComboBox::from_id_salt(format!("water_kind_{}", id.0))
-                .selected_text(wb.kind.label())
+                .selected_text(water_kind_lbl(wb.kind))
                 .show_ui(ui, |ui| {
                     for k in engine_water::WaterKind::ALL {
-                        if ui.selectable_value(&mut wb.kind, k, k.label()).changed() {
+                        if ui.selectable_value(&mut wb.kind, k, water_kind_lbl(k)).changed() {
                             changed = true;
                         }
                     }
@@ -11029,14 +11484,14 @@ impl ComponentInspector for WaterBodyInspector {
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.label("Preset:");
+            ui.label(t("inspector.water_body.preset") /* Preset: */);
             for (lbl, preset) in [
-                ("Ocean", engine_water::WaterMaterialPreset::DeepOcean),
-                ("Tropical", engine_water::WaterMaterialPreset::ClearTropical),
-                ("River", engine_water::WaterMaterialPreset::AlpineRiver),
-                ("Night", engine_water::WaterMaterialPreset::NightCanal),
-                ("Pixel", engine_water::WaterMaterialPreset::StylizedPixel),
-                ("Painterly", engine_water::WaterMaterialPreset::PainterlyWatercolor),
+                (t("inspector.water_body.ocean") /* Ocean */, engine_water::WaterMaterialPreset::DeepOcean),
+                (t("inspector.water_body.tropical") /* Tropical */, engine_water::WaterMaterialPreset::ClearTropical),
+                (t("inspector.water_body.river") /* River */, engine_water::WaterMaterialPreset::AlpineRiver),
+                (t("inspector.water_body.night") /* Night */, engine_water::WaterMaterialPreset::NightCanal),
+                (t("inspector.water_body.pixel") /* Pixel */, engine_water::WaterMaterialPreset::StylizedPixel),
+                (t("inspector.water_body.painterly") /* Painterly */, engine_water::WaterMaterialPreset::PainterlyWatercolor),
             ] {
                 if ui.small_button(lbl).clicked() {
                     wb.material = engine_water::WaterMaterial::from_preset(preset);
@@ -11045,17 +11500,24 @@ impl ComponentInspector for WaterBodyInspector {
             }
         });
 
+        let water_qual_lbl = |q: engine_water::WaterQualityTier| -> &'static str {
+            match q {
+                engine_water::WaterQualityTier::Low => t("inspector.water_body.low") /* Low */,
+                engine_water::WaterQualityTier::Medium => t("inspector.water_body.medium") /* Medium */,
+                engine_water::WaterQualityTier::High => t("inspector.water_body.high") /* High */,
+            }
+        };
         ui.horizontal(|ui| {
-            ui.label("Quality:");
+            ui.label(t("inspector.water_body.quality") /* Quality: */);
             egui::ComboBox::from_id_salt(format!("water_qual_{}", id.0))
-                .selected_text(format!("{:?}", wb.quality_tier))
+                .selected_text(water_qual_lbl(wb.quality_tier))
                 .show_ui(ui, |ui| {
                     for q in [
                         engine_water::WaterQualityTier::Low,
                         engine_water::WaterQualityTier::Medium,
                         engine_water::WaterQualityTier::High,
                     ] {
-                        if ui.selectable_value(&mut wb.quality_tier, q, format!("{q:?}")).changed() {
+                        if ui.selectable_value(&mut wb.quality_tier, q, water_qual_lbl(q)).changed() {
                             changed = true;
                         }
                     }
@@ -11063,43 +11525,48 @@ impl ComponentInspector for WaterBodyInspector {
         });
 
         changed |= ui
-            .add(egui::Slider::new(&mut wb.ocean_spectrum.wind_speed, 0.5..=30.0).text("FFT Wind (m/s)"))
+            .add(egui::Slider::new(&mut wb.ocean_spectrum.wind_speed, 0.5..=30.0).text(t("inspector.water_body.fft_wind_m_s") /* FFT Wind (m/s) */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut wb.ocean_spectrum.wave_scale, 0.0..=3.0).text("Wave Scale"))
+            .add(egui::Slider::new(&mut wb.ocean_spectrum.wave_scale, 0.0..=3.0).text(t("inspector.water_body.wave_scale") /* Wave Scale */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut wb.material.caustics_strength, 0.0..=3.0).text("Caustics"))
+            .add(egui::Slider::new(&mut wb.material.caustics_strength, 0.0..=3.0).text(t("inspector.water_body.caustics") /* Caustics */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut wb.material.wet_band_height, 0.0..=1.0).text("Wet Shore (m)"))
+            .add(egui::Slider::new(&mut wb.material.wet_band_height, 0.0..=1.0).text(t("inspector.water_body.wet_shore_m") /* Wet Shore (m) */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut wb.material.foam_depth, 0.0..=2.0).text("Shore Foam (m)"))
+            .add(egui::Slider::new(&mut wb.material.foam_depth, 0.0..=2.0).text(t("inspector.water_body.shore_foam_m") /* Shore Foam (m) */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut wb.material.ssr_strength, 0.0..=1.0).text("Hi-Z SSR"))
+            .add(egui::Slider::new(&mut wb.material.ssr_strength, 0.0..=1.0).text(t("inspector.water_body.hi_z_ssr") /* Hi-Z SSR */))
             .changed();
 
         if matches!(wb.kind, engine_water::WaterKind::Lake | engine_water::WaterKind::Pond) {
             ui.horizontal(|ui| {
-                ui.label("Size XZ:");
+                ui.label(t("inspector.water_body.size_xz") /* Size XZ: */);
                 changed |= ui.add(egui::DragValue::new(&mut wb.size_xz[0]).speed(0.5)).changed();
                 changed |= ui.add(egui::DragValue::new(&mut wb.size_xz[1]).speed(0.5)).changed();
-                changed |= ui.checkbox(&mut wb.circular, "Circular").changed();
+                changed |= ui.checkbox(&mut wb.circular, t("inspector.water_body.circular") /* Circular */).changed();
             });
         } else if wb.kind == engine_water::WaterKind::Waterfall {
             changed |= ui
-                .add(egui::Slider::new(&mut wb.waterfall.width, 0.5..=32.0).text("Lip Width"))
+                .add(egui::Slider::new(&mut wb.waterfall.width, 0.5..=32.0).text(t("inspector.water_body.lip_width") /* Lip Width */))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(&mut wb.waterfall.drop_height, 1.0..=64.0).text("Drop Height"))
+                .add(egui::Slider::new(&mut wb.waterfall.drop_height, 1.0..=64.0).text(t("inspector.water_body.drop_height") /* Drop Height */))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(&mut wb.waterfall.rainbow_strength, 0.0..=1.0).text("Rainbow"))
+                .add(egui::Slider::new(&mut wb.waterfall.rainbow_strength, 0.0..=1.0).text(t("inspector.water_body.rainbow") /* Rainbow */))
                 .changed();
             changed |= ui
-                .add(egui::DragValue::new(&mut wb.mpm_fluid_budget).range(512..=16_384).speed(128))
+                .add(
+                    egui::DragValue::new(&mut wb.mpm_fluid_budget)
+                        .range(512..=16_384)
+                        .speed(128)
+                        .prefix(t("inspector.water_body.mpm_budget") /* MPM Budget: */),
+                )
                 .changed();
         }
 
@@ -11148,17 +11615,17 @@ impl ComponentInspector for BuoyancyInspector {
         };
         let mut changed = false;
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut bc.enabled, "Enabled").changed();
-            changed |= ui.checkbox(&mut bc.emit_wake_particles, "Kelvin Wake").changed();
+            changed |= ui.checkbox(&mut bc.enabled, t("common.enabled") /* Enabled */).changed();
+            changed |= ui.checkbox(&mut bc.emit_wake_particles, t("inspector.buoyancy.kelvin_wake") /* Kelvin Wake */).changed();
         });
         changed |= ui
-            .add(egui::Slider::new(&mut bc.mass, 5.0..=2000.0).text("Mass (kg)"))
+            .add(egui::Slider::new(&mut bc.mass, 5.0..=2000.0).text(t("inspector.buoyancy.mass_kg") /* Mass (kg) */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut bc.linear_drag, 0.1..=10.0).text("Linear Drag"))
+            .add(egui::Slider::new(&mut bc.linear_drag, 0.1..=10.0).text(t("inspector.buoyancy.linear_drag") /* Linear Drag */))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut bc.flow_coupling, 0.0..=2.0).text("Flow Coupling"))
+            .add(egui::Slider::new(&mut bc.flow_coupling, 0.0..=2.0).text(t("inspector.buoyancy.flow_coupling") /* Flow Coupling */))
             .changed();
         if changed {
             ComponentEditOut {

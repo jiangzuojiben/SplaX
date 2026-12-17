@@ -14,10 +14,14 @@ use crate::tools::{
     BUILTIN_CANVAS_TOOLS, HarnessToolAction, HarnessToolsState, draw_inline_canvas_tools,
     draw_inspector_canvas_tools,
 };
+use crate::{
+    artifact_kind_label, audit_kind_label, node_kind_label, node_status_label, scope_label,
+};
 use engine_command::CapabilityScope;
+use engine_core::i18n::{t, tf};
 use engine_pipeline::{
-    HarnessProvidersFile, HarnessSession, MasterLightRigPreset, NodeStatus, ShowLookPreset,
-    WorkflowEdgeKind, WorkflowNodeDef, WorkflowNodeKind,
+    HarnessProvidersFile, HarnessSession, MasterLightRigPreset, NodeGateRule, NodeStatus,
+    ShowLookPreset, WorkflowEdgeKind, WorkflowNodeDef, WorkflowNodeKind,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -202,17 +206,19 @@ pub fn draw_canvas_view(
     let Some(sess) = session else {
         ui.vertical_centered(|ui| {
             ui.add_space(90.0);
-            ui.heading("SplaX Agent Harness — Unreal Canvas 2D Workflow");
+            ui.heading(t("harness.canvas.splax_agent_harness_unreal_canvas") /* SplaX Agent Harness — Unreal Canvas 2D Workflow */);
             ui.add_space(8.0);
             ui.label(
-                egui::RichText::new(
-                    "No active Workflow Run in this workspace. Create a new strict Modeling Workflow (Design → Reference → Modeling → Verify/Rework) or select any custom `.splax/workflows/*.workflow.json` template.",
-                )
+                egui::RichText::new(t("harness.canvas.no_active_workflow_run_this") /* No active Workflow Run in this workspace. Create a new strict Modeling Workflow (Design → Reference → Modeling → Verify/Rework) or select any custom `.splax/workflows/ *.workflow.json` template. */)
                 .weak(),
             );
             ui.add_space(16.0);
             if ui
-                .button(egui::RichText::new("+ Start New Workflow Run").strong().size(15.0))
+                .button(
+                    egui::RichText::new(t("harness.canvas.start_new_workflow_run") /* + Start New Workflow Run */)
+                        .strong()
+                        .size(15.0),
+                )
                 .clicked()
             {
                 actions.open_new_workflow_modal = true;
@@ -224,10 +230,13 @@ pub fn draw_canvas_view(
     if sess.workflow.is_none() {
         ui.vertical_centered(|ui| {
             ui.add_space(80.0);
-            ui.heading(format!("Legacy Session '{}' (No Workflow Graph)", sess.spec.run_id));
-            ui.label("Start a new Workflow Run to enable the 2D Canvas, Reference Board, and strict Verify/Rework loop.");
+            ui.heading(tf("harness.canvas.legacy_session_run_id_no", &[("run_id", &sess.spec.run_id)]) /* Legacy Session '{run_id}' (No Workflow Graph) */);
+            ui.label(t("harness.canvas.start_new_workflow_run_enable") /* Start a new Workflow Run to enable the 2D Canvas, Reference Board, and strict Verify/Rework loop. */);
             ui.add_space(12.0);
-            if ui.button("+ Start Modeling / Custom Workflow Run").clicked() {
+            if ui
+                .button(t("harness.canvas.start_modeling_custom_workflow_run") /* + Start Modeling / Custom Workflow Run */)
+                .clicked()
+            {
                 actions.open_new_workflow_modal = true;
             }
         });
@@ -243,22 +252,24 @@ pub fn draw_canvas_view(
     ui.horizontal_wrapped(|ui| {
         ui.strong(&wf.template.name);
         ui.label(
-            egui::RichText::new(format!("Run: {}", sess.spec.run_id))
-                .monospace()
-                .small()
-                .weak(),
+            egui::RichText::new(tf("harness.canvas.run_run_id", &[("run_id", &sess.spec.run_id)]) /* Run: {run_id} */)
+            .monospace()
+            .small()
+            .weak(),
         );
         ui.separator();
         let eff = wf.effective_scope();
+        let eff_lbl = scope_label(eff);
+        let cur_nid = &wf.current_node_id;
         ui.label(
-            egui::RichText::new(format!("Stage: {} · Scope: {}", wf.current_node_id, eff.label()))
-                .small()
-                .strong()
-                .color(scope_badge_color(eff)),
+            egui::RichText::new(tf("harness.canvas.stage_cur_nid_scope_eff", &[("cur_nid", &cur_nid), ("eff_lbl", &eff_lbl)]) /* Stage: {cur_nid} · Scope: {eff_lbl} */)
+            .small()
+            .strong()
+            .color(scope_badge_color(eff)),
         );
         if wf.completed {
             ui.label(
-                egui::RichText::new("COMPLETED")
+                egui::RichText::new(t("harness.canvas.completed") /* COMPLETED */)
                     .small()
                     .strong()
                     .color(egui::Color32::from_rgb(90, 225, 135)),
@@ -268,19 +279,19 @@ pub fn draw_canvas_view(
         let open_tickets = wf.active_rework_tickets().len();
         if open_tickets > 0 {
             ui.label(
-                egui::RichText::new(format!("REWORK TICKETS: {open_tickets}"))
-                    .small()
-                    .strong()
-                    .color(egui::Color32::from_rgb(255, 145, 75)),
+                egui::RichText::new(tf("harness.canvas.rework_tickets_open_tickets", &[("open_tickets", &open_tickets)]) /* REWORK TICKETS: {open_tickets} */)
+                .small()
+                .strong()
+                .color(egui::Color32::from_rgb(255, 145, 75)),
             );
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Reset 100%").clicked() {
+            if ui.small_button(t("harness.canvas.reset_100") /* Reset 100% */).clicked() {
                 state.zoom = 1.0;
                 state.pan = egui::vec2(24.0, 40.0);
             }
-            if ui.small_button("Fit Canvas").clicked() {
+            if ui.small_button(t("harness.canvas.fit_canvas") /* Fit Canvas */).clicked() {
                 fit_canvas_to_nodes(state, &wf.template.nodes, ui.available_size());
             }
             ui.label(
@@ -291,8 +302,8 @@ pub fn draw_canvas_view(
             );
             ui.separator();
             if ui
-                .small_button("Admin Override...")
-                .on_hover_text("Force-advance to another stage with a mandatory audited reason")
+                .small_button(t("harness.canvas.admin_override") /* Admin Override... */)
+                .on_hover_text(t("harness.canvas.force_advance_another_stage_mandatory") /* Force-advance to another stage with a mandatory audited reason */)
                 .clicked()
             {
                 state.show_override_modal = true;
@@ -303,8 +314,8 @@ pub fn draw_canvas_view(
                     .to_string();
             }
             if ui
-                .small_button("Manual Rework...")
-                .on_hover_text("Explicitly send workflow back to Reference / Design with feedback")
+                .small_button(t("harness.canvas.manual_rework") /* Manual Rework... */)
+                .on_hover_text(t("harness.canvas.explicitly_send_workflow_back_reference") /* Explicitly send workflow back to Reference / Design with feedback */)
                 .clicked()
             {
                 state.show_rework_modal = true;
@@ -314,11 +325,11 @@ pub fn draw_canvas_view(
                     state.rework_target_node = wf.template.entry_node.clone();
                 }
             }
-            ui.menu_button("+ Tool Card", |ui| {
+            ui.menu_button(t("harness.canvas.tool_card") /* + Tool Card */, |ui| {
                 for spec in BUILTIN_CANVAS_TOOLS {
                     if ui
-                        .button(format!("[{}] {}", spec.category, spec.title))
-                        .on_hover_text(spec.subtitle)
+                        .button(format!("[{}] {}", spec.category(), spec.title()))
+                        .on_hover_text(spec.subtitle())
                         .clicked()
                     {
                         let count = wf
@@ -328,7 +339,8 @@ pub fn draw_canvas_view(
                             .filter(|n| n.kind == WorkflowNodeKind::ToolCard)
                             .count() as f32;
                         let pos = [120.0 + count * 320.0, 445.0];
-                        actions.add_tool_card = Some((spec.id, spec.title, spec.subtitle, pos));
+                        actions.add_tool_card =
+                            Some((spec.id, spec.title(), spec.subtitle(), pos));
                         ui.close_menu();
                     }
                 }
@@ -535,14 +547,14 @@ pub fn draw_canvas_view(
                 if node_def.kind == WorkflowNodeKind::ToolCard {
                     if ui
                         .small_button("×")
-                        .on_hover_text("Remove Tool Card from Canvas")
+                        .on_hover_text(t("harness.canvas.remove_tool_card_from_canvas") /* Remove Tool Card from Canvas */)
                         .clicked()
                     {
                         actions.remove_tool_card = Some(nid.clone());
                     }
                 } else {
                     ui.label(
-                        egui::RichText::new(node_st.status.label())
+                        egui::RichText::new(node_status_label(node_st.status))
                             .size((9.5 * state.zoom).clamp(7.5, 12.0))
                             .strong()
                             .color(node_status_color(node_st.status)),
@@ -553,12 +565,12 @@ pub fn draw_canvas_view(
 
         child_ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(node_def.kind.label())
+                egui::RichText::new(node_kind_label(node_def.kind))
                     .size((9.5 * state.zoom).clamp(7.5, 11.5))
                     .color(node_kind_accent(node_def.kind)),
             );
             ui.label(
-                egui::RichText::new(format!("· {}", node_def.allowed_scope.label()))
+                egui::RichText::new(format!("· {}", scope_label(node_def.allowed_scope)))
                     .size((9.5 * state.zoom).clamp(7.5, 11.5))
                     .color(scope_badge_color(node_def.allowed_scope)),
             );
@@ -572,19 +584,20 @@ pub fn draw_canvas_view(
                     egui::RichText::new(&sess.spec.goal)
                         .size((11.5 * state.zoom).clamp(8.5, 14.0)),
                 );
+                let style = &sess.spec.style_preset;
+                let req_len = sess.spec.requirements.len();
+                let min_req = node_def.exit_gate.min_requirements;
                 child_ui.label(
-                    egui::RichText::new(format!(
-                        "Style: {} · Reqs: {}/{}",
-                        sess.spec.style_preset,
-                        sess.spec.requirements.len(),
-                        node_def.exit_gate.min_requirements
-                    ))
+                    egui::RichText::new(tf("harness.canvas.style_style_reqs_req_len", &[("style", &style), ("req_len", &req_len), ("min_req", &min_req)]) /* Style: {style} · Reqs: {req_len}/{min_req} */)
                     .small()
                     .weak(),
                 );
                 if is_current {
                     child_ui.add_space(4.0);
-                    if child_ui.small_button("Advance → Next Stage").clicked() {
+                    if child_ui
+                        .small_button(t("harness.canvas.advance_next_stage") /* Advance → Next Stage */)
+                        .clicked()
+                    {
                         actions.advance_current_node = true;
                     }
                 }
@@ -597,9 +610,9 @@ pub fn draw_canvas_view(
                     .collect();
                 if imgs.is_empty() {
                     child_ui.label(
-                        egui::RichText::new("Drop PNG/JPG here, Import, or Capture Studio Viewport")
-                            .small()
-                            .weak(),
+                        egui::RichText::new(t("harness.canvas.drop_png_jpg_here_import") /* Drop PNG/JPG here, Import, or Capture Studio Viewport */)
+                        .small()
+                        .weak(),
                     );
                 } else {
                     child_ui.horizontal_wrapped(|ui| {
@@ -613,7 +626,7 @@ pub fn draw_canvas_view(
                                             .corner_radius(4.0)
                                             .sense(egui::Sense::click()),
                                     )
-                                    .on_hover_text(format!("{} (click to enlarge)", art.title));
+                                    .on_hover_text(tf("harness.canvas.title_click_to_enlarge", &[("title", &art.title)]) /* {title} (click to enlarge) */);
                                 if img_resp.clicked() {
                                     state.lightbox_image = Some((art.title.clone(), full_p));
                                 }
@@ -628,11 +641,14 @@ pub fn draw_canvas_view(
                 }
                 child_ui.add_space(4.0);
                 child_ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("+ Import PNG").clicked() {
+                    if ui.small_button(t("harness.canvas.import_png") /* + Import PNG */).clicked() {
                         actions.import_reference_image = Some(nid.clone());
                     }
                     if ui
-                        .add_enabled(connected, egui::Button::new("Viewport Shot").small())
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(t("harness.canvas.viewport_shot") /* Viewport Shot */).small(),
+                        )
                         .clicked()
                     {
                         actions.capture_studio_viewport = Some(nid.clone());
@@ -640,19 +656,19 @@ pub fn draw_canvas_view(
                 });
                 child_ui.horizontal_wrapped(|ui| {
                     let approve_lbl = if node_st.approved_by_human {
-                        "Approved ✓"
+                        t("harness.canvas.approved") /* Approved ✓ */
                     } else if nid == "color_script" {
-                        "Approve ColorScript"
+                        t("harness.canvas.approve_colorscript") /* Approve ColorScript */
                     } else {
-                        "Approve Refs"
+                        t("harness.canvas.approve_refs") /* Approve Refs */
                     };
                     if ui.small_button(approve_lbl).clicked() {
                         actions.approve_node = Some((nid.clone(), !node_st.approved_by_human));
                     }
                     let next_lbl = if nid == "color_script" {
-                        "Unlock Lookdev →"
+                        t("harness.canvas.unlock_lookdev") /* Unlock Lookdev → */
                     } else {
-                        "Unlock Modeling →"
+                        t("harness.canvas.unlock_modeling") /* Unlock Modeling → */
                     };
                     if is_current && ui.small_button(next_lbl).clicked() {
                         actions.advance_current_node = true;
@@ -672,10 +688,7 @@ pub fn draw_canvas_view(
                         .inner_margin(egui::Margin::same(5))
                         .show(&mut child_ui, |ui| {
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "REWORK #{} (cycle {})",
-                                    ticket.id, ticket.cycle
-                                ))
+                                egui::RichText::new(tf("harness.canvas.rework_id_cycle_cycle", &[("id", &ticket.id), ("cycle", &ticket.cycle)]) /* REWORK #{id} (cycle {cycle}) */)
                                 .small()
                                 .strong()
                                 .color(egui::Color32::from_rgb(255, 160, 85)),
@@ -698,10 +711,10 @@ pub fn draw_canvas_view(
                 );
                 if let Some(ref ckpt) = node_st.last_checkpoint {
                     child_ui.label(
-                        egui::RichText::new(format!("Last ckpt: {ckpt}"))
-                            .monospace()
-                            .small()
-                            .weak(),
+                        egui::RichText::new(tf("harness.canvas.last_ckpt_ckpt", &[("ckpt", &ckpt)]) /* Last ckpt: {ckpt} */)
+                        .monospace()
+                        .small()
+                        .weak(),
                     );
                 }
                 if is_current {
@@ -712,7 +725,7 @@ pub fn draw_canvas_view(
                             .next_on_pass(nid)
                             .and_then(|next_id| wf.template.node(next_id))
                             .map(|n| n.title.as_str())
-                            .unwrap_or("Next Stage");
+                            .unwrap_or_else(|| t("harness.canvas.next_stage") /* Next Stage */);
                         let submit_lbl = if wf
                             .template
                             .next_on_pass(nid)
@@ -720,9 +733,10 @@ pub fn draw_canvas_view(
                             .map(|n| n.kind == WorkflowNodeKind::VerificationGate)
                             .unwrap_or(false)
                         {
-                            "Submit → Verify".to_string()
+                            t("harness.canvas.submit_verify") /* Submit → Verify */.to_string()
                         } else {
-                            format!("Next → {}", next_title.split('(').next().unwrap_or(next_title).trim())
+                            let short = next_title.split('(').next().unwrap_or(next_title).trim();
+                            tf("harness.canvas.next_short", &[("short", &short)]) /* Next → {short} */
                         };
                         if ui.small_button(submit_lbl).clicked() {
                             actions.advance_current_node = true;
@@ -730,17 +744,20 @@ pub fn draw_canvas_view(
                         if node_def.optional {
                             if ui
                                 .small_button(
-                                    egui::RichText::new("Skip Optional →")
+                                    egui::RichText::new(t("harness.canvas.skip_optional") /* Skip Optional → */)
                                         .color(egui::Color32::from_rgb(160, 195, 245)),
                                 )
-                                .on_hover_text("Skip this optional stage and advance directly to the next stage")
+                                .on_hover_text(t("harness.canvas.skip_this_optional_stage_advance") /* Skip this optional stage and advance directly to the next stage */)
                                 .clicked()
                             {
                                 actions.skip_optional_current_node = true;
                             }
                         }
                         if ui
-                            .add_enabled(connected, egui::Button::new("Save Ckpt").small())
+                            .add_enabled(
+                                connected,
+                                egui::Button::new(t("harness.canvas.save_ckpt") /* Save Ckpt */).small(),
+                            )
                             .clicked()
                         {
                             actions.save_checkpoint =
@@ -759,20 +776,21 @@ pub fn draw_canvas_view(
                         } else {
                             egui::Color32::from_rgb(245, 100, 95)
                         };
+                        let pass_lbl = if passed {
+                            t("harness.canvas.pass") /* PASS */
+                        } else {
+                            t("harness.canvas.fail") /* FAIL */
+                        };
                         child_ui.label(
-                            egui::RichText::new(format!(
-                                "Grading QC: {} ({:.0}/100)",
-                                if passed { "PASS" } else { "FAIL" },
-                                score
-                            ))
+                            egui::RichText::new(tf("harness.canvas.grading_qc_pass_lbl_score", &[("pass_lbl", &pass_lbl), ("score", &format!("{:.0}", score))]) /* Grading QC: {pass_lbl} ({score}/100) */)
                             .strong()
                             .color(col),
                         );
                     } else {
                         child_ui.label(
-                            egui::RichText::new("Run Scopes QC & Screening Pack")
-                                .small()
-                                .weak(),
+                            egui::RichText::new(t("harness.canvas.run_scopes_qc_screening_pack") /* Run Scopes QC & Screening Pack */)
+                            .small()
+                            .weak(),
                         );
                     }
                     let imgs: Vec<_> = node_st
@@ -798,7 +816,7 @@ pub fn draw_canvas_view(
                                             .corner_radius(3.0)
                                             .sense(egui::Sense::click()),
                                         )
-                                        .on_hover_text(format!("{} (click to inspect)", art.title));
+                                        .on_hover_text(tf("harness.canvas.title_click_to_inspect", &[("title", &art.title)]) /* {title} (click to inspect) */);
                                     if r.clicked() {
                                         state.lightbox_image = Some((art.title.clone(), full_p));
                                     }
@@ -815,17 +833,22 @@ pub fn draw_canvas_view(
                         } else {
                             egui::Color32::from_rgb(245, 100, 95)
                         };
+                        let pass_lbl = if passed {
+                            t("harness.canvas.pass") /* PASS */
+                        } else {
+                            t("harness.canvas.fail") /* FAIL */
+                        };
                         child_ui.label(
-                            egui::RichText::new(format!(
-                                "Lighting QC: {} ({:.0}/100)",
-                                if passed { "PASS" } else { "FAIL" },
-                                score
-                            ))
+                            egui::RichText::new(tf("harness.canvas.lighting_qc_pass_lbl_score", &[("pass_lbl", &pass_lbl), ("score", &format!("{:.0}", score))]) /* Lighting QC: {pass_lbl} ({score}/100) */)
                             .strong()
                             .color(col),
                         );
                     } else {
-                        child_ui.label(egui::RichText::new("Run Lighting QC & Dailies Pack").small().weak());
+                        child_ui.label(
+                            egui::RichText::new(t("harness.canvas.run_lighting_qc_dailies_pack") /* Run Lighting QC & Dailies Pack */)
+                            .small()
+                            .weak(),
+                        );
                     }
                     // Render Dailies thumbnails directly on the Verify card!
                     let imgs: Vec<_> = node_st
@@ -851,7 +874,7 @@ pub fn draw_canvas_view(
                                             .corner_radius(3.0)
                                             .sense(egui::Sense::click()),
                                         )
-                                        .on_hover_text(format!("{} (click to inspect)", art.title));
+                                        .on_hover_text(tf("harness.canvas.title_click_to_inspect", &[("title", &art.title)]) /* {title} (click to inspect) */);
                                     if r.clicked() {
                                         state.lightbox_image = Some((art.title.clone(), full_p));
                                     }
@@ -866,21 +889,19 @@ pub fn draw_canvas_view(
                         egui::Color32::from_rgb(245, 100, 95)
                     };
                     child_ui.label(
-                        egui::RichText::new(format!(
-                            "Score: {:.1}/100 · {} err / {} warn",
-                            rep.score, rep.error_count, rep.warning_count
-                        ))
+                        egui::RichText::new(tf("harness.canvas.score_score_100_error_count", &[("score", &format!("{:.1}", rep.score)), ("error_count", &rep.error_count), ("warning_count", &rep.warning_count)]) /* Score: {score}/100 · {error_count} err / {warning_count} warn */)
                         .strong()
                         .color(sc_col),
                     );
                 } else {
-                    child_ui.label(egui::RichText::new("No verification run yet").small().weak());
+                    child_ui.label(
+                        egui::RichText::new(t("harness.canvas.no_verification_run_yet") /* No verification run yet */)
+                            .small()
+                            .weak(),
+                    );
                 }
                 child_ui.label(
-                    egui::RichText::new(format!(
-                        "Rework cycles: {}/{}",
-                        node_st.rework_count, node_def.max_rework_cycles
-                    ))
+                    egui::RichText::new(tf("harness.canvas.rework_cycles_rework_count_max", &[("rework_count", &node_st.rework_count), ("max_rework_cycles", &node_def.max_rework_cycles)]) /* Rework cycles: {rework_count}/{max_rework_cycles} */)
                     .small()
                     .weak(),
                 );
@@ -888,22 +909,22 @@ pub fn draw_canvas_view(
                     child_ui.add_space(4.0);
                     child_ui.horizontal_wrapped(|ui| {
                         let run_lbl = if node_def.exit_gate.require_grading_qc {
-                            "Run Scopes QC & Screening"
+                            t("harness.canvas.run_scopes_qc_screening") /* Run Scopes QC & Screening */
                         } else if node_def.exit_gate.require_lighting_qc {
-                            "Run QC & Dailies"
+                            t("harness.canvas.run_qc_dailies") /* Run QC & Dailies */
                         } else {
-                            "Run Verify Gate"
+                            t("harness.canvas.run_verify_gate") /* Run Verify Gate */
                         };
                         if ui.button(egui::RichText::new(run_lbl).strong()).clicked() {
                             actions.advance_current_node = true;
                         }
                         if node_def.exit_gate.require_human_approval {
                             let app_lbl = if node_st.approved_by_human {
-                                "Approved ✓"
+                                t("harness.canvas.approved") /* Approved ✓ */
                             } else if node_def.exit_gate.require_grading_qc {
-                                "Approve Screening"
+                                t("harness.canvas.approve_screening") /* Approve Screening */
                             } else {
-                                "Approve Dailies"
+                                t("harness.canvas.approve_dailies") /* Approve Dailies */
                             };
                             if ui.small_button(app_lbl).clicked() {
                                 actions.approve_node =
@@ -926,10 +947,7 @@ pub fn draw_canvas_view(
                 if node_def.canvas_tools.is_empty() {
                     if let Some(ref best) = sess.best_verified_checkpoint {
                         child_ui.label(
-                            egui::RichText::new(format!(
-                                "Best Ckpt: {} ({:.1})",
-                                best, sess.best_verified_score
-                            ))
+                            egui::RichText::new(tf("harness.canvas.best_ckpt_best_best_verified", &[("best", &best), ("best_verified_score", &format!("{:.1}", sess.best_verified_score))]) /* Best Ckpt: {best} ({best_verified_score}) */)
                             .small()
                             .color(egui::Color32::from_rgb(100, 220, 145)),
                         );
@@ -937,7 +955,10 @@ pub fn draw_canvas_view(
                 }
                 if is_current && !wf.completed {
                     child_ui.add_space(4.0);
-                    if child_ui.small_button("Complete Workflow ✓").clicked() {
+                    if child_ui
+                        .small_button(t("harness.canvas.complete_workflow") /* Complete Workflow ✓ */)
+                        .clicked()
+                    {
                         actions.advance_current_node = true;
                     }
                 }
@@ -964,10 +985,12 @@ pub fn draw_canvas_view(
                                         .corner_radius(3.0)
                                         .sense(egui::Sense::click()),
                                 )
-                                .on_hover_text("Click to inspect 4-Panel Video Scopes");
+                                .on_hover_text(t("harness.canvas.click_inspect_4_panel_video") /* Click to inspect 4-Panel Video Scopes */);
                             if r.clicked() {
-                                state.lightbox_image =
-                                    Some(("4-Panel Video Scopes".to_string(), png.clone()));
+                                state.lightbox_image = Some((
+                                    t("common.n_4_panel_video_scopes") /* 4-Panel Video Scopes */.to_string(),
+                                    png.clone(),
+                                ));
                             }
                         }
                     }
@@ -1002,7 +1025,7 @@ pub fn draw_canvas_view(
                         .clone()
                         .unwrap_or_else(|| wf.current_node_id.clone());
                     let Some(sel_node) = wf.template.node(&sel_id).cloned() else {
-                        ui.label("Select a card on the 2D Canvas.");
+                        ui.label(t("harness.canvas.select_card_2d_canvas") /* Select a card on the 2D Canvas. */);
                         return;
                     };
                     let sel_st = wf.node_states.get(&sel_id).cloned().unwrap_or_default();
@@ -1010,12 +1033,12 @@ pub fn draw_canvas_view(
                     ui.heading(&sel_node.title);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            egui::RichText::new(sel_st.status.label())
+                            egui::RichText::new(node_status_label(sel_st.status))
                                 .strong()
                                 .color(node_status_color(sel_st.status)),
                         );
                         ui.label(
-                            egui::RichText::new(format!("· {}", sel_node.allowed_scope.label()))
+                            egui::RichText::new(format!("· {}", scope_label(sel_node.allowed_scope)))
                                 .color(scope_badge_color(sel_node.allowed_scope)),
                         );
                     });
@@ -1030,11 +1053,12 @@ pub fn draw_canvas_view(
                                 .color(egui::Color32::from_rgb(245, 205, 110)),
                         );
                     }
+                    draw_exit_gate_rules(ui, &sel_node.exit_gate);
                     ui.separator();
 
                     // Design Requirements section on DesignBrief
                     if sel_node.kind == WorkflowNodeKind::DesignBrief {
-                        ui.strong(format!("Design Requirements ({})", sess.spec.requirements.len()));
+                        ui.strong(tf("harness.canvas.design_requirements_requirements_count", &[("requirements_count", &sess.spec.requirements.len())]) /* Design Requirements ({requirements_count}) */);
                         for req in &sess.spec.requirements {
                             ui.label(format!("• [{}] {}", req.id, req.description));
                         }
@@ -1042,9 +1066,9 @@ pub fn draw_canvas_view(
                             ui.add(
                                 egui::TextEdit::singleline(&mut state.new_req_input)
                                     .desired_width(180.0)
-                                    .hint_text("Add modeling requirement..."),
+                                    .hint_text(t("harness.canvas.add_modeling_requirement") /* Add modeling requirement... */),
                             );
-                            if ui.small_button("+ Add").clicked()
+                            if ui.small_button(t("common.add") /* + Add */).clicked()
                                 && !state.new_req_input.trim().is_empty()
                             {
                                 actions.add_requirement = Some(state.new_req_input.trim().to_string());
@@ -1056,13 +1080,16 @@ pub fn draw_canvas_view(
 
                     // Reference Image Generator Provider section on ReferenceBoard
                     if sel_node.kind == WorkflowNodeKind::ReferenceBoard {
-                        ui.strong("Reference Image Acquisition");
+                        ui.strong(t("harness.canvas.reference_image_acquisition") /* Reference Image Acquisition */);
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("Import Image...").clicked() {
+                            if ui.button(t("harness.canvas.import_image") /* Import Image... */).clicked() {
                                 actions.import_reference_image = Some(sel_id.clone());
                             }
                             if ui
-                                .add_enabled(connected, egui::Button::new("Capture Studio Viewport"))
+                                .add_enabled(
+                                    connected,
+                                    egui::Button::new(t("harness.canvas.capture_studio_viewport") /* Capture Studio Viewport */),
+                                )
                                 .clicked()
                             {
                                 actions.capture_studio_viewport = Some(sel_id.clone());
@@ -1094,9 +1121,12 @@ pub fn draw_canvas_view(
                                 egui::TextEdit::multiline(&mut state.ref_gen_prompt)
                                     .desired_rows(2)
                                     .desired_width(f32::INFINITY)
-                                    .hint_text("Reference image prompt..."),
+                                    .hint_text(t("harness.canvas.reference_image_prompt") /* Reference image prompt... */),
                             );
-                            if ui.button("Generate via Provider").clicked() {
+                            if ui
+                                .button(t("harness.canvas.generate_via_provider") /* Generate via Provider */)
+                                .clicked()
+                            {
                                 actions.generate_reference_via_provider = Some((
                                     sel_id.clone(),
                                     state.selected_provider_idx,
@@ -1105,9 +1135,7 @@ pub fn draw_canvas_view(
                             }
                         } else {
                             ui.label(
-                                egui::RichText::new(
-                                    "Tip: Drop PNG/JPG onto this window, let an MCP Agent call `splax_workflow_attach_artifact`, or configure a local provider in Templates & Providers.",
-                                )
+                                egui::RichText::new(t("harness.canvas.tip_drop_png_jpg_onto") /* Tip: Drop PNG/JPG onto this window, let an MCP Agent call `splax_workflow_attach_artifact`, or configure a local provider in Templates & Providers. */)
                                 .small()
                                 .weak(),
                             );
@@ -1130,14 +1158,18 @@ pub fn draw_canvas_view(
                     );
 
                     // Artifacts List + Image Previews
-                    ui.strong(format!("Attached Artifacts ({})", sel_st.artifacts.len()));
+                    ui.strong(tf("harness.canvas.attached_artifacts_artifacts_count", &[("artifacts_count", &sel_st.artifacts.len())]) /* Attached Artifacts ({artifacts_count}) */);
                     if sel_st.artifacts.is_empty() {
-                        ui.label(egui::RichText::new("No artifacts attached to this card yet.").small().weak());
+                        ui.label(
+                            egui::RichText::new(t("harness.canvas.no_artifacts_attached_this_card") /* No artifacts attached to this card yet. */)
+                            .small()
+                            .weak(),
+                        );
                     } else {
                         for art in &sel_st.artifacts {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("[{}]", art.kind.label()))
+                                    egui::RichText::new(format!("[{}]", artifact_kind_label(art.kind)))
                                         .small()
                                         .color(egui::Color32::from_rgb(155, 195, 250)),
                                 );
@@ -1177,27 +1209,35 @@ pub fn draw_canvas_view(
                         .collect();
                     if !related_tickets.is_empty() {
                         ui.separator();
-                        ui.strong(format!("Rework Tickets ({})", related_tickets.len()));
-                        for t in related_tickets.iter().rev().take(6) {
-                            let badge = if t.resolved { "RESOLVED" } else { "OPEN" };
-                            let col = if t.resolved {
+                        ui.strong(tf("harness.canvas.rework_tickets_related_tickets_count", &[("related_tickets_count", &related_tickets.len())]) /* Rework Tickets ({related_tickets_count}) */);
+                        for ticket in related_tickets.iter().rev().take(6) {
+                            let badge = if ticket.resolved {
+                                t("harness.canvas.resolved") /* RESOLVED */
+                            } else {
+                                t("harness.canvas.open") /* OPEN */
+                            };
+                            let col = if ticket.resolved {
                                 egui::Color32::from_rgb(95, 210, 135)
                             } else {
                                 egui::Color32::from_rgb(250, 130, 75)
                             };
                             ui.label(
-                                egui::RichText::new(format!("#{} [{}] {}", t.id, badge, t.summary))
+                                egui::RichText::new(format!("#{} [{}] {}", ticket.id, badge, ticket.summary))
                                     .small()
                                     .color(col),
                             );
-                            for iss in &t.issues {
+                            for iss in &ticket.issues {
                                 ui.label(egui::RichText::new(format!("  - {iss}")).small().weak());
                             }
-                            if !t.affected_entities.is_empty() {
+                            if !ticket.affected_entities.is_empty() {
                                 ui.horizontal_wrapped(|ui| {
-                                    for &eid in &t.affected_entities {
+                                    for &eid in &ticket.affected_entities {
                                         if ui
-                                            .add_enabled(connected, egui::Button::new(format!("Focus #{eid}")).small())
+                                            .add_enabled(
+                                                connected,
+                                                egui::Button::new(tf("harness.canvas.focus_eid", &[("eid", &eid)]) /* Focus #{eid} */)
+                                                .small(),
+                                            )
                                             .clicked()
                                         {
                                             actions.focus_entity_in_studio = Some(eid);
@@ -1206,19 +1246,15 @@ pub fn draw_canvas_view(
                                 });
                             }
                         }
-                        if ui.small_button("Copy Rework Prompt for Agent").clicked() {
+                        if ui
+                            .small_button(t("harness.canvas.copy_rework_prompt_for_agent") /* Copy Rework Prompt for Agent */)
+                            .clicked()
+                        {
                             if let Some(latest) = related_tickets.last() {
-                                let prompt = format!(
-                                    "SplaX Workflow Rework Ticket #{} ({} -> {}):\n{}\nIssues:\n- {}\nFix these issues and call `splax_workflow_advance` to re-verify.",
-                                    latest.id,
-                                    latest.from_node,
-                                    latest.to_node,
-                                    latest.summary,
-                                    latest.issues.join("\n- ")
-                                );
+                                let issues_joined = latest.issues.join("\n- ");
+                                let prompt = tf("harness.canvas.splax_workflow_rework_ticket_id", &[("id", &latest.id), ("from_node", &latest.from_node), ("to_node", &latest.to_node), ("summary", &latest.summary), ("issues_joined", &issues_joined)]) /* SplaX Workflow Rework Ticket #{id} ({from_node} -> {to_node}):\n{summary}\nIssues:\n- {issues_joined}\nFix these issues and call `splax_workflow_advance` to re-verify. */;
                                 ctx.copy_text(prompt);
-                                actions.copy_prompt_feedback =
-                                    Some(format!("Copied Rework Ticket #{} prompt to clipboard", latest.id));
+                                actions.copy_prompt_feedback = Some(tf("harness.canvas.copied_rework_ticket_id_prompt", &[("id", &latest.id)]) /* Copied Rework Ticket #{id} prompt to clipboard */);
                             }
                         }
                     }
@@ -1226,7 +1262,7 @@ pub fn draw_canvas_view(
                     // Suggested Tools & Audit Trail
                     if !sel_node.suggested_tools.is_empty() {
                         ui.separator();
-                        ui.strong("Suggested MCP Tools");
+                        ui.strong(t("harness.canvas.suggested_mcp_tools") /* Suggested MCP Tools */);
                         ui.label(
                             egui::RichText::new(sel_node.suggested_tools.join(" · "))
                                 .monospace()
@@ -1236,13 +1272,13 @@ pub fn draw_canvas_view(
                     }
                     if !wf.audit_log.is_empty() {
                         ui.separator();
-                        ui.strong(format!("Governance Audit Log ({})", wf.audit_log.len()));
+                        ui.strong(tf("harness.canvas.governance_audit_log_audit_log", &[("audit_log_count", &wf.audit_log.len())]) /* Governance Audit Log ({audit_log_count}) */);
                         for entry in wf.audit_log.iter().rev().take(8) {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "#{} [{:?}] {} ({}) -> {}",
+                                    "#{} [{}] {} ({}) -> {}",
                                     entry.seq,
-                                    entry.kind,
+                                    audit_kind_label(entry.kind),
                                     entry.from_node,
                                     entry.actor,
                                     entry.reason
@@ -1258,49 +1294,55 @@ pub fn draw_canvas_view(
     // ── Manual Rework Modal ──
     if state.show_rework_modal {
         let mut open = true;
-        egui::Window::new("Manual Rework — Send Back to Stage")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label("Select target node to return to (downstream stages will lock until re-verified):");
-                egui::ComboBox::from_id_salt("manual_rework_target")
-                    .selected_text(&state.rework_target_node)
-                    .show_ui(ui, |ui| {
-                        for n in &wf.template.nodes {
-                            if n.kind == WorkflowNodeKind::ToolCard {
-                                continue;
-                            }
-                            ui.selectable_value(&mut state.rework_target_node, n.id.clone(), &n.title);
+        let selected_rework_label = wf
+            .template
+            .node(&state.rework_target_node)
+            .map(|n| n.title.clone())
+            .unwrap_or_else(|| state.rework_target_node.clone());
+        egui::Window::new(t("harness.canvas.manual_rework_send_back_stage") /* Manual Rework — Send Back to Stage */)
+        .id(egui::Id::new("harness_manual_rework_modal"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.label(t("harness.canvas.select_target_node_return_downstream") /* Select target node to return to (downstream stages will lock until re-verified): */);
+            egui::ComboBox::from_id_salt("manual_rework_target")
+                .selected_text(selected_rework_label)
+                .show_ui(ui, |ui| {
+                    for n in &wf.template.nodes {
+                        if n.kind == WorkflowNodeKind::ToolCard {
+                            continue;
                         }
-                    });
-                ui.add_space(6.0);
-                ui.label("Rework feedback reason (required):");
-                ui.add(
-                    egui::TextEdit::multiline(&mut state.rework_reason)
-                        .desired_rows(3)
-                        .desired_width(360.0)
-                        .hint_text("e.g., Silhouette needs steeper Gothic arch curve; attach new front reference."),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let can_ok = !state.rework_reason.trim().is_empty();
-                    if ui
-                        .add_enabled(can_ok, egui::Button::new("Confirm Rework"))
-                        .clicked()
-                    {
-                        actions.manual_rework = Some((
-                            state.rework_target_node.clone(),
-                            state.rework_reason.trim().to_string(),
-                        ));
-                        state.rework_reason.clear();
-                        state.show_rework_modal = false;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        state.show_rework_modal = false;
+                        ui.selectable_value(&mut state.rework_target_node, n.id.clone(), &n.title);
                     }
                 });
+            ui.add_space(6.0);
+            ui.label(t("harness.canvas.rework_feedback_reason_required") /* Rework feedback reason (required): */);
+            ui.add(
+                egui::TextEdit::multiline(&mut state.rework_reason)
+                    .desired_rows(3)
+                    .desired_width(360.0)
+                    .hint_text(t("harness.canvas.e_g_silhouette_needs_steeper") /* e.g., Silhouette needs steeper Gothic arch curve; attach new front reference. */),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let can_ok = !state.rework_reason.trim().is_empty();
+                if ui
+                    .add_enabled(can_ok, egui::Button::new(t("harness.canvas.confirm_rework") /* Confirm Rework */))
+                    .clicked()
+                {
+                    actions.manual_rework = Some((
+                        state.rework_target_node.clone(),
+                        state.rework_reason.trim().to_string(),
+                    ));
+                    state.rework_reason.clear();
+                    state.show_rework_modal = false;
+                }
+                if ui.button(t("common.cancel") /* Cancel */).clicked() {
+                    state.show_rework_modal = false;
+                }
             });
+        });
         if !open {
             state.show_rework_modal = false;
         }
@@ -1309,35 +1351,44 @@ pub fn draw_canvas_view(
     // ── Audited Admin Override Modal ──
     if state.show_override_modal {
         let mut open = true;
-        egui::Window::new("Audited Admin Override")
+        let selected_override_label = wf
+            .template
+            .node(&state.override_target_node)
+            .map(|n| n.title.clone())
+            .unwrap_or_else(|| state.override_target_node.clone());
+        egui::Window::new(t("harness.canvas.audited_admin_override") /* Audited Admin Override */)
+            .id(egui::Id::new("harness_admin_override_modal"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new("Strict Mode Override: this jump will be permanently recorded in the Workflow Audit Log & trajectory.jsonl.")
-                        .color(egui::Color32::from_rgb(250, 185, 85)),
+                    egui::RichText::new(t("harness.canvas.strict_mode_override_this_jump") /* Strict Mode Override: this jump will be permanently recorded in the Workflow Audit Log & trajectory.jsonl. */)
+                    .color(egui::Color32::from_rgb(250, 185, 85)),
                 );
                 egui::ComboBox::from_id_salt("admin_override_target")
-                    .selected_text(&state.override_target_node)
+                    .selected_text(selected_override_label)
                     .show_ui(ui, |ui| {
                         for n in &wf.template.nodes {
                             ui.selectable_value(&mut state.override_target_node, n.id.clone(), &n.title);
                         }
                     });
                 ui.add_space(6.0);
-                ui.label("Mandatory Audit Reason:");
+                ui.label(t("harness.canvas.mandatory_audit_reason") /* Mandatory Audit Reason: */);
                 ui.add(
                     egui::TextEdit::multiline(&mut state.override_reason)
                         .desired_rows(3)
                         .desired_width(360.0)
-                        .hint_text("Explain why bypassing the strict gate is authorized..."),
+                        .hint_text(t("harness.canvas.explain_why_bypassing_strict_gate") /* Explain why bypassing the strict gate is authorized... */),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let can_ok = !state.override_reason.trim().is_empty();
                     if ui
-                        .add_enabled(can_ok, egui::Button::new("Execute Audited Override"))
+                        .add_enabled(
+                            can_ok,
+                            egui::Button::new(t("harness.canvas.execute_audited_override") /* Execute Audited Override */),
+                        )
                         .clicked()
                     {
                         actions.admin_override = Some((
@@ -1347,7 +1398,7 @@ pub fn draw_canvas_view(
                         state.override_reason.clear();
                         state.show_override_modal = false;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(t("common.cancel") /* Cancel */).clicked() {
                         state.show_override_modal = false;
                     }
                 });
@@ -1360,32 +1411,104 @@ pub fn draw_canvas_view(
     actions
 }
 
+fn draw_exit_gate_rules(ui: &mut egui::Ui, gate: &NodeGateRule) {
+    let mut rules: Vec<String> = Vec::new();
+    if gate.require_goal {
+        rules.push(t("harness.canvas.non_empty_session_goal_required") /* Non-empty session goal required */.to_string());
+    }
+    if gate.min_requirements > 0 {
+        let n = gate.min_requirements;
+        rules.push(tf("harness.canvas.least_n_requirement_s_contract", &[("n", &n)]) /* At least {n} requirement(s) / contract(s) */);
+    }
+    for req in &gate.required_artifacts {
+        let k = artifact_kind_label(req.kind);
+        let c = req.min_count;
+        rules.push(tf("harness.canvas.required_artifact_k_c", &[("k", &k), ("c", &c)]) /* Required artifact: {k} >= {c} */);
+    }
+    if gate.require_human_approval {
+        rules.push(
+            t("harness.canvas.explicit_human_director_approval_required") /* Explicit human director approval required */
+            .to_string(),
+        );
+    }
+    if let Some(min_sc) = gate.min_verify_score {
+        rules.push(tf("harness.canvas.deterministic_verify_score_min_sc", &[("min_sc", &format!("{:.0}", min_sc))]) /* Deterministic verify score >= {min_sc}/100 */);
+    }
+    if gate.require_zero_errors {
+        rules.push(t("harness.canvas.zero_verification_errors_required") /* Zero verification errors required */.to_string());
+    }
+    if gate.require_render_health {
+        rules.push(
+            t("harness.canvas.render_health_pass_0_nan") /* Render health pass (0 NaN/Inf, valid exposure) */
+            .to_string(),
+        );
+    }
+    if gate.require_script_check {
+        rules.push(t("harness.canvas.luau_script_check_pass") /* Luau script check pass */.to_string());
+    }
+    if gate.require_playtest_pass {
+        rules.push(t("harness.canvas.headless_playtest_zero_errors") /* Headless playtest zero errors */.to_string());
+    }
+    if gate.require_lighting_qc {
+        rules.push(
+            t("harness.canvas.style_agnostic_lighting_qc_pass") /* Style-agnostic Lighting QC pass */
+            .to_string(),
+        );
+    }
+    if gate.require_lookdev_removed {
+        rules.push(
+            t("harness.canvas.all_temporary_lookdev_probe_spheres") /* All temporary Lookdev probe spheres removed */
+            .to_string(),
+        );
+    }
+    if gate.require_grading_qc {
+        rules.push(
+            t("harness.canvas.style_agnostic_di_grading_qc") /* Style-agnostic DI Grading QC pass */
+            .to_string(),
+        );
+    }
+
+    if !rules.is_empty() {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(t("harness.canvas.exit_gate_rules") /* Exit Gate Rules */)
+                .small()
+                .strong()
+                .color(egui::Color32::from_rgb(165, 200, 245)),
+        );
+        for rule in rules {
+            ui.label(egui::RichText::new(format!("• {rule}")).small().weak());
+        }
+    }
+}
+
 /// Global image lightbox modal shared across Canvas Workflow and Modular Harness Tools tabs.
 pub fn draw_lightbox_modal(ctx: &egui::Context, state: &mut CanvasViewState) {
     if let Some((title, path)) = state.lightbox_image.clone() {
         let mut open = true;
-        egui::Window::new(format!("Image Preview — {title}"))
-            .open(&mut open)
-            .resizable(true)
-            .default_size([840.0, 560.0])
-            .show(ctx, |ui| {
-                if let Some(tex) = state.textures.get_or_load(ctx, &path) {
-                    let avail = ui.available_size();
-                    let sx = avail.x / tex.size[0].max(1) as f32;
-                    let sy = (avail.y - 28.0).max(120.0) / tex.size[1].max(1) as f32;
-                    let scale = sx.min(sy).min(1.5);
-                    ui.image((
-                        tex.handle.id(),
-                        egui::vec2(tex.size[0] as f32 * scale, tex.size[1] as f32 * scale),
-                    ));
-                }
-                ui.label(
-                    egui::RichText::new(path.display().to_string())
-                        .monospace()
-                        .small()
-                        .weak(),
-                );
-            });
+        egui::Window::new(tf("harness.canvas.image_preview_title", &[("title", &title)]) /* Image Preview — {title} */)
+        .id(egui::Id::new("harness_image_lightbox_modal"))
+        .open(&mut open)
+        .resizable(true)
+        .default_size([840.0, 560.0])
+        .show(ctx, |ui| {
+            if let Some(tex) = state.textures.get_or_load(ctx, &path) {
+                let avail = ui.available_size();
+                let sx = avail.x / tex.size[0].max(1) as f32;
+                let sy = (avail.y - 28.0).max(120.0) / tex.size[1].max(1) as f32;
+                let scale = sx.min(sy).min(1.5);
+                ui.image((
+                    tex.handle.id(),
+                    egui::vec2(tex.size[0] as f32 * scale, tex.size[1] as f32 * scale),
+                ));
+            }
+            ui.label(
+                egui::RichText::new(path.display().to_string())
+                    .monospace()
+                    .small()
+                    .weak(),
+            );
+        });
         if !open {
             state.lightbox_image = None;
         }

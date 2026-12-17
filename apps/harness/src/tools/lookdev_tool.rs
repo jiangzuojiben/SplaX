@@ -2,13 +2,18 @@
 
 use super::{HarnessToolAction, HarnessToolsState};
 use crate::canvas_view::ImageTextureCache;
+use engine_core::i18n::t;
 
 pub fn draw_lighting_qc_telemetry(ui: &mut egui::Ui, state: &HarnessToolsState) {
     let Some(ref lqc) = state.last_lighting_qc else {
-        ui.label(egui::RichText::new("No Lighting QC report captured yet.").small().weak());
+        ui.label(
+            egui::RichText::new(t("harness.lookdev.no_lighting_qc_report_captured") /* No Lighting QC report captured yet. */)
+            .small()
+            .weak(),
+        );
         return;
     };
-    ui.strong("Latest Lighting QC Telemetry");
+    ui.strong(t("harness.lookdev.latest_lighting_qc_telemetry") /* Latest Lighting QC Telemetry */);
     let passed = lqc.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
     let col = if passed {
         egui::Color32::from_rgb(90, 220, 135)
@@ -68,42 +73,52 @@ pub fn draw_lookdev_and_lighting_panel(
     state: &mut HarnessToolsState,
     out_actions: &mut Vec<HarnessToolAction>,
 ) {
-    ui.heading("Lookdev Calibration Rig & Lighting Diagnostics");
+    ui.heading(t("harness.lookdev.lookdev_calibration_rig_lighting_diagnostics") /* Lookdev Calibration Rig & Lighting Diagnostics */);
     ui.label(
-        egui::RichText::new(
-            "Spawn calibrated 18% Matte Grey & Mirror Chrome Lookdev balls, run style-agnostic Lighting QC, or capture 3x3 AOV sheets directly from Studio.",
-        )
+        egui::RichText::new(t("harness.lookdev.spawn_calibrated_18_matte_grey") /* Spawn calibrated 18% Matte Grey & Mirror Chrome Lookdev balls, run style-agnostic Lighting QC, or capture 3x3 AOV sheets directly from Studio. */)
         .small()
         .weak(),
     );
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(connected, egui::Button::new("+ Spawn 18% Grey & Chrome Balls"))
+            .add_enabled(
+                connected,
+                egui::Button::new(t("harness.lookdev.spawn_18_grey_chrome_balls") /* + Spawn 18% Grey & Chrome Balls */),
+            )
             .clicked()
         {
             out_actions.push(HarnessToolAction::LookdevRig { action: "spawn" });
         }
         if ui
-            .add_enabled(connected, egui::Button::new("- Remove Lookdev Balls"))
+            .add_enabled(
+                connected,
+                egui::Button::new(t("harness.lookdev.remove_lookdev_balls") /* - Remove Lookdev Balls */),
+            )
             .clicked()
         {
             out_actions.push(HarnessToolAction::LookdevRig { action: "remove" });
         }
         if ui
-            .add_enabled(connected, egui::Button::new("Run Lighting Audit"))
+            .add_enabled(
+                connected,
+                egui::Button::new(t("harness.lookdev.run_lighting_audit") /* Run Lighting Audit */),
+            )
             .clicked()
         {
             out_actions.push(HarnessToolAction::RunLightingAudit);
         }
         if ui
-            .add_enabled(connected, egui::Button::new("Capture 3x3 Lighting AOV"))
+            .add_enabled(
+                connected,
+                egui::Button::new(t("harness.lookdev.capture_3x3_lighting_aov") /* Capture 3x3 Lighting AOV */),
+            )
             .clicked()
         {
             out_actions.push(HarnessToolAction::CapturePassArtifact {
                 node_id: None,
                 kind: "lighting_aov_sheet",
-                title: "3x3 Lighting AOV",
+                title: t("common.n_3x3_lighting_aov") /* 3x3 Lighting AOV */,
                 pass: "lighting_aov_sheet",
             });
         }
@@ -121,10 +136,10 @@ pub fn draw_lookdev_and_lighting_panel(
                         .corner_radius(6.0)
                         .sense(egui::Sense::click()),
                 )
-                .on_hover_text("Click to inspect in Lightbox");
+                .on_hover_text(t("harness.lookdev.click_to_inspect_in_lightbox") /* Click to inspect in Lightbox */);
             if r.clicked() {
                 out_actions.push(HarnessToolAction::OpenLightbox {
-                    title: "3x3 Lighting AOV Sheet".to_string(),
+                    title: t("harness.lookdev.n_3x3_lighting_aov_sheet") /* 3x3 Lighting AOV Sheet */.to_string(),
                     path: png.clone(),
                 });
             }

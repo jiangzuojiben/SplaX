@@ -1,4 +1,5 @@
 use engine_command::command::{CommandSource, EngineCommand};
+use engine_core::i18n::{UiLanguage, current_language, init_language_from_disk, t, tf};
 use engine_editor::shell::EditorShell;
 use engine_editor::viewport::EditorViewport;
 use engine_gpu::context::GpuContext;
@@ -28,6 +29,7 @@ struct StudioState {
     host: EngineHost,
     ipc: Option<IpcServer>,
     last_ipc_scene_name: String,
+    last_language: UiLanguage,
     editor: EditorShell,
     viewport: EditorViewport,
 
@@ -134,6 +136,8 @@ impl StudioState {
         );
         let mut editor = EditorShell::new(endpoint);
         editor.load_project_layout(host.project.vfs.project_root());
+        let last_language = init_language_from_disk(host.project.vfs.project_root());
+        window.set_title(studio_window_title());
 
         let last_ipc_scene_name = host.state.world.meta.name.clone();
         Self {
@@ -144,6 +148,7 @@ impl StudioState {
             host,
             ipc,
             last_ipc_scene_name,
+            last_language,
             editor,
             viewport,
             egui_ctx,
@@ -186,7 +191,12 @@ impl StudioState {
                         self.host.status_message = err;
                     } else {
                         self.editor.reset_scene_state();
-                        if let Some(ref mut ipc) = self.ipc {
+                        let cur_lang = current_language();
+        if cur_lang != self.last_language {
+            self.last_language = cur_lang;
+            self.window.set_title(studio_window_title());
+        }
+        if let Some(ref mut ipc) = self.ipc {
                             ipc.update_scene_name(&self.host.state.world.meta.name);
                         }
                     }
@@ -198,10 +208,8 @@ impl StudioState {
                     // Open interactive Import Dialog instead of wiping the active scene!
                     self.editor.open_import_dialog(path.clone());
                 } else {
-                    self.host.status_message = format!(
-                        "Dropped unsupported file '{}' (drop .ron/.json to open scene, or 3D/3DGS model to import)",
-                        path.display()
-                    );
+                    let disp = path.display().to_string();
+                    self.host.status_message = tf("studio.dropped_unsupported_file_disp_drop", &[("disp", &disp)]) /* Dropped unsupported file '{disp}' (drop .ron/.json to open scene, or 3D/3DGS model to import) */;
                 }
             }
             WindowEvent::KeyboardInput {
@@ -349,9 +357,19 @@ impl StudioState {
         }
         if self.host.state.world.meta.name != self.last_ipc_scene_name {
             self.last_ipc_scene_name = self.host.state.world.meta.name.clone();
-            if let Some(ref mut ipc) = self.ipc {
+            let cur_lang = current_language();
+        if cur_lang != self.last_language {
+            self.last_language = cur_lang;
+            self.window.set_title(studio_window_title());
+        }
+        if let Some(ref mut ipc) = self.ipc {
                 ipc.update_scene_name(&self.last_ipc_scene_name);
             }
+        }
+        let cur_lang = current_language();
+        if cur_lang != self.last_language {
+            self.last_language = cur_lang;
+            self.window.set_title(studio_window_title());
         }
         if let Some(ref mut ipc) = self.ipc {
             let cur_root = self
@@ -380,7 +398,7 @@ impl ApplicationHandler<AppEvent> for StudioApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("SplaX Studio — Agent-Native Pixel Gaussian Splat Engine")
+            .with_title(studio_window_title())
             .with_inner_size(PhysicalSize::new(1440, 860));
         let window = Arc::new(event_loop.create_window(attrs).expect("create_window"));
         self.state = Some(StudioState::new(
@@ -422,6 +440,10 @@ impl ApplicationHandler<AppEvent> for StudioApp {
     }
 }
 
+fn studio_window_title() -> &'static str {
+    t("studio.splax_studio_agent_native_pixel") /* SplaX Studio — Agent-Native Pixel Gaussian Splat Engine */
+}
+
 fn spawn_external_harness_window(pid: &str, project_root: &std::path::Path) -> Result<String, String> {
     let exe_name = if cfg!(windows) {
         "splax-harness.exe"
@@ -441,16 +463,12 @@ fn spawn_external_harness_window(pid: &str, project_root: &std::path::Path) -> R
         .arg(project_root)
         .spawn()
         .map(|child| {
-            format!(
-                "Launched external Agent Harness window (pid={}, attached to Studio PID {pid})",
-                child.id()
-            )
+            let cid = child.id();
+            tf("studio.launched_external_agent_harness_window", &[("cid", &cid), ("pid", &pid)]) /* Launched external Agent Harness window (pid={cid}, attached to Studio PID {pid}) */
         })
         .map_err(|e| {
-            format!(
-                "Could not launch `{}` ({e}). Build it first with `cargo build -p splax-harness`.",
-                candidate.display()
-            )
+            let disp = candidate.display().to_string();
+            tf("studio.could_not_launch_disp_e", &[("disp", &disp), ("e", &e)]) /* Could not launch `{disp}` ({e}). Build it first with `cargo build -p splax-harness`. */
         })
 }
 
@@ -481,6 +499,7 @@ fn main() {
             _ => {}
         }
     }
+    let _ = init_language_from_disk(project_dir.as_deref());
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("EventLoop");

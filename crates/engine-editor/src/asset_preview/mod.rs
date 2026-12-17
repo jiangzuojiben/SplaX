@@ -10,6 +10,7 @@ pub mod turntable;
 pub mod viewers;
 
 use crate::content_browser::{AssetKind, classify_asset_path};
+use crate::i18n::{t, tf};
 use crate::theme;
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions, Ui};
 use engine_assets::codecs::{AssetFormat, AssetImportOptions, import_splats_from_bytes};
@@ -31,7 +32,7 @@ use turntable::{TurntableCamera, TurntableModel, rasterize_turntable};
 const MAX_FULL_PREVIEWS: usize = 64;
 const MAX_GRID_THUMBS: usize = 128;
 const MAX_THUMBS_PER_FRAME: u8 = 2;
-const MAX_PREVIEW_FILE_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_PREVIEW_FILE_BYTES: usize = 32 * 1024 * 1024;
 const WAVEFORM_BINS: usize = 180;
 const THUMB_WAVEFORM_BINS: usize = 40;
 
@@ -575,16 +576,16 @@ pub fn decode_payload_for_path(vfs: &dyn Vfs, rel_path: &str, size_bytes: u64) -
 
     let bytes = match vfs.read_res_bytes(&uri) {
         Ok(b) => b,
-        Err(e) => return PreviewPayload::Error(format!("Failed to read {uri}: {e}")),
+        Err(e) => {
+            return PreviewPayload::Error(tf("preview.failed_to_read_uri_e", &[("uri", &uri), ("e", &e)]) /* Failed to read {uri}: {e} */);
+        }
     };
     let actual_size = bytes.len() as u64;
     if bytes.len() > MAX_PREVIEW_FILE_BYTES {
+        let mb = bytes.len() as f64 / (1024.0 * 1024.0);
         return PreviewPayload::BinaryInfo(BinaryInfoData {
             size_bytes: actual_size.max(size_bytes),
-            hex_head: format!(
-                "File too large for live preview ({:.1} MB > 32 MB limit)",
-                bytes.len() as f64 / (1024.0 * 1024.0)
-            ),
+            hex_head: tf("preview.file_too_large_live_preview", &[("mb", &format!("{:.1}", mb))]) /* File too large for live preview ({mb} MB > 32 MB limit) */,
         });
     }
 
@@ -600,7 +601,7 @@ pub fn decode_payload_for_path(vfs: &dyn Vfs, rel_path: &str, size_bytes: u64) -
                 editing: false,
                 syntax_status: None,
             }),
-            Err(e) => PreviewPayload::Error(format!("Script UTF-8 decode error: {e}")),
+            Err(e) => PreviewPayload::Error(tf("preview.script_utf_8_decode_error", &[("e", &e)]) /* Script UTF-8 decode error: {e} */),
         },
         AssetKind::Audio => decode_audio_payload(&bytes, rel_path, actual_size),
         AssetKind::Vfx => {
@@ -673,7 +674,7 @@ fn decode_image_payload(bytes: &[u8], rel_path: &str) -> PreviewPayload {
                 texture_key: None,
             })
         }
-        Err(e) => PreviewPayload::Error(format!("Failed decoding image '{rel_path}': {e}")),
+        Err(e) => PreviewPayload::Error(tf("preview.failed_decoding_image_rel_path", &[("rel_path", &rel_path), ("e", &e)]) /* Failed decoding image '{rel_path}': {e} */),
     }
 }
 
@@ -682,11 +683,11 @@ fn decode_mesh3d_payload(vfs: &dyn Vfs, bytes: &[u8], rel_path: &str) -> Preview
     if lower.ends_with(".cvol") {
         return match TurntableModel::from_cvol_bytes(bytes) {
             Ok(model) => PreviewPayload::Mesh3D(Mesh3DPreviewData::new(model)),
-            Err(e) => PreviewPayload::Error(format!("Failed decoding .cvol: {e}")),
+            Err(e) => PreviewPayload::Error(tf("preview.failed_decoding_cvol_e", &[("e", &e)]) /* Failed decoding .cvol: {e} */),
         };
     }
     let Some(fmt) = AssetFormat::from_path(std::path::Path::new(rel_path)) else {
-        return PreviewPayload::Error(format!("Unsupported 3D asset extension: {rel_path}"));
+        return PreviewPayload::Error(tf("preview.unsupported_3d_asset_extension_rel", &[("rel_path", &rel_path)]) /* Unsupported 3D asset extension: {rel_path} */);
     };
     let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
     let mut opts = AssetImportOptions::default();
@@ -699,13 +700,15 @@ fn decode_mesh3d_payload(vfs: &dyn Vfs, bytes: &[u8], rel_path: &str) -> Preview
             let model = TurntableModel::from_world_buffer(&wb, resolved_fmt.label());
             PreviewPayload::Mesh3D(Mesh3DPreviewData::new(model))
         }
-        Err(e) => PreviewPayload::Error(format!("Failed decoding 3D asset '{rel_path}': {e}")),
+        Err(e) => PreviewPayload::Error(tf("preview.failed_decoding_3d_asset_rel", &[("rel_path", &rel_path), ("e", &e)]) /* Failed decoding 3D asset '{rel_path}': {e} */),
     }
 }
 
 fn decode_prefab_payload(bytes: &[u8], rel_path: &str) -> PreviewPayload {
     let Ok(raw_text) = String::from_utf8(bytes.to_vec()) else {
-        return PreviewPayload::Error("Prefab file is not valid UTF-8".into());
+        return PreviewPayload::Error(
+            t("preview.prefab_file_not_valid_utf") /* Prefab file is not valid UTF-8 */.into(),
+        );
     };
     let bp_res: Result<EntityBlueprint, String> = if rel_path.to_ascii_lowercase().ends_with(".json") {
         serde_json::from_str(&raw_text).map_err(|e| e.to_string())
@@ -724,13 +727,15 @@ fn decode_prefab_payload(bytes: &[u8], rel_path: &str) -> PreviewPayload {
                 editing: false,
             })
         }
-        Err(e) => PreviewPayload::Error(format!("Invalid Prefab format: {e}")),
+        Err(e) => PreviewPayload::Error(tf("preview.invalid_prefab_format_e", &[("e", &e)]) /* Invalid Prefab format: {e} */),
     }
 }
 
 fn decode_scene_payload(bytes: &[u8], rel_path: &str) -> PreviewPayload {
     let Ok(raw_text) = String::from_utf8(bytes.to_vec()) else {
-        return PreviewPayload::Error("Scene file is not valid UTF-8".into());
+        return PreviewPayload::Error(
+            t("preview.scene_file_not_valid_utf") /* Scene file is not valid UTF-8 */.into(),
+        );
     };
     let ext = rel_path.rsplit('.').next().unwrap_or("ron");
     match SceneDoc::load_from_str(&raw_text, ext, rel_path) {
@@ -783,7 +788,7 @@ fn decode_scene_payload(bytes: &[u8], rel_path: &str) -> PreviewPayload {
                 show_raw: false,
             })
         }
-        Err(e) => PreviewPayload::Error(format!("Failed parsing scene: {e}")),
+        Err(e) => PreviewPayload::Error(tf("preview.failed_parsing_scene_e", &[("e", &e)]) /* Failed parsing scene: {e} */),
     }
 }
 
@@ -823,13 +828,15 @@ fn decode_audio_payload(bytes: &[u8], rel_path: &str, size_bytes: u64) -> Previe
                 file_bytes: size_bytes,
             })
         }
-        Err(e) => PreviewPayload::Error(format!("Failed decoding audio '{rel_path}': {e}")),
+        Err(e) => PreviewPayload::Error(tf("preview.failed_decoding_audio_rel_path", &[("rel_path", &rel_path), ("e", &e)]) /* Failed decoding audio '{rel_path}': {e} */),
     }
 }
 
 fn decode_vfx_payload(bytes: &[u8]) -> PreviewPayload {
     let Ok(raw_text) = String::from_utf8(bytes.to_vec()) else {
-        return PreviewPayload::Error("VFX recipe is not valid UTF-8".into());
+        return PreviewPayload::Error(
+            t("preview.vfx_recipe_not_valid_utf") /* VFX recipe is not valid UTF-8 */.into(),
+        );
     };
     match ron::from_str::<VfxRecipeAsset>(&raw_text) {
         Ok(recipe) => PreviewPayload::Vfx(VfxPreviewData {
@@ -844,13 +851,15 @@ fn decode_vfx_payload(bytes: &[u8]) -> PreviewPayload {
             rng_state: 0xC0DE_C1A0,
             particles: Vec::new(),
         }),
-        Err(e) => PreviewPayload::Error(format!("Failed parsing .vfx.ron: {e}")),
+        Err(e) => PreviewPayload::Error(tf("preview.failed_parsing_vfx_ron_e", &[("e", &e)]) /* Failed parsing .vfx.ron: {e} */),
     }
 }
 
 fn decode_contacts_payload(bytes: &[u8]) -> PreviewPayload {
     let Ok(raw_text) = String::from_utf8(bytes.to_vec()) else {
-        return PreviewPayload::Error("Contact matrix is not valid UTF-8".into());
+        return PreviewPayload::Error(
+            t("preview.contact_matrix_not_valid_utf") /* Contact matrix is not valid UTF-8 */.into(),
+        );
     };
     match ron::from_str::<ContactMatrixAsset>(&raw_text) {
         Ok(matrix) => PreviewPayload::Contacts(ContactsPreviewData {
@@ -860,13 +869,15 @@ fn decode_contacts_payload(bytes: &[u8]) -> PreviewPayload {
             show_raw: false,
             editing: false,
         }),
-        Err(e) => PreviewPayload::Error(format!("Failed parsing .contacts.ron: {e}")),
+        Err(e) => PreviewPayload::Error(tf("preview.failed_parsing_contacts_ron_e", &[("e", &e)]) /* Failed parsing .contacts.ron: {e} */),
     }
 }
 
 fn decode_sequence_payload(bytes: &[u8]) -> PreviewPayload {
     let Ok(raw_text) = String::from_utf8(bytes.to_vec()) else {
-        return PreviewPayload::Error("Sequence asset is not valid UTF-8".into());
+        return PreviewPayload::Error(
+            t("preview.sequence_asset_not_valid_utf") /* Sequence asset is not valid UTF-8 */.into(),
+        );
     };
     match ron::from_str::<SequenceAsset>(&raw_text) {
         Ok(asset) => PreviewPayload::Sequence(SequencePreviewData {
@@ -876,13 +887,15 @@ fn decode_sequence_payload(bytes: &[u8]) -> PreviewPayload {
             show_raw: false,
             editing: false,
         }),
-        Err(e) => PreviewPayload::Error(format!("Failed parsing .seq.ron: {e}")),
+        Err(e) => PreviewPayload::Error(tf("preview.failed_parsing_seq_ron_e", &[("e", &e)]) /* Failed parsing .seq.ron: {e} */),
     }
 }
 
 fn decode_input_payload(bytes: &[u8]) -> PreviewPayload {
     let Ok(raw_text) = String::from_utf8(bytes.to_vec()) else {
-        return PreviewPayload::Error("Input config is not valid UTF-8".into());
+        return PreviewPayload::Error(
+            t("preview.input_config_not_valid_utf") /* Input config is not valid UTF-8 */.into(),
+        );
     };
     match ron::from_str::<InputConfigAsset>(&raw_text) {
         Ok(asset) => PreviewPayload::Input(InputPreviewData {
@@ -892,7 +905,7 @@ fn decode_input_payload(bytes: &[u8]) -> PreviewPayload {
             show_raw: false,
             editing: false,
         }),
-        Err(e) => PreviewPayload::Error(format!("Failed parsing .input.ron: {e}")),
+        Err(e) => PreviewPayload::Error(tf("preview.failed_parsing_input_ron_e", &[("e", &e)]) /* Failed parsing .input.ron: {e} */),
     }
 }
 
@@ -903,7 +916,7 @@ fn decode_markdown_payload(bytes: &[u8]) -> PreviewPayload {
             raw_text,
             mode: MarkdownViewMode::Rendered,
         }),
-        Err(e) => PreviewPayload::Error(format!("Markdown UTF-8 decode error: {e}")),
+        Err(e) => PreviewPayload::Error(tf("preview.markdown_utf_8_decode_error", &[("e", &e)]) /* Markdown UTF-8 decode error: {e} */),
     }
 }
 
@@ -1110,6 +1123,7 @@ mod tests {
 
     #[test]
     fn preview_decode_roundtrip_for_all_asset_kinds_and_lru_eviction() {
+        engine_scene::plugins::ensure_builtin_components_registered();
         let tmp = std::env::temp_dir().join(format!(
             "splax_asset_preview_test_{}",
             std::process::id()

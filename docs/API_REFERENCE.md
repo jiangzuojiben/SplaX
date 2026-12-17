@@ -2,7 +2,7 @@
 
 > **适用版本**：SplaX Engine `v0.7.4`（涵盖 `v0.4.0`–`v0.7.4` 全部公开接口演进）  
 > **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。  
-> **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
+> **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md) · [I18N_GUIDE.md](./I18N_GUIDE.md)
 
 ---
 

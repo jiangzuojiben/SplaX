@@ -6,12 +6,10 @@
 //! - P1 2DGS Visibility Buffer, StochasticSplats Alpha Testing & P2 32B Compact Static Splats
 //! - P0 PBR Shading Normals, Kaplanyan Specular AA, GI Tier, Shadows/AO & Upscaler (TAA / FSR)
 
+use crate::i18n::{draw_language_selector_row, gi_tier_label, pipeline_mode_label, render_quality_tier_label, sort_mode_label, upscaler_mode_label, t};
 use crate::theme;
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_core::platform::RenderQualityTier;
-use engine_core::render_settings::{
-    GiTier, SortMode, StylizationPipelineMode, UpscalerMode,
-};
+use engine_core::render_settings::{GiTier, SortMode, StylizationPipelineMode, UpscalerMode};
 use engine_runtime::host::EngineHost;
 
 type CommandVec = Vec<(EngineCommand, Option<String>)>;
@@ -39,17 +37,34 @@ pub fn draw_graphics_settings_panel(
 ) {
     let mut s = host.state.settings.clone();
     let pm = &host.platform_metrics;
-    let tier_label = match pm.quality_tier {
-        RenderQualityTier::High => "Desktop (High)",
-        RenderQualityTier::Medium => "WebGPU (Medium)",
-        RenderQualityTier::Mobile => "Mobile",
-    };
+    let tier_label = render_quality_tier_label(pm.quality_tier);
 
     egui::ScrollArea::vertical()
         .id_salt("graphics_settings_scroll")
         .show(ui, |ui| {
+            // ── 0. Interface & Language Preferences ──
+            egui::CollapsingHeader::new(t("graphics.interface_language") /* Interface & Language */)
+                .id_salt("gfx_interface_language")
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::Frame::group(ui.style())
+                        .fill(theme::BG_CARD)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            draw_language_selector_row(ui, host.project.vfs.project_root());
+                            ui.add_space(2.0);
+                            ui.small(
+                                egui::RichText::new(t("graphics.applies_immediately_without_restart_persists") /* Applies immediately without restart and persists to user preferences. */)
+                                .color(theme::TEXT_MUTED),
+                            );
+                        });
+                });
+
+            ui.separator();
+
             // ── 1. Target Profile & 1-Click Presets ──
-            egui::CollapsingHeader::new("Target Profile & 1-Click Presets")
+            egui::CollapsingHeader::new(t("graphics.target_profile_1_click_presets") /* Target Profile & 1-Click Presets */)
+                .id_salt("Target Profile & 1-Click Presets")
                 .default_open(true)
                 .show(ui, |ui| {
                     egui::Frame::group(ui.style())
@@ -58,7 +73,7 @@ pub fn draw_graphics_settings_panel(
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Active Platform:")
+                                    egui::RichText::new(t("graphics.active_platform") /* Active Platform: */)
                                         .size(11.5)
                                         .color(theme::TEXT_SECONDARY),
                                 );
@@ -75,12 +90,12 @@ pub fn draw_graphics_settings_panel(
                             });
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Pipeline:")
+                                    egui::RichText::new(t("graphics.pipeline") /* Pipeline: */)
                                         .size(11.5)
                                         .color(theme::TEXT_SECONDARY),
                                 );
                                 ui.label(
-                                    egui::RichText::new(s.pipeline_mode.label())
+                                    egui::RichText::new(pipeline_mode_label(s.pipeline_mode))
                                         .size(11.5)
                                         .color(theme::TEXT_PRIMARY),
                                 );
@@ -89,7 +104,7 @@ pub fn draw_graphics_settings_panel(
 
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("Quick Graphics Profiles")
+                        egui::RichText::new(t("graphics.quick_graphics_profiles") /* Quick Graphics Profiles */)
                             .size(11.0)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -97,10 +112,11 @@ pub fn draw_graphics_settings_panel(
                         let is_desktop_pbr = s.pipeline_mode == StylizationPipelineMode::None
                             && s.lighting.rt_glossy_reflections;
                         if ui
-                            .selectable_label(is_desktop_pbr, "Desktop Realistic (PBR + RT)")
-                            .on_hover_text(
-                                "Raw HDR PBR (`None`), RT Glossy Reflections ON (max_roughness = 0.38), ReSTIR DI ON, 32B Compact Static OFF.",
+                            .selectable_label(
+                                is_desktop_pbr,
+                                t("graphics.desktop_realistic_pbr_rt") /* Desktop Realistic (PBR + RT) */,
                             )
+                            .on_hover_text(t("graphics.raw_hdr_pbr_none_rt") /* Raw HDR PBR (`None`), RT Glossy Reflections ON (max_roughness = 0.38), ReSTIR DI ON, 32B Compact Static OFF. */)
                             .clicked()
                         {
                             commands.push((
@@ -117,10 +133,11 @@ pub fn draw_graphics_settings_panel(
                         let is_pixel =
                             s.pipeline_mode == StylizationPipelineMode::StylizedHdrToPixel;
                         if ui
-                            .selectable_label(is_pixel, "Stylized Pixel (Free SSR+VCT)")
-                            .on_hover_text(
-                                "Stylized PBR Pixel Art preset: keeps RT Glossy OFF (uses free Hi-Z SSR + VCT + HDRI PMREM).",
+                            .selectable_label(
+                                is_pixel,
+                                t("graphics.stylized_pixel_free_ssr_vct") /* Stylized Pixel (Free SSR+VCT) */,
                             )
+                            .on_hover_text(t("graphics.stylized_pbr_pixel_art_preset") /* Stylized PBR Pixel Art preset: keeps RT Glossy OFF (uses free Hi-Z SSR + VCT + HDRI PMREM). */)
                             .clicked()
                         {
                             commands.push((
@@ -137,10 +154,11 @@ pub fn draw_graphics_settings_panel(
                         let is_painterly =
                             s.pipeline_mode == StylizationPipelineMode::PainterlyImpasto;
                         if ui
-                            .selectable_label(is_painterly, "Painterly Oil (Free SSR+VCT)")
-                            .on_hover_text(
-                                "Painterly 3.0 preset: keeps RT Glossy OFF (uses free Hi-Z SSR + VCT + HDRI PMREM).",
+                            .selectable_label(
+                                is_painterly,
+                                t("graphics.painterly_oil_free_ssr_vct") /* Painterly Oil (Free SSR+VCT) */,
                             )
+                            .on_hover_text(t("graphics.painterly_3_0_preset_keeps") /* Painterly 3.0 preset: keeps RT Glossy OFF (uses free Hi-Z SSR + VCT + HDRI PMREM). */)
                             .clicked()
                         {
                             commands.push((
@@ -158,10 +176,11 @@ pub fn draw_graphics_settings_panel(
                             && s.lighting.restir_di_enabled
                             && !s.use_compact_32b_static;
                         if ui
-                            .selectable_label(is_web_mobile, "WebGPU / Mobile Balanced")
-                            .on_hover_text(
-                                "Keeps current pipeline mode, disables RT Glossy Reflections (free Hi-Z SSR + VCT + HDRI PMREM), keeps ReSTIR DI ON and 32B Compact Static OFF.",
+                            .selectable_label(
+                                is_web_mobile,
+                                t("graphics.webgpu_mobile_balanced") /* WebGPU / Mobile Balanced */,
                             )
+                            .on_hover_text(t("graphics.keeps_current_pipeline_mode_disables") /* Keeps current pipeline mode, disables RT Glossy Reflections (free Hi-Z SSR + VCT + HDRI PMREM), keeps ReSTIR DI ON and 32B Compact Static OFF. */)
                             .clicked()
                         {
                             commands.push((
@@ -180,26 +199,25 @@ pub fn draw_graphics_settings_panel(
             ui.separator();
 
             // ── 2. Ray-Traced Reflections & Multi-Light Lighting (P2) ──
-            egui::CollapsingHeader::new("RT Glossy Reflections & ReSTIR DI (P2)")
+            egui::CollapsingHeader::new(t("graphics.rt_glossy_reflections_restir_di") /* RT Glossy Reflections & ReSTIR DI (P2) */)
+                .id_salt("RT Glossy Reflections & ReSTIR DI (P2)")
                 .default_open(true)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui
                             .checkbox(
                                 &mut s.lighting.rt_glossy_reflections,
-                                "RT Glossy Reflections (Cluster-BVH 1-spp)",
+                                t("graphics.rt_glossy_reflections_cluster_bvh") /* RT Glossy Reflections (Cluster-BVH 1-spp) */,
                             )
-                            .on_hover_text(
-                                "Desktop Realistic preset defaults ON. Traces off-screen & occluded glossy reflections on the shared Shadow Cluster-BVH with virtual-reflection-point temporal + 2-pass A-Trous denoising. Stylized/WebGPU/Mobile presets keep this OFF to use free Hi-Z SSR + VCT + HDRI PMREM.",
-                            )
+                            .on_hover_text(t("graphics.desktop_realistic_preset_defaults_traces") /* Desktop Realistic preset defaults ON. Traces off-screen & occluded glossy reflections on the shared Shadow Cluster-BVH with virtual-reflection-point temporal + 2-pass A-Trous denoising. Stylized/WebGPU/Mobile presets keep this OFF to use free Hi-Z SSR + VCT + HDRI PMREM. */)
                             .changed()
                         {
                             emit_lighting_patch(commands, s.lighting.clone(), None);
                         }
                         let (badge, col) = if s.lighting.rt_glossy_reflections {
-                            ("4-Tier Active", theme::PLAY_GREEN)
+                            (t("graphics.n_4_tier_active") /* 4-Tier Active */, theme::PLAY_GREEN)
                         } else {
-                            ("SSR + VCT + PMREM", theme::TEXT_MUTED)
+                            (t("graphics.ssr_vct_pmrem") /* SSR + VCT + PMREM */, theme::TEXT_MUTED)
                         };
                         ui.label(egui::RichText::new(badge).size(10.5).color(col));
                     });
@@ -213,11 +231,9 @@ pub fn draw_graphics_settings_panel(
                                         0.05..=0.75,
                                     )
                                     .fixed_decimals(2)
-                                    .text("Max Roughness"),
+                                    .text(t("graphics.max_roughness") /* Max Roughness */),
                                 )
-                                .on_hover_text(
-                                    "Recommended Desktop Realistic range: 0.35 ~ 0.42 (balances metallic, water & polished floor reflections with frame rate).",
-                                )
+                                .on_hover_text(t("graphics.recommended_desktop_realistic_range_0") /* Recommended Desktop Realistic range: 0.35 ~ 0.42 (balances metallic, water & polished floor reflections with frame rate). */)
                                 .changed()
                             {
                                 emit_lighting_patch(
@@ -228,14 +244,14 @@ pub fn draw_graphics_settings_panel(
                             }
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Recommended:")
+                                    egui::RichText::new(t("graphics.recommended") /* Recommended: */)
                                         .size(10.5)
                                         .color(theme::TEXT_MUTED),
                                 );
                                 for (lbl, val) in [
-                                    ("0.35 (Fast)", 0.35f32),
-                                    ("0.38 (Balanced)", 0.38f32),
-                                    ("0.42 (Rich)", 0.42f32),
+                                    (t("graphics.n_0_35_fast") /* 0.35 (Fast) */, 0.35f32),
+                                    (t("graphics.n_0_38_balanced") /* 0.38 (Balanced) */, 0.38f32),
+                                    (t("graphics.n_0_42_rich") /* 0.42 (Rich) */, 0.42f32),
                                 ] {
                                     let active = (s.lighting.rt_glossy_max_roughness - val).abs()
                                         < 0.005;
@@ -254,18 +270,16 @@ pub fn draw_graphics_settings_panel(
                         if ui
                             .checkbox(
                                 &mut s.lighting.restir_di_enabled,
-                                "MegaLights ReSTIR DI Reuse",
+                                t("graphics.megalights_restir_di_reuse") /* MegaLights ReSTIR DI Reuse */,
                             )
-                            .on_hover_text(
-                                "Default ON. Temporal (M <= 20) + 1-Pass Spatial Unbiased MIS reservoir reuse for multi-light pixels; zero overhead on single-light / low-light pixels.",
-                            )
+                            .on_hover_text(t("graphics.default_temporal_m_20_1") /* Default ON. Temporal (M <= 20) + 1-Pass Spatial Unbiased MIS reservoir reuse for multi-light pixels; zero overhead on single-light / low-light pixels. */)
                             .changed()
                         {
                             emit_lighting_patch(commands, s.lighting.clone(), None);
                         }
                         if s.lighting.restir_di_enabled {
                             ui.label(
-                                egui::RichText::new("Zero-cost single light")
+                                egui::RichText::new(t("graphics.zero_cost_single_light") /* Zero-cost single light */)
                                     .size(10.5)
                                     .color(theme::TEXT_MUTED),
                             );
@@ -276,30 +290,29 @@ pub fn draw_graphics_settings_panel(
             ui.separator();
 
             // ── 3. Splat Rasterization & Geometry Pipeline (P1 / P2) ──
-            egui::CollapsingHeader::new("Splat Rasterization & Geometry (P1 / P2)")
+            egui::CollapsingHeader::new(t("graphics.splat_rasterization_geometry_p1_p2") /* Splat Rasterization & Geometry (P1 / P2) */)
+                .id_salt("Splat Rasterization & Geometry (P1 / P2)")
                 .default_open(true)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Rasterizer:")
+                            egui::RichText::new(t("graphics.rasterizer") /* Rasterizer: */)
                                 .size(11.5)
                                 .color(theme::TEXT_SECONDARY),
                         );
                         ui.label(
-                            egui::RichText::new("2DGS Visibility Buffer (4B/px) + Bilateral Normals")
-                                .size(11.5)
-                                .color(theme::PLAY_GREEN),
+                            egui::RichText::new(t("graphics.n_2dgs_visibility_buffer_4b_px") /* 2DGS Visibility Buffer (4B/px) + Bilateral Normals */)
+                            .size(11.5)
+                            .color(theme::PLAY_GREEN),
                         );
                     });
 
                     if ui
                         .checkbox(
                             &mut s.stochastic_alpha,
-                            "Stochastic Alpha (Blue-Noise OIT)",
+                            t("graphics.stochastic_alpha_blue_noise_oit") /* Stochastic Alpha (Blue-Noise OIT) */,
                         )
-                        .on_hover_text(
-                            "Order-independent spatiotemporal R2 blue-noise alpha testing for translucent splats (opacity < 0.985). Works best with TAA or FSR 2.",
-                        )
+                        .on_hover_text(t("graphics.order_independent_spatiotemporal_r2_blue") /* Order-independent spatiotemporal R2 blue-noise alpha testing for translucent splats (opacity < 0.985). Works best with TAA or FSR 2. */)
                         .changed()
                     {
                         commands.push((
@@ -314,9 +327,12 @@ pub fn draw_graphics_settings_panel(
                     }
 
                     ui.horizontal(|ui| {
-                        ui.label("Sorter:");
+                        ui.label(t("graphics.sorter") /* Sorter: */);
                         if ui
-                            .selectable_label(s.sort_mode == SortMode::GpuRadix, "GPU Radix")
+                            .selectable_label(
+                                s.sort_mode == SortMode::GpuRadix,
+                                sort_mode_label(SortMode::GpuRadix),
+                            )
                             .clicked()
                         {
                             commands.push((
@@ -330,7 +346,10 @@ pub fn draw_graphics_settings_panel(
                             ));
                         }
                         if ui
-                            .selectable_label(s.sort_mode == SortMode::CpuCounting, "CPU Counting")
+                            .selectable_label(
+                                s.sort_mode == SortMode::CpuCounting,
+                                sort_mode_label(SortMode::CpuCounting),
+                            )
                             .clicked()
                         {
                             commands.push((
@@ -350,11 +369,9 @@ pub fn draw_graphics_settings_panel(
                         if ui
                             .checkbox(
                                 &mut s.use_compact_32b_static,
-                                "32B Compact Static Splats",
+                                t("graphics.n_32b_compact_static_splats") /* 32B Compact Static Splats */,
                             )
-                            .on_hover_text(
-                                "Default OFF (Experimental). Uses 32-byte half-precision static splat projection (-50% static VRAM) when a compact buffer is uploaded. Reserved for future mobile / million-splat static auto-upload + cluster-cull integration.",
-                            )
+                            .on_hover_text(t("graphics.default_off_experimental_uses_32") /* Default OFF (Experimental). Uses 32-byte half-precision static splat projection (-50% static VRAM) when a compact buffer is uploaded. Reserved for future mobile / million-splat static auto-upload + cluster-cull integration. */)
                             .changed()
                         {
                             commands.push((
@@ -368,7 +385,7 @@ pub fn draw_graphics_settings_panel(
                             ));
                         }
                         ui.label(
-                            egui::RichText::new("Experimental")
+                            egui::RichText::new(t("graphics.experimental") /* Experimental */)
                                 .size(10.5)
                                 .color(theme::PAUSE_AMBER),
                         );
@@ -378,17 +395,16 @@ pub fn draw_graphics_settings_panel(
             ui.separator();
 
             // ── 4. PBR Shading, GI & Anti-Aliasing (P0) ──
-            egui::CollapsingHeader::new("PBR Shading, GI & Anti-Aliasing")
+            egui::CollapsingHeader::new(t("graphics.pbr_shading_gi_anti_aliasing") /* PBR Shading, GI & Anti-Aliasing */)
+                .id_salt("PBR Shading, GI & Anti-Aliasing")
                 .default_open(true)
                 .show(ui, |ui| {
                     if ui
                         .checkbox(
                             &mut s.lighting.split_shading_normal,
-                            "Split Geometric / Shading Normals",
+                            t("graphics.split_geometric_shading_normals") /* Split Geometric / Shading Normals */,
                         )
-                        .on_hover_text(
-                            "Feeds crisp GStex/normal-map shading normals to GGX specular while keeping smooth geometric normals for shadows, AO & GI.",
-                        )
+                        .on_hover_text(t("graphics.feeds_crisp_gstex_normal_map") /* Feeds crisp GStex/normal-map shading normals to GGX specular while keeping smooth geometric normals for shadows, AO & GI. */)
                         .changed()
                     {
                         emit_lighting_patch(commands, s.lighting.clone(), None);
@@ -398,11 +414,9 @@ pub fn draw_graphics_settings_panel(
                         .add(
                             egui::Slider::new(&mut s.lighting.specular_aa_strength, 0.0..=1.0)
                                 .fixed_decimals(2)
-                                .text("Specular AA (Kaplanyan)"),
+                                .text(t("graphics.specular_aa_kaplanyan") /* Specular AA (Kaplanyan) */),
                         )
-                        .on_hover_text(
-                            "Screen-space normal-derivative roughness variance filter to eliminate grazing specular aliasing & fireflies.",
-                        )
+                        .on_hover_text(t("graphics.screen_space_normal_derivative_roughness") /* Screen-space normal-derivative roughness variance filter to eliminate grazing specular aliasing & fireflies. */)
                         .changed()
                     {
                         emit_lighting_patch(
@@ -413,12 +427,16 @@ pub fn draw_graphics_settings_panel(
                     }
 
                     let mut gi_changed = false;
-                    egui::ComboBox::from_label("GI Tier")
-                        .selected_text(s.lighting.gi_tier.label())
+                    egui::ComboBox::from_label(t("graphics.gi_tier") /* GI Tier */)
+                        .selected_text(gi_tier_label(s.lighting.gi_tier))
                         .show_ui(ui, |ui| {
                             for tier in GiTier::ALL {
                                 gi_changed |= ui
-                                    .selectable_value(&mut s.lighting.gi_tier, tier, tier.label())
+                                    .selectable_value(
+                                        &mut s.lighting.gi_tier,
+                                        tier,
+                                        gi_tier_label(tier),
+                                    )
                                     .changed();
                             }
                         });
@@ -429,10 +447,10 @@ pub fn draw_graphics_settings_panel(
                     ui.horizontal(|ui| {
                         let mut l_changed = false;
                         l_changed |= ui
-                            .checkbox(&mut s.lighting.shadows_enabled, "RT Shadows")
+                            .checkbox(&mut s.lighting.shadows_enabled, t("graphics.rt_shadows") /* RT Shadows */)
                             .changed();
                         l_changed |= ui
-                            .checkbox(&mut s.lighting.ao_enabled, "Hybrid AO")
+                            .checkbox(&mut s.lighting.ao_enabled, t("graphics.hybrid_ao") /* Hybrid AO */)
                             .changed();
                         if l_changed {
                             emit_lighting_patch(commands, s.lighting.clone(), None);
@@ -443,7 +461,7 @@ pub fn draw_graphics_settings_panel(
                         .add(
                             egui::Slider::new(&mut s.lighting.ssr_intensity, 0.0..=2.0)
                                 .fixed_decimals(2)
-                                .text("Hi-Z SSR Intensity"),
+                                .text(t("graphics.hi_z_ssr_intensity") /* Hi-Z SSR Intensity */),
                         )
                         .changed()
                     {
@@ -451,15 +469,15 @@ pub fn draw_graphics_settings_panel(
                     }
 
                     let mut up_changed = false;
-                    egui::ComboBox::from_label("Upscaler / AA")
-                        .selected_text(s.post.upscaler_mode.label())
+                    egui::ComboBox::from_label(t("graphics.upscaler_aa") /* Upscaler / AA */)
+                        .selected_text(upscaler_mode_label(s.post.upscaler_mode))
                         .show_ui(ui, |ui| {
                             for mode in UpscalerMode::ALL {
                                 up_changed |= ui
                                     .selectable_value(
                                         &mut s.post.upscaler_mode,
                                         mode,
-                                        mode.label(),
+                                        upscaler_mode_label(mode),
                                     )
                                     .changed();
                             }

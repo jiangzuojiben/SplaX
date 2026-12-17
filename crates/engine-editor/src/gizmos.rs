@@ -1,3 +1,4 @@
+use crate::i18n::{t, tf};
 use engine_anim::SkeletonComp;
 use engine_audio::{AudioListenerComp, AudioRoomComp, AudioRoomShape, AudioSourceComp};
 use engine_command::command::EngineCommand;
@@ -27,9 +28,9 @@ pub enum GizmoVisibility {
 impl GizmoVisibility {
     pub fn label(self) -> &'static str {
         match self {
-            GizmoVisibility::Off => "Gizmos: Off",
-            GizmoVisibility::Selected => "Gizmos: Selected",
-            GizmoVisibility::All => "Gizmos: All",
+            GizmoVisibility::Off => t("gizmo.gizmos_off") /* Gizmos: Off */,
+            GizmoVisibility::Selected => t("gizmo.gizmos_selected") /* Gizmos: Selected */,
+            GizmoVisibility::All => t("gizmo.gizmos_all") /* Gizmos: All */,
         }
     }
 
@@ -53,9 +54,9 @@ pub enum GizmoMode {
 impl GizmoMode {
     pub fn label(self) -> &'static str {
         match self {
-            GizmoMode::Translate => "Move (W)",
-            GizmoMode::Rotate => "Rotate (E)",
-            GizmoMode::Scale => "Scale (R)",
+            GizmoMode::Translate => t("gizmo.move_w") /* Move (W) */,
+            GizmoMode::Rotate => t("gizmo.rotate_e") /* Rotate (E) */,
+            GizmoMode::Scale => t("gizmo.scale_r") /* Scale (R) */,
         }
     }
 }
@@ -70,8 +71,8 @@ pub enum GizmoSpace {
 impl GizmoSpace {
     pub fn label(self) -> &'static str {
         match self {
-            GizmoSpace::World => "World",
-            GizmoSpace::Local => "Local",
+            GizmoSpace::World => t("gizmo.world") /* World */,
+            GizmoSpace::Local => t("gizmo.local") /* Local */,
         }
     }
 
@@ -490,7 +491,9 @@ impl GizmoSystem {
                     .ecs
                     .get::<&Name>(e)
                     .map(|n| n.0.clone())
-                    .unwrap_or_else(|_| format!("Entity_{}", sel_id.0));
+                    .unwrap_or_else(|_| {
+                        tf("gizmo.entity_sel_id", &[("sel_id", &sel_id.0)]) /* Entity_{sel_id} */
+                    });
                 let base_transform = world
                     .ecs
                     .get::<&Transform>(e)
@@ -521,7 +524,7 @@ impl GizmoSystem {
                     // Floating badge above entity
                     if let Some(p2) = proj.project(world_pos + Vec3::Y * 0.45) {
                         let status_tag = if !world.is_effective_active(sel_id) {
-                            " [OFF]"
+                            t("gizmo.off") /* [OFF] */
                         } else {
                             ""
                         };
@@ -1371,11 +1374,20 @@ fn draw_force_field_gizmo(
             painter.text(
                 p2 + egui::vec2(0.0, -10.0),
                 egui::Align2::CENTER_BOTTOM,
-                format!("〰 {:?}", ff.kind),
+                force_field_kind_gizmo_label(ff.kind),
                 egui::FontId::proportional(10.5),
                 col,
             );
         }
+    }
+}
+
+fn force_field_kind_gizmo_label(kind: ForceFieldKind) -> &'static str {
+    match kind {
+        ForceFieldKind::Wind => t("gizmo.wind") /* 〰 Wind */,
+        ForceFieldKind::Vortex => t("gizmo.vortex") /* 〰 Vortex */,
+        ForceFieldKind::RadialExplosion => t("gizmo.radialexplosion") /* 〰 RadialExplosion */,
+        ForceFieldKind::GravityZone => t("gizmo.gravityzone") /* 〰 GravityZone */,
     }
 }
 

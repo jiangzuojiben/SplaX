@@ -9,6 +9,7 @@
 > - [Luau Scripting & SDK Guide](docs/SCRIPTING_GUIDE.md) — Entity/Autoload/Ability/Cue/Editor-Hook lifecycles, `ctx.*` SDK, Native `mlua` vs WebGPU WASM Sidecar, and `splax.d.luau` LSP workflow.
 > - [Build, WebGPU & Packaging Guide](docs/BUILD_AND_PACKAGING.md) — Engine SDK distribution (`cargo xtask`), L1–L3 dependency-culling & multi-pak chunking (`splax pack analyze` / `splax build`), WebGPU & Xiaohongshu/Bilibili publishing, Android/iOS templates, and device-free multi-platform CI.
 > - [CLI & Render Debugging Guide](docs/CLI_AND_DEBUGGING.md) — Dual-mode `splax` CLI (offline GPU & live `--attach auto` JSON-RPC 2.0), 42 Render Debug Views, `Render Debugger`, and `--debug-sheet` contact sheets.
+> - [UI Internationalization & Locale Table Guide](docs/I18N_GUIDE.md) — Table-driven bilingual i18n (`zh_cn` default / `en_us` live switch), 5 modular JSON tables under `assets/i18n/`, semantic key naming, mandatory `/* English wording */` comments, glossary, and automated integrity gate.
 > - [28 Showcase & Lab Scenes Index](Contents/README.md) — Technical guides and regression gates for all 28 scenes under `scenes/`.
 
 ---

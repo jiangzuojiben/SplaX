@@ -1,6 +1,7 @@
 //! Embedded interactive 2D Profile / Lathe / Polygon Node Canvas (`egui`)
 //! for authoring `SdfShape::LatheProfile`, `SdfShape::ExtrudePolygon`, and `SweepProfile::Polygon2D`.
 
+use crate::i18n::t;
 use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, Ui, pos2, vec2};
 
 /// Mode of the 2D profile editor canvas.
@@ -199,8 +200,8 @@ pub fn draw_profile_canvas_2d(
     }
 
     let hint = match mode {
-        ProfileCanvasMode::ClosedPolygon => "LMB drag: move • Click: add • RMB: del • Shift: snap",
-        ProfileCanvasMode::LatheHalfProfile => "Yellow = Y-axis • LMB drag: move • Click: add • RMB: del",
+        ProfileCanvasMode::ClosedPolygon => t("profiler.lmb_drag_move_click_add") /* LMB drag: move • Click: add • RMB: del • Shift: snap */,
+        ProfileCanvasMode::LatheHalfProfile => t("profiler.yellow_y_axis_lmb_drag") /* Yellow = Y-axis • LMB drag: move • Click: add • RMB: del */,
     };
     ui.small(egui::RichText::new(hint).color(Color32::from_rgb(150, 160, 178)));
 
