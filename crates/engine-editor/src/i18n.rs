@@ -632,8 +632,8 @@ mod tests {
         set_language(UiLanguage::ZhCn);
         assert!(is_zh());
         assert_eq!(EditorTab::Viewport.title(), "视口");
-        assert_eq!(EditorTab::Hierarchy.title(), "世界大纲");
-        assert_eq!(EditorTab::Inspector.title(), "细节面板");
+        assert_eq!(EditorTab::Hierarchy.title(), "对象列表");
+        assert_eq!(EditorTab::Inspector.title(), "属性");
         assert_eq!(EditorTab::GraphicsSettings.title(), "图形设置");
         assert_eq!(WorkspacePreset::DefaultUe5.label(), "UE5 默认（关卡编辑）");
         assert_eq!(component_display_title("directional_light", "DirectionalLight"), "方向光（太阳光）");

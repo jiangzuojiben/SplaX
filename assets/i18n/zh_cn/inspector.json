@@ -380,7 +380,7 @@
   "inspector.header.remove_display_title": "移除 {display_title}",
   "inspector.header.root": "(根节点)",
   "inspector.header.search_details": "搜索组件与属性...",
-  "inspector.header.select_entity_hierarchy_click_inside": "请在层级大纲中选择一个实体，或在视口中点击选中。",
+  "inspector.header.select_entity_hierarchy_click_inside": "请在对象列表中选择一个实体，或在视口中点击选中。",
   "inspector.header.tag": "+ 标签",
   "inspector.header.tags": "标签",
   "inspector.header.tip_use_add_component_assemble": "提示：点击 [+ 添加组件] 可自由组合 SDF、MPM 物理、光源、相机、GAS 技能或 Luau 脚本节点。",
