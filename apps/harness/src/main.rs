@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 //! SplaX External Standalone Agent Harness (`splax-harness`).
 //!
 //! Runs as an independent native desktop window decoupled from `splax-studio`,

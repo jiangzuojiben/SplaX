@@ -4196,6 +4196,7 @@ dependencies = [
  "engine-samples",
  "engine-vfs",
  "env_logger",
+ "image",
  "log",
  "wgpu",
  "winit",

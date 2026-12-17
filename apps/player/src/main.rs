@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 use engine_gpu::context::GpuContext;
 use engine_runtime::host::EngineHost;
 use engine_runtime::ipc::IpcServer;
