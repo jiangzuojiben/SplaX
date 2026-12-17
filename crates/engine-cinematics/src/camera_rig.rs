@@ -113,6 +113,83 @@ pub enum CameraBodyMode {
         #[serde(default)]
         apply_spline_bank: bool,
     },
+    /// Reusable Third-Person Orbit Follow Rig inspired by *A Short Hike* & Unity *Cinemachine*
+    /// (Framing Transposer dead-zone/soft-zone + per-axis damping + velocity lookahead +
+    /// 3-rig FreeLook pitch-to-distance trajectory + speed/elevation pull-back + SpringArm).
+    ThirdPersonOrbit {
+        target_entity: u64,
+        /// World-space vertical/local offset from target's foot origin to the orbit pivot (e.g. `[0.0, 0.90, 0.0]`).
+        #[serde(default = "default_tp_pivot_offset")]
+        pivot_offset: [f32; 3],
+        /// Horizontal orbit yaw in degrees (`0.0` = camera behind `-Z`, looking toward `+Z`).
+        #[serde(default)]
+        yaw_deg: f32,
+        /// Vertical orbit pitch above horizontal in degrees (`26.0` = scenic *A Short Hike* framing).
+        #[serde(default = "default_tp_pitch")]
+        pitch_deg: f32,
+        /// Base boom arm distance from pivot in meters (`8.5` = airy, readable third-person distance).
+        #[serde(default = "default_tp_distance")]
+        distance: f32,
+        #[serde(default = "default_tp_min_distance")]
+        min_distance: f32,
+        #[serde(default = "default_tp_max_distance")]
+        max_distance: f32,
+        #[serde(default = "default_tp_min_pitch")]
+        min_pitch_deg: f32,
+        #[serde(default = "default_tp_max_pitch")]
+        max_pitch_deg: f32,
+        /// Degrees of orbit rotation per mouse pixel.
+        #[serde(default = "default_tp_mouse_sens")]
+        mouse_sensitivity: f32,
+        /// Meters of zoom per mouse scroll wheel notch.
+        #[serde(default = "default_tp_zoom_speed")]
+        zoom_speed: f32,
+        /// Legacy uniform follow damping multiplier (`0.0` = instant rigid lock, `>0` scales `damping_xyz`).
+        #[serde(default = "default_tp_follow_damping")]
+        follow_damping: f32,
+        /// Horizontal right-shoulder framing offset in meters (`0.0` = centered like *A Short Hike*).
+        #[serde(default)]
+        shoulder_offset: f32,
+        /// When cursor is unlocked, require holding right mouse button (RMB) to orbit so LMB stays free for gameplay actions.
+        #[serde(default = "default_true")]
+        orbit_requires_rmb: bool,
+        /// Cinemachine Framing Transposer per-axis damping `[right, up, forward]` (soft vertical Y avoids hop sickness!).
+        #[serde(default = "default_tp_damping_xyz")]
+        damping_xyz: [f32; 3],
+        /// Cinemachine Dead Zone half-extents `[x, y, z]` in meters where small target motion does not pull camera.
+        #[serde(default = "default_tp_dead_zone")]
+        dead_zone_size: [f32; 3],
+        /// Cinemachine Soft Zone half-extents `[x, y, z]` in meters; target is softly clamped inside this box.
+        #[serde(default = "default_tp_soft_zone")]
+        soft_zone_size: [f32; 3],
+        /// Cinemachine velocity Lookahead time in seconds (camera leads ahead in travel direction).
+        #[serde(default = "default_tp_lookahead_time")]
+        lookahead_time: f32,
+        /// Lookahead exponential smoothing speed (higher = snappier lead, lower = silkier turns).
+        #[serde(default = "default_tp_lookahead_smooth")]
+        lookahead_smoothing: f32,
+        /// Ignore vertical velocity when computing lookahead so jumps don't tilt the view.
+        #[serde(default = "default_true")]
+        lookahead_ignore_y: bool,
+        /// Cinemachine FreeLook Top-Rig distance multiplier when pitched high (opens scenic vista like *A Short Hike*).
+        #[serde(default = "default_tp_rig_top_scale")]
+        rig_top_scale: f32,
+        /// Cinemachine FreeLook Bottom-Rig distance multiplier when pitched low (intimate low-angle framing).
+        #[serde(default = "default_tp_rig_bottom_scale")]
+        rig_bottom_scale: f32,
+        /// Extra boom pull-back meters when sprinting at high speed (*A Short Hike* dynamic breathing).
+        #[serde(default = "default_tp_speed_zoom_out")]
+        speed_zoom_out: f32,
+        /// Extra FOV degrees added smoothly at top sprint speed.
+        #[serde(default = "default_tp_speed_fov_boost")]
+        speed_fov_boost: f32,
+        /// Extra distance meters pulled back per meter of target elevation above ground (`y > 0`).
+        #[serde(default = "default_tp_elevation_pull_back")]
+        elevation_pull_back: f32,
+        /// Optional gentle yaw auto-align behind character movement when RMB is not held (`0.0` = pure manual orbit).
+        #[serde(default)]
+        auto_align_strength: f32,
+    },
 }
 
 fn default_follow_offset() -> [f32; 3] {
@@ -126,6 +203,151 @@ fn default_dolly_damping() -> f32 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_tp_pivot_offset() -> [f32; 3] {
+    [0.0, 0.85, 0.0]
+}
+fn default_tp_pitch() -> f32 {
+    26.0
+}
+fn default_tp_distance() -> f32 {
+    8.5
+}
+fn default_tp_min_distance() -> f32 {
+    3.4
+}
+fn default_tp_max_distance() -> f32 {
+    22.0
+}
+fn default_tp_min_pitch() -> f32 {
+    -6.0
+}
+fn default_tp_max_pitch() -> f32 {
+    66.0
+}
+fn default_tp_mouse_sens() -> f32 {
+    0.24
+}
+fn default_tp_zoom_speed() -> f32 {
+    0.75
+}
+fn default_tp_follow_damping() -> f32 {
+    8.0
+}
+fn default_tp_damping_xyz() -> [f32; 3] {
+    [6.5, 3.0, 6.5]
+}
+fn default_tp_dead_zone() -> [f32; 3] {
+    [0.42, 0.50, 0.42]
+}
+fn default_tp_soft_zone() -> [f32; 3] {
+    [1.65, 1.75, 1.65]
+}
+fn default_tp_lookahead_time() -> f32 {
+    0.36
+}
+fn default_tp_lookahead_smooth() -> f32 {
+    5.0
+}
+fn default_tp_rig_top_scale() -> f32 {
+    1.26
+}
+fn default_tp_rig_bottom_scale() -> f32 {
+    0.76
+}
+fn default_tp_speed_zoom_out() -> f32 {
+    1.9
+}
+fn default_tp_speed_fov_boost() -> f32 {
+    4.5
+}
+fn default_tp_elevation_pull_back() -> f32 {
+    0.45
+}
+
+impl CameraBodyMode {
+    /// Construct a spacious, scenic *A Short Hike* + Unity *Cinemachine* `ThirdPersonOrbit` rig.
+    pub fn third_person_short_hike(target_entity: u64) -> Self {
+        Self::ThirdPersonOrbit {
+            target_entity,
+            pivot_offset: default_tp_pivot_offset(),
+            yaw_deg: 0.0,
+            pitch_deg: default_tp_pitch(),
+            distance: default_tp_distance(),
+            min_distance: default_tp_min_distance(),
+            max_distance: default_tp_max_distance(),
+            min_pitch_deg: default_tp_min_pitch(),
+            max_pitch_deg: default_tp_max_pitch(),
+            mouse_sensitivity: default_tp_mouse_sens(),
+            zoom_speed: default_tp_zoom_speed(),
+            follow_damping: default_tp_follow_damping(),
+            shoulder_offset: 0.0,
+            orbit_requires_rmb: true,
+            damping_xyz: default_tp_damping_xyz(),
+            dead_zone_size: default_tp_dead_zone(),
+            soft_zone_size: default_tp_soft_zone(),
+            lookahead_time: default_tp_lookahead_time(),
+            lookahead_smoothing: default_tp_lookahead_smooth(),
+            lookahead_ignore_y: true,
+            rig_top_scale: default_tp_rig_top_scale(),
+            rig_bottom_scale: default_tp_rig_bottom_scale(),
+            speed_zoom_out: default_tp_speed_zoom_out(),
+            speed_fov_boost: default_tp_speed_fov_boost(),
+            elevation_pull_back: default_tp_elevation_pull_back(),
+            auto_align_strength: 0.0,
+        }
+    }
+
+    /// Evaluate the 3-rig Cinemachine FreeLook pitch-to-distance multiplier (`Bottom -> Mid -> Top`).
+    pub fn eval_rig_distance_scale(
+        pitch_deg: f32,
+        min_pitch_deg: f32,
+        max_pitch_deg: f32,
+        bot_scale: f32,
+        top_scale: f32,
+    ) -> f32 {
+        let span = (max_pitch_deg - min_pitch_deg).max(1.0);
+        let u = ((pitch_deg - min_pitch_deg) / span).clamp(0.0, 1.0);
+        let omt = 1.0 - u;
+        (omt * omt * bot_scale + 2.0 * omt * u * 1.0 + u * u * top_scale).clamp(0.45, 2.5)
+    }
+    /// Apply mouse orbit delta `(dx, dy)` in pixels and scroll wheel `wheel_delta` to `ThirdPersonOrbit`.
+    pub fn apply_third_person_input(&mut self, dx: f32, dy: f32, wheel_delta: f32) -> bool {
+        if let Self::ThirdPersonOrbit {
+            yaw_deg,
+            pitch_deg,
+            distance,
+            min_distance,
+            max_distance,
+            min_pitch_deg,
+            max_pitch_deg,
+            mouse_sensitivity,
+            zoom_speed,
+            ..
+        } = self
+        {
+            let mut changed = false;
+            if dx.is_finite() && dx.abs() > 1e-4 {
+                *yaw_deg = (*yaw_deg - dx * *mouse_sensitivity).rem_euclid(360.0);
+                changed = true;
+            }
+            if dy.is_finite() && dy.abs() > 1e-4 {
+                let lo = (*min_pitch_deg).min(*max_pitch_deg).clamp(-80.0, 85.0);
+                let hi = (*max_pitch_deg).max(lo + 1.0).clamp(-75.0, 88.0);
+                *pitch_deg = (*pitch_deg + dy * *mouse_sensitivity).clamp(lo, hi);
+                changed = true;
+            }
+            if wheel_delta.is_finite() && wheel_delta.abs() > 1e-4 {
+                let lo_d = (*min_distance).clamp(0.4, 50.0);
+                let hi_d = (*max_distance).max(lo_d + 0.1).clamp(0.5, 100.0);
+                *distance = (*distance - wheel_delta * *zoom_speed).clamp(lo_d, hi_d);
+                changed = true;
+            }
+            changed
+        } else {
+            false
+        }
+    }
 }
 
 /// Camera aiming behavior (LookAt with Cinemachine dead-zone / soft-zone framing).
@@ -313,6 +535,145 @@ impl VirtualCameraComp {
         } else {
             default_blend_dur()
         };
+        if let CameraBodyMode::ThirdPersonOrbit {
+            yaw_deg,
+            pitch_deg,
+            distance,
+            min_distance,
+            max_distance,
+            min_pitch_deg,
+            max_pitch_deg,
+            mouse_sensitivity,
+            zoom_speed,
+            follow_damping,
+            shoulder_offset,
+            damping_xyz,
+            dead_zone_size,
+            soft_zone_size,
+            lookahead_time,
+            lookahead_smoothing,
+            rig_top_scale,
+            rig_bottom_scale,
+            speed_zoom_out,
+            speed_fov_boost,
+            elevation_pull_back,
+            auto_align_strength,
+            ..
+        } = &mut self.body
+        {
+            *min_distance = if min_distance.is_finite() {
+                min_distance.clamp(0.4, 50.0)
+            } else {
+                default_tp_min_distance()
+            };
+            *max_distance = if max_distance.is_finite() {
+                max_distance.clamp(*min_distance + 0.1, 100.0)
+            } else {
+                default_tp_max_distance().max(*min_distance + 0.1)
+            };
+            *distance = if distance.is_finite() {
+                distance.clamp(*min_distance, *max_distance)
+            } else {
+                default_tp_distance().clamp(*min_distance, *max_distance)
+            };
+            *min_pitch_deg = if min_pitch_deg.is_finite() {
+                min_pitch_deg.clamp(-80.0, 80.0)
+            } else {
+                default_tp_min_pitch()
+            };
+            *max_pitch_deg = if max_pitch_deg.is_finite() {
+                max_pitch_deg.clamp(*min_pitch_deg + 1.0, 88.0)
+            } else {
+                default_tp_max_pitch().max(*min_pitch_deg + 1.0)
+            };
+            *pitch_deg = if pitch_deg.is_finite() {
+                pitch_deg.clamp(*min_pitch_deg, *max_pitch_deg)
+            } else {
+                default_tp_pitch().clamp(*min_pitch_deg, *max_pitch_deg)
+            };
+            *yaw_deg = if yaw_deg.is_finite() {
+                yaw_deg.rem_euclid(360.0)
+            } else {
+                0.0
+            };
+            *mouse_sensitivity = if mouse_sensitivity.is_finite() {
+                mouse_sensitivity.clamp(0.02, 4.0)
+            } else {
+                default_tp_mouse_sens()
+            };
+            *zoom_speed = if zoom_speed.is_finite() {
+                zoom_speed.clamp(0.0, 5.0)
+            } else {
+                default_tp_zoom_speed()
+            };
+            *follow_damping = if follow_damping.is_finite() {
+                follow_damping.clamp(0.0, 60.0)
+            } else {
+                default_tp_follow_damping()
+            };
+            *shoulder_offset = if shoulder_offset.is_finite() {
+                shoulder_offset.clamp(-4.0, 4.0)
+            } else {
+                0.0
+            };
+            for i in 0..3 {
+                damping_xyz[i] = if damping_xyz[i].is_finite() {
+                    damping_xyz[i].clamp(0.0, 60.0)
+                } else {
+                    default_tp_damping_xyz()[i]
+                };
+                dead_zone_size[i] = if dead_zone_size[i].is_finite() {
+                    dead_zone_size[i].clamp(0.0, 8.0)
+                } else {
+                    default_tp_dead_zone()[i]
+                };
+                soft_zone_size[i] = if soft_zone_size[i].is_finite() {
+                    soft_zone_size[i].clamp(dead_zone_size[i] + 0.05, 16.0)
+                } else {
+                    default_tp_soft_zone()[i].max(dead_zone_size[i] + 0.05)
+                };
+            }
+            *lookahead_time = if lookahead_time.is_finite() {
+                lookahead_time.clamp(0.0, 2.5)
+            } else {
+                default_tp_lookahead_time()
+            };
+            *lookahead_smoothing = if lookahead_smoothing.is_finite() {
+                lookahead_smoothing.clamp(0.5, 40.0)
+            } else {
+                default_tp_lookahead_smooth()
+            };
+            *rig_top_scale = if rig_top_scale.is_finite() {
+                rig_top_scale.clamp(0.5, 2.5)
+            } else {
+                default_tp_rig_top_scale()
+            };
+            *rig_bottom_scale = if rig_bottom_scale.is_finite() {
+                rig_bottom_scale.clamp(0.45, 2.0)
+            } else {
+                default_tp_rig_bottom_scale()
+            };
+            *speed_zoom_out = if speed_zoom_out.is_finite() {
+                speed_zoom_out.clamp(0.0, 12.0)
+            } else {
+                default_tp_speed_zoom_out()
+            };
+            *speed_fov_boost = if speed_fov_boost.is_finite() {
+                speed_fov_boost.clamp(0.0, 30.0)
+            } else {
+                default_tp_speed_fov_boost()
+            };
+            *elevation_pull_back = if elevation_pull_back.is_finite() {
+                elevation_pull_back.clamp(0.0, 3.0)
+            } else {
+                default_tp_elevation_pull_back()
+            };
+            *auto_align_strength = if auto_align_strength.is_finite() {
+                auto_align_strength.clamp(0.0, 6.0)
+            } else {
+                0.0
+            };
+        }
     }
 }
 
@@ -463,10 +824,51 @@ pub struct VirtualCameraSnapshot {
     pub roll_deg: f32,
 }
 
+/// Live Cinemachine / *A Short Hike* telemetry snapshot emitted every frame for Studio 3D trajectory
+/// gizmos, RunTime Game Window Guides (Dead Zone / Soft Zone / Lookahead), and live tuning overlays.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CameraDebugTelemetry {
+    pub active_vcam_id: u64,
+    pub active_vcam_name: String,
+    pub is_third_person: bool,
+    pub is_blending: bool,
+    pub blend_progress: f32,
+    pub raw_pivot: [f32; 3],
+    pub damped_pivot: [f32; 3],
+    pub lookahead_offset: [f32; 3],
+    pub aim_pivot: [f32; 3],
+    pub desired_eye: [f32; 3],
+    pub final_eye: [f32; 3],
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub min_pitch_deg: f32,
+    pub max_pitch_deg: f32,
+    pub base_distance: f32,
+    pub effective_distance: f32,
+    pub effective_fov_deg: f32,
+    pub rig_scale: f32,
+    pub rig_top_scale: f32,
+    pub rig_bottom_scale: f32,
+    pub dynamic_zoom: f32,
+    pub target_speed: f32,
+    pub dead_zone_size: [f32; 3],
+    pub soft_zone_size: [f32; 3],
+    /// Normalized violation metric (`0.0` = strictly inside dead zone, `0..=1` = inside soft zone, `>1` = clamped).
+    pub zone_violation: f32,
+    pub spring_arm_clipped: bool,
+    pub spring_arm_distance: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 struct PerCamDampState {
     eye: Option<Vec3>,
     target: Option<Vec3>,
+    pivot: Option<Vec3>,
+    last_raw_pivot: Option<Vec3>,
+    smooth_velocity: Vec3,
+    lookahead: Vec3,
+    dynamic_zoom: f32,
+    dynamic_fov: f32,
     spring_dist: Option<f32>,
     dolly_t: Option<f32>,
 }
@@ -487,6 +889,10 @@ pub struct CameraBrainRuntime {
     /// Optional forced override set by `Sequencer` `CameraCutTrack` or `ctx.camera.blend_to` / CLI `splax cam blend`.
     pub forced_vcam: Option<u64>,
     pub current_pose: Option<ResolvedCameraPose>,
+    /// Live Cinemachine telemetry from the most recent `step()` call (for Scene 3D gizmos & RunTime Guides).
+    pub last_telemetry: Option<CameraDebugTelemetry>,
+    /// Recent camera eye positions forming a live 3D trajectory ribbon in Scene debug mode.
+    pub recent_eye_trail: Vec<[f32; 3]>,
     blend: Option<ActiveBlend>,
     per_cam: HashMap<u64, PerCamDampState>,
     /// Multi-layer trauma `[0, 1]` producing Perlin/sinusoidal pos + roll shake.
@@ -500,6 +906,8 @@ impl CameraBrainRuntime {
         self.active_vcam = None;
         self.forced_vcam = None;
         self.current_pose = None;
+        self.last_telemetry = None;
+        self.recent_eye_trail.clear();
         self.blend = None;
         self.per_cam.clear();
         self.trauma = 0.0;
@@ -584,7 +992,7 @@ impl CameraBrainRuntime {
                 .max_by(|a, b| a.2.priority.cmp(&b.2.priority).then_with(|| b.0.cmp(&a.0)))
         })?;
 
-        let (cam_id, _, vcam) = chosen;
+        let (cam_id, cam_name, vcam) = chosen;
         if self.active_vcam != Some(*cam_id) {
             if let Some(ref cur) = self.current_pose {
                 let dur = if vcam.blend_in.duration > 0.0 {
@@ -606,8 +1014,8 @@ impl CameraBrainRuntime {
             self.active_vcam = Some(*cam_id);
         }
 
-        // 2. Evaluate target VirtualCamera pose (Body + Aim + SpringArm)
-        let mut target_pose = self.eval_single_vcam(*cam_id, vcam, dt, world);
+        // 2. Evaluate target VirtualCamera pose (Body + Aim + SpringArm) + live Cinemachine telemetry
+        let (mut target_pose, mut telemetry) = self.eval_single_vcam(*cam_id, cam_name, vcam, dt, world);
 
         // 3. Apply smooth ease blend from previous camera pose if transitioning
         if let Some(mut b) = self.blend.take() {
@@ -619,9 +1027,14 @@ impl CameraBrainRuntime {
             };
             let w = b.easing.eval(raw_t);
             target_pose = b.from_pose.lerp(&target_pose, w);
+            telemetry.is_blending = raw_t < 1.0;
+            telemetry.blend_progress = raw_t;
             if raw_t < 1.0 {
                 self.blend = Some(b);
             }
+        } else {
+            telemetry.is_blending = false;
+            telemetry.blend_progress = 1.0;
         }
 
         // 4. Apply multi-layer Trauma / Perlin-style shake (position + roll)
@@ -639,6 +1052,23 @@ impl CameraBrainRuntime {
             target_pose.roll_deg += nr * profile.amplitude_roll_deg * shake;
         }
 
+        telemetry.final_eye = target_pose.eye;
+        telemetry.effective_fov_deg = target_pose.fov_y_deg;
+        if dt > 0.0 {
+            let should_push = self
+                .recent_eye_trail
+                .last()
+                .map(|p| Vec3::from(*p).distance_squared(Vec3::from(target_pose.eye)) > 0.025)
+                .unwrap_or(true);
+            if should_push {
+                self.recent_eye_trail.push(target_pose.eye);
+                if self.recent_eye_trail.len() > 96 {
+                    let excess = self.recent_eye_trail.len() - 96;
+                    self.recent_eye_trail.drain(0..excess);
+                }
+            }
+        }
+        self.last_telemetry = Some(telemetry);
         self.current_pose = Some(target_pose.clone());
         Some(target_pose)
     }
@@ -646,10 +1076,11 @@ impl CameraBrainRuntime {
     fn eval_single_vcam(
         &mut self,
         cam_id: u64,
+        cam_name: &str,
         vcam: &VirtualCameraComp,
         dt: f32,
         world: &CameraWorldInput<'_>,
-    ) -> ResolvedCameraPose {
+    ) -> (ResolvedCameraPose, CameraDebugTelemetry) {
         let cam_mat = world
             .entity_transforms
             .get(&cam_id)
@@ -665,6 +1096,17 @@ impl CameraBrainRuntime {
 
         let st = self.per_cam.entry(cam_id).or_default();
         let mut extra_bank_deg = 0.0f32;
+        let mut extra_fov_deg = 0.0f32;
+        let mut third_person_aim_pivot: Option<Vec3> = None;
+        let mut telemetry = CameraDebugTelemetry {
+            active_vcam_id: cam_id,
+            active_vcam_name: cam_name.to_string(),
+            effective_fov_deg: vcam.lens.fov_y_deg,
+            rig_scale: 1.0,
+            rig_top_scale: 1.0,
+            rig_bottom_scale: 1.0,
+            ..Default::default()
+        };
 
         // A. Body evaluation -> desired eye position
         let desired_eye = match &vcam.body {
@@ -741,12 +1183,188 @@ impl CameraBrainRuntime {
                     cam_pos
                 }
             }
+            CameraBodyMode::ThirdPersonOrbit {
+                target_entity,
+                pivot_offset,
+                yaw_deg,
+                pitch_deg,
+                distance,
+                min_distance,
+                max_distance,
+                min_pitch_deg,
+                max_pitch_deg,
+                follow_damping,
+                shoulder_offset,
+                damping_xyz,
+                dead_zone_size,
+                soft_zone_size,
+                lookahead_time,
+                lookahead_smoothing,
+                lookahead_ignore_y,
+                rig_top_scale,
+                rig_bottom_scale,
+                speed_zoom_out,
+                speed_fov_boost,
+                elevation_pull_back,
+                ..
+            } => {
+                let target_mat = world
+                    .entity_transforms
+                    .get(target_entity)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                let target_origin = target_mat.transform_point3(Vec3::ZERO);
+                let raw_pivot = target_origin + Vec3::from(*pivot_offset);
+
+                // 1. Target velocity estimation & Cinemachine Lookahead
+                let inst_vel = match st.last_raw_pivot {
+                    Some(prev_raw) if dt > 1e-4 => {
+                        let v = (raw_pivot - prev_raw) / dt;
+                        if v.length_squared() < 900.0 { v } else { Vec3::ZERO }
+                    }
+                    _ => Vec3::ZERO,
+                };
+                st.last_raw_pivot = Some(raw_pivot);
+                if dt > 0.0 {
+                    st.smooth_velocity = Vec3::new(
+                        damp_scalar(st.smooth_velocity.x, inst_vel.x, 8.0, dt),
+                        damp_scalar(st.smooth_velocity.y, inst_vel.y, 8.0, dt),
+                        damp_scalar(st.smooth_velocity.z, inst_vel.z, 8.0, dt),
+                    );
+                } else {
+                    st.smooth_velocity = Vec3::ZERO;
+                }
+                let vel_for_la = if *lookahead_ignore_y {
+                    Vec3::new(st.smooth_velocity.x, 0.0, st.smooth_velocity.z)
+                } else {
+                    st.smooth_velocity
+                };
+                let mut desired_la = vel_for_la * lookahead_time.max(0.0);
+                let la_len = desired_la.length();
+                if la_len > 4.5 {
+                    desired_la *= 4.5 / la_len;
+                }
+                if dt > 0.0 {
+                    let la_spd = lookahead_smoothing.max(0.5);
+                    st.lookahead = Vec3::new(
+                        damp_scalar(st.lookahead.x, desired_la.x, la_spd, dt),
+                        damp_scalar(st.lookahead.y, desired_la.y, la_spd, dt),
+                        damp_scalar(st.lookahead.z, desired_la.z, la_spd, dt),
+                    );
+                } else {
+                    st.lookahead = Vec3::ZERO;
+                }
+
+                let yaw = yaw_deg.to_radians();
+                let pitch = pitch_deg.clamp(-80.0, 85.0).to_radians();
+                let fwd_xz = Vec3::new(yaw.sin(), 0.0, yaw.cos());
+                let cam_right = fwd_xz.cross(Vec3::Y).normalize_or_zero();
+
+                // 2. Unity Cinemachine Framing Transposer: Dead Zone + Soft Zone + Per-Axis Damping
+                let goal_pivot = raw_pivot + st.lookahead;
+                let mut zone_violation = 0.0f32;
+                let pivot = match st.pivot {
+                    Some(prev) if dt > 0.0 && *follow_damping > 0.0 => {
+                        let delta = goal_pivot - prev;
+                        let local = [delta.dot(cam_right), delta.y, delta.dot(fwd_xz)];
+                        let mut step_local = [0.0f32; 3];
+                        for i in 0..3 {
+                            let dz = dead_zone_size[i].max(0.0);
+                            let sz = soft_zone_size[i].max(dz + 0.05);
+                            let abs_e = local[i].abs();
+                            let sign = local[i].signum();
+                            if abs_e <= dz {
+                                step_local[i] = 0.0;
+                            } else {
+                                let viol = (abs_e - dz) / (sz - dz);
+                                zone_violation = zone_violation.max(viol);
+                                // Excess beyond dead zone is damped smoothly; excess beyond soft zone is clamped
+                                let excess_beyond_dz = abs_e - dz;
+                                let damp_rate = if damping_xyz[i] > 0.0 {
+                                    damping_xyz[i] * (*follow_damping / default_tp_follow_damping()).clamp(0.15, 4.0)
+                                } else {
+                                    *follow_damping
+                                };
+                                let eff_rate = damp_rate * (0.45 + 1.55 * viol.clamp(0.0, 1.5));
+                                let damped_move =
+                                    excess_beyond_dz * (1.0 - (-eff_rate * dt).exp());
+                                let min_hard_move = (abs_e - sz).max(0.0);
+                                step_local[i] = sign * damped_move.max(min_hard_move);
+                            }
+                        }
+                        prev + cam_right * step_local[0]
+                            + Vec3::Y * step_local[1]
+                            + fwd_xz * step_local[2]
+                    }
+                    _ => goal_pivot,
+                };
+                st.pivot = Some(pivot);
+
+                // 3. Cinemachine FreeLook 3-Rig Trajectory + A Short Hike Dynamic Speed & Elevation Breathing
+                let rig_scale = CameraBodyMode::eval_rig_distance_scale(
+                    *pitch_deg,
+                    *min_pitch_deg,
+                    *max_pitch_deg,
+                    *rig_bottom_scale,
+                    *rig_top_scale,
+                );
+                let horiz_speed =
+                    Vec3::new(st.smooth_velocity.x, 0.0, st.smooth_velocity.z).length();
+                let speed_t = ((horiz_speed - 2.4) / 4.6).clamp(0.0, 1.0);
+                let elev_bonus = target_origin.y.max(0.0) * elevation_pull_back.max(0.0);
+                let target_dyn_zoom = speed_t * speed_zoom_out.max(0.0) + elev_bonus;
+                let target_dyn_fov = speed_t * speed_fov_boost.max(0.0);
+                if dt > 0.0 {
+                    st.dynamic_zoom = damp_scalar(st.dynamic_zoom, target_dyn_zoom, 3.2, dt);
+                    st.dynamic_fov = damp_scalar(st.dynamic_fov, target_dyn_fov, 3.6, dt);
+                } else {
+                    st.dynamic_zoom = elev_bonus;
+                    st.dynamic_fov = 0.0;
+                }
+                extra_fov_deg = st.dynamic_fov;
+                let eff_dist = (*distance * rig_scale + st.dynamic_zoom)
+                    .clamp((*min_distance * 0.7).max(0.5), (*max_distance * 1.4).max(1.0));
+
+                let aim_pivot = pivot + cam_right * *shoulder_offset;
+                third_person_aim_pivot = Some(aim_pivot);
+                let arm_dir = Vec3::new(
+                    -yaw.sin() * pitch.cos(),
+                    pitch.sin(),
+                    -yaw.cos() * pitch.cos(),
+                );
+                let eye = aim_pivot + arm_dir * eff_dist;
+
+                telemetry.is_third_person = true;
+                telemetry.raw_pivot = raw_pivot.to_array();
+                telemetry.damped_pivot = pivot.to_array();
+                telemetry.lookahead_offset = st.lookahead.to_array();
+                telemetry.aim_pivot = aim_pivot.to_array();
+                telemetry.desired_eye = eye.to_array();
+                telemetry.yaw_deg = *yaw_deg;
+                telemetry.pitch_deg = *pitch_deg;
+                telemetry.min_pitch_deg = *min_pitch_deg;
+                telemetry.max_pitch_deg = *max_pitch_deg;
+                telemetry.base_distance = *distance;
+                telemetry.effective_distance = eff_dist;
+                telemetry.rig_scale = rig_scale;
+                telemetry.rig_top_scale = *rig_top_scale;
+                telemetry.rig_bottom_scale = *rig_bottom_scale;
+                telemetry.dynamic_zoom = st.dynamic_zoom;
+                telemetry.target_speed = horiz_speed;
+                telemetry.dead_zone_size = *dead_zone_size;
+                telemetry.soft_zone_size = *soft_zone_size;
+                telemetry.zone_violation = zone_violation;
+
+                eye
+            }
         };
         st.eye = Some(desired_eye);
 
         // B. Aim evaluation -> desired look-at target (with dead-zone / soft-zone)
         let desired_target = match &vcam.aim {
-            CameraAimMode::SameAsTransform => desired_eye + cam_fwd * 6.0,
+            CameraAimMode::SameAsTransform => {
+                third_person_aim_pivot.unwrap_or_else(|| desired_eye + cam_fwd * 6.0)
+            }
             CameraAimMode::LookAtTarget {
                 target_entity,
                 offset,
@@ -796,7 +1414,8 @@ impl CameraBrainRuntime {
         let ignore_ent = match &vcam.aim {
             CameraAimMode::LookAtTarget { target_entity, .. } => Some(*target_entity),
             CameraAimMode::SameAsTransform => match &vcam.body {
-                CameraBodyMode::FollowTarget { target_entity, .. } => Some(*target_entity),
+                CameraBodyMode::FollowTarget { target_entity, .. }
+                | CameraBodyMode::ThirdPersonOrbit { target_entity, .. } => Some(*target_entity),
                 _ => None,
             },
         };
@@ -836,19 +1455,34 @@ impl CameraBrainRuntime {
             }
         }
 
-        ResolvedCameraPose {
-            eye: final_eye.to_array(),
-            target: desired_target.to_array(),
-            fov_y_deg: vcam.lens.fov_y_deg,
-            ortho_half_height: vcam.lens.ortho_half_height,
-            near: vcam.lens.near,
-            far: vcam.lens.far,
-            roll_deg: vcam.lens.roll_deg + extra_bank_deg,
-            projection: vcam.lens.projection,
-            pixel_snap: vcam.lens.pixel_snap,
-            spring_arm_clipped: spring_clipped,
-            spring_arm_distance: final_dist,
+        telemetry.spring_arm_clipped = spring_clipped;
+        telemetry.spring_arm_distance = final_dist;
+        telemetry.final_eye = final_eye.to_array();
+        if !telemetry.is_third_person {
+            telemetry.desired_eye = desired_eye.to_array();
+            telemetry.aim_pivot = desired_target.to_array();
+            telemetry.damped_pivot = desired_target.to_array();
+            telemetry.raw_pivot = desired_target.to_array();
+            telemetry.effective_distance = final_dist;
+            telemetry.base_distance = (desired_eye - desired_target).length().max(0.1);
         }
+
+        (
+            ResolvedCameraPose {
+                eye: final_eye.to_array(),
+                target: desired_target.to_array(),
+                fov_y_deg: (vcam.lens.fov_y_deg + extra_fov_deg).clamp(10.0, 140.0),
+                ortho_half_height: vcam.lens.ortho_half_height,
+                near: vcam.lens.near,
+                far: vcam.lens.far,
+                roll_deg: vcam.lens.roll_deg + extra_bank_deg,
+                projection: vcam.lens.projection,
+                pixel_snap: vcam.lens.pixel_snap,
+                spring_arm_clipped: spring_clipped,
+                spring_arm_distance: final_dist,
+            },
+            telemetry,
+        )
     }
 }
 
@@ -869,5 +1503,247 @@ fn soft_dead_zone_factor(abs_norm: f32, dead: f32, soft: f32) -> f32 {
         1.0
     } else {
         (abs_norm - d) / (s - d)
+    }
+}
+
+#[cfg(test)]
+mod third_person_tests {
+    use super::*;
+
+    #[test]
+    fn third_person_orbit_places_camera_behind_target_and_clamps_input() {
+        let mut body = CameraBodyMode::third_person_short_hike(7);
+        if let CameraBodyMode::ThirdPersonOrbit {
+            ref mut pivot_offset,
+            ref mut yaw_deg,
+            ref mut pitch_deg,
+            ref mut distance,
+            ref mut min_distance,
+            ref mut max_distance,
+            ref mut min_pitch_deg,
+            ref mut max_pitch_deg,
+            ref mut mouse_sensitivity,
+            ref mut zoom_speed,
+            ref mut follow_damping,
+            ref mut rig_top_scale,
+            ref mut rig_bottom_scale,
+            ref mut elevation_pull_back,
+            ..
+        } = body
+        {
+            *pivot_offset = [0.0, 1.0, 0.0];
+            *yaw_deg = 0.0;
+            *pitch_deg = 20.0;
+            *distance = 4.0;
+            *min_distance = 2.0;
+            *max_distance = 8.0;
+            *min_pitch_deg = -15.0;
+            *max_pitch_deg = 65.0;
+            *mouse_sensitivity = 0.5;
+            *zoom_speed = 0.5;
+            *follow_damping = 0.0;
+            *rig_top_scale = 1.0;
+            *rig_bottom_scale = 1.0;
+            *elevation_pull_back = 0.0;
+        }
+        let mut vcam = VirtualCameraComp {
+            enabled: true,
+            priority: 20,
+            body,
+            aim: CameraAimMode::SameAsTransform,
+            spring_arm: Some(SpringArmConfig {
+                enabled: true,
+                probe_radius: 0.2,
+                min_dist: 0.8,
+                pull_in_speed: 100.0,
+                return_speed: 100.0,
+            }),
+            ..Default::default()
+        };
+
+        // Orbit right + pitch up + zoom in past clamp bounds
+        assert!(vcam.body.apply_third_person_input(100.0, 500.0, 100.0));
+        match vcam.body {
+            CameraBodyMode::ThirdPersonOrbit {
+                yaw_deg,
+                pitch_deg,
+                distance,
+                ..
+            } => {
+                // Dragging mouse right (+dx) rotates look direction clockwise toward screen-right (-X): (0 - 50) mod 360 = 310
+                assert!((yaw_deg - 310.0).abs() < 1e-3);
+                assert!((pitch_deg - 65.0).abs() < 1e-3);
+                assert!((distance - 2.0).abs() < 1e-3);
+            }
+            _ => unreachable!(),
+        }
+
+        // Reset to clean behind-character angle and evaluate via CameraBrainRuntime
+        if let CameraBodyMode::ThirdPersonOrbit {
+            ref mut yaw_deg,
+            ref mut pitch_deg,
+            ref mut distance,
+            ..
+        } = vcam.body
+        {
+            *yaw_deg = 0.0;
+            *pitch_deg = 0.0;
+            *distance = 4.0;
+        }
+        let mut brain = CameraBrainRuntime::default();
+        let brain_cfg = CameraBrainComp::default();
+        let mut transforms = HashMap::new();
+        transforms.insert(7u64, Mat4::from_translation(Vec3::new(1.0, 0.5, 2.0)));
+        transforms.insert(99u64, Mat4::from_translation(Vec3::new(0.0, 2.0, -4.0)));
+        let splines = HashMap::new();
+        let vcams = vec![(99u64, "ThirdPersonCamera".to_string(), vcam)];
+        let probed_ignore = std::cell::Cell::new(None);
+        let probe_fn = |_origin: Vec3, _dir: Vec3, _max_d: f32, _r: f32, ignore: Option<u64>| {
+            probed_ignore.set(ignore);
+            None
+        };
+        let out = brain
+            .step(
+                1.0 / 60.0,
+                &brain_cfg,
+                &CameraWorldInput {
+                    entity_transforms: &transforms,
+                    splines: &splines,
+                    virtual_cameras: &vcams,
+                    spring_arm_probe: &probe_fn,
+                },
+            )
+            .expect("ThirdPersonOrbit vcam must resolve a pose");
+        // Target pivot is (1.0, 1.5, 2.0); at yaw=0, pitch=0, dist=4 -> eye at (1.0, 1.5, -2.0)
+        assert!((out.target[0] - 1.0).abs() < 1e-3);
+        assert!((out.target[1] - 1.5).abs() < 1e-3);
+        assert!((out.target[2] - 2.0).abs() < 1e-3);
+        assert!((out.eye[0] - 1.0).abs() < 1e-3);
+        assert!((out.eye[1] - 1.5).abs() < 1e-3);
+        assert!((out.eye[2] - (-2.0)).abs() < 1e-3);
+        assert_eq!(
+            probed_ignore.get(),
+            Some(7),
+            "SpringArm must ignore target character entity"
+        );
+    }
+
+    #[test]
+    fn cinemachine_dead_zone_lookahead_and_short_hike_rig_curve_work() {
+        let mut vcam = VirtualCameraComp {
+            enabled: true,
+            priority: 20,
+            body: CameraBodyMode::third_person_short_hike(10),
+            aim: CameraAimMode::SameAsTransform,
+            spring_arm: None,
+            ..Default::default()
+        };
+        let mut brain = CameraBrainRuntime::default();
+        let brain_cfg = CameraBrainComp::default();
+        let splines = HashMap::new();
+        let probe_fn = |_: Vec3, _: Vec3, _: f32, _: f32, _: Option<u64>| None;
+
+        // 1. High pitch zooms out wider than low pitch (A Short Hike 3-rig trajectory!)
+        if let CameraBodyMode::ThirdPersonOrbit { ref mut pitch_deg, .. } = vcam.body {
+            *pitch_deg = 60.0;
+        }
+        let mut transforms = HashMap::new();
+        transforms.insert(10u64, Mat4::from_translation(Vec3::ZERO));
+        transforms.insert(99u64, Mat4::IDENTITY);
+        let vcams_hi = vec![(99u64, "ShortHikeCam".to_string(), vcam.clone())];
+        let pose_hi = brain
+            .step(
+                0.0,
+                &brain_cfg,
+                &CameraWorldInput {
+                    entity_transforms: &transforms,
+                    splines: &splines,
+                    virtual_cameras: &vcams_hi,
+                    spring_arm_probe: &probe_fn,
+                },
+            )
+            .unwrap();
+        let dist_hi = Vec3::from(pose_hi.eye).distance(Vec3::from(pose_hi.target));
+
+        if let CameraBodyMode::ThirdPersonOrbit { ref mut pitch_deg, .. } = vcam.body {
+            *pitch_deg = 2.0;
+        }
+        let vcams_lo = vec![(99u64, "ShortHikeCam".to_string(), vcam.clone())];
+        let pose_lo = brain
+            .step(
+                0.0,
+                &brain_cfg,
+                &CameraWorldInput {
+                    entity_transforms: &transforms,
+                    splines: &splines,
+                    virtual_cameras: &vcams_lo,
+                    spring_arm_probe: &probe_fn,
+                },
+            )
+            .unwrap();
+        let dist_lo = Vec3::from(pose_lo.eye).distance(Vec3::from(pose_lo.target));
+        assert!(
+            dist_hi > dist_lo + 2.0,
+            "High bird's-eye pitch ({dist_hi}) must pull back significantly wider than low angle ({dist_lo})"
+        );
+
+        // 2. Small hop inside Y dead_zone (0.25m < 0.50m) must NOT yank the damped pivot vertically!
+        brain.reset();
+        let vcams_mid = vec![(99u64, "ShortHikeCam".to_string(), vcam.clone())];
+        let _ = brain.step(
+            1.0 / 60.0,
+            &brain_cfg,
+            &CameraWorldInput {
+                entity_transforms: &transforms,
+                splines: &splines,
+                virtual_cameras: &vcams_mid,
+                spring_arm_probe: &probe_fn,
+            },
+        );
+        let y0 = brain.last_telemetry.as_ref().unwrap().damped_pivot[1];
+        transforms.insert(10u64, Mat4::from_translation(Vec3::new(0.0, 0.25, 0.0)));
+        let _ = brain.step(
+            1.0 / 60.0,
+            &brain_cfg,
+            &CameraWorldInput {
+                entity_transforms: &transforms,
+                splines: &splines,
+                virtual_cameras: &vcams_mid,
+                spring_arm_probe: &probe_fn,
+            },
+        );
+        let y1 = brain.last_telemetry.as_ref().unwrap().damped_pivot[1];
+        assert!(
+            (y1 - y0).abs() < 1e-4,
+            "Small Y hop inside dead zone must leave damped pivot calm (y0={y0}, y1={y1})"
+        );
+
+        // 3. Running forward triggers positive Z lookahead & populates live eye trail
+        for step_i in 1..=30 {
+            transforms.insert(
+                10u64,
+                Mat4::from_translation(Vec3::new(0.0, 0.0, step_i as f32 * 0.12)),
+            );
+            let _ = brain.step(
+                1.0 / 60.0,
+                &brain_cfg,
+                &CameraWorldInput {
+                    entity_transforms: &transforms,
+                    splines: &splines,
+                    virtual_cameras: &vcams_mid,
+                    spring_arm_probe: &probe_fn,
+                },
+            );
+        }
+        let tele = brain.last_telemetry.as_ref().unwrap();
+        assert!(
+            tele.lookahead_offset[2] > 0.3,
+            "Forward movement must produce positive Z lookahead (got {:?})",
+            tele.lookahead_offset
+        );
+        assert!(
+            !brain.recent_eye_trail.is_empty(),
+            "CameraBrainRuntime must record live eye trajectory trail"
+        );
     }
 }

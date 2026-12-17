@@ -3,6 +3,7 @@
 pub struct EditorViewport {
     pub width: u32,
     pub height: u32,
+    pub generation: u64,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub texture_id: egui::TextureId,
@@ -25,6 +26,7 @@ impl EditorViewport {
         Self {
             width: w,
             height: h,
+            generation: 1,
             texture,
             view,
             texture_id,
@@ -52,6 +54,7 @@ impl EditorViewport {
         );
         self.width = w;
         self.height = h;
+        self.generation = self.generation.wrapping_add(1).max(1);
         self.texture = texture;
         self.view = view;
     }

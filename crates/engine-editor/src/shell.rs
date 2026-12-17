@@ -9,7 +9,8 @@ use crate::debug_panel::{
     DebugPanelUiState, draw_enhanced_console_panel, draw_profiler_debug_panel,
 };
 use crate::environment_panel::{EnvironmentPanelState, draw_environment_panel};
-use crate::gizmos::{GizmoMode, GizmoSystem, GizmoVisibility};
+use crate::gizmos::{GizmoMode, GizmoSpace, GizmoSystem, GizmoVisibility};
+use crate::i18n::{t, tf};
 use crate::icons::{self, IconKind};
 use crate::input_panel::{InputPanelUiState, draw_input_panel};
 use crate::graphics_settings_panel::draw_graphics_settings_panel;
@@ -93,10 +94,80 @@ pub enum PlayTool {
 impl PlayTool {
     pub fn label(self) -> &'static str {
         match self {
-            PlayTool::OrbitPick => "Pick",
-            PlayTool::RadialBlast => "Blast",
-            PlayTool::ThrowElastic => "Throw Jelly",
-            PlayTool::ThrowRigid => "Throw Crate",
+            PlayTool::OrbitPick => t("shell.pick") /* Pick */,
+            PlayTool::RadialBlast => t("shell.blast") /* Blast */,
+            PlayTool::ThrowElastic => t("shell.throw_jelly") /* Throw Jelly */,
+            PlayTool::ThrowRigid => t("shell.throw_crate") /* Throw Crate */,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum RuntimeAspectPreset {
+    #[default]
+    Free,
+    Ratio16x9,
+    Ratio16x10,
+    Ratio4x3,
+    Ratio9x16,
+}
+
+impl RuntimeAspectPreset {
+    pub const ALL: &'static [Self] = &[
+        Self::Free,
+        Self::Ratio16x9,
+        Self::Ratio16x10,
+        Self::Ratio4x3,
+        Self::Ratio9x16,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => t("shell.runtime.aspect_free") /* Free Aspect */,
+            Self::Ratio16x9 => t("shell.runtime.aspect_16_9") /* 16:9 HD */,
+            Self::Ratio16x10 => t("shell.runtime.aspect_16_10") /* 16:10 Wide */,
+            Self::Ratio4x3 => t("shell.runtime.aspect_4_3") /* 4:3 Classic */,
+            Self::Ratio9x16 => t("shell.runtime.aspect_9_16") /* 9:16 Mobile */,
+        }
+    }
+
+    pub fn ratio(self) -> Option<f32> {
+        match self {
+            Self::Free => None,
+            Self::Ratio16x9 => Some(16.0 / 9.0),
+            Self::Ratio16x10 => Some(16.0 / 10.0),
+            Self::Ratio4x3 => Some(4.0 / 3.0),
+            Self::Ratio9x16 => Some(9.0 / 16.0),
+        }
+    }
+}
+
+/// Persistent UI state for Studio's dedicated Unity-style `RunTime` (Game) window.
+#[derive(Clone, Debug)]
+pub struct RuntimeViewState {
+    pub aspect: RuntimeAspectPreset,
+    pub maximize_on_play: bool,
+    pub mute_audio: bool,
+    pub show_stats: bool,
+    pub show_camera_debug: bool,
+    pub show_camera_tuner: bool,
+    pub tuner_persist_to_scene: bool,
+    pub auto_return_to_scene_on_stop: bool,
+    pub focused: bool,
+}
+
+impl Default for RuntimeViewState {
+    fn default() -> Self {
+        Self {
+            aspect: RuntimeAspectPreset::Free,
+            maximize_on_play: false,
+            mute_audio: false,
+            show_stats: false,
+            show_camera_debug: false,
+            show_camera_tuner: false,
+            tuner_persist_to_scene: true,
+            auto_return_to_scene_on_stop: true,
+            focused: false,
         }
     }
 }
@@ -104,6 +175,10 @@ impl PlayTool {
 #[derive(Default)]
 pub struct EditorFrameOutput {
     pub desired_viewport_size: Option<(u32, u32)>,
+    pub desired_runtime_viewport_size: Option<(u32, u32)>,
+    pub scene_viewport_visible: bool,
+    pub runtime_viewport_visible: bool,
+    pub runtime_viewport_hovered: bool,
     pub pick_virtual_px: Option<(u32, u32)>,
     pub commands: Vec<(EngineCommand, Option<String>)>,
     pub open_file: Option<PathBuf>,
@@ -173,6 +248,7 @@ pub struct EditorShell {
     pub show_shortcuts_modal: bool,
     pub saved_gizmo_visibility: Option<GizmoVisibility>,
     pub import_dialog: crate::import_dialog::ImportDialogState,
+    pub runtime_ui: RuntimeViewState,
 }
 
 impl EditorShell {
@@ -215,6 +291,7 @@ impl EditorShell {
             show_shortcuts_modal: false,
             saved_gizmo_visibility: None,
             import_dialog: crate::import_dialog::ImportDialogState::default(),
+            runtime_ui: RuntimeViewState::default(),
         }
     }
 
@@ -354,7 +431,8 @@ impl EditorShell {
     /// Persist the current dock layout to `.splax/studio_layout.ron`.
     pub fn save_project_layout(&self, project_root: Option<&Path>) -> Result<(), String> {
         let Some(path) = layout_file_path(project_root) else {
-            return Err("Read-only project (.splaxpak): cannot save studio_layout.ron".into());
+            return Err(t("shell.read_only_project_splaxpak_cannot") /* Read-only project (.splaxpak): cannot save studio_layout.ron */
+            .into());
         };
         save_layout_ron(&self.dock_state, &path)
     }
@@ -447,6 +525,7 @@ impl EditorShell {
             key_e,
             key_r,
             key_x,
+            key_f5,
         ) = ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
             let no_mod = !ctrl && !i.modifiers.alt;
@@ -467,6 +546,7 @@ impl EditorShell {
                 no_mod && i.key_pressed(egui::Key::E),
                 no_mod && i.key_pressed(egui::Key::R),
                 no_mod && i.key_pressed(egui::Key::X),
+                i.key_pressed(egui::Key::F5),
             )
         });
 
@@ -497,6 +577,18 @@ impl EditorShell {
         }
         if ctrl_s {
             out.quick_save_scene = true;
+        }
+        if key_f5 {
+            out.commands.push((
+                EngineCommand::SetSimControl {
+                    control: if is_playing {
+                        SimControl::Stop
+                    } else {
+                        SimControl::Play
+                    },
+                },
+                None,
+            ));
         }
 
         if !is_playing {
@@ -556,6 +648,7 @@ impl EditorShell {
         ctx: &egui::Context,
         host: &mut EngineHost,
         viewport: &EditorViewport,
+        runtime_viewport: &EditorViewport,
     ) -> EditorFrameOutput {
         let mut out = EditorFrameOutput::default();
         self.asset_preview.begin_frame();
@@ -668,10 +761,10 @@ impl EditorShell {
                         } else {
                             egui::Color32::from_rgb(222, 180, 92)
                         },
-                        "Content Drawer",
+                        t("shell.content_drawer") /* Content Drawer */,
                         self.content_drawer_open,
                     )
-                    .on_hover_text("Toggle UE5 Content Drawer (Ctrl+Space)")
+                    .on_hover_text(t("shell.toggle_ue5_content_drawer_ctrl") /* Toggle UE5 Content Drawer (Ctrl+Space) */)
                     .clicked()
                     {
                         self.content_drawer_open = !self.content_drawer_open;
@@ -681,9 +774,9 @@ impl EditorShell {
                     }
 
                     let log_label = if log_error_count > 0 {
-                        format!("Output Log ({log_error_count})")
+                        tf("shell.output_log_log_error_count", &[("log_error_count", &log_error_count)]) /* Output Log ({log_error_count}) */
                     } else {
-                        "Output Log".to_string()
+                        t("shell.output_log") /* Output Log */.to_string()
                     };
                     if icons::icon_label_button(
                         ui,
@@ -698,7 +791,7 @@ impl EditorShell {
                         &log_label,
                         self.log_drawer_open,
                     )
-                    .on_hover_text("Toggle Floating Output Log Drawer")
+                    .on_hover_text(t("shell.toggle_floating_output_log_drawer") /* Toggle Floating Output Log Drawer */)
                     .clicked()
                     {
                         self.log_drawer_open = !self.log_drawer_open;
@@ -710,7 +803,7 @@ impl EditorShell {
                     ui.separator();
 
                     ui.label(
-                        egui::RichText::new(format!("Scene: {}", host.state.world.meta.name))
+                        egui::RichText::new(tf("shell.scene_name", &[("name", &host.state.world.meta.name)]) /* Scene: {name} */)
                             .size(11.0)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -745,7 +838,7 @@ impl EditorShell {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let tab_count = self.dock_state.iter_all_tabs().count();
                         ui.label(
-                            egui::RichText::new(format!("Ctrl+Space Drawer · Ctrl+P Search · {tab_count} panels"))
+                            egui::RichText::new(tf("shell.ctrl_space_drawer_ctrl_p", &[("tab_count", &tab_count)]) /* Ctrl+Space Drawer · Ctrl+P Search · {tab_count} panels */)
                                 .size(10.5)
                                 .color(theme::TEXT_MUTED),
                         );
@@ -754,10 +847,11 @@ impl EditorShell {
             });
         let status_bar_height = status_bar_resp.response.rect.height();
 
-        // ── 4. Docked Multi-Pane Workspace (UE5 Dark Slate style) ──
+        // ── 4. Docked Multi-Pane Workspace (or Maximized RunTime while Playing) ──
         let mut viewer = StudioTabViewer {
             host,
             viewport,
+            runtime_viewport,
             selected_entity: &mut self.selected_entity,
             play_tool: self.play_tool,
             viewport_tool_tab: &mut self.viewport_tool_tab,
@@ -783,13 +877,22 @@ impl EditorShell {
             env_panel_ui: &mut self.env_panel_ui,
             post_panel_ui: &mut self.post_panel_ui,
             project_ui: &mut self.project_ui,
+            runtime_ui: &mut self.runtime_ui,
             collapsed_nodes: &mut self.collapsed_nodes,
             checkpoint_name: &mut self.checkpoint_name,
             out: &mut out,
         };
-        DockArea::new(&mut self.dock_state)
-            .style(theme::ue5_dock_style(ctx.style().as_ref()))
-            .show(ctx, &mut viewer);
+        if viewer.runtime_ui.maximize_on_play && viewer.host.mode.is_playing() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG_VOID).inner_margin(egui::Margin::same(4)))
+                .show(ctx, |ui| {
+                    viewer.ui_runtime(ui);
+                });
+        } else {
+            DockArea::new(&mut self.dock_state)
+                .style(theme::ue5_dock_style(ctx.style().as_ref()))
+                .show(ctx, &mut viewer);
+        }
 
         // ── 5. Floating UE5 Content Drawer (`Ctrl+Space`) ──
         let screen_rect = ctx.screen_rect();
@@ -892,16 +995,16 @@ impl EditorShell {
                             ui.set_max_size(egui::vec2((screen_rect.width() - 24.0).max(320.0), drawer_h));
                             ui.horizontal(|ui| {
                                 icons::draw_inline_icon(ui, 13.0, IconKind::Log, theme::ACCENT_BLUE);
-                                ui.strong("Output Log");
+                                ui.strong(t("shell.output_log") /* Output Log */);
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("Close").clicked() {
+                                    if ui.small_button(t("shell.close") /* Close */).clicked() {
                                         close_log = true;
                                     }
                                     if icons::icon_label_button(
                                         ui,
                                         IconKind::Pin,
                                         theme::ACCENT_BLUE,
-                                        "Dock in Layout",
+                                        t("shell.dock_in_layout") /* Dock in Layout */,
                                         false,
                                     )
                                     .clicked()
@@ -979,7 +1082,7 @@ impl EditorShell {
         }
         if let Some(preset) = menu_actions.switch_preset {
             self.dock_state = build_preset_dock(preset);
-            out.status_message_override = Some(format!("Switched workspace to '{}'", preset.label()));
+            out.status_message_override = Some(tf("shell.switched_workspace_to_label", &[("label", &preset.label())]) /* Switched workspace to '{label}' */);
         }
         if let Some(tab) = menu_actions.toggle_tab {
             toggle_tab(&mut self.dock_state, tab);
@@ -990,7 +1093,10 @@ impl EditorShell {
         if menu_actions.save_layout {
             match self.save_project_layout(host.project.vfs.project_root()) {
                 Ok(()) => {
-                    out.status_message_override = Some("Saved layout to .splax/studio_layout.ron".into());
+                    out.status_message_override = Some(
+                        t("shell.saved_layout_splax_studio_layout") /* Saved layout to .splax/studio_layout.ron */
+                        .into(),
+                    );
                 }
                 Err(e) => {
                     out.status_message_override = Some(e);
@@ -999,7 +1105,10 @@ impl EditorShell {
         }
         if menu_actions.reset_layout {
             self.dock_state = build_preset_dock(WorkspacePreset::DefaultUe5);
-            out.status_message_override = Some("Reset workspace to Default UE5 Layout".into());
+            out.status_message_override = Some(
+                t("shell.reset_workspace_default_ue5_layout") /* Reset workspace to Default UE5 Layout */
+                .into(),
+            );
         }
         if menu_actions.toggle_content_drawer {
             self.content_drawer_open = !self.content_drawer_open;
@@ -1152,11 +1261,18 @@ impl EditorShell {
                         ..
                     }
             );
+            let was_playing_before_cmd = host.mode.is_playing();
             let entering_play = matches!(
                 cmd,
                 EngineCommand::SetSimControl {
                     control: SimControl::Play | SimControl::Pause,
                 } | EngineCommand::StepSim { .. }
+            );
+            let stopping_play = matches!(
+                cmd,
+                EngineCommand::SetSimControl {
+                    control: SimControl::Stop | SimControl::Edit,
+                }
             );
             let cancels_active_paint = entering_play
                 || matches!(
@@ -1200,6 +1316,16 @@ impl EditorShell {
                         if self.destruct_tool.mode == DestructToolMode::Carve {
                             self.destruct_tool.mode = DestructToolMode::Blast;
                         }
+                        // Unity Game-window workflow: entering Play automatically activates the dedicated `RunTime` window!
+                        if !was_playing_before_cmd {
+                            focus_or_open_tab(&mut self.dock_state, EditorTab::Runtime);
+                            self.runtime_ui.focused = true;
+                        }
+                    } else if stopping_play && was_playing_before_cmd {
+                        self.runtime_ui.focused = false;
+                        if self.runtime_ui.auto_return_to_scene_on_stop {
+                            focus_or_open_tab(&mut self.dock_state, EditorTab::Viewport);
+                        }
                     }
                     if let Some(ent) = receipt.affected_entity {
                         if host.state.world.hecs_entity(ent).is_none() {
@@ -1236,10 +1362,7 @@ impl EditorShell {
                     resolve_picked_entity(host.active_world(), pick.entity_id, pick.kind_id)
                 {
                     self.selected_entity = Some(ent.id);
-                    host.status_message = format!(
-                        "Picked '{}' (Entity #{}, kind={}, depth={:.2})",
-                        ent.name, ent.id.0, pick.kind_id, pick.linear_depth
-                    );
+                    host.status_message = tf("shell.picked_name_entity_id_kind", &[("name", &ent.name), ("id", &ent.id.0), ("kind_id", &pick.kind_id), ("linear_depth", &format!("{:.2}", pick.linear_depth))]) /* Picked '{name}' (Entity #{id}, kind={kind_id}, depth={linear_depth}) */;
                 }
             }
         }
@@ -1281,13 +1404,7 @@ impl EditorShell {
             ) {
                 Ok((eid, name, count, fmt)) => {
                     self.selected_entity = Some(eid);
-                    host.status_message = format!(
-                        "Imported {} '{}' ({} splats, Entity #{})",
-                        fmt.label(),
-                        name,
-                        count,
-                        eid.0
-                    );
+                    host.status_message = tf("shell.imported_label_name_count_splats", &[("label", &fmt.label()), ("name", &name), ("count", &count), ("eid", &eid.0)]) /* Imported {label} '{name}' ({count} splats, Entity #{eid}) */;
                 }
                 Err(err) => {
                     host.status_message = err;
@@ -1296,17 +1413,17 @@ impl EditorShell {
         }
         if let Some(uri) = self.inspector_ui.pending_reimport_uri.take() {
             if let Err(err) = host.reimport_asset_uri(device, queue, &uri) {
-                host.status_message = format!("Re-import error: {err}");
+                host.status_message = tf("shell.re_import_error_err", &[("err", &err)]) /* Re-import error: {err} */;
             }
         }
         if let Some(eid) = self.inspector_ui.pending_reload_destruct_asset.take() {
             if let Err(err) = host.reload_destructible_voxel_asset(device, queue, eid) {
-                host.status_message = format!("Voxel reload error: {err}");
+                host.status_message = tf("shell.voxel_reload_error_err", &[("err", &err)]) /* Voxel reload error: {err} */;
             }
         }
         if let Some(eid) = self.inspector_ui.pending_bake_destruct_inline.take() {
             if let Err(err) = host.bake_destructible_voxel_inline(device, queue, eid) {
-                host.status_message = format!("Voxel inline bake error: {err}");
+                host.status_message = tf("shell.voxel_inline_bake_error_err", &[("err", &err)]) /* Voxel inline bake error: {err} */;
             }
         }
         if let Some((path, entity_opt, explicit_fmt, gltf_mode)) = out.export_3d_asset {
@@ -1329,10 +1446,7 @@ impl EditorShell {
                     }
                 }
                 None => {
-                    host.status_message = format!(
-                        "Export error: unrecognized extension for '{}' (use .glb, .gltf, .spz, .compressed.ply, .ply, .splat, .obj, .vox, or .bin)",
-                        path.display()
-                    );
+                    host.status_message = tf("shell.export_error_unrecognized_extension_path", &[("path", &path.display())]) /* Export error: unrecognized extension for '{path}' (use .glb, .gltf, .spz, .compressed.ply, .ply, .splat, .obj, .vox, or .bin) */;
                 }
             }
         }
@@ -1344,7 +1458,7 @@ impl EditorShell {
             match doc.save_ron(&path) {
                 Ok(()) => {
                     host.reloader.watch(path.clone());
-                    host.status_message = format!("Saved & watching {}", path.display());
+                    host.status_message = tf("shell.saved_watching_path", &[("path", &path.display())]) /* Saved & watching {path} */;
                 }
                 Err(e) => host.status_message = e,
             }
@@ -1354,7 +1468,7 @@ impl EditorShell {
             match doc.save_json(&path) {
                 Ok(()) => {
                     host.reloader.watch(path.clone());
-                    host.status_message = format!("Saved & watching {}", path.display());
+                    host.status_message = tf("shell.saved_watching_path", &[("path", &path.display())]) /* Saved & watching {path} */;
                 }
                 Err(e) => host.status_message = e,
             }
@@ -1362,8 +1476,7 @@ impl EditorShell {
         if let Some(path) = out.export_png_native {
             match host.renderer.export_png(device, queue, &path, 1) {
                 Ok((w, h)) => {
-                    host.status_message =
-                        format!("Exported 1:1 PNG ({w}x{h}) -> {}", path.display());
+                    host.status_message = tf("shell.exported_1_1_png_w", &[("w", &w), ("h", &h), ("path", &path.display())]) /* Exported 1:1 PNG ({w}x{h}) -> {path} */;
                 }
                 Err(e) => host.status_message = e,
             }
@@ -1376,8 +1489,7 @@ impl EditorShell {
                 host.state.settings.effective_pixel_scale(),
             ) {
                 Ok((w, h)) => {
-                    host.status_message =
-                        format!("Exported upscaled PNG ({w}x{h}) -> {}", path.display());
+                    host.status_message = tf("shell.exported_upscaled_png_w_x", &[("w", &w), ("h", &h), ("path", &path.display())]) /* Exported upscaled PNG ({w}x{h}) -> {path} */;
                 }
                 Err(e) => host.status_message = e,
             }
@@ -1385,15 +1497,19 @@ impl EditorShell {
         if let Some(path) = out.export_chem_heatmap {
             let world = host.active_world();
             let export_res: Result<(u32, u32), String> = (|| {
-                let cid = find_active_chemistry_entity(world)
-                    .ok_or_else(|| "No active EnvironmentFieldComp entity in scene".to_string())?;
-                let e = world
-                    .hecs_entity(cid)
-                    .ok_or_else(|| format!("Entity {} not found", cid.0))?;
+                let cid = find_active_chemistry_entity(world).ok_or_else(|| {
+                    t("shell.no_active_environmentfieldcomp_entity_scene") /* No active EnvironmentFieldComp entity in scene */
+                    .to_string()
+                })?;
+                let e = world.hecs_entity(cid).ok_or_else(|| {
+                    tf("shell.entity_cid_not_found", &[("cid", &cid.0)]) /* Entity {cid} not found */
+                })?;
                 let ef = world
                     .ecs
                     .get::<&EnvironmentFieldComp>(e)
-                    .map_err(|_| format!("Entity {} has no EnvironmentFieldComp", cid.0))?;
+                    .map_err(|_| {
+                        tf("shell.entity_cid_has_no_environmentfieldcomp", &[("cid", &cid.0)]) /* Entity {cid} has no EnvironmentFieldComp */
+                    })?;
                 let (w, h, rgba) = if let Some(ref grid) = ef.runtime_grid {
                     render_heatmap_rgba8(grid)
                 } else {
@@ -1423,8 +1539,7 @@ impl EditorShell {
             })();
             match export_res {
                 Ok((w, h)) => {
-                    host.status_message =
-                        format!("Exported Chemistry Heatmap ({w}x{h}) -> {}", path.display());
+                    host.status_message = tf("shell.exported_chemistry_heatmap_w_x", &[("w", &w), ("h", &h), ("path", &path.display())]) /* Exported Chemistry Heatmap ({w}x{h}) -> {path} */;
                 }
                 Err(e) => host.status_message = e,
             }
@@ -1452,20 +1567,20 @@ impl EditorShell {
                     Ok(()) => {
                         host.reloader.watch(save_path.clone());
                         self.content_browser.dirty_rescan = true;
-                        host.status_message = format!("Saved scene -> {}", save_path.display());
+                        host.status_message = tf("shell.saved_scene_save_path", &[("save_path", &save_path.display())]) /* Saved scene -> {save_path} */;
                     }
                     Err(e) => host.status_message = e,
                 }
             } else if let Some(p) = rfd::FileDialog::new()
                 .set_file_name(format!("{safe_name}.ron"))
-                .add_filter("RON Scene", &["ron"])
+                .add_filter(t("shell.ron_scene") /* RON Scene */, &["ron"])
                 .save_file()
             {
                 let doc = SceneDoc::from_world(&host.state.world);
                 match doc.save_ron(&p) {
                     Ok(()) => {
                         host.reloader.watch(p.clone());
-                        host.status_message = format!("Saved & watching {}", p.display());
+                        host.status_message = tf("shell.saved_watching_p", &[("p", &p.display())]) /* Saved & watching {p} */;
                     }
                     Err(e) => host.status_message = e,
                 }
@@ -1476,11 +1591,7 @@ impl EditorShell {
                 match save_entity_as_prefab(&bp, &out_path) {
                     Ok(()) => {
                         self.content_browser.dirty_rescan = true;
-                        host.status_message = format!(
-                            "Saved Prefab '{}' -> {}",
-                            bp.name,
-                            out_path.display()
-                        );
+                        host.status_message = tf("shell.saved_prefab_name_out_path", &[("name", &bp.name), ("out_path", &out_path.display())]) /* Saved Prefab '{name}' -> {out_path} */;
                     }
                     Err(e) => host.status_message = e,
                 }
@@ -1543,7 +1654,9 @@ impl EditorShell {
                         }
                         self.selected_entity = Some(gid);
                         self.outliner_ui.multi_selected = vec![gid];
-                        host.status_message = format!("Created CSG {op:?} Group (#{}) from {} entities", gid.0, ids.len());
+                        let count = ids.len();
+                        let group_id = gid.0;
+                        host.status_message = tf("shell.created_csg_op_group_group", &[("op", &format!("{:?}", op)), ("group_id", &group_id), ("count", &count)]) /* Created CSG {op} Group (#{group_id}) from {count} entities */;
                     }
                 }
             }
@@ -1557,7 +1670,7 @@ impl EditorShell {
                     None,
                 );
                 if wb.splats.is_empty() {
-                    host.status_message = format!("Freeze skipped: '{}' has 0 splats", bp.name);
+                    host.status_message = tf("shell.freeze_skipped_name_has_0", &[("name", &bp.name)]) /* Freeze skipped: '{name}' has 0 splats */;
                 } else {
                     let safe_name: String = bp
                         .name
@@ -1607,15 +1720,11 @@ impl EditorShell {
                                 None,
                             );
                             self.content_browser.dirty_rescan = true;
-                            host.status_message = format!(
-                                "Frozen '{}' -> {} ({} splats, {:.1} KB)",
-                                bp.name,
-                                uri,
-                                stats.splat_count,
-                                stats.file_bytes as f32 / 1024.0
-                            );
+                            host.status_message = tf("shell.frozen_name_uri_splat_count", &[("name", &bp.name), ("uri", &uri), ("splat_count", &stats.splat_count), ("f32", &format!("{:.1}", stats.file_bytes as f32 / 1024.0))]) /* Frozen '{name}' -> {uri} ({splat_count} splats, {f32} KB) */;
                         }
-                        Err(e) => host.status_message = format!("Freeze to .spxg2 failed: {e}"),
+                        Err(e) => {
+                            host.status_message = tf("shell.freeze_to_spxg2_failed_e", &[("e", &e)]) /* Freeze to .spxg2 failed: {e} */;
+                        }
                     }
                 }
             }
@@ -1641,12 +1750,16 @@ impl EditorShell {
                             if let Some(ent) = rec.affected_entity {
                                 self.selected_entity = Some(ent);
                             }
-                            host.status_message = format!("Dropped Prefab {uri}: {}", rec.message);
+                            host.status_message = tf("shell.dropped_prefab_uri_message", &[("uri", &uri), ("message", &rec.message)]) /* Dropped Prefab {uri}: {message} */;
                         }
-                        Err(e) => host.status_message = format!("Drop Prefab {uri} failed: {e}"),
+                        Err(e) => {
+                            host.status_message = tf("shell.drop_prefab_uri_failed_e", &[("uri", &uri), ("e", &e)]) /* Drop Prefab {uri} failed: {e} */;
+                        }
                     }
                 }
-                Err(e) => host.status_message = format!("Failed loading Prefab {uri}: {e}"),
+                Err(e) => {
+                    host.status_message = tf("shell.failed_loading_prefab_uri_e", &[("uri", &uri), ("e", &e)]) /* Failed loading Prefab {uri}: {e} */;
+                }
             }
         }
         if out.init_export_presets {
@@ -1656,21 +1769,21 @@ impl EditorShell {
                 match doc.save_ron(&target_path) {
                     Ok(()) => {
                         self.content_browser.dirty_rescan = true;
-                        host.status_message =
-                            format!("Initialized {}", target_path.display());
+                        host.status_message = tf("shell.initialized_target_path", &[("target_path", &target_path.display())]) /* Initialized {target_path} */;
                     }
-                    Err(e) => host.status_message = format!("Failed writing export_presets.ron: {e}"),
+                    Err(e) => {
+                        host.status_message = tf("shell.failed_writing_export_presets_ron", &[("e", &e)]) /* Failed writing export_presets.ron: {e} */;
+                    }
                 }
             } else {
-                host.status_message =
-                    "Cannot initialize export_presets.ron in a read-only .splaxpak project".into();
+                host.status_message = t("shell.cannot_initialize_export_presets_ron") /* Cannot initialize export_presets.ron in a read-only .splaxpak project */
+                .into();
             }
         }
         if let Some(target) = out.run_build_target {
             let root = host.project.vfs.project_root().map(Path::to_path_buf);
             spawn_background_splax_build(root, target.clone());
-            host.status_message =
-                format!("Started `splax build --target {target}` (see Output Log)...");
+            host.status_message = tf("shell.started_splax_build_target_target", &[("target", &target)]) /* Started `splax build --target {target}` (see Output Log)... */;
         }
         if out.reload_scripts {
             self.editor_scripts.reload(host.project.vfs.as_ref());
@@ -1683,7 +1796,9 @@ impl EditorShell {
                 None,
             ) {
                 Ok(rec) => host.status_message = rec.message,
-                Err(e) => host.status_message = format!("Script reload failed: {e}"),
+                Err(e) => {
+                    host.status_message = tf("shell.script_reload_failed_e", &[("e", &e)]) /* Script reload failed: {e} */;
+                }
             }
         }
         if out.regen_luau_stubs {
@@ -1708,14 +1823,16 @@ impl EditorShell {
                 match res {
                     Ok(()) => {
                         self.content_browser.dirty_rescan = true;
-                        host.status_message =
-                            "Regenerated .splax/types/splax.d.luau & .luaurc".into();
+                        host.status_message = t("shell.regenerated_splax_types_splax_d") /* Regenerated .splax/types/splax.d.luau & .luaurc */
+                        .into();
                     }
-                    Err(e) => host.status_message = format!("Failed writing Luau stubs: {e}"),
+                    Err(e) => {
+                        host.status_message = tf("shell.failed_writing_luau_stubs_e", &[("e", &e)]) /* Failed writing Luau stubs: {e} */;
+                    }
                 }
             } else {
-                host.status_message =
-                    "Cannot write Luau stubs into a read-only .splaxpak project".into();
+                host.status_message = t("shell.cannot_write_luau_stubs_into") /* Cannot write Luau stubs into a read-only .splaxpak project */
+                .into();
             }
         }
 
@@ -1750,10 +1867,10 @@ impl EditorShell {
                         duration_sec,
                         looping,
                     });
-                    host.status_message = format!("Auditioning {uri}");
+                    host.status_message = tf("shell.auditioning_uri", &[("uri", &uri)]) /* Auditioning {uri} */;
                 }
                 Err(e) => {
-                    host.status_message = format!("Audio preview failed for {uri}: {e}");
+                    host.status_message = tf("shell.audio_preview_failed_uri_e", &[("uri", &uri), ("e", &e)]) /* Audio preview failed for {uri}: {e} */;
                 }
             }
         }
@@ -1768,14 +1885,15 @@ impl EditorShell {
                             self.editor_scripts.reload(host.project.vfs.as_ref());
                             self.related_assets_cache.clear();
                         }
-                        host.status_message = format!("Saved res://{rel_path}");
+                        host.status_message = tf("shell.saved_res_rel_path", &[("rel_path", &rel_path)]) /* Saved res://{rel_path} */;
                     }
                     Err(e) => {
-                        host.status_message = format!("Failed saving res://{rel_path}: {e}");
+                        host.status_message = tf("shell.failed_saving_res_rel_path", &[("rel_path", &rel_path), ("e", &e)]) /* Failed saving res://{rel_path}: {e} */;
                     }
                 }
             } else {
-                host.status_message = "Cannot save in read-only .splaxpak project".into();
+                host.status_message = t("shell.cannot_save_read_only_splaxpak") /* Cannot save in read-only .splaxpak project */
+                .into();
             }
         }
         if let Some(rel_path) = pa.open_in_viewer {
@@ -1800,7 +1918,7 @@ impl EditorShell {
                 Transform::default(),
             ) {
                 self.selected_entity = Some(eid);
-                host.status_message = format!("Imported {} '{}' ({} splats)", fmt.label(), name, count);
+                host.status_message = tf("shell.imported_label_name_count_splats_2", &[("label", &fmt.label()), ("name", &name), ("count", &count)]) /* Imported {label} '{name}' ({count} splats) */;
             }
         }
         if let Some(uri) = pa.spawn_sprite_uri {
@@ -1837,7 +1955,7 @@ impl EditorShell {
                 if let Some(eid) = rec.affected_entity {
                     self.selected_entity = Some(eid);
                 }
-                host.status_message = format!("Spawned 2.5D Sprite from {uri}");
+                host.status_message = tf("shell.spawned_2_5d_sprite_from", &[("uri", &uri)]) /* Spawned 2.5D Sprite from {uri} */;
             }
         }
         if let Some(uri) = pa.spawn_audio_uri {
@@ -1870,7 +1988,7 @@ impl EditorShell {
                 if let Some(eid) = rec.affected_entity {
                     self.selected_entity = Some(eid);
                 }
-                host.status_message = format!("Spawned AudioSource for {uri}");
+                host.status_message = tf("shell.spawned_audiosource_for_uri", &[("uri", &uri)]) /* Spawned AudioSource for {uri} */;
             }
         }
         if let Some(uri) = pa.spawn_vfx_uri {
@@ -1907,7 +2025,7 @@ impl EditorShell {
                 if let Some(eid) = rec.affected_entity {
                     self.selected_entity = Some(eid);
                 }
-                host.status_message = format!("Spawned VFX Emitter for {uri}");
+                host.status_message = tf("shell.spawned_vfx_emitter_for_uri", &[("uri", &uri)]) /* Spawned VFX Emitter for {uri} */;
             }
         }
         if let Some(uri) = pa.spawn_sequencer_uri {
@@ -1940,7 +2058,7 @@ impl EditorShell {
                 if let Some(eid) = rec.affected_entity {
                     self.selected_entity = Some(eid);
                 }
-                host.status_message = format!("Spawned Sequencer for {uri}");
+                host.status_message = tf("shell.spawned_sequencer_for_uri", &[("uri", &uri)]) /* Spawned Sequencer for {uri} */;
             }
         }
         if let Some(uri) = pa.attach_script_uri {
@@ -1956,7 +2074,7 @@ impl EditorShell {
                     },
                     None,
                 );
-                host.status_message = format!("Attached {uri} to Entity #{}", eid.0);
+                host.status_message = tf("shell.attached_uri_to_entity_eid", &[("uri", &uri), ("eid", &eid.0)]) /* Attached {uri} to Entity #{eid} */;
             }
         }
         if pa.reload_scripts {
@@ -2046,6 +2164,7 @@ fn apply_content_browser_actions(
 struct StudioTabViewer<'a> {
     host: &'a mut EngineHost,
     viewport: &'a EditorViewport,
+    runtime_viewport: &'a EditorViewport,
     selected_entity: &'a mut Option<EntityId>,
     play_tool: PlayTool,
     viewport_tool_tab: &'a mut ViewportToolTab,
@@ -2071,6 +2190,7 @@ struct StudioTabViewer<'a> {
     env_panel_ui: &'a mut EnvironmentPanelState,
     post_panel_ui: &'a mut PostProcessPanelState,
     project_ui: &'a mut ProjectUiState,
+    runtime_ui: &'a mut RuntimeViewState,
     collapsed_nodes: &'a mut HashSet<EntityId>,
     checkpoint_name: &'a mut String,
     out: &'a mut EditorFrameOutput,
@@ -2086,6 +2206,7 @@ impl TabViewer for StudioTabViewer<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab {
             EditorTab::Viewport => self.ui_viewport(ui),
+            EditorTab::Runtime => self.ui_runtime(ui),
             EditorTab::AssetViewer => self.ui_asset_viewer(ui),
             EditorTab::Hierarchy => self.ui_hierarchy(ui),
             EditorTab::PlaceActors => self.ui_place_actors(ui),
@@ -2139,10 +2260,13 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::AgentPipeline => {
                 ui.vertical_centered(|ui| {
                     ui.add_space(24.0);
-                    ui.heading("Agent Harness moved to External Window");
-                    ui.label("Launch `splax-harness` via Tools -> Launch Agent Harness (External Window).");
+                    ui.heading(t("shell.agent_harness_moved_external_window") /* Agent Harness moved to External Window */);
+                    ui.label(t("shell.launch_splax_harness_via_tools") /* Launch `splax-harness` via Tools -> Launch Agent Harness (External Window). */);
                     ui.add_space(8.0);
-                    if ui.button("Launch External Agent Harness").clicked() {
+                    if ui
+                        .button(t("shell.launch_external_agent_harness") /* Launch External Agent Harness */)
+                        .clicked()
+                    {
                         self.out.launch_external_harness = true;
                     }
                 });
@@ -2172,7 +2296,536 @@ impl TabViewer for StudioTabViewer<'_> {
 }
 
 impl StudioTabViewer<'_> {
+    /// Dedicated Unity-style `RunTime` (Game) window:
+    /// - Renders strictly through the active Game Camera (`CameraBrain` / `VirtualCameraComp` / primary `CameraComp`)
+    /// - Zero editor gizmos or selection outlines; displays live `UiCanvasComp` HUD
+    /// - Captures Play-mode mouse position, delta, buttons, and scroll wheel cleanly into `host.input`
+    /// - Provides aspect-ratio letterboxing, Maximize-on-Play, Mute Audio, and live Stats HUD
+    fn ui_runtime(&mut self, ui: &mut egui::Ui) {
+        self.out.runtime_viewport_visible = true;
+        let is_playing = self.host.mode.is_playing();
+        let is_paused = matches!(self.host.mode, engine_runtime::host::EngineMode::Play { paused: true });
+
+        // ── Unity-Style RunTime Top Control Bar ──
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            let (badge_text, badge_col) = if is_paused {
+                (t("shell.runtime.status_paused") /* ⏸ PAUSED */, theme::PAUSE_AMBER)
+            } else if is_playing {
+                (t("shell.runtime.status_playing") /* ● PLAYING */, theme::PLAY_GREEN)
+            } else {
+                (t("shell.runtime.status_preview") /* ● PREVIEW */, theme::TEXT_MUTED)
+            };
+            ui.label(egui::RichText::new(badge_text).size(11.0).strong().color(badge_col));
+
+            ui.separator();
+
+            // Quick Transport (Play / Pause / Step / Stop)
+            if icons::icon_label_button(
+                ui,
+                IconKind::Play,
+                if is_playing && !is_paused {
+                    theme::PLAY_GREEN
+                } else {
+                    theme::TEXT_PRIMARY
+                },
+                "",
+                is_playing && !is_paused,
+            )
+            .on_hover_text(t("shell.runtime.play_tooltip") /* Play in RunTime window (F5) */)
+            .clicked()
+            {
+                self.out.commands.push((
+                    EngineCommand::SetSimControl {
+                        control: SimControl::Play,
+                    },
+                    None,
+                ));
+            }
+            if icons::icon_label_button(
+                ui,
+                IconKind::Pause,
+                if is_paused {
+                    theme::PAUSE_AMBER
+                } else {
+                    theme::TEXT_PRIMARY
+                },
+                "",
+                is_paused,
+            )
+            .on_hover_text(t("shell.runtime.pause_tooltip") /* Pause / Resume Play */)
+            .clicked()
+            {
+                self.out.commands.push((
+                    EngineCommand::SetSimControl {
+                        control: SimControl::Pause,
+                    },
+                    None,
+                ));
+            }
+            if icons::icon_label_button(ui, IconKind::Step, theme::TEXT_PRIMARY, "", false)
+                .on_hover_text(t("shell.runtime.step_tooltip") /* Step One Frame */)
+                .clicked()
+            {
+                self.out.commands.push((
+                    EngineCommand::StepSim {
+                        frames: 1,
+                        dt: None,
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .add_enabled_ui(is_playing, |ui| {
+                    icons::icon_label_button(
+                        ui,
+                        IconKind::Stop,
+                        if is_playing {
+                            theme::ERROR_RED
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                        "",
+                        false,
+                    )
+                    .on_hover_text(t("shell.runtime.stop_tooltip") /* Stop Play & Return to Scene (F5) */)
+                })
+                .inner
+                .clicked()
+            {
+                self.out.commands.push((
+                    EngineCommand::SetSimControl {
+                        control: SimControl::Stop,
+                    },
+                    None,
+                ));
+            }
+
+            ui.separator();
+
+            // Aspect Ratio selector
+            egui::ComboBox::from_id_salt("runtime_aspect_preset")
+                .width(105.0)
+                .selected_text(self.runtime_ui.aspect.label())
+                .show_ui(ui, |ui| {
+                    for &preset in RuntimeAspectPreset::ALL {
+                        ui.selectable_value(&mut self.runtime_ui.aspect, preset, preset.label());
+                    }
+                });
+
+            // Maximize on Play
+            ui.toggle_value(
+                &mut self.runtime_ui.maximize_on_play,
+                t("shell.runtime.maximize_on_play") /* Maximize on Play */,
+            )
+            .on_hover_text(t("shell.runtime.maximize_on_play_tip") /* Automatically maximize RunTime while playing and restore layout on Stop */);
+
+            // Mute Audio
+            if ui
+                .toggle_value(
+                    &mut self.runtime_ui.mute_audio,
+                    t("shell.runtime.mute_audio") /* Mute */,
+                )
+                .changed()
+            {
+                self.out.commands.push((
+                    EngineCommand::AudioBusSet {
+                        bus: "Master".to_string(),
+                        volume_db: None,
+                        mute: Some(self.runtime_ui.mute_audio),
+                        solo: None,
+                        bypass_fx: None,
+                    },
+                    None,
+                ));
+            }
+
+            // Stats HUD toggle
+            ui.toggle_value(
+                &mut self.runtime_ui.show_stats,
+                t("shell.runtime.stats") /* Stats */,
+            );
+
+            // Cinemachine Camera Debug Guides toggle (Dead/Soft Zone + Lookahead + Scene 3D Trajectory)
+            ui.toggle_value(
+                &mut self.runtime_ui.show_camera_debug,
+                t("shell.runtime.cam_debug") /* Cam Debug */,
+            )
+            .on_hover_text(t("shell.runtime.cam_debug_tip") /* Show Unity Cinemachine Dead/Soft Zone guides, lookahead & Scene 3D trajectory cage */);
+
+            // Live Cinemachine / A Short Hike Camera Tuner Drawer toggle
+            ui.toggle_value(
+                &mut self.runtime_ui.show_camera_tuner,
+                t("shell.runtime.cam_tuner") /* Cam Tuner */,
+            )
+            .on_hover_text(t("shell.runtime.cam_tuner_tip") /* Open live Cinemachine & A Short Hike camera tuning drawer (live in Edit & Play) */);
+
+            // Active Game Camera readout (right-aligned)
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let cam_label = match self.host.active_game_camera_name() {
+                    Some(name) => tf("shell.runtime.cam_badge", &[("name", &name)]) /* Cam: {name} */,
+                    None => t("shell.runtime.no_game_cam") /* Fallback View (No Camera Comp) */.to_string(),
+                };
+                ui.label(
+                    egui::RichText::new(cam_label)
+                        .size(10.5)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+        });
+        ui.separator();
+
+        // ── Letterboxed RunTime Canvas ──
+        let avail = ui.available_size();
+        let (outer_rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+        ui.painter().rect_filled(outer_rect, 0.0, egui::Color32::from_rgb(10, 12, 16));
+
+        let display_size = if let Some(target_aspect) = self.runtime_ui.aspect.ratio() {
+            let cur_aspect = outer_rect.width() / outer_rect.height().max(1.0);
+            if cur_aspect > target_aspect {
+                let h = outer_rect.height().max(64.0);
+                egui::vec2((h * target_aspect).max(64.0), h)
+            } else {
+                let w = outer_rect.width().max(64.0);
+                egui::vec2(w, (w / target_aspect).max(64.0))
+            }
+        } else {
+            egui::vec2(outer_rect.width().max(64.0), outer_rect.height().max(64.0))
+        };
+        let display_rect = egui::Rect::from_center_size(outer_rect.center(), display_size);
+
+        let ppp = ui.ctx().pixels_per_point();
+        let phys_w = (display_rect.width() * ppp).round().max(64.0) as u32;
+        let phys_h = (display_rect.height() * ppp).round().max(64.0) as u32;
+        self.out.desired_runtime_viewport_size = Some((phys_w, phys_h));
+
+        let resp = ui.put(
+            display_rect,
+            egui::Image::new((self.runtime_viewport.texture_id, display_rect.size()))
+                .sense(egui::Sense::click_and_drag()),
+        );
+        self.out.runtime_viewport_hovered = resp.hovered();
+
+        // Subtle emerald border while live Playing so it's unmistakable from the Scene tab
+        if is_playing {
+            let stroke_col = if is_paused {
+                theme::PAUSE_AMBER.gamma_multiply(0.75)
+            } else {
+                theme::PLAY_GREEN.gamma_multiply(0.75)
+            };
+            ui.painter().rect_stroke(
+                display_rect.shrink(1.0),
+                0.0,
+                egui::Stroke::new(2.0_f32, stroke_col),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        // ── Play-mode Mouse & Focus Forwarding to `host.input` (zero editor orbit hijacking!) ──
+        if is_playing {
+            if resp.clicked() || resp.drag_started() {
+                self.runtime_ui.focused = true;
+            }
+            let pointer_active = resp.hovered()
+                || resp.dragged()
+                || resp.is_pointer_button_down_on()
+                || self.runtime_ui.focused;
+            if pointer_active && !ui.ctx().wants_keyboard_input() {
+                ui.input(|i| {
+                    if let Some(pos) = i.pointer.latest_pos() {
+                        let lx = (pos.x - display_rect.min.x).clamp(0.0, display_rect.width());
+                        let ly = (pos.y - display_rect.min.y).clamp(0.0, display_rect.height());
+                        self.host.input.mouse_pos = [lx * ppp, ly * ppp];
+                    }
+                    if resp.hovered() || resp.dragged() || resp.is_pointer_button_down_on() {
+                        let delta = i.pointer.delta();
+                        if delta.x.abs() > 1e-4 || delta.y.abs() > 1e-4 {
+                            self.host.input.add_mouse_delta(delta.x, delta.y);
+                        }
+                        self.host
+                            .input
+                            .set_mouse_button(0, i.pointer.primary_down());
+                        self.host
+                            .input
+                            .set_mouse_button(1, i.pointer.secondary_down());
+                        self.host
+                            .input
+                            .set_mouse_button(2, i.pointer.middle_down());
+                        let scroll = i.raw_scroll_delta.y;
+                        if scroll.abs() > 0.01 {
+                            self.host.input.add_mouse_wheel(scroll / 40.0);
+                        }
+                    } else {
+                        self.host.input.set_mouse_button(0, false);
+                        self.host.input.set_mouse_button(1, false);
+                        self.host.input.set_mouse_button(2, false);
+                    }
+                });
+            }
+        }
+
+        // ── Optional Unity-Style RunTime Stats Overlay ──
+        if self.runtime_ui.show_stats {
+            let stats_rect = egui::Rect::from_min_size(
+                egui::pos2(display_rect.right() - 228.0, display_rect.top() + 10.0),
+                egui::vec2(218.0, 66.0),
+            );
+            ui.painter().rect_filled(
+                stats_rect,
+                egui::CornerRadius::same(5),
+                egui::Color32::from_rgba_unmultiplied(14, 17, 24, 212),
+            );
+            ui.painter().rect_stroke(
+                stats_rect,
+                egui::CornerRadius::same(5),
+                egui::Stroke::new(1.0_f32, theme::BORDER_STRONG),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                egui::pos2(stats_rect.left() + 8.0, stats_rect.top() + 12.0),
+                egui::Align2::LEFT_CENTER,
+                t("shell.runtime.stats_title") /* RunTime Stats */,
+                egui::FontId::proportional(11.0),
+                theme::ACCENT_BLUE,
+            );
+            ui.painter().text(
+                egui::pos2(stats_rect.left() + 8.0, stats_rect.top() + 31.0),
+                egui::Align2::LEFT_CENTER,
+                tf(
+                    "shell.runtime.stats_fps",
+                    &[
+                        ("fps", &format!("{:.1}", self.host.fps_smooth)),
+                        ("ms", &format!("{:.2}", self.host.frame_ms)),
+                    ],
+                ) /* FPS: {fps} ({ms} ms) */,
+                egui::FontId::monospace(10.5),
+                theme::TEXT_PRIMARY,
+            );
+            let splats = self.host.pool.splat_count;
+            ui.painter().text(
+                egui::pos2(stats_rect.left() + 8.0, stats_rect.top() + 50.0),
+                egui::Align2::LEFT_CENTER,
+                tf(
+                    "shell.runtime.stats_res",
+                    &[("w", &phys_w), ("h", &phys_h), ("splats", &splats)],
+                ) /* Res: {w}×{h}  Splats: {splats} */,
+                egui::FontId::monospace(10.5),
+                theme::TEXT_SECONDARY,
+            );
+        }
+
+        // ── Optional Unity Cinemachine Game Window Guides (Dead/Soft Zone + Lookahead + Telemetry) ──
+        if self.runtime_ui.show_camera_debug {
+            if let Some(tele) = self.host.active_camera_telemetry() {
+                let game_cam = self.host.game_camera();
+                crate::gizmos::GizmoSystem::draw_cinemachine_runtime_guides(
+                    ui,
+                    display_rect,
+                    &game_cam,
+                    &tele,
+                );
+            }
+        }
+
+        // ── Optional Live Cinemachine / A Short Hike Camera Tuner Panel (Works LIVE in Edit & Play!) ──
+        if self.runtime_ui.show_camera_tuner {
+            if let Some((vcam_id, mut vc)) = self.host.active_virtual_camera_comp() {
+                let mut changed = false;
+                let mut clear_trail = false;
+                egui::Window::new(t("shell.runtime.tuner_title") /* Cinemachine / A Short Hike Live Tuner */)
+                    .id(egui::Id::new("splax_runtime_cinemachine_tuner"))
+                    .collapsible(true)
+                    .resizable(false)
+                    .default_width(310.0)
+                    .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -44.0))
+                    .show(ui.ctx(), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button(t("shell.runtime.tuner_preset_short_hike") /* A Short Hike Airy */)
+                                .clicked()
+                            {
+                                let tgt = match vc.body {
+                                    engine_cinematics::CameraBodyMode::ThirdPersonOrbit { target_entity, .. }
+                                    | engine_cinematics::CameraBodyMode::FollowTarget { target_entity, .. } => target_entity,
+                                    _ => 1,
+                                };
+                                vc.body = engine_cinematics::CameraBodyMode::third_person_short_hike(tgt);
+                                vc.lens.fov_y_deg = 43.0;
+                                changed = true;
+                            }
+                            if ui
+                                .small_button(t("shell.runtime.tuner_preset_ots") /* Over-Shoulder */)
+                                .clicked()
+                            {
+                                if let engine_cinematics::CameraBodyMode::ThirdPersonOrbit {
+                                    ref mut distance,
+                                    ref mut pitch_deg,
+                                    ref mut shoulder_offset,
+                                    ref mut dead_zone_size,
+                                    ref mut lookahead_time,
+                                    ..
+                                } = vc.body
+                                {
+                                    *distance = 5.4;
+                                    *pitch_deg = 16.0;
+                                    *shoulder_offset = 0.48;
+                                    *dead_zone_size = [0.22, 0.30, 0.22];
+                                    *lookahead_time = 0.24;
+                                    vc.lens.fov_y_deg = 46.0;
+                                    changed = true;
+                                }
+                            }
+                            if ui
+                                .small_button(t("shell.runtime.tuner_preset_bird") /* Scenic Vista */)
+                                .clicked()
+                            {
+                                if let engine_cinematics::CameraBodyMode::ThirdPersonOrbit {
+                                    ref mut distance,
+                                    ref mut pitch_deg,
+                                    ref mut shoulder_offset,
+                                    ref mut speed_zoom_out,
+                                    ..
+                                } = vc.body
+                                {
+                                    *distance = 12.5;
+                                    *pitch_deg = 36.0;
+                                    *shoulder_offset = 0.0;
+                                    *speed_zoom_out = 2.6;
+                                    vc.lens.fov_y_deg = 40.0;
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.separator();
+                        if let engine_cinematics::CameraBodyMode::ThirdPersonOrbit {
+                            ref mut distance,
+                            ref mut pitch_deg,
+                            ref mut shoulder_offset,
+                            ref mut damping_xyz,
+                            ref mut dead_zone_size,
+                            ref mut soft_zone_size,
+                            ref mut lookahead_time,
+                            ref mut lookahead_smoothing,
+                            ref mut rig_bottom_scale,
+                            ref mut rig_top_scale,
+                            ref mut speed_zoom_out,
+                            ref mut speed_fov_boost,
+                            ref mut elevation_pull_back,
+                            ref mut auto_align_strength,
+                            ..
+                        } = vc.body
+                        {
+                            changed |= ui
+                                .add(egui::Slider::new(distance, 3.0..=22.0).text(t("inspector.virtual_camera.distance") /* Distance: */))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(pitch_deg, -10.0..=68.0).text(t("inspector.virtual_camera.yaw_pitch") /* Yaw / Pitch°: */))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut vc.lens.fov_y_deg, 24.0..=80.0).text(t("inspector.virtual_camera.fov") /* FOV: */))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(shoulder_offset, -1.5..=1.5).text(t("inspector.virtual_camera.shoulder_offset") /* Shoulder Offset: */))
+                                .changed();
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.damping_xyz") /* Damping X/Y/Z: */);
+                                for v in damping_xyz.iter_mut() {
+                                    changed |= ui.add(egui::DragValue::new(v).speed(0.15).range(0.0..=30.0)).changed();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.dead_zone") /* Dead Zone X/Y/Z: */);
+                                for v in dead_zone_size.iter_mut() {
+                                    changed |= ui.add(egui::DragValue::new(v).speed(0.02).range(0.0..=4.0)).changed();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.soft_zone") /* Soft Zone X/Y/Z: */);
+                                for v in soft_zone_size.iter_mut() {
+                                    changed |= ui.add(egui::DragValue::new(v).speed(0.04).range(0.1..=8.0)).changed();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.lookahead") /* Lookahead s / Smooth: */);
+                                changed |= ui.add(egui::DragValue::new(lookahead_time).speed(0.02).range(0.0..=1.8)).changed();
+                                changed |= ui.add(egui::DragValue::new(lookahead_smoothing).speed(0.15).range(0.5..=25.0)).changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.rig_scales") /* Rig Curve (Bot/Top): */);
+                                changed |= ui.add(egui::DragValue::new(rig_bottom_scale).speed(0.02).range(0.45..=1.6)).changed();
+                                changed |= ui.add(egui::DragValue::new(rig_top_scale).speed(0.02).range(0.6..=2.2)).changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.speed_zoom_fov") /* Speed Zoom / FOV+: */);
+                                changed |= ui.add(egui::DragValue::new(speed_zoom_out).speed(0.05).range(0.0..=8.0)).changed();
+                                changed |= ui.add(egui::DragValue::new(speed_fov_boost).speed(0.2).range(0.0..=20.0)).changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.elev_align") /* Elev Pull / AutoAlign: */);
+                                changed |= ui.add(egui::DragValue::new(elevation_pull_back).speed(0.03).range(0.0..=2.5)).changed();
+                                changed |= ui.add(egui::DragValue::new(auto_align_strength).speed(0.05).range(0.0..=4.0)).changed();
+                            });
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.runtime_ui.tuner_persist_to_scene,
+                                t("shell.runtime.tuner_persist") /* Keep Edits on Stop */,
+                            );
+                            if ui
+                                .small_button(t("shell.runtime.tuner_clear_trail") /* Clear Trail */)
+                                .clicked()
+                            {
+                                clear_trail = true;
+                            }
+                        });
+                    });
+                if changed {
+                    self.host.patch_live_virtual_camera(
+                        vcam_id,
+                        vc,
+                        self.runtime_ui.tuner_persist_to_scene,
+                    );
+                }
+                if clear_trail {
+                    self.host.camera_brain.recent_eye_trail.clear();
+                }
+            }
+        }
+
+        // ── Bottom Status Hint Pill (Edit preview vs Play focus reminder) ──
+        let hint_text = if !is_playing {
+            Some(t("shell.runtime.edit_preview_hint") /* RunTime Preview · Click ▶ Play (F5) to run */)
+        } else if !self.runtime_ui.focused && !resp.hovered() {
+            Some(t("shell.runtime.click_to_focus_hint") /* Click canvas to focus · WASD Move · Space Jump · RMB Orbit · LMB Action */)
+        } else {
+            None
+        };
+        if let Some(hint) = hint_text {
+            let pill_w = (display_rect.width() - 24.0).clamp(180.0, 520.0);
+            let pill_rect = egui::Rect::from_center_size(
+                egui::pos2(display_rect.center().x, display_rect.bottom() - 22.0),
+                egui::vec2(pill_w, 24.0),
+            );
+            ui.painter().rect_filled(
+                pill_rect,
+                egui::CornerRadius::same(12),
+                egui::Color32::from_rgba_unmultiplied(15, 18, 26, 200),
+            );
+            ui.painter().text(
+                pill_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                hint,
+                egui::FontId::proportional(11.0),
+                theme::TEXT_PRIMARY,
+            );
+        }
+    }
+
     fn ui_viewport(&mut self, ui: &mut egui::Ui) {
+        self.out.scene_viewport_visible = true;
         let active_cam_id = self.host.active_primary_camera().map(|(_, id)| id);
         let active_cam_name = active_cam_id.and_then(|cid| {
             self.host
@@ -2196,10 +2849,10 @@ impl StudioTabViewer<'_> {
                     free_cam_enabled,
                     egui::SelectableLabel::new(
                         self.host.state.camera.projection == ProjectionMode::Orthographic,
-                        "Ortho",
+                        t("shell.ortho") /* Ortho */,
                     ),
                 )
-                .on_hover_text("Editor Viewport free camera: Isometric Orthographic projection")
+                .on_hover_text(t("shell.editor_viewport_free_camera_isometric") /* Editor Viewport free camera: Isometric Orthographic projection */)
                 .clicked()
             {
                 self.out.commands.push((
@@ -2214,10 +2867,10 @@ impl StudioTabViewer<'_> {
                     free_cam_enabled,
                     egui::SelectableLabel::new(
                         self.host.state.camera.projection == ProjectionMode::Perspective,
-                        "Persp",
+                        t("shell.persp") /* Persp */,
                     ),
                 )
-                .on_hover_text("Editor Viewport free camera: Perspective projection")
+                .on_hover_text(t("shell.editor_viewport_free_camera_perspective") /* Editor Viewport free camera: Perspective projection */)
                 .clicked()
             {
                 self.out.commands.push((
@@ -2228,23 +2881,23 @@ impl StudioTabViewer<'_> {
                 ));
             }
             if ui
-                .add_enabled(free_cam_enabled, egui::Button::new("Frame"))
-                .on_hover_text("Frame the Editor Viewport free camera to scene bounds (F)")
+                .add_enabled(free_cam_enabled, egui::Button::new(t("shell.frame") /* Frame */))
+                .on_hover_text(t("shell.frame_editor_viewport_free_camera") /* Frame the Editor Viewport free camera to scene bounds (F) */)
                 .clicked()
             {
                 self.out.commands.push((EngineCommand::FrameCamera, None));
             }
             ui.add_enabled_ui(free_cam_enabled, |ui| {
-                ui.menu_button("Cam ▾", |ui| {
+                ui.menu_button(t("shell.cam") /* Cam ▾ */, |ui| {
                     ui.set_min_width(210.0);
-                    ui.strong("View Presets");
+                    ui.strong(t("shell.view_presets") /* View Presets */);
                     ui.horizontal_wrapped(|ui| {
                         for (label, preset) in [
-                            ("Iso", CameraPreset::Isometric),
-                            ("Persp", CameraPreset::Perspective),
-                            ("Front", CameraPreset::Front),
-                            ("Top", CameraPreset::Top),
-                            ("Side", CameraPreset::Side),
+                            (t("shell.iso") /* Iso */, CameraPreset::Isometric),
+                            (t("shell.persp") /* Persp */, CameraPreset::Perspective),
+                            (t("shell.front") /* Front */, CameraPreset::Front),
+                            (t("shell.top") /* Top */, CameraPreset::Top),
+                            (t("shell.side") /* Side */, CameraPreset::Side),
                         ] {
                             if ui.small_button(label).clicked() {
                                 self.out
@@ -2260,7 +2913,10 @@ impl StudioTabViewer<'_> {
                         ProjectionMode::Perspective => {
                             let mut fov = cam.fov_y_deg;
                             if ui
-                                .add(egui::Slider::new(&mut fov, 15.0..=110.0).text("FOV Y °"))
+                                .add(
+                                    egui::Slider::new(&mut fov, 15.0..=110.0)
+                                        .text(t("shell.fov_y") /* FOV Y ° */),
+                                )
                                 .changed()
                             {
                                 self.out.commands.push((
@@ -2280,7 +2936,7 @@ impl StudioTabViewer<'_> {
                                 .add(
                                     egui::Slider::new(&mut hh, 0.3..=40.0)
                                         .logarithmic(true)
-                                        .text("Ortho Half-H"),
+                                        .text(t("shell.ortho_half_h") /* Ortho Half-H */),
                                 )
                                 .changed()
                             {
@@ -2295,7 +2951,10 @@ impl StudioTabViewer<'_> {
                                 ));
                             }
                             let mut snap = cam.pixel_snap;
-                            if ui.checkbox(&mut snap, "Pixel Grid Snap").changed() {
+                            if ui
+                                .checkbox(&mut snap, t("shell.pixel_grid_snap") /* Pixel Grid Snap */)
+                                .changed()
+                            {
                                 self.out.commands.push((
                                     EngineCommand::SetCamera {
                                         patch: CameraPatch {
@@ -2310,7 +2969,10 @@ impl StudioTabViewer<'_> {
                     }
                     ui.separator();
                     let mut tt = cam.auto_turntable;
-                    if ui.checkbox(&mut tt, "Auto Turntable").changed() {
+                    if ui
+                        .checkbox(&mut tt, t("shell.auto_turntable") /* Auto Turntable */)
+                        .changed()
+                    {
                         self.out.commands.push((
                             EngineCommand::SetCamera {
                                 patch: CameraPatch {
@@ -2326,7 +2988,7 @@ impl StudioTabViewer<'_> {
                         if ui
                             .add(
                                 egui::Slider::new(&mut spd, -3.0..=3.0)
-                                    .text("Turntable Speed"),
+                                    .text(t("shell.turntable_speed") /* Turntable Speed */),
                             )
                             .changed()
                         {
@@ -2347,10 +3009,9 @@ impl StudioTabViewer<'_> {
             ui.separator();
 
             let game_cam_tip = match (active_cam_id, active_cam_name.as_deref()) {
-                (Some(cid), Some(name)) => {
-                    format!("Preview scene Camera entity #{} '{}' in Viewport", cid.0, name)
-                }
-                _ => "No active CameraComp entity in scene (add Camera via + Add)".to_string(),
+                (Some(cid), Some(name)) => tf("shell.preview_scene_camera_entity_cid", &[("cid", &cid.0), ("name", &name)]) /* Preview scene Camera entity #{cid} '{name}' in Viewport */,
+                _ => t("shell.no_active_cameracomp_entity_scene") /* No active CameraComp entity in scene (add Camera via + Add) */
+                .to_string(),
             };
             ui.add_enabled_ui(has_game_cam, |ui| {
                 if icons::icon_label_button(
@@ -2361,7 +3022,7 @@ impl StudioTabViewer<'_> {
                     } else {
                         theme::TEXT_SECONDARY
                     },
-                    "Game Cam",
+                    t("shell.game_cam") /* Game Cam */,
                     previewing_game_cam,
                 )
                 .on_hover_text(game_cam_tip)
@@ -2375,11 +3036,11 @@ impl StudioTabViewer<'_> {
                     let badge = format!(
                         "#{} {}",
                         cid.0,
-                        active_cam_name.as_deref().unwrap_or("Camera")
+                        active_cam_name.as_deref().unwrap_or(t("shell.camera") /* Camera */)
                     );
                     if ui
                         .small_button(egui::RichText::new(badge).color(theme::PAUSE_AMBER))
-                        .on_hover_text("Viewport orbit locked to Game Camera. Click to select Camera in Details.")
+                        .on_hover_text(t("shell.viewport_orbit_locked_game_camera") /* Viewport orbit locked to Game Camera. Click to select Camera in Details. */)
                         .clicked()
                     {
                         *self.selected_entity = Some(cid);
@@ -2392,9 +3053,21 @@ impl StudioTabViewer<'_> {
 
             // W / E / R Transform Gizmo Mode + World/Local Space + Grid/Angle Snap
             for (mode, short, tip) in [
-                (GizmoMode::Translate, "W", "Translate Gizmo (W) — XYZ axes + XY/XZ/YZ planes"),
-                (GizmoMode::Rotate, "E", "Rotate Gizmo (E) — XYZ rings + angle arc"),
-                (GizmoMode::Scale, "R", "Scale Gizmo (R) — XYZ handles + uniform center"),
+                (
+                    GizmoMode::Translate,
+                    "W",
+                    t("shell.translate_gizmo_w_xyz_axes") /* Translate Gizmo (W) — XYZ axes + XY/XZ/YZ planes */,
+                ),
+                (
+                    GizmoMode::Rotate,
+                    "E",
+                    t("shell.rotate_gizmo_e_xyz_rings") /* Rotate Gizmo (E) — XYZ rings + angle arc */,
+                ),
+                (
+                    GizmoMode::Scale,
+                    "R",
+                    t("shell.scale_gizmo_r_xyz_handles") /* Scale Gizmo (R) — XYZ handles + uniform center */,
+                ),
             ] {
                 if ui
                     .selectable_label(self.gizmos.mode == mode, short)
@@ -2404,21 +3077,20 @@ impl StudioTabViewer<'_> {
                     self.gizmos.mode = mode;
                 }
             }
+            let space_label = match self.gizmos.space {
+                GizmoSpace::World => t("shell.world") /* World */,
+                GizmoSpace::Local => t("shell.local") /* Local */,
+            };
             if ui
-                .button(self.gizmos.space.label())
-                .on_hover_text("Toggle Transform Gizmo Space: World / Local (X)")
+                .button(space_label)
+                .on_hover_text(t("shell.toggle_transform_gizmo_space_world") /* Toggle Transform Gizmo Space: World / Local (X) */)
                 .clicked()
             {
                 self.gizmos.space = self.gizmos.space.toggle();
             }
             if ui
-                .selectable_label(self.gizmos.snap.enabled, "🧲 Snap")
-                .on_hover_text(format!(
-                    "Toggle Grid ({:.2}m) / Angle ({:.0}°) / Scale ({:.2}) Snap (or hold Ctrl while dragging)",
-                    self.gizmos.snap.grid_step,
-                    self.gizmos.snap.angle_step_deg,
-                    self.gizmos.snap.scale_step
-                ))
+                .selectable_label(self.gizmos.snap.enabled, t("shell.snap") /* 🧲 Snap */)
+                .on_hover_text(tf("shell.toggle_grid_grid_step_m", &[("grid_step", &format!("{:.2}", self.gizmos.snap.grid_step)), ("angle_step_deg", &format!("{:.0}", self.gizmos.snap.angle_step_deg)), ("scale_step", &format!("{:.2}", self.gizmos.snap.scale_step))]) /* Toggle Grid ({grid_step}m) / Angle ({angle_step_deg}°) / Scale ({scale_step}) Snap (or hold Ctrl while dragging) */)
                 .clicked()
             {
                 self.gizmos.snap.enabled = !self.gizmos.snap.enabled;
@@ -2426,9 +3098,14 @@ impl StudioTabViewer<'_> {
 
             ui.separator();
 
+            let vis_label = match self.gizmos.visibility {
+                GizmoVisibility::Off => t("shell.gizmos_off") /* Gizmos: Off */,
+                GizmoVisibility::Selected => t("shell.gizmos_selected") /* Gizmos: Selected */,
+                GizmoVisibility::All => t("shell.gizmos_all") /* Gizmos: All */,
+            };
             if ui
-                .button(self.gizmos.visibility.label())
-                .on_hover_text("Cycle 3D Viewport Component Gizmos (Off / Selected / All)")
+                .button(vis_label)
+                .on_hover_text(t("shell.cycle_3d_viewport_component_gizmos") /* Cycle 3D Viewport Component Gizmos (Off / Selected / All) */)
                 .clicked()
             {
                 *self.saved_gizmo_visibility = None;
@@ -2448,10 +3125,10 @@ impl StudioTabViewer<'_> {
                 } else {
                     theme::TEXT_SECONDARY
                 },
-                "Game View",
+                t("shell.game_view") /* Game View */,
                 game_view_on,
             )
-            .on_hover_text("Toggle Game View — Hide/Show all Viewport Gizmos (G)")
+            .on_hover_text(t("shell.toggle_game_view_hide_show") /* Toggle Game View — Hide/Show all Viewport Gizmos (G) */)
             .clicked()
             {
                 if let Some(prev) = self.saved_gizmo_visibility.take() {
@@ -2517,11 +3194,11 @@ impl StudioTabViewer<'_> {
                 } else {
                     self.terrain_brush.end_stroke();
                     ui.horizontal(|ui| {
-                        ui.strong("🏔 Terrain Brush:");
+                        ui.strong(t("shell.terrain_brush") /* 🏔 Terrain Brush: */);
                         if is_playing {
-                            ui.weak("Terrain sculpting is available in Edit mode.");
+                            ui.weak(t("shell.terrain_sculpting_available_edit_mode") /* Terrain sculpting is available in Edit mode. */);
                         } else {
-                            ui.weak("Select an active Terrain entity in Hierarchy to sculpt.");
+                            ui.weak(t("shell.select_active_terrain_entity_hierarchy") /* Select an active Terrain entity in Hierarchy to sculpt. */);
                         }
                     });
                 }
@@ -2580,8 +3257,8 @@ impl StudioTabViewer<'_> {
             && !terrain_brush_active
             && !chem_brush_active
             && !destruct_tool_active;
-        let previewing_game_cam = self.host.preview_game_camera && active_cam_id.is_some();
-        let eff_cam = self.host.effective_camera();
+        let previewing_game_cam = !is_playing && self.host.preview_game_camera && active_cam_id.is_some();
+        let eff_cam = self.host.scene_camera();
         let empty_preview = HashMap::new();
         let preview_bones = if is_playing {
             &empty_preview
@@ -2608,6 +3285,32 @@ impl StudioTabViewer<'_> {
             self.host.renderer.virtual_size(),
             &self.host.debug_draw,
         );
+        // Unity Cinemachine + A Short Hike 3D Trajectory Cage in Scene viewport
+        // (visible when Cam Debug is enabled OR when a VirtualCameraComp entity is selected)
+        let selected_is_vcam = (*self.selected_entity).is_some_and(|sid| {
+            self.host
+                .active_world()
+                .hecs_entity(sid)
+                .is_some_and(|e| {
+                    self.host
+                        .active_world()
+                        .ecs
+                        .get::<&engine_cinematics::VirtualCameraComp>(e)
+                        .is_ok()
+                })
+        });
+        if self.runtime_ui.show_camera_debug || selected_is_vcam {
+            if let Some(tele) = self.host.active_camera_telemetry() {
+                self.gizmos.draw_cinemachine_scene_trajectory(
+                    ui,
+                    resp.rect,
+                    &eff_cam,
+                    self.host.renderer.virtual_size(),
+                    &tele,
+                    &self.host.camera_brain.recent_eye_trail,
+                );
+            }
+        }
 
         let mut open_render_debugger = false;
         let debug_overlay_consumed = draw_viewport_debug_overlays(
@@ -2852,9 +3555,9 @@ transform: Transform {
                         egui::StrokeKind::Inside,
                     );
                     let drop_hint = match kind {
-                        crate::content_browser::AssetKind::Prefab => format!("Drop to Spawn Prefab: {drag_uri}"),
-                        crate::content_browser::AssetKind::Mesh3D => format!("Drop to Import 3D Asset: {drag_uri}"),
-                        crate::content_browser::AssetKind::Scene => format!("Drop to Open Scene: {drag_uri}"),
+                        crate::content_browser::AssetKind::Prefab => tf("shell.drop_spawn_prefab_drag_uri", &[("drag_uri", &drag_uri)]) /* Drop to Spawn Prefab: {drag_uri} */,
+                        crate::content_browser::AssetKind::Mesh3D => tf("shell.drop_import_3d_asset_drag", &[("drag_uri", &drag_uri)]) /* Drop to Import 3D Asset: {drag_uri} */,
+                        crate::content_browser::AssetKind::Scene => tf("shell.drop_open_scene_drag_uri", &[("drag_uri", &drag_uri)]) /* Drop to Open Scene: {drag_uri} */,
                         _ => String::new(),
                     };
                     if !drop_hint.is_empty() {
@@ -2946,7 +3649,7 @@ transform: Transform {
                     self.out.save_prefab = Some((eid, out_dir.join(default_name)));
                 } else if let Some(p) = rfd::FileDialog::new()
                     .set_file_name(&default_name)
-                    .add_filter("SplaX Prefab", &["ron"])
+                    .add_filter(t("shell.splax_prefab") /* SplaX Prefab */, &["ron"])
                     .save_file()
                 {
                     self.out.save_prefab = Some((eid, p));
@@ -3006,11 +3709,11 @@ transform: Transform {
                 icons::draw_inline_icon(ui, 32.0, IconKind::Preview, theme::TEXT_MUTED);
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("No asset open in Asset Viewer")
+                    egui::RichText::new(t("shell.no_asset_open_asset_viewer") /* No asset open in Asset Viewer */)
                         .strong()
                         .color(theme::TEXT_SECONDARY),
                 );
-                ui.weak("Double-click any asset in Content Browser or Content Drawer (Ctrl+Space) to inspect it here.");
+                ui.weak(t("shell.double_click_any_asset_content") /* Double-click any asset in Content Browser or Content Drawer (Ctrl+Space) to inspect it here. */);
             });
             return;
         }
@@ -3065,6 +3768,7 @@ transform: Transform {
                                             )
                                             .frame(false),
                                         )
+                                        .on_hover_text(t("shell.close_tab") /* Close tab */)
                                         .clicked()
                                     {
                                         close_idx = Some(idx);

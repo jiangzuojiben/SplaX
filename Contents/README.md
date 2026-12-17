@@ -1,6 +1,6 @@
 # SplaX 测试场景说明文档总索引
 
-本目录汇总了 SplaX 引擎 `scenes/` 下全部 **31 个测试与展示场景** 的技术说明、实体组件清单、Studio 手工验收步骤与自动化回归测试命令。
+本目录汇总了 SplaX 引擎 `scenes/` 下全部 **32 个测试与展示场景** 的技术说明、实体组件清单、Studio 手工验收步骤与自动化回归测试命令。
 
 > **在 SplaX Studio 中使用提示**
 > - 在 `Content Drawer`（`Ctrl+Space`）左侧 Favorites 中点击 `Contents` 即可浏览全部文档；文档中的 `res://scenes/...` 链接可直接点击加载场景，`res://scripts/...` 链接可在 `Asset Viewer` 中直接查看脚本。
@@ -54,12 +54,13 @@
 | Diorama Micro-Motion & Niagara Dust Lab | [diorama_micro_motion_lab.ron](res://scenes/diorama_micro_motion_lab.ron) | [diorama_micro_motion_lab.md](res://Contents/scenes/diorama_micro_motion_lab.md) | 纯 Splat 盆景微场景 5 种 GPU 语义微动（`SemanticMotionComp`）、`gbuf_velocity` 运动矢量与 Niagara 双轨 CPU/GPU Compute 浮点粒子 |
 | Cinematics Studio Lab | [cinematics_studio_lab.ron](res://scenes/cinematics_studio_lab.ron) | [cinematics_studio_lab.md](res://Contents/scenes/cinematics_studio_lab.md) | 多虚拟相机混合、轨道推车 `DollyRail`、弹簧臂防穿墙、多轨 `Sequencer` |
 
-## 五、Gameplay, UI, Input & Audio（玩法、UI、输入与空间音频，4 个）
+## 五、Gameplay, UI, Input & Audio（玩法、UI、输入与空间音频，5 个）
 
 | 场景名称 | 场景文件 | 说明文档 | 核心验证模块 |
 |---|---|---|---|
 | GAS Arena | [gas_arena.ron](res://scenes/gas_arena.ron) | [gas_arena.md](res://Contents/scenes/gas_arena.md) | Gameplay Ability System、Luau 技能与受击脚本、MPM 物理联动 |
 | Gameplay Arena | [gameplay_arena.ron](res://scenes/gameplay_arena.ron) | [gameplay_arena.md](res://Contents/scenes/gameplay_arena.md) | 角色控制器 KCC、台阶攀爬、触发器脚本、2.5D NavGrid 与断桥动态重寻路 |
+| Snow-Spirit White Stoat Painter | [snow_stoat_painter.ron](res://scenes/snow_stoat_painter.ron) | [snow_stoat_painter.md](res://Contents/scenes/snow_stoat_painter.md) | 独立 `RunTime` 窗口、*A Short Hike* + Cinemachine 第三人称相机与调试笼、5 mm 精细 CSG 小白鼬双姿态（直立走/四肢跑）与实时 GPU 挥笔画画 |
 | UI & Input Sandbox | [ui_input_sandbox.ron](res://scenes/ui_input_sandbox.ron) | [ui_input_sandbox.md](res://Contents/scenes/ui_input_sandbox.md) | 多层 `UiCanvas`、世界锚点 UI、焦点阻断、双人 Enhanced Input 与触摸输入 |
 | Audio Showcase | [audio_showcase.ron](res://scenes/audio_showcase.ron) | [audio_showcase.md](res://Contents/scenes/audio_showcase.md) | 3D 空间声源、房间混响 `audio_room`、声学遮挡、水晶门声学门户与爆破开孔 |
 

@@ -1,5 +1,6 @@
 //! UE5-style Tab Registry, Workspace Layout Presets, Window Menu Toggle & `.splax/studio_layout.ron` Persistence.
 
+use crate::i18n::{UiLanguage, t, t_lang};
 use egui_dock::{DockState, NodeIndex, Split};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,8 @@ pub const STUDIO_LAYOUT_REL_PATH: &str = ".splax/studio_layout.ron";
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EditorTab {
     Viewport,
+    #[serde(alias = "Game")]
+    Runtime,
     #[serde(alias = "Outliner")]
     Hierarchy,
     #[serde(alias = "Details")]
@@ -37,6 +40,7 @@ pub enum EditorTab {
 impl EditorTab {
     pub const ALL: &'static [EditorTab] = &[
         EditorTab::Viewport,
+        EditorTab::Runtime,
         EditorTab::AssetViewer,
         EditorTab::Hierarchy,
         EditorTab::Inspector,
@@ -64,28 +68,67 @@ impl EditorTab {
         "Developer & Diagnostics",
     ];
 
-    /// Clean, emoji-free UE5 tab title (icons are drawn as crisp vectors in the tab bar / window menu).
+    /// Clean, emoji-free UE5 tab title (localized; icons are drawn as crisp vectors in the tab bar / window menu).
     pub fn title(self) -> &'static str {
         match self {
-            EditorTab::Viewport => "Viewport",
-            EditorTab::AssetViewer => "Asset Viewer",
-            EditorTab::Hierarchy => "Outliner",
-            EditorTab::Inspector => "Details",
-            EditorTab::PlaceActors => "Place Actors",
-            EditorTab::StyleAndPalette => "Style & Palette",
-            EditorTab::GraphicsSettings => "Graphics Settings",
-            EditorTab::WorldSettings => "World Settings",
-            EditorTab::EnvironmentLighting => "Env & Light",
-            EditorTab::PostProcess => "Post Process",
-            EditorTab::ConsoleAndHistory => "Output Log",
-            EditorTab::Profiler => "Profiler",
-            EditorTab::RenderDebugger => "Render Debugger",
-            EditorTab::AgentPipeline => "Agent Harness",
-            EditorTab::Timeline => "Anim Timeline",
-            EditorTab::Sequencer => "Sequencer",
-            EditorTab::AudioMixer => "Audio Mixer",
-            EditorTab::InputDebugger => "Enhanced Input",
-            EditorTab::ContentBrowser => "Content Browser",
+            EditorTab::Viewport => t("layout.tab.viewport") /* Viewport */,
+            EditorTab::Runtime => t("layout.tab.runtime") /* RunTime */,
+            EditorTab::AssetViewer => t("layout.tab.asset_viewer") /* Asset Viewer */,
+            EditorTab::Hierarchy => t("layout.tab.outliner") /* Outliner */,
+            EditorTab::Inspector => t("layout.tab.details") /* Details */,
+            EditorTab::PlaceActors => t("layout.tab.place_actors") /* Place Actors */,
+            EditorTab::StyleAndPalette => t("layout.tab.style_palette") /* Style & Palette */,
+            EditorTab::GraphicsSettings => t("layout.tab.graphics_settings") /* Graphics Settings */,
+            EditorTab::WorldSettings => t("layout.tab.world_settings") /* World Settings */,
+            EditorTab::EnvironmentLighting => t("layout.tab.env_light") /* Env & Light */,
+            EditorTab::PostProcess => t("layout.tab.post_process") /* Post Process */,
+            EditorTab::ConsoleAndHistory => t("layout.tab.output_log") /* Output Log */,
+            EditorTab::Profiler => t("layout.tab.profiler") /* Profiler */,
+            EditorTab::RenderDebugger => t("layout.tab.render_debugger") /* Render Debugger */,
+            EditorTab::AgentPipeline => t("layout.tab.agent_harness") /* Agent Harness */,
+            EditorTab::Timeline => t("layout.tab.anim_timeline") /* Anim Timeline */,
+            EditorTab::Sequencer => t("layout.tab.sequencer") /* Sequencer */,
+            EditorTab::AudioMixer => t("layout.tab.audio_mixer") /* Audio Mixer */,
+            EditorTab::InputDebugger => t("layout.tab.enhanced_input") /* Enhanced Input */,
+            EditorTab::ContentBrowser => t("layout.tab.content_browser") /* Content Browser */,
+        }
+    }
+
+    /// Stable English title used for bilingual Command Palette keyword search.
+    pub fn title_en(self) -> &'static str {
+        match self {
+            EditorTab::Viewport => t_lang(UiLanguage::EnUs, "layout.tab.viewport") /* Viewport */,
+            EditorTab::Runtime => t_lang(UiLanguage::EnUs, "layout.tab.runtime") /* RunTime */,
+            EditorTab::AssetViewer => t_lang(UiLanguage::EnUs, "layout.tab.asset_viewer") /* Asset Viewer */,
+            EditorTab::Hierarchy => t_lang(UiLanguage::EnUs, "layout.tab.outliner") /* Outliner */,
+            EditorTab::Inspector => t_lang(UiLanguage::EnUs, "layout.tab.details") /* Details */,
+            EditorTab::PlaceActors => t_lang(UiLanguage::EnUs, "layout.tab.place_actors") /* Place Actors */,
+            EditorTab::StyleAndPalette => t_lang(UiLanguage::EnUs, "layout.tab.style_palette") /* Style & Palette */,
+            EditorTab::GraphicsSettings => t_lang(UiLanguage::EnUs, "layout.tab.graphics_settings") /* Graphics Settings */,
+            EditorTab::WorldSettings => t_lang(UiLanguage::EnUs, "layout.tab.world_settings") /* World Settings */,
+            EditorTab::EnvironmentLighting => t_lang(UiLanguage::EnUs, "layout.tab.env_light") /* Env & Light */,
+            EditorTab::PostProcess => t_lang(UiLanguage::EnUs, "layout.tab.post_process") /* Post Process */,
+            EditorTab::ConsoleAndHistory => t_lang(UiLanguage::EnUs, "layout.tab.output_log") /* Output Log */,
+            EditorTab::Profiler => t_lang(UiLanguage::EnUs, "layout.tab.profiler") /* Profiler */,
+            EditorTab::RenderDebugger => t_lang(UiLanguage::EnUs, "layout.tab.render_debugger") /* Render Debugger */,
+            EditorTab::AgentPipeline => t_lang(UiLanguage::EnUs, "layout.tab.agent_harness") /* Agent Harness */,
+            EditorTab::Timeline => t_lang(UiLanguage::EnUs, "layout.tab.anim_timeline") /* Anim Timeline */,
+            EditorTab::Sequencer => t_lang(UiLanguage::EnUs, "layout.tab.sequencer") /* Sequencer */,
+            EditorTab::AudioMixer => t_lang(UiLanguage::EnUs, "layout.tab.audio_mixer") /* Audio Mixer */,
+            EditorTab::InputDebugger => t_lang(UiLanguage::EnUs, "layout.tab.enhanced_input") /* Enhanced Input */,
+            EditorTab::ContentBrowser => t_lang(UiLanguage::EnUs, "layout.tab.content_browser") /* Content Browser */,
+        }
+    }
+
+    /// Localized display heading for a `MENU_GROUPS` key.
+    pub fn menu_group_label(group: &'static str) -> &'static str {
+        match group {
+            "Core Level Editor" => t("layout.tab_group.core_level_editor") /* Core Level Editor */,
+            "Scene & Lookdev" => t("layout.tab_group.scene_lookdev") /* Scene & Lookdev */,
+            "Cinematics & Animation" => t("layout.tab_group.cinematics_animation") /* Cinematics & Animation */,
+            "Audio & Input" => t("layout.tab_group.audio_input") /* Audio & Input */,
+            "Developer & Diagnostics" => t("layout.tab_group.developer_diagnostics") /* Developer & Diagnostics */,
+            other => other,
         }
     }
 
@@ -96,6 +139,7 @@ impl EditorTab {
     pub fn menu_group(self) -> &'static str {
         match self {
             EditorTab::Viewport
+            | EditorTab::Runtime
             | EditorTab::AssetViewer
             | EditorTab::Hierarchy
             | EditorTab::Inspector
@@ -148,30 +192,41 @@ impl WorkspacePreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            WorkspacePreset::DefaultUe5 => "UE5 Default (Level Edit)",
-            WorkspacePreset::ClassicThreeColumn => "Classic 3-Column",
-            WorkspacePreset::CinematicsAndVfx => "Cinematics & VFX",
-            WorkspacePreset::PaintingAndTerrain => "Painting & Terrain",
-            WorkspacePreset::ScriptingAndDebug => "Scripting & Debug",
-            WorkspacePreset::AudioAndMixing => "Audio & Mixing",
+            WorkspacePreset::DefaultUe5 => t("layout.workspace.ue5_default_level_edit") /* UE5 Default (Level Edit) */,
+            WorkspacePreset::ClassicThreeColumn => t("layout.workspace.classic_3_column") /* Classic 3-Column */,
+            WorkspacePreset::CinematicsAndVfx => t("layout.workspace.cinematics_vfx") /* Cinematics & VFX */,
+            WorkspacePreset::PaintingAndTerrain => t("layout.workspace.painting_terrain") /* Painting & Terrain */,
+            WorkspacePreset::ScriptingAndDebug => t("layout.workspace.scripting_debug") /* Scripting & Debug */,
+            WorkspacePreset::AudioAndMixing => t("layout.workspace.audio_mixing") /* Audio & Mixing */,
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            WorkspacePreset::DefaultUe5 => t_lang(UiLanguage::EnUs, "layout.workspace.ue5_default_level_edit") /* UE5 Default (Level Edit) */,
+            WorkspacePreset::ClassicThreeColumn => t_lang(UiLanguage::EnUs, "layout.workspace.classic_3_column") /* Classic 3-Column */,
+            WorkspacePreset::CinematicsAndVfx => t_lang(UiLanguage::EnUs, "layout.workspace.cinematics_vfx") /* Cinematics & VFX */,
+            WorkspacePreset::PaintingAndTerrain => t_lang(UiLanguage::EnUs, "layout.workspace.painting_terrain") /* Painting & Terrain */,
+            WorkspacePreset::ScriptingAndDebug => t_lang(UiLanguage::EnUs, "layout.workspace.scripting_debug") /* Scripting & Debug */,
+            WorkspacePreset::AudioAndMixing => t_lang(UiLanguage::EnUs, "layout.workspace.audio_mixing") /* Audio & Mixing */,
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            WorkspacePreset::DefaultUe5 => "Maximized Viewport + Top-Right Outliner + Bottom-Right Details (Drawers for Content & Log)",
-            WorkspacePreset::ClassicThreeColumn => "Left Outliner + Center Viewport + Right Details + Bottom Output Log & Content",
-            WorkspacePreset::CinematicsAndVfx => "Viewport + Bottom Sequencer & Timeline + Right Outliner & Details",
-            WorkspacePreset::PaintingAndTerrain => "Viewport + Right Style & Palette / Details / World Settings + Left Place Actors",
-            WorkspacePreset::ScriptingAndDebug => "Viewport + Right Outliner & Details + Bottom Output Log, Profiler & Input",
-            WorkspacePreset::AudioAndMixing => "Viewport + Bottom Audio Mixer & Output Log + Right Outliner & Details",
+            WorkspacePreset::DefaultUe5 => t("layout.workspace_desc.maximized_viewport_top_right_outliner") /* Maximized Viewport + Top-Right Outliner + Bottom-Right Details (Drawers for Content & Log) */,
+            WorkspacePreset::ClassicThreeColumn => t("layout.workspace_desc.left_outliner_center_viewport_right") /* Left Outliner + Center Viewport + Right Details + Bottom Output Log & Content */,
+            WorkspacePreset::CinematicsAndVfx => t("layout.workspace_desc.viewport_bottom_sequencer_timeline_right") /* Viewport + Bottom Sequencer & Timeline + Right Outliner & Details */,
+            WorkspacePreset::PaintingAndTerrain => t("layout.workspace_desc.viewport_right_style_palette_details") /* Viewport + Right Style & Palette / Details / World Settings + Left Place Actors */,
+            WorkspacePreset::ScriptingAndDebug => t("layout.workspace_desc.viewport_right_outliner_details_bottom") /* Viewport + Right Outliner & Details + Bottom Output Log, Profiler & Input */,
+            WorkspacePreset::AudioAndMixing => t("layout.workspace_desc.viewport_bottom_audio_mixer_output") /* Viewport + Bottom Audio Mixer & Output Log + Right Outliner & Details */,
         }
     }
 }
 
 /// Construct a clean `DockState<EditorTab>` for the requested `WorkspacePreset`.
 pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
-    let mut dock = DockState::new(vec![EditorTab::Viewport]);
+    let mut dock = DockState::new(vec![EditorTab::Viewport, EditorTab::Runtime]);
     let s = dock.main_surface_mut();
     match preset {
         WorkspacePreset::DefaultUe5 => {
@@ -326,7 +381,7 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
             EditorTab::AudioMixer,
             EditorTab::InputDebugger,
         ],
-        EditorTab::AssetViewer => &[EditorTab::Viewport],
+        EditorTab::AssetViewer | EditorTab::Runtime => &[EditorTab::Viewport],
         EditorTab::Viewport => &[],
     };
 
@@ -422,6 +477,14 @@ pub fn load_layout_ron(path: &Path) -> Option<DockState<EditorTab>> {
     if parsed.dock_state.find_tab(&EditorTab::Viewport).is_none() {
         return None;
     }
+    // Auto-inject Unity-style `RunTime` tab beside `Viewport` when loading older saved layouts.
+    if parsed.dock_state.find_tab(&EditorTab::Runtime).is_none() {
+        if let Some((surf, node, vp_idx)) = parsed.dock_state.find_tab(&EditorTab::Viewport) {
+            parsed.dock_state.set_focused_node_and_surface((surf, node));
+            parsed.dock_state.push_to_focused_leaf(EditorTab::Runtime);
+            parsed.dock_state.set_active_tab((surf, node, vp_idx));
+        }
+    }
     Some(parsed.dock_state)
 }
 
@@ -437,6 +500,10 @@ mod tests {
             assert!(
                 is_tab_open(&dock, EditorTab::Viewport),
                 "Preset {preset:?} must include Viewport"
+            );
+            assert!(
+                is_tab_open(&dock, EditorTab::Runtime),
+                "Preset {preset:?} must include RunTime tab"
             );
             // Toggle Sequencer open & closed cleanly
             let was_open = is_tab_open(&dock, EditorTab::Sequencer);

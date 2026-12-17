@@ -5,6 +5,7 @@
 //! Depth of Field, Lens & Film effects, and Anti-Aliasing / Upscaling (TAA / FSR 1.0 / FSR 2),
 //! with strict toggle/mode conditional visibility.
 
+use crate::i18n::{bloom_fft_size_label, bloom_kernel_preset_label, bloom_space_label, ca_mode_label, custom_lut_domain_label, dof_mode_label, dof_stage_label, exposure_mode_label, tonemapper_label, upscaler_mode_label, working_space_label, t};
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
 use engine_core::render_settings::{
     BUILTIN_BLOOM_KERNELS, BloomFftSize, BloomSpace, ChromaticAberrationMode, ColorGradingBand,
@@ -39,12 +40,12 @@ impl PostFilterCategory {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::ColorAndFilm => "Color & Film",
-            Self::Exposure => "Exposure",
-            Self::Bloom => "Bloom",
-            Self::DepthOfField => "DoF",
-            Self::LensAndAa => "Lens & AA",
+            Self::All => t("common.all") /* All */,
+            Self::ColorAndFilm => t("post.color_film") /* Color & Film */,
+            Self::Exposure => t("post.exposure") /* Exposure */,
+            Self::Bloom => t("post.bloom") /* Bloom */,
+            Self::DepthOfField => t("post.dof") /* DoF */,
+            Self::LensAndAa => t("post.lens_aa") /* Lens & AA */,
         }
     }
 }
@@ -68,10 +69,10 @@ impl GradingBandTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Global => "Global",
-            Self::Shadows => "Shadows",
-            Self::Midtones => "Midtones",
-            Self::Highlights => "Highlights",
+            Self::Global => t("post.global") /* Global */,
+            Self::Shadows => t("post.shadows") /* Shadows */,
+            Self::Midtones => t("post.midtones") /* Midtones */,
+            Self::Highlights => t("post.highlights") /* Highlights */,
         }
     }
 }
@@ -123,11 +124,41 @@ fn draw_grading_band_controls(
     show_rgb: bool,
 ) -> bool {
     let mut changed = false;
-    changed |= draw_grading_vec4(ui, "Saturation", &mut band.saturation, 0.0..=2.0, show_rgb);
-    changed |= draw_grading_vec4(ui, "Contrast", &mut band.contrast, 0.0..=2.0, show_rgb);
-    changed |= draw_grading_vec4(ui, "Gamma", &mut band.gamma, 0.2..=2.5, show_rgb);
-    changed |= draw_grading_vec4(ui, "Gain", &mut band.gain, 0.0..=2.0, show_rgb);
-    changed |= draw_grading_vec4(ui, "Offset", &mut band.offset, -0.5..=0.5, show_rgb);
+    changed |= draw_grading_vec4(
+        ui,
+        t("post.saturation") /* Saturation */,
+        &mut band.saturation,
+        0.0..=2.0,
+        show_rgb,
+    );
+    changed |= draw_grading_vec4(
+        ui,
+        t("post.contrast") /* Contrast */,
+        &mut band.contrast,
+        0.0..=2.0,
+        show_rgb,
+    );
+    changed |= draw_grading_vec4(
+        ui,
+        t("post.gamma") /* Gamma */,
+        &mut band.gamma,
+        0.2..=2.5,
+        show_rgb,
+    );
+    changed |= draw_grading_vec4(
+        ui,
+        t("post.gain") /* Gain */,
+        &mut band.gain,
+        0.0..=2.0,
+        show_rgb,
+    );
+    changed |= draw_grading_vec4(
+        ui,
+        t("post.offset") /* Offset */,
+        &mut band.offset,
+        -0.5..=0.5,
+        show_rgb,
+    );
     changed
 }
 
@@ -143,10 +174,14 @@ pub fn draw_post_process_panel(
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.search)
-                .hint_text("Search color, exposure, bloom, DoF, AA...")
+                .hint_text(t("post.search_color_exposure_bloom_dof") /* Search color, exposure, bloom, DoF, AA... */)
                 .desired_width(ui.available_width() - 26.0),
         );
-        if !state.search.is_empty() && ui.small_button("×").on_hover_text("Clear search").clicked()
+        if !state.search.is_empty()
+            && ui
+                .small_button("×")
+                .on_hover_text(t("common.clear_search") /* Clear search */)
+                .clicked()
         {
             state.search.clear();
         }
@@ -178,74 +213,88 @@ pub fn draw_post_process_panel(
             // ── 1. Color Management & Filmic (UE 5.9 32^3 LUT) ──
             if show_cat(
                 PostFilterCategory::ColorAndFilm,
-                "color management lut working space tonemapper aces filmic temp tint white balance slope toe shoulder black clip white clip grading global shadows midtones highlights saturation contrast gamma gain offset",
+                "color management lut working space tonemapper aces filmic temp tint white balance slope toe shoulder black clip white clip grading global shadows midtones highlights saturation contrast gamma gain offset 色彩管理 调色 色调映射 工作空间 白平衡 色温 色调 胶片曲线 暗部 中间调 高光 饱和度 对比度 伽马 增益 偏移 外部",
             ) {
-                egui::CollapsingHeader::new("Color Management (UE 5.9 32^3 LUT)")
+                egui::CollapsingHeader::new(t("post.color_management_ue_5_9") /* Color Management (UE 5.9 32^3 LUT) */)
+                    .id_salt("Color Management (UE 5.9 32^3 LUT)")
                     .default_open(true)
                     .open(force_open.then_some(true))
                     .show(ui, |ui| {
                         let mut c = s.color.clone();
                         let mut changed = false;
-                        egui::ComboBox::from_label("Working Space")
-                            .selected_text(c.working_space.label())
+                        egui::ComboBox::from_label(t("post.working_space") /* Working Space */)
+                            .selected_text(working_space_label(c.working_space))
                             .show_ui(ui, |ui| {
                                 for ws in WorkingColorSpace::ALL {
                                     changed |= ui
-                                        .selectable_value(&mut c.working_space, ws, ws.label())
+                                        .selectable_value(
+                                            &mut c.working_space,
+                                            ws,
+                                            working_space_label(ws),
+                                        )
                                         .changed();
                                 }
                             });
-                        egui::ComboBox::from_label("Tonemapper")
-                            .selected_text(c.tonemapper.label())
+                        egui::ComboBox::from_label(t("post.tonemapper") /* Tonemapper */)
+                            .selected_text(tonemapper_label(c.tonemapper))
                             .show_ui(ui, |ui| {
                                 for tm in TonemapperKind::ALL {
                                     changed |= ui
-                                        .selectable_value(&mut c.tonemapper, tm, tm.label())
+                                        .selectable_value(
+                                            &mut c.tonemapper,
+                                            tm,
+                                            tonemapper_label(tm),
+                                        )
                                         .changed();
                                 }
                             });
                         changed |= ui
                             .add(
                                 egui::Slider::new(&mut c.white_temp_k, 2500.0..=11000.0)
-                                    .text("Temp (K)"),
+                                    .text(t("post.temp_k") /* Temp (K) */),
                             )
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(&mut c.white_tint, -1.0..=1.0).text("Tint"))
+                            .add(
+                                egui::Slider::new(&mut c.white_tint, -1.0..=1.0)
+                                    .text(t("post.tint") /* Tint */),
+                            )
                             .changed();
                         if c.tonemapper == TonemapperKind::AcesFilmic {
                             changed |= ui
                                 .add(
                                     egui::Slider::new(&mut c.film.slope, 0.4..=1.4)
-                                        .text("Film Slope"),
+                                        .text(t("post.film_slope") /* Film Slope */),
                                 )
                                 .changed();
                             changed |= ui
                                 .add(
-                                    egui::Slider::new(&mut c.film.toe, 0.2..=0.9).text("Film Toe"),
+                                    egui::Slider::new(&mut c.film.toe, 0.2..=0.9)
+                                        .text(t("post.film_toe") /* Film Toe */),
                                 )
                                 .changed();
                             changed |= ui
                                 .add(
                                     egui::Slider::new(&mut c.film.shoulder, 0.1..=0.6)
-                                        .text("Film Shoulder"),
+                                        .text(t("post.film_shoulder") /* Film Shoulder */),
                                 )
                                 .changed();
                             changed |= ui
                                 .add(
                                     egui::Slider::new(&mut c.film.black_clip, 0.0..=0.25)
-                                        .text("Black Clip"),
+                                        .text(t("post.black_clip") /* Black Clip */),
                                 )
                                 .changed();
                             changed |= ui
                                 .add(
                                     egui::Slider::new(&mut c.film.white_clip, 0.0..=0.25)
-                                        .text("White Clip"),
+                                        .text(t("post.white_clip") /* White Clip */),
                                 )
                                 .changed();
                         }
 
-                        egui::CollapsingHeader::new("Color Grading (4-Band)")
+                        egui::CollapsingHeader::new(t("post.color_grading_4_band") /* Color Grading (4-Band) */)
+                            .id_salt("Color Grading (4-Band)")
                             .default_open(false)
                             .show(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
@@ -262,8 +311,11 @@ pub fn draw_post_process_panel(
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.checkbox(&mut state.grading_show_rgb, "RGB Channels");
-                                    if ui.small_button("Reset Band").clicked() {
+                                    ui.checkbox(
+                                        &mut state.grading_show_rgb,
+                                        t("post.rgb_channels") /* RGB Channels */,
+                                    );
+                                    if ui.small_button(t("post.reset_band") /* Reset Band */).clicked() {
                                         match state.grading_band {
                                             GradingBandTab::Global => {
                                                 c.global = ColorGradingBand::default();
@@ -283,7 +335,7 @@ pub fn draw_post_process_panel(
                                         }
                                         changed = true;
                                     }
-                                    if ui.small_button("Reset All").clicked() {
+                                    if ui.small_button(t("common.reset_all") /* Reset All */).clicked() {
                                         c.global = ColorGradingBand::default();
                                         c.shadows = ColorGradingBand::default();
                                         c.midtones = ColorGradingBand::default();
@@ -308,20 +360,20 @@ pub fn draw_post_process_panel(
                                     changed |= ui
                                         .add(
                                             egui::Slider::new(&mut c.shadows_max, 0.01..=0.9)
-                                                .text("Shadows Max"),
+                                                .text(t("post.shadows_max") /* Shadows Max */),
                                         )
                                         .changed();
                                 } else if state.grading_band == GradingBandTab::Highlights {
                                     changed |= ui
                                         .add(
                                             egui::Slider::new(&mut c.highlights_min, 0.05..=2.0)
-                                                .text("Highlights Min"),
+                                                .text(t("post.highlights_min") /* Highlights Min */),
                                         )
                                         .changed();
                                     changed |= ui
                                         .add(
                                             egui::Slider::new(&mut c.highlights_max, 0.1..=4.0)
-                                                .text("Highlights Max"),
+                                                .text(t("post.highlights_max") /* Highlights Max */),
                                         )
                                         .changed();
                                     if c.highlights_max < c.highlights_min + 0.05 {
@@ -330,21 +382,22 @@ pub fn draw_post_process_panel(
                                 }
                             });
 
-                        egui::CollapsingHeader::new("External .cube 3D LUT")
+                        egui::CollapsingHeader::new(t("post.external_cube_3d_lut") /* External .cube 3D LUT */)
+                            .id_salt("External .cube 3D LUT")
                             .default_open(!c.custom_lut_uri.is_empty())
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(&mut c.custom_lut_uri)
-                                            .hint_text("res://... or path/to/grade.cube")
+                                            .hint_text(t("post.res_path_grade_cube") /* res://... or path/to/grade.cube */)
                                             .desired_width((ui.available_width() - 95.0).max(90.0)),
                                     );
                                     if resp.lost_focus() {
                                         changed = true;
                                     }
-                                    if ui.small_button("Browse...").clicked() {
+                                    if ui.small_button(t("common.browse") /* Browse... */).clicked() {
                                         if let Some(p) = rfd::FileDialog::new()
-                                            .set_title("Load Iridas / DaVinci .cube 3D LUT")
+                                            .set_title(t("post.load_iridas_davinci_cube_3d") /* Load Iridas / DaVinci .cube 3D LUT */)
                                             .add_filter("3D LUT (.cube)", &["cube"])
                                             .pick_file()
                                         {
@@ -361,18 +414,18 @@ pub fn draw_post_process_panel(
                                     changed |= ui
                                         .add(
                                             egui::Slider::new(&mut c.custom_lut_intensity, 0.0..=1.0)
-                                                .text("LUT Intensity"),
+                                                .text(t("post.lut_intensity") /* LUT Intensity */),
                                         )
                                         .changed();
-                                    egui::ComboBox::from_label("LUT Domain")
-                                        .selected_text(c.custom_lut_domain.label())
+                                    egui::ComboBox::from_label(t("post.lut_domain") /* LUT Domain */)
+                                        .selected_text(custom_lut_domain_label(c.custom_lut_domain))
                                         .show_ui(ui, |ui| {
                                             for &dom in &CustomLutDomain::ALL {
                                                 if ui
                                                     .selectable_value(
                                                         &mut c.custom_lut_domain,
                                                         dom,
-                                                        dom.label(),
+                                                        custom_lut_domain_label(dom),
                                                     )
                                                     .changed()
                                                 {
@@ -400,25 +453,30 @@ pub fn draw_post_process_panel(
             // ── 2. Exposure (EV100) ──
             if show_cat(
                 PostFilterCategory::Exposure,
-                "exposure ev100 metering compensation auto manual histogram speed min max percent",
+                "exposure ev100 metering compensation auto manual histogram speed min max percent 曝光 人眼自适应 自动曝光 手动曝光 直方图 速度 测光 补偿",
             ) {
-                egui::CollapsingHeader::new("Exposure (EV100)")
+                egui::CollapsingHeader::new(t("post.exposure_ev100") /* Exposure (EV100) */)
+                    .id_salt("Exposure (EV100)")
                     .default_open(true)
                     .open(force_open.then_some(true))
                     .show(ui, |ui| {
-                        egui::ComboBox::from_label("Exposure Mode")
-                            .selected_text(post.exposure_mode.label())
+                        egui::ComboBox::from_label(t("post.exposure_mode") /* Exposure Mode */)
+                            .selected_text(exposure_mode_label(post.exposure_mode))
                             .show_ui(ui, |ui| {
                                 for em in ExposureMode::ALL {
                                     post_changed |= ui
-                                        .selectable_value(&mut post.exposure_mode, em, em.label())
+                                        .selectable_value(
+                                            &mut post.exposure_mode,
+                                            em,
+                                            exposure_mode_label(em),
+                                        )
                                         .changed();
                                 }
                             });
                         post_changed |= ui
                             .add(
                                 egui::Slider::new(&mut post.exposure_ev100, -4.0..=4.0)
-                                    .text("EV100 Comp"),
+                                    .text(t("post.ev100_comp") /* EV100 Comp */),
                             )
                             .changed();
 
@@ -427,13 +485,13 @@ pub fn draw_post_process_panel(
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.auto_min_ev100, -10.0..=10.0)
-                                            .text("Min EV100"),
+                                            .text(t("post.min_ev100") /* Min EV100 */),
                                     )
                                     .changed();
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.auto_max_ev100, -10.0..=10.0)
-                                            .text("Max EV100"),
+                                            .text(t("post.max_ev100") /* Max EV100 */),
                                     )
                                     .changed();
                                 if post.auto_max_ev100 < post.auto_min_ev100 + 0.5 {
@@ -442,25 +500,25 @@ pub fn draw_post_process_panel(
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.auto_speed_up, 0.1..=20.0)
-                                            .text("Speed Up"),
+                                            .text(t("post.speed_up") /* Speed Up */),
                                     )
                                     .changed();
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.auto_speed_down, 0.1..=20.0)
-                                            .text("Speed Down"),
+                                            .text(t("post.speed_down") /* Speed Down */),
                                     )
                                     .changed();
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.auto_low_percent, 0.0..=0.8)
-                                            .text("Histogram Low %"),
+                                            .text(t("post.histogram_low") /* Histogram Low % */),
                                     )
                                     .changed();
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.auto_high_percent, 0.05..=1.0)
-                                            .text("Histogram High %"),
+                                            .text(t("post.histogram_high") /* Histogram High % */),
                                     )
                                     .changed();
                                 if post.auto_high_percent < post.auto_low_percent + 0.05 {
@@ -475,39 +533,43 @@ pub fn draw_post_process_panel(
             // ── 3. Bloom (FFT Convolution) ──
             if show_cat(
                 PostFilterCategory::Bloom,
-                "bloom fft convolution kernel asset exr hdr threshold soft knee intensity radius scatter dispersion pre-filter highlight boost",
+                "bloom fft convolution kernel asset exr hdr threshold soft knee intensity radius scatter dispersion pre-filter highlight boost 泛光 卷积 核 阈值 软拐点 强度 半径 散射 色散 预滤波 高光增强",
             ) {
-                egui::CollapsingHeader::new("Bloom (FFT Convolution)")
+                egui::CollapsingHeader::new(t("post.bloom_fft_convolution") /* Bloom (FFT Convolution) */)
+                    .id_salt("Bloom (FFT Convolution)")
                     .default_open(true)
                     .open(force_open.then_some(true))
                     .show(ui, |ui| {
                         post_changed |= ui
-                            .checkbox(&mut post.bloom_enabled, "FFT Convolution Bloom")
+                            .checkbox(
+                                &mut post.bloom_enabled,
+                                t("post.fft_convolution_bloom") /* FFT Convolution Bloom */,
+                            )
                             .changed();
                         if post.bloom_enabled {
-                            egui::ComboBox::from_label("FFT Resolution")
-                                .selected_text(post.bloom_fft_size.label())
+                            egui::ComboBox::from_label(t("post.fft_resolution") /* FFT Resolution */)
+                                .selected_text(bloom_fft_size_label(post.bloom_fft_size))
                                 .show_ui(ui, |ui| {
                                     for sz in BloomFftSize::ALL {
                                         post_changed |= ui
                                             .selectable_value(
                                                 &mut post.bloom_fft_size,
                                                 sz,
-                                                sz.label(),
+                                                bloom_fft_size_label(sz),
                                             )
                                             .changed();
                                     }
                                 });
                             if s.pipeline_mode == StylizationPipelineMode::StylizedHdrToPixel {
-                                egui::ComboBox::from_label("Bloom Space")
-                                    .selected_text(post.bloom_space.label())
+                                egui::ComboBox::from_label(t("post.bloom_space") /* Bloom Space */)
+                                    .selected_text(bloom_space_label(post.bloom_space))
                                     .show_ui(ui, |ui| {
                                         for bs in BloomSpace::ALL {
                                             post_changed |= ui
                                                 .selectable_value(
                                                     &mut post.bloom_space,
                                                     bs,
-                                                    bs.label(),
+                                                    bloom_space_label(bs),
                                                 )
                                                 .changed();
                                         }
@@ -516,20 +578,23 @@ pub fn draw_post_process_panel(
                             let cur_kernel_label = BUILTIN_BLOOM_KERNELS
                                 .iter()
                                 .find(|(_, uri)| *uri == post.bloom_kernel_asset.as_str())
-                                .map(|(lbl, _)| (*lbl).to_string())
+                                .map(|&(lbl, uri)| bloom_kernel_preset_label(uri, lbl).to_string())
                                 .unwrap_or_else(|| {
                                     Path::new(&post.bloom_kernel_asset)
                                         .file_name()
                                         .and_then(|n| n.to_str())
-                                        .unwrap_or("Custom Kernel")
+                                        .unwrap_or_else(|| t("post.custom_kernel") /* Custom Kernel */)
                                         .to_string()
                                 });
-                            egui::ComboBox::from_label("Kernel Asset")
+                            egui::ComboBox::from_label(t("post.kernel_asset") /* Kernel Asset */)
                                 .selected_text(&cur_kernel_label)
                                 .show_ui(ui, |ui| {
                                     for &(lbl, uri) in BUILTIN_BLOOM_KERNELS {
                                         if ui
-                                            .selectable_label(post.bloom_kernel_asset == uri, lbl)
+                                            .selectable_label(
+                                                post.bloom_kernel_asset == uri,
+                                                bloom_kernel_preset_label(uri, lbl),
+                                            )
                                             .clicked()
                                         {
                                             post.bloom_kernel_asset = uri.to_string();
@@ -538,11 +603,14 @@ pub fn draw_post_process_panel(
                                     }
                                 });
                             ui.horizontal(|ui| {
-                                if ui.button("Browse Fab .exr/.hdr...").clicked() {
+                                if ui
+                                    .button(t("post.browse_fab_exr_hdr") /* Browse Fab .exr/.hdr... */)
+                                    .clicked()
+                                {
                                     if let Some(path) = rfd::FileDialog::new()
-                                        .set_title("Select Convolution Bloom Kernel Texture")
+                                        .set_title(t("post.select_convolution_bloom_kernel_texture") /* Select Convolution Bloom Kernel Texture */)
                                         .add_filter(
-                                            "HDR / EXR Bloom Kernel",
+                                            t("post.hdr_exr_bloom_kernel") /* HDR / EXR Bloom Kernel */,
                                             &["exr", "hdr", "png", "webp", "bmp", "jpg"],
                                         )
                                         .pick_file()
@@ -553,7 +621,7 @@ pub fn draw_post_process_panel(
                                     }
                                 }
                                 if post.bloom_kernel_asset != DEFAULT_BLOOM_KERNEL_ASSET
-                                    && ui.button("Reset").clicked()
+                                    && ui.button(t("common.reset") /* Reset */).clicked()
                                 {
                                     post.bloom_kernel_asset =
                                         DEFAULT_BLOOM_KERNEL_ASSET.to_string();
@@ -563,25 +631,25 @@ pub fn draw_post_process_panel(
                             post_changed |= ui
                                 .add(
                                     egui::Slider::new(&mut post.bloom_threshold, 0.0..=4.0)
-                                        .text("Threshold"),
+                                        .text(t("post.threshold") /* Threshold */),
                                 )
                                 .changed();
                             post_changed |= ui
                                 .add(
                                     egui::Slider::new(&mut post.bloom_soft_knee, 0.05..=1.0)
-                                        .text("Soft Knee"),
+                                        .text(t("post.soft_knee") /* Soft Knee */),
                                 )
                                 .changed();
                             post_changed |= ui
                                 .add(
                                     egui::Slider::new(&mut post.bloom_intensity, 0.0..=1.5)
-                                        .text("Intensity"),
+                                        .text(t("post.intensity") /* Intensity */),
                                 )
                                 .changed();
                             post_changed |= ui
                                 .add(
                                     egui::Slider::new(&mut post.bloom_radius, 0.2..=3.0)
-                                        .text("Kernel Scale"),
+                                        .text(t("post.kernel_scale") /* Kernel Scale */),
                                 )
                                 .changed();
                             post_changed |= ui
@@ -590,11 +658,11 @@ pub fn draw_post_process_panel(
                                         &mut post.bloom_scatter_dispersion,
                                         0.35..=2.5,
                                     )
-                                    .text("Scatter Dispersion"),
+                                    .text(t("post.scatter_dispersion") /* Scatter Dispersion */),
                                 )
                                 .changed();
                             ui.horizontal(|ui| {
-                                ui.label("Center UV:");
+                                ui.label(t("post.center_uv") /* Center UV: */);
                                 post_changed |= ui
                                     .add(
                                         egui::DragValue::new(&mut post.bloom_convolution_center[0])
@@ -612,7 +680,8 @@ pub fn draw_post_process_panel(
                                     )
                                     .changed();
                             });
-                            egui::CollapsingHeader::new("Pre-Filter Highlight Boost")
+                            egui::CollapsingHeader::new(t("post.pre_filter_highlight_boost") /* Pre-Filter Highlight Boost */)
+                                .id_salt("Pre-Filter Highlight Boost")
                                 .default_open(false)
                                 .show(ui, |ui| {
                                     post_changed |= ui
@@ -621,7 +690,7 @@ pub fn draw_post_process_panel(
                                                 &mut post.bloom_pre_filter_mult,
                                                 1.0..=8.0,
                                             )
-                                            .text("Boost Mult (1=Off)"),
+                                            .text(t("post.boost_mult_1_off") /* Boost Mult (1=Off) */),
                                         )
                                         .changed();
                                     if post.bloom_pre_filter_mult > 1.0001 {
@@ -631,7 +700,7 @@ pub fn draw_post_process_panel(
                                                     &mut post.bloom_pre_filter_min,
                                                     0.0..=16.0,
                                                 )
-                                                .text("Boost Min"),
+                                                .text(t("post.boost_min") /* Boost Min */),
                                             )
                                             .changed();
                                         post_changed |= ui
@@ -640,7 +709,7 @@ pub fn draw_post_process_panel(
                                                     &mut post.bloom_pre_filter_max,
                                                     0.0..=32.0,
                                                 )
-                                                .text("Boost Max"),
+                                                .text(t("post.boost_max") /* Boost Max */),
                                             )
                                             .changed();
                                     }
@@ -652,28 +721,37 @@ pub fn draw_post_process_panel(
             // ── 4. Depth of Field ──
             if show_cat(
                 PostFilterCategory::DepthOfField,
-                "depth of field dof telephoto tilt-shift focus distance focal length aperture sensor height bokeh iris blades",
+                "depth of field dof telephoto tilt-shift focus distance focal length aperture sensor height bokeh iris blades 景深 长焦 移轴 微缩 焦距 光圈 对焦距离 传感器 散景 叶片",
             ) {
-                egui::CollapsingHeader::new("Depth of Field (Telephoto / Tilt-Shift)")
+                egui::CollapsingHeader::new(t("post.depth_field_telephoto_tilt_shift") /* Depth of Field (Telephoto / Tilt-Shift) */)
+                    .id_salt("Depth of Field (Telephoto / Tilt-Shift)")
                     .default_open(false)
                     .open(force_open.then_some(true))
                     .show(ui, |ui| {
                         egui::ComboBox::from_id_salt("post_dof_mode")
-                            .selected_text(post.dof.mode.label())
+                            .selected_text(dof_mode_label(post.dof.mode))
                             .show_ui(ui, |ui| {
                                 for dm in DofMode::ALL {
                                     post_changed |= ui
-                                        .selectable_value(&mut post.dof.mode, dm, dm.label())
+                                        .selectable_value(
+                                            &mut post.dof.mode,
+                                            dm,
+                                            dof_mode_label(dm),
+                                        )
                                         .changed();
                                 }
                             });
                         if post.dof.mode != DofMode::Off {
                             egui::ComboBox::from_id_salt("post_dof_stage")
-                                .selected_text(post.dof.stage.label())
+                                .selected_text(dof_stage_label(post.dof.stage))
                                 .show_ui(ui, |ui| {
                                     for ds in DofStage::ALL {
                                         post_changed |= ui
-                                            .selectable_value(&mut post.dof.stage, ds, ds.label())
+                                            .selectable_value(
+                                                &mut post.dof.stage,
+                                                ds,
+                                                dof_stage_label(ds),
+                                            )
                                             .changed();
                                     }
                                 });
@@ -685,7 +763,7 @@ pub fn draw_post_process_panel(
                                             0.25..=100.0,
                                         )
                                         .logarithmic(true)
-                                        .text("Focus Dist (m)"),
+                                        .text(t("post.focus_dist_m") /* Focus Dist (m) */),
                                     )
                                     .changed();
                                 post_changed |= ui
@@ -694,13 +772,13 @@ pub fn draw_post_process_panel(
                                             &mut post.dof.focal_length_mm,
                                             12.0..=300.0,
                                         )
-                                        .text("Focal Len (mm)"),
+                                        .text(t("post.focal_len_mm") /* Focal Len (mm) */),
                                     )
                                     .changed();
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.dof.aperture_f_stop, 0.95..=22.0)
-                                            .text("Aperture f/"),
+                                            .text(t("post.aperture_f") /* Aperture f/ */),
                                     )
                                     .changed();
                                 post_changed |= ui
@@ -709,24 +787,24 @@ pub fn draw_post_process_panel(
                                             &mut post.dof.sensor_height_mm,
                                             4.0..=70.0,
                                         )
-                                        .text("Sensor H (mm)"),
+                                        .text(t("post.sensor_h_mm") /* Sensor H (mm) */),
                                     )
                                     .changed();
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.dof.near_blur_scale, 0.0..=3.0)
-                                            .text("Near Scale"),
+                                            .text(t("post.near_scale") /* Near Scale */),
                                     )
                                     .changed();
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.dof.far_blur_scale, 0.0..=3.0)
-                                            .text("Far Scale"),
+                                            .text(t("post.far_scale") /* Far Scale */),
                                     )
                                     .changed();
                             } else if post.dof.mode == DofMode::TiltShift {
                                 ui.horizontal(|ui| {
-                                    ui.label("Center UV:");
+                                    ui.label(t("post.center_uv_2") /* Center UV: */);
                                     post_changed |= ui
                                         .add(egui::Slider::new(
                                             &mut post.dof.tilt_focus_center[0],
@@ -746,19 +824,19 @@ pub fn draw_post_process_panel(
                                             &mut post.dof.tilt_angle_deg,
                                             -90.0..=90.0,
                                         )
-                                        .text("Tilt Angle °"),
+                                        .text(t("post.tilt_angle") /* Tilt Angle ° */),
                                     )
                                     .changed();
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.dof.tilt_band_width, 0.02..=0.8)
-                                            .text("Band Width"),
+                                            .text(t("post.band_width") /* Band Width */),
                                     )
                                     .changed();
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.dof.tilt_falloff, 0.02..=0.8)
-                                            .text("Band Falloff"),
+                                            .text(t("post.band_falloff") /* Band Falloff */),
                                     )
                                     .changed();
                                 post_changed |= ui
@@ -767,21 +845,21 @@ pub fn draw_post_process_panel(
                                             &mut post.dof.tilt_max_blur_px,
                                             1.0..=32.0,
                                         )
-                                        .text("Tilt Max Blur px"),
+                                        .text(t("post.tilt_max_blur_px") /* Tilt Max Blur px */),
                                     )
                                     .changed();
                             }
                             post_changed |= ui
                                 .add(
                                     egui::Slider::new(&mut post.dof.max_blur_radius_px, 2.0..=36.0)
-                                        .text("Max Bokeh px"),
+                                        .text(t("post.max_bokeh_px") /* Max Bokeh px */),
                                 )
                                 .changed();
                             let mut blades_i = post.dof.bokeh_blades as i32;
                             if ui
                                 .add(
                                     egui::Slider::new(&mut blades_i, 0..=12)
-                                        .text("Iris Blades (0=Disk)"),
+                                        .text(t("post.iris_blades_0_disk") /* Iris Blades (0=Disk) */),
                                 )
                                 .changed()
                             {
@@ -795,7 +873,7 @@ pub fn draw_post_process_panel(
                             post_changed |= ui
                                 .add(
                                     egui::Slider::new(&mut post.dof.bokeh_highlight_boost, 0.0..=6.0)
-                                        .text("Highlight Boost"),
+                                        .text(t("post.highlight_boost") /* Highlight Boost */),
                                 )
                                 .changed();
                         }
@@ -805,38 +883,43 @@ pub fn draw_post_process_panel(
             // ── 5. Lens & Image Effects ──
             if show_cat(
                 PostFilterCategory::LensAndAa,
-                "lens film vignette chromatic aberration ca scanline sharpen film grain 8-bit dither",
+                "lens film vignette chromatic aberration ca scanline sharpen film grain 8-bit dither 镜头 胶片 暗角 色差 扫描线 锐化 胶片颗粒 抖动",
             ) {
-                egui::CollapsingHeader::new("Lens & Film Effects")
+                egui::CollapsingHeader::new(t("post.lens_film_effects") /* Lens & Film Effects */)
+                    .id_salt("Lens & Film Effects")
                     .default_open(false)
                     .open(force_open.then_some(true))
                     .show(ui, |ui| {
                         post_changed |= ui
                             .add(
                                 egui::Slider::new(&mut post.vignette_intensity, 0.0..=1.0)
-                                    .text("Vignette"),
+                                    .text(t("post.vignette") /* Vignette */),
                             )
                             .changed();
                         post_changed |= ui
                             .add(
                                 egui::Slider::new(&mut post.chromatic_aberration, 0.0..=2.5)
-                                    .text("Chromatic Ab."),
+                                    .text(t("post.chromatic_ab") /* Chromatic Ab. */),
                             )
                             .changed();
                         if post.chromatic_aberration > 1e-4 {
                             ui.indent("post_ca_opts", |ui| {
-                                egui::ComboBox::from_label("CA Mode")
-                                    .selected_text(post.ca_mode.label())
+                                egui::ComboBox::from_label(t("post.ca_mode") /* CA Mode */)
+                                    .selected_text(ca_mode_label(post.ca_mode))
                                     .show_ui(ui, |ui| {
                                         for cm in ChromaticAberrationMode::ALL {
                                             post_changed |= ui
-                                                .selectable_value(&mut post.ca_mode, cm, cm.label())
+                                                .selectable_value(
+                                                    &mut post.ca_mode,
+                                                    cm,
+                                                    ca_mode_label(cm),
+                                                )
                                                 .changed();
                                         }
                                     });
                                 if post.ca_mode == ChromaticAberrationMode::DirectionalScanline {
                                     ui.horizontal(|ui| {
-                                        ui.label("CA Dir:");
+                                        ui.label(t("post.ca_dir") /* CA Dir: */);
                                         post_changed |= ui
                                             .add(
                                                 egui::DragValue::new(&mut post.ca_dir_xy[0])
@@ -853,7 +936,7 @@ pub fn draw_post_process_panel(
                                             .changed();
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.label("CA Mask Outline ID (0=All):");
+                                        ui.label(t("post.ca_mask_outline_id_0") /* CA Mask Outline ID (0=All): */);
                                         post_changed |= ui
                                             .add(
                                                 egui::DragValue::new(
@@ -864,7 +947,10 @@ pub fn draw_post_process_panel(
                                             .changed();
                                     });
                                     post_changed |= ui
-                                        .checkbox(&mut post.ca_one_sided, "One-Sided Streaks")
+                                        .checkbox(
+                                            &mut post.ca_one_sided,
+                                            t("post.one_sided_streaks") /* One-Sided Streaks */,
+                                        )
                                         .changed();
                                 }
                             });
@@ -872,17 +958,20 @@ pub fn draw_post_process_panel(
                         post_changed |= ui
                             .add(
                                 egui::Slider::new(&mut post.sharpen_strength, 0.0..=1.0)
-                                    .text("Sharpen"),
+                                    .text(t("post.sharpen") /* Sharpen */),
                             )
                             .changed();
                         post_changed |= ui
                             .add(
                                 egui::Slider::new(&mut post.film_grain, 0.0..=0.3)
-                                    .text("Film Grain"),
+                                    .text(t("post.film_grain") /* Film Grain */),
                             )
                             .changed();
                         post_changed |= ui
-                            .checkbox(&mut post.dither_8bit, "8-bit Triangular Dither")
+                            .checkbox(
+                                &mut post.dither_8bit,
+                                t("post.n_8_bit_triangular_dither") /* 8-bit Triangular Dither */,
+                            )
                             .changed();
                     });
             }
@@ -890,27 +979,30 @@ pub fn draw_post_process_panel(
             // ── 6. Anti-Aliasing & Upscaling (TAA / FSR) ──
             if show_cat(
                 PostFilterCategory::LensAndAa,
-                "anti-aliasing aa upscaling taa fsr render scale history blend variance gamma reactive rcas sharpness",
+                "anti-aliasing aa upscaling taa fsr render scale history blend variance gamma reactive rcas sharpness 抗锯齿 超分 渲染缩放 历史混合 方差 锐度",
             ) {
-                egui::CollapsingHeader::new("AA & Upscaling (TAA / FSR 1.0 / FSR 2)")
+                egui::CollapsingHeader::new(t("post.aa_upscaling_taa_fsr_1") /* AA & Upscaling (TAA / FSR 1.0 / FSR 2) */)
+                    .id_salt("AA & Upscaling (TAA / FSR 1.0 / FSR 2)")
                     .default_open(false)
                     .open(force_open.then_some(true))
                     .show(ui, |ui| {
                         let is_stylized = s.pipeline_mode != StylizationPipelineMode::None;
                         egui::ComboBox::from_id_salt("post_upscaler_mode")
-                            .selected_text(post.upscaler_mode.label())
+                            .selected_text(upscaler_mode_label(post.upscaler_mode))
                             .show_ui(ui, |ui| {
                                 for um in UpscalerMode::ALL {
                                     post_changed |= ui
-                                        .selectable_value(&mut post.upscaler_mode, um, um.label())
+                                        .selectable_value(
+                                            &mut post.upscaler_mode,
+                                            um,
+                                            upscaler_mode_label(um),
+                                        )
                                         .changed();
                                 }
                             });
                         if is_stylized && post.upscaler_mode != UpscalerMode::Off {
                             ui.label(
-                                egui::RichText::new(
-                                    "Stylized mode: jitter-free native 1.0x G-Buffer (outlines / Edge SSAA) + bilateral lighting upscale. Switch Pipeline Mode to None for temporal TAA / FSR 2.",
-                                )
+                                egui::RichText::new(t("post.stylized_mode_jitter_free_native") /* Stylized mode: jitter-free native 1.0x G-Buffer (outlines / Edge SSAA) + bilateral lighting upscale. Switch Pipeline Mode to None for temporal TAA / FSR 2. */)
                                 .small()
                                 .color(egui::Color32::from_rgb(230, 195, 110)),
                             );
@@ -920,9 +1012,9 @@ pub fn draw_post_process_panel(
                             UpscalerMode::Fsr1Spatial | UpscalerMode::Fsr2Temporal
                         ) {
                             let scale_label = if is_stylized {
-                                "Lighting Render Scale"
+                                t("post.lighting_render_scale") /* Lighting Render Scale */
                             } else {
-                                "Render Scale"
+                                t("post.render_scale") /* Render Scale */
                             };
                             post_changed |= ui
                                 .add(
@@ -939,7 +1031,7 @@ pub fn draw_post_process_panel(
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.taa_blend_factor, 0.05..=0.98)
-                                            .text("TAA History Blend"),
+                                            .text(t("post.taa_history_blend") /* TAA History Blend */),
                                     )
                                     .changed();
                                 post_changed |= ui
@@ -948,13 +1040,13 @@ pub fn draw_post_process_panel(
                                             &mut post.taa_variance_clamp_gamma,
                                             0.5..=3.0,
                                         )
-                                        .text("TAA Variance Gamma"),
+                                        .text(t("post.taa_variance_gamma") /* TAA Variance Gamma */),
                                     )
                                     .changed();
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.taa_reactive_weight, 0.0..=1.0)
-                                            .text("TAA Reactive Weight"),
+                                            .text(t("post.taa_reactive_weight") /* TAA Reactive Weight */),
                                     )
                                     .changed();
                             });
@@ -964,7 +1056,7 @@ pub fn draw_post_process_panel(
                                 post_changed |= ui
                                     .add(
                                         egui::Slider::new(&mut post.fsr_rcas_sharpness, 0.0..=1.0)
-                                            .text("FSR RCAS Sharpness"),
+                                            .text(t("post.fsr_rcas_sharpness") /* FSR RCAS Sharpness */),
                                     )
                                     .changed();
                             });

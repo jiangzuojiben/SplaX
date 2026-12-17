@@ -1,4 +1,5 @@
 use engine_command::command::{CommandSource, EngineCommand};
+use engine_core::i18n::{UiLanguage, current_language, init_language_from_disk, t, tf};
 use engine_editor::shell::EditorShell;
 use engine_editor::viewport::EditorViewport;
 use engine_gpu::context::GpuContext;
@@ -28,8 +29,12 @@ struct StudioState {
     host: EngineHost,
     ipc: Option<IpcServer>,
     last_ipc_scene_name: String,
+    last_language: UiLanguage,
     editor: EditorShell,
-    viewport: EditorViewport,
+    scene_viewport: EditorViewport,
+    runtime_viewport: EditorViewport,
+    last_scene_visible: bool,
+    last_runtime_visible: bool,
 
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
@@ -126,7 +131,13 @@ impl StudioState {
         );
         let mut egui_renderer =
             egui_wgpu::Renderer::new(&gpu.device, surface_config.format, None, 1, false);
-        let viewport = EditorViewport::new(
+        let scene_viewport = EditorViewport::new(
+            &gpu.device,
+            &mut egui_renderer,
+            size.width / 2,
+            size.height / 2,
+        );
+        let runtime_viewport = EditorViewport::new(
             &gpu.device,
             &mut egui_renderer,
             size.width / 2,
@@ -134,6 +145,8 @@ impl StudioState {
         );
         let mut editor = EditorShell::new(endpoint);
         editor.load_project_layout(host.project.vfs.project_root());
+        let last_language = init_language_from_disk(host.project.vfs.project_root());
+        window.set_title(studio_window_title());
 
         let last_ipc_scene_name = host.state.world.meta.name.clone();
         Self {
@@ -144,8 +157,12 @@ impl StudioState {
             host,
             ipc,
             last_ipc_scene_name,
+            last_language,
             editor,
-            viewport,
+            scene_viewport,
+            runtime_viewport,
+            last_scene_visible: true,
+            last_runtime_visible: false,
             egui_ctx,
             egui_state,
             egui_renderer,
@@ -186,7 +203,12 @@ impl StudioState {
                         self.host.status_message = err;
                     } else {
                         self.editor.reset_scene_state();
-                        if let Some(ref mut ipc) = self.ipc {
+                        let cur_lang = current_language();
+        if cur_lang != self.last_language {
+            self.last_language = cur_lang;
+            self.window.set_title(studio_window_title());
+        }
+        if let Some(ref mut ipc) = self.ipc {
                             ipc.update_scene_name(&self.host.state.world.meta.name);
                         }
                     }
@@ -198,10 +220,8 @@ impl StudioState {
                     // Open interactive Import Dialog instead of wiping the active scene!
                     self.editor.open_import_dialog(path.clone());
                 } else {
-                    self.host.status_message = format!(
-                        "Dropped unsupported file '{}' (drop .ron/.json to open scene, or 3D/3DGS model to import)",
-                        path.display()
-                    );
+                    let disp = path.display().to_string();
+                    self.host.status_message = tf("studio.dropped_unsupported_file_disp_drop", &[("disp", &disp)]) /* Dropped unsupported file '{disp}' (drop .ron/.json to open scene, or 3D/3DGS model to import) */;
                 }
             }
             WindowEvent::KeyboardInput {
@@ -243,14 +263,6 @@ impl StudioState {
                 .drain_rpc(&self.gpu.device, &self.gpu.queue, &ipc.rx, 16);
         }
 
-        let _ticks = self.host.tick_frame(
-            &self.gpu.device,
-            &self.gpu.queue,
-            dt,
-            self.viewport.width,
-            self.viewport.height,
-        );
-
         let output = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -263,29 +275,128 @@ impl StudioState {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
+        // 1. Run egui_dock IDE layout FIRST so we know THIS frame's exact Scene & RunTime visibility
+        //    and pixel sizes BEFORE rendering 3D — guarantees ZERO black frames when switching to
+        //    RunTime in Edit mode, splitting side-by-side, resizing, or starting/stopping Play!
+        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let mut editor_out = Default::default();
+        let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            editor_out = self.editor.draw(
+                ctx,
+                &mut self.host,
+                &self.scene_viewport,
+                &self.runtime_viewport,
+            );
+        });
+        self.egui_state
+            .handle_platform_output(&self.window, full_output.platform_output);
+
+        // Resize offscreen Scene & RunTime render targets BEFORE rendering 3D (keeps same TextureIds!)
+        if let Some((w, h)) = editor_out.desired_viewport_size {
+            self.scene_viewport
+                .ensure_size(&self.gpu.device, &mut self.egui_renderer, w, h);
+        }
+        if let Some((w, h)) = editor_out.desired_runtime_viewport_size {
+            self.runtime_viewport
+                .ensure_size(&self.gpu.device, &mut self.egui_renderer, w, h);
+        }
+        let scene_vis = editor_out.scene_viewport_visible;
+        let runtime_vis = editor_out.runtime_viewport_visible;
+        self.last_scene_visible = scene_vis;
+        self.last_runtime_visible = runtime_vis;
+
+        let is_playing = self.host.mode.is_playing();
+        let primary_is_runtime = (is_playing && runtime_vis) || (!scene_vis && runtime_vis);
+        let (primary_w, primary_h) = if primary_is_runtime {
+            (self.runtime_viewport.width, self.runtime_viewport.height)
+        } else {
+            (self.scene_viewport.width, self.scene_viewport.height)
+        };
+
+        let _ticks = self.host.tick_frame(
+            &self.gpu.device,
+            &self.gpu.queue,
+            dt,
+            primary_w,
+            primary_h,
+        );
+
+        let dual_visible = scene_vis && runtime_vis;
+        let scene_cam = self.host.scene_camera();
+        let game_cam = self.host.game_camera();
+
+        // 2. Render primary 3D viewport (RunTime Game View when playing or active alone; Scene View otherwise)
         let mut encoder = self
             .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("studio_frame_encoder"),
             });
+        if primary_is_runtime {
+            self.host.encode_render_to_view_with_camera(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &mut encoder,
+                &self.runtime_viewport.view,
+                game_cam.clone(),
+                true,
+            );
+        } else if scene_vis {
+            self.host.encode_render_to_view_with_camera(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &mut encoder,
+                &self.scene_viewport.view,
+                scene_cam.clone(),
+                false,
+            );
+        }
 
-        // 1. Render 3D Pixel-GS scene into offscreen EditorViewport texture (Nearest-sampled by egui)
-        self.host.encode_render_to_view(
-            &self.gpu.device,
-            &self.gpu.queue,
-            &mut encoder,
-            &self.viewport.view,
-        );
+        // 2b. When BOTH Scene & RunTime windows are docked side-by-side, submit primary pass first
+        //     (prevents camera uniform aliasing) and render the secondary viewport cleanly at its exact size!
+        if dual_visible {
+            self.gpu.queue.submit(Some(encoder.finish()));
+            let mut sec_encoder =
+                self.gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("studio_secondary_viewport_encoder"),
+                    });
+            if primary_is_runtime {
+                self.host.encode_secondary_render_to_view(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    &mut sec_encoder,
+                    &self.scene_viewport.view,
+                    self.scene_viewport.width,
+                    self.scene_viewport.height,
+                    self.scene_viewport.generation,
+                    &scene_cam,
+                    false,
+                );
+            } else {
+                self.host.encode_secondary_render_to_view(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    &mut sec_encoder,
+                    &self.runtime_viewport.view,
+                    self.runtime_viewport.width,
+                    self.runtime_viewport.height,
+                    self.runtime_viewport.generation,
+                    &game_cam,
+                    true,
+                );
+            }
+            self.gpu.queue.submit(Some(sec_encoder.finish()));
+            encoder = self
+                .gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("studio_egui_composite_encoder"),
+                });
+        }
 
-        // 2. Run egui_dock IDE layout & composite onto swapchain
-        let raw_input = self.egui_state.take_egui_input(&self.window);
-        let mut editor_out = Default::default();
-        let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            editor_out = self.editor.draw(ctx, &mut self.host, &self.viewport);
-        });
-        self.egui_state
-            .handle_platform_output(&self.window, full_output.platform_output);
+        // 3. Composite freshly-rendered Scene / RunTime textures & egui IDE chrome onto swapchain
         let tris = self
             .egui_ctx
             .tessellate(full_output.shapes, full_output.pixels_per_point);
@@ -331,11 +442,7 @@ impl StudioState {
             .post_render_capture(&self.gpu.device, &self.gpu.queue);
         output.present();
 
-        // 3. Apply docked viewport resize & CommandBus actions cleanly after present
-        if let Some((w, h)) = editor_out.desired_viewport_size {
-            self.viewport
-                .ensure_size(&self.gpu.device, &mut self.egui_renderer, w, h);
-        }
+        // 4. Apply CommandBus actions cleanly after present
         let launch_harness = editor_out.launch_external_harness;
         self.editor
             .apply_output(&self.gpu.device, &self.gpu.queue, &mut self.host, editor_out);
@@ -349,9 +456,19 @@ impl StudioState {
         }
         if self.host.state.world.meta.name != self.last_ipc_scene_name {
             self.last_ipc_scene_name = self.host.state.world.meta.name.clone();
-            if let Some(ref mut ipc) = self.ipc {
+            let cur_lang = current_language();
+        if cur_lang != self.last_language {
+            self.last_language = cur_lang;
+            self.window.set_title(studio_window_title());
+        }
+        if let Some(ref mut ipc) = self.ipc {
                 ipc.update_scene_name(&self.last_ipc_scene_name);
             }
+        }
+        let cur_lang = current_language();
+        if cur_lang != self.last_language {
+            self.last_language = cur_lang;
+            self.window.set_title(studio_window_title());
         }
         if let Some(ref mut ipc) = self.ipc {
             let cur_root = self
@@ -380,7 +497,7 @@ impl ApplicationHandler<AppEvent> for StudioApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("SplaX Studio — Agent-Native Pixel Gaussian Splat Engine")
+            .with_title(studio_window_title())
             .with_inner_size(PhysicalSize::new(1440, 860));
         let window = Arc::new(event_loop.create_window(attrs).expect("create_window"));
         self.state = Some(StudioState::new(
@@ -422,6 +539,10 @@ impl ApplicationHandler<AppEvent> for StudioApp {
     }
 }
 
+fn studio_window_title() -> &'static str {
+    t("studio.splax_studio_agent_native_pixel") /* SplaX Studio — Agent-Native Pixel Gaussian Splat Engine */
+}
+
 fn spawn_external_harness_window(pid: &str, project_root: &std::path::Path) -> Result<String, String> {
     let exe_name = if cfg!(windows) {
         "splax-harness.exe"
@@ -441,16 +562,12 @@ fn spawn_external_harness_window(pid: &str, project_root: &std::path::Path) -> R
         .arg(project_root)
         .spawn()
         .map(|child| {
-            format!(
-                "Launched external Agent Harness window (pid={}, attached to Studio PID {pid})",
-                child.id()
-            )
+            let cid = child.id();
+            tf("studio.launched_external_agent_harness_window", &[("cid", &cid), ("pid", &pid)]) /* Launched external Agent Harness window (pid={cid}, attached to Studio PID {pid}) */
         })
         .map_err(|e| {
-            format!(
-                "Could not launch `{}` ({e}). Build it first with `cargo build -p splax-harness`.",
-                candidate.display()
-            )
+            let disp = candidate.display().to_string();
+            tf("studio.could_not_launch_disp_e", &[("disp", &disp), ("e", &e)]) /* Could not launch `{disp}` ({e}). Build it first with `cargo build -p splax-harness`. */
         })
 }
 
@@ -481,6 +598,7 @@ fn main() {
             _ => {}
         }
     }
+    let _ = init_language_from_disk(project_dir.as_deref());
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("EventLoop");

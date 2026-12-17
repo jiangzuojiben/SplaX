@@ -1160,7 +1160,7 @@ fn resolve_entity_base_local_asset_opts(
 
     // 2. Explicit CSG Group container: jointly evaluates all active child ProceduralSdfComp in group-local space
     if let Ok(group) = world.ecs.get::<&CsgGroupComp>(e) {
-        let res = group.resolution.unwrap_or(default_res).clamp(0.035, 0.45);
+        let res = group.resolution.unwrap_or(default_res).clamp(0.005, 0.45);
         let group_inv = if global.determinant().abs() > 1e-6 {
             global.inverse()
         } else {
@@ -1259,7 +1259,7 @@ fn resolve_entity_base_local_asset_opts(
         if world.has_csg_group_parent(id) {
             return None;
         }
-        let res = sdf.res_override.unwrap_or(default_res).clamp(0.035, 0.45);
+        let res = sdf.res_override.unwrap_or(default_res).clamp(0.005, 0.45);
         let m = mat.clone().unwrap_or_default();
         let a = anim.unwrap_or_default();
         let mut hasher = DefaultHasher::new();

@@ -5,6 +5,7 @@
 //! and Content Browser `.luau` script drag-and-drop attachment.
 
 use crate::actor_catalog::{ActorCategory, actor_catalog};
+use crate::i18n::{t, tf};
 use crate::icons::{IconKind, draw_inline_icon, paint_icon, small_icon_button};
 use crate::theme;
 use egui::{Color32, CornerRadius, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -65,14 +66,14 @@ impl OutlinerTypeFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All Types",
-            Self::Lights => "Lights",
-            Self::Cameras => "Cameras",
-            Self::Geometry => "Geometry / Terrain",
-            Self::Physics => "Physics / Destruct",
-            Self::VfxAndSplines => "VFX / Splines / Seq",
-            Self::Audio => "Audio",
-            Self::Scripts => "Scripts",
+            Self::All => t("outliner.all_types") /* All Types */,
+            Self::Lights => t("outliner.lights") /* Lights */,
+            Self::Cameras => t("outliner.cameras") /* Cameras */,
+            Self::Geometry => t("outliner.geometry_terrain") /* Geometry / Terrain */,
+            Self::Physics => t("outliner.physics_destruct") /* Physics / Destruct */,
+            Self::VfxAndSplines => t("outliner.vfx_splines_seq") /* VFX / Splines / Seq */,
+            Self::Audio => t("common.audio") /* Audio */,
+            Self::Scripts => t("outliner.scripts") /* Scripts */,
         }
     }
 }
@@ -259,6 +260,29 @@ fn badge_from_flags(flags: u32) -> (IconKind, Color32, &'static str) {
         (IconKind::Cube, theme::CAT_MESH, "MESH")
     } else {
         (IconKind::Select, theme::TEXT_MUTED, "")
+    }
+}
+
+#[inline]
+fn badge_display_label(badge: &'static str) -> &'static str {
+    match badge {
+        "LIGHT" => t("outliner.light") /* LIGHT */,
+        "CAM" => t("outliner.cam") /* CAM */,
+        "SEQ" => t("outliner.seq") /* SEQ */,
+        "VFX" => t("outliner.vfx") /* VFX */,
+        "SPL" => t("outliner.spl") /* SPL */,
+        "TERR" => t("outliner.terr") /* TERR */,
+        "VOL" => t("outliner.vol") /* VOL */,
+        "CHEM" => t("outliner.chem") /* CHEM */,
+        "VOX" => t("outliner.vox") /* VOX */,
+        "AUD" => t("outliner.aud") /* AUD */,
+        "CHAR" => t("outliner.char") /* CHAR */,
+        "VEG" => t("outliner.veg") /* VEG */,
+        "GEO" => t("outliner.geo") /* GEO */,
+        "ARCH" => t("outliner.arch") /* ARCH */,
+        "CABLE" => t("outliner.cable") /* CABLE */,
+        "MESH" => t("outliner.mesh") /* MESH */,
+        other => other,
     }
 }
 
@@ -569,9 +593,14 @@ pub fn draw_world_outliner(
         ui.add(
             egui::TextEdit::singleline(&mut state.search)
                 .desired_width(search_w)
-                .hint_text("Search Outliner..."),
+                .hint_text(t("outliner.search_outliner") /* Search Outliner... */),
         );
-        if !state.search.is_empty() && ui.small_button("×").clicked() {
+        if !state.search.is_empty()
+            && ui
+                .small_button("×")
+                .on_hover_text(t("outliner.clear_search") /* Clear search */)
+                .clicked()
+        {
             state.search.clear();
         }
         egui::ComboBox::from_id_salt("outliner_type_filter")
@@ -593,7 +622,7 @@ pub fn draw_world_outliner(
                 );
             })
             .response
-            .on_hover_text("Quick Add Actor");
+            .on_hover_text(t("outliner.quick_add_actor") /* Quick Add Actor */);
         });
     });
 
@@ -609,38 +638,43 @@ pub fn draw_world_outliner(
 
     // Multi-Select Boolean CSG Group Toolbar (appears when 2+ entities are selected via Ctrl/Shift+Click)
     if state.multi_selected.len() >= 2 && !is_playing {
+        let sel_count = state.multi_selected.len();
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new(format!("{} selected:", state.multi_selected.len()))
+                egui::RichText::new(tf("outliner.sel_count_selected", &[("sel_count", &sel_count)]) /* {sel_count} selected: */)
                     .size(11.0)
                     .strong()
                     .color(theme::ACCENT_BLUE),
             );
             if ui
-                .small_button("⊕ CSG Union")
-                .on_hover_text("Group selected SDF entities into a 1-click CSG Union container")
+                .small_button(t("outliner.csg_union") /* ⊕ CSG Union */)
+                .on_hover_text(t("outliner.group_selected_sdf_entities_into") /* Group selected SDF entities into a 1-click CSG Union container */)
                 .clicked()
             {
                 actions.create_csg_group =
                     Some((state.multi_selected.clone(), engine_splat::sdf::CsgOp::Union));
             }
             if ui
-                .small_button("⊖ CSG Sub")
-                .on_hover_text("Group selected entities with second+ subtracting from first")
+                .small_button(t("outliner.csg_sub") /* ⊖ CSG Sub */)
+                .on_hover_text(t("outliner.group_selected_entities_second_subtracting") /* Group selected entities with second+ subtracting from first */)
                 .clicked()
             {
                 actions.create_csg_group =
                     Some((state.multi_selected.clone(), engine_splat::sdf::CsgOp::Subtract));
             }
             if ui
-                .small_button("⊗ CSG Intersect")
-                .on_hover_text("Group selected entities with CSG Intersection")
+                .small_button(t("outliner.csg_intersect") /* ⊗ CSG Intersect */)
+                .on_hover_text(t("outliner.group_selected_entities_csg_intersection") /* Group selected entities with CSG Intersection */)
                 .clicked()
             {
                 actions.create_csg_group =
                     Some((state.multi_selected.clone(), engine_splat::sdf::CsgOp::Intersect));
             }
-            if ui.small_button("×").on_hover_text("Clear multi-selection").clicked() {
+            if ui
+                .small_button("×")
+                .on_hover_text(t("outliner.clear_multi_selection") /* Clear multi-selection */)
+                .clicked()
+            {
                 state.multi_selected.clear();
                 if let Some(sel) = *selected_entity {
                     state.multi_selected.push(sel);
@@ -660,14 +694,14 @@ pub fn draw_world_outliner(
     ui.painter().text(
         pos2(hdr_rect.left() + 8.0, hdr_rect.center().y),
         egui::Align2::LEFT_CENTER,
-        format!("Item Label ({entity_count})"),
+        tf("outliner.item_label_entity_count", &[("entity_count", &entity_count)]) /* Item Label ({entity_count}) */,
         egui::FontId::proportional(11.0),
         theme::TEXT_MUTED,
     );
     ui.painter().text(
         pos2(hdr_rect.right() - 28.0, hdr_rect.center().y),
         egui::Align2::RIGHT_CENTER,
-        "Type",
+        t("outliner.type") /* Type */,
         egui::FontId::proportional(11.0),
         theme::TEXT_MUTED,
     );
@@ -716,10 +750,22 @@ pub fn draw_world_outliner(
 
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        egui::ScrollArea::vertical()
+        let scroll = egui::ScrollArea::vertical()
             .id_salt("ue5_outliner_scroll")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, total_rows, |ui, row_range| {
+            .auto_shrink([false, false]);
+        if total_rows == 0 {
+            scroll.show(ui, |ui| {
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    ui.weak(if filtering {
+                        t("outliner.no_matching_entities") /* No matching entities. */
+                    } else {
+                        t("outliner.no_entities_scene_click_above") /* No entities in scene (click + above to add actors). */
+                    });
+                });
+            });
+        } else {
+            scroll.show_rows(ui, row_h, total_rows, |ui, row_range| {
                 for row_idx in row_range {
                     let row = state.cached_rows[row_idx];
                     draw_outliner_row(
@@ -741,6 +787,7 @@ pub fn draw_world_outliner(
                     );
                 }
             });
+        }
     });
 
     actions
@@ -979,7 +1026,11 @@ fn draw_outliner_row(
         };
         if !is_playing
             && small_icon_button(ui, eye_kind, eye_col, 18.0)
-                .on_hover_text(if ent_active { "Hide Entity" } else { "Show Entity" })
+                .on_hover_text(if ent_active {
+                    t("outliner.hide_entity") /* Hide Entity */
+                } else {
+                    t("outliner.show_entity") /* Show Entity */
+                })
                 .clicked()
         {
             commands_out.push((
@@ -995,7 +1046,7 @@ fn draw_outliner_row(
         }
         if !badge.is_empty() {
             ui.label(
-                egui::RichText::new(badge)
+                egui::RichText::new(badge_display_label(badge))
                     .size(9.5)
                     .color(if ent_active_in_hierarchy {
                         accent.gamma_multiply(0.85)
@@ -1010,17 +1061,17 @@ fn draw_outliner_row(
     row_resp.context_menu(|ui| {
         ui.label(egui::RichText::new(format!("#{} {}", id.0, ent_name)).strong());
         ui.separator();
-        if ui.button("Focus in Viewport (F)").clicked() {
+        if ui.button(t("outliner.focus_in_viewport_f") /* Focus in Viewport (F) */).clicked() {
             *selected_entity = Some(id);
             actions.focus_selected = true;
             ui.close_menu();
         }
         ui.add_enabled_ui(!is_playing, |ui| {
-            if ui.button("Rename (F2)").clicked() {
+            if ui.button(t("outliner.rename_f2") /* Rename (F2) */).clicked() {
                 state.renaming = Some((id, ent_name.clone()));
                 ui.close_menu();
             }
-            if ui.button("Duplicate (Ctrl+D)").clicked() {
+            if ui.button(t("outliner.duplicate_ctrl_d") /* Duplicate (Ctrl+D) */).clicked() {
                 if let Some(mut bp) = host.state.world.export_blueprint(id) {
                     bp.id = None;
                     bp.name = format!("{}_Copy", bp.name);
@@ -1029,7 +1080,7 @@ fn draw_outliner_row(
                 }
                 ui.close_menu();
             }
-            if ui.button("Create Child Empty").clicked() {
+            if ui.button(t("outliner.create_child_empty") /* Create Child Empty */).clicked() {
                 commands_out.push((
                     EngineCommand::SpawnEntity {
                         blueprint: EntityBlueprint {
@@ -1042,7 +1093,11 @@ fn draw_outliner_row(
                 ));
                 ui.close_menu();
             }
-            if ent_parent.is_some() && ui.button("Unparent to Root").clicked() {
+            if ent_parent.is_some()
+                && ui
+                    .button(t("outliner.unparent_to_root") /* Unparent to Root */)
+                    .clicked()
+            {
                 commands_out.push((
                     EngineCommand::PatchEntity {
                         id,
@@ -1057,20 +1112,20 @@ fn draw_outliner_row(
                 ui.close_menu();
             }
             if ui
-                .button("❄ Freeze to .spxg2 Asset")
-                .on_hover_text("Bake this procedural/CSG entity into a lightweight streaming .spxg2 asset")
+                .button(t("outliner.freeze_to_spxg2_asset") /* ❄ Freeze to .spxg2 Asset */)
+                .on_hover_text(t("outliner.bake_this_procedural_csg_entity") /* Bake this procedural/CSG entity into a lightweight streaming .spxg2 asset */)
                 .clicked()
             {
                 actions.freeze_to_spxg2 = Some(id);
                 ui.close_menu();
             }
-            if ui.button("Save as Prefab...").clicked() {
+            if ui.button(t("outliner.save_as_prefab") /* Save as Prefab... */).clicked() {
                 actions.save_prefab_entity = Some(id);
                 ui.close_menu();
             }
             ui.separator();
             if ui
-                .button(egui::RichText::new("Delete (Del)").color(theme::ERROR_RED))
+                .button(egui::RichText::new(t("outliner.delete_del") /* Delete (Del) */).color(theme::ERROR_RED))
                 .clicked()
             {
                 commands_out.push((EngineCommand::DeleteEntity { id }, None));
@@ -1097,7 +1152,7 @@ pub fn draw_quick_add_actor_menu_contents(
         ui.add(
             egui::TextEdit::singleline(search)
                 .desired_width(200.0)
-                .hint_text("Search Actors..."),
+                .hint_text(t("outliner.search_actors") /* Search Actors... */),
         );
     });
     ui.separator();
@@ -1110,12 +1165,21 @@ pub fn draw_quick_add_actor_menu_contents(
             if !needle.is_empty() {
                 let mut hits = 0usize;
                 for t in catalog {
-                    if t.label.to_ascii_lowercase().contains(&needle)
+                    let disp = t.display_label();
+                    if disp.to_ascii_lowercase().contains(&needle)
+                        || t.label.to_ascii_lowercase().contains(&needle)
                         || t.id.contains(&needle)
                         || t.category.label().to_ascii_lowercase().contains(&needle)
+                        || t.category.label_en().to_ascii_lowercase().contains(&needle)
                     {
                         hits += 1;
-                        if draw_actor_menu_row(ui, t.icon, t.category.color(), t.label, t.tooltip) {
+                        if draw_actor_menu_row(
+                            ui,
+                            t.icon,
+                            t.category.color(),
+                            disp,
+                            t.display_description(),
+                        ) {
                             let bp = (t.build)(entity_count, selected_entity);
                             commands_out.push((EngineCommand::SpawnEntity { blueprint: bp }, None));
                             search.clear();
@@ -1124,14 +1188,20 @@ pub fn draw_quick_add_actor_menu_contents(
                     }
                 }
                 if hits == 0 {
-                    ui.weak("No matching actors.");
+                    ui.weak(t("outliner.no_matching_actors") /* No matching actors. */);
                 }
             } else {
                 for &cat in ActorCategory::ALL {
                     ui.menu_button(cat.label(), |ui| {
                         ui.set_min_width(200.0);
                         for t in catalog.iter().filter(|a| a.category == cat) {
-                            if draw_actor_menu_row(ui, t.icon, cat.color(), t.label, t.tooltip) {
+                            if draw_actor_menu_row(
+                                ui,
+                                t.icon,
+                                cat.color(),
+                                t.display_label(),
+                                t.display_description(),
+                            ) {
                                 let bp = (t.build)(entity_count, selected_entity);
                                 commands_out.push((EngineCommand::SpawnEntity { blueprint: bp }, None));
                                 ui.close_menu();
@@ -1183,7 +1253,7 @@ pub fn draw_place_actors_panel(
         ui.add(
             egui::TextEdit::singleline(&mut state.place_search)
                 .desired_width(ui.available_width() - 24.0)
-                .hint_text("Search Place Actors..."),
+                .hint_text(t("outliner.search_place_actors") /* Search Place Actors... */),
         );
     });
     ui.separator();
@@ -1191,7 +1261,7 @@ pub fn draw_place_actors_panel(
     ui.add_enabled_ui(!is_playing, |ui| {
         ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(state.place_category.is_none(), "All")
+                .selectable_label(state.place_category.is_none(), t("common.all") /* All */)
                 .clicked()
             {
                 state.place_category = None;
@@ -1211,22 +1281,35 @@ pub fn draw_place_actors_panel(
         egui::ScrollArea::vertical()
             .id_salt("place_actors_scroll")
             .show(ui, |ui| {
+                let mut shown = 0usize;
                 for t in actor_catalog() {
                     if let Some(cat) = state.place_category {
                         if t.category != cat {
                             continue;
                         }
                     }
+                    let disp = t.display_label();
                     if !needle.is_empty()
+                        && !disp.to_ascii_lowercase().contains(&needle)
                         && !t.label.to_ascii_lowercase().contains(&needle)
                         && !t.id.contains(&needle)
                     {
                         continue;
                     }
-                    if draw_actor_menu_row(ui, t.icon, t.category.color(), t.label, t.tooltip) {
+                    shown += 1;
+                    if draw_actor_menu_row(
+                        ui,
+                        t.icon,
+                        t.category.color(),
+                        disp,
+                        t.display_description(),
+                    ) {
                         let bp = (t.build)(entity_count, selected_entity);
                         commands_out.push((EngineCommand::SpawnEntity { blueprint: bp }, None));
                     }
+                }
+                if shown == 0 {
+                    ui.weak(t("outliner.no_matching_actors") /* No matching actors. */);
                 }
             });
     });

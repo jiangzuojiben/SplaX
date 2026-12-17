@@ -7,6 +7,7 @@ use super::{
     ScriptPreviewData, SequencePreviewData, TextDataPreviewData, VfxPreviewData,
 };
 use crate::content_browser::{AssetKind, classify_asset_path};
+use crate::i18n::{component_display_title, t, tf};
 use crate::icons::{self, IconKind};
 use crate::theme;
 use egui::{
@@ -58,21 +59,21 @@ pub fn draw_payload(
                     ui,
                     IconKind::Preview,
                     theme::ACCENT_BLUE,
-                    "Viewer",
+                    t("preview.viewer.viewer") /* Viewer */,
                     false,
                 )
-                .on_hover_text("Open full-size in dockable Asset Viewer tab")
+                .on_hover_text(t("preview.viewer.open_full_size_dockable_asset") /* Open full-size in dockable Asset Viewer tab */)
                 .clicked()
             {
                 actions.open_in_viewer = Some(rel_path.to_string());
             }
             if ui
-                .small_button("Copy URI")
-                .on_hover_text(format!("Copy res://{rel_path}"))
+                .small_button(t("preview.viewer.copy_uri") /* Copy URI */)
+                .on_hover_text(tf("preview.viewer.copy_res_rel_path", &[("rel_path", &rel_path)]) /* Copy res://{rel_path} */)
                 .clicked()
             {
                 ui.ctx().copy_text(format!("res://{rel_path}"));
-                actions.status_message = Some(format!("Copied res://{rel_path}"));
+                actions.status_message = Some(tf("preview.viewer.copied_res_rel_path", &[("rel_path", &rel_path)]) /* Copied res://{rel_path} */);
             }
             for link in related_assets.iter().rev() {
                 let target_kind = classify_asset_path(&link.path);
@@ -219,15 +220,15 @@ fn draw_image_viewer(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         if ui
-            .selectable_label(data.nearest_filter, "Pixel")
-            .on_hover_text("Nearest-neighbor crisp pixel art filtering")
+            .selectable_label(data.nearest_filter, t("preview.viewer.pixel") /* Pixel */)
+            .on_hover_text(t("preview.viewer.nearest_neighbor_crisp_pixel_art") /* Nearest-neighbor crisp pixel art filtering */)
             .clicked()
         {
             data.nearest_filter = true;
         }
         if ui
-            .selectable_label(!data.nearest_filter, "Smooth")
-            .on_hover_text("Bilinear smooth filtering")
+            .selectable_label(!data.nearest_filter, t("common.smooth") /* Smooth */)
+            .on_hover_text(t("preview.viewer.bilinear_smooth_filtering") /* Bilinear smooth filtering */)
             .clicked()
         {
             data.nearest_filter = false;
@@ -245,12 +246,12 @@ fn draw_image_viewer(
                 .range(0.25..=24.0)
                 .suffix("x"),
         );
-        if ui.small_button("Fit").clicked() {
+        if ui.small_button(t("preview.viewer.fit") /* Fit */).clicked() {
             let max_dim = data.width.max(data.height).max(1) as f32;
             let box_dim = if compact { 210.0 } else { 360.0 };
             data.zoom = (box_dim / max_dim).clamp(0.25, 16.0);
         }
-        ui.checkbox(&mut data.show_pixel_grid, "Grid");
+        ui.checkbox(&mut data.show_pixel_grid, t("preview.viewer.grid") /* Grid */);
     });
 
     ui.add_space(4.0);
@@ -331,14 +332,15 @@ fn draw_image_viewer(
     ui.add_space(5.0);
     // Metadata pills
     draw_meta_grid(ui, ("img_meta", rel_path), &[
-        ("Dimensions", format!("{} × {} px", data.width, data.height)),
-        ("Format", data.format_label.clone()),
+        (t("preview.viewer.dimensions") /* Dimensions */, format!("{} × {} px", data.width, data.height)),
+        (t("preview.viewer.format") /* Format */, data.format_label.clone()),
         (
-            "Alpha",
+            t("preview.viewer.alpha") /* Alpha */,
             if data.has_transparency {
-                format!("{:.0}% transparent", data.transparent_ratio * 100.0)
+                let pct = data.transparent_ratio * 100.0;
+                tf("preview.viewer.pct_transparent", &[("pct", &format!("{:.0}", pct))]) /* {pct}% transparent */
             } else {
-                "Opaque".into()
+                t("preview.viewer.opaque") /* Opaque */.into()
             },
         ),
     ]);
@@ -361,10 +363,10 @@ fn draw_image_viewer(
             ui,
             IconKind::Cube,
             theme::CAT_IMAGE,
-            "Spawn 2.5D Extruded Sprite",
+            t("preview.viewer.spawn_2_5d_extruded_sprite") /* Spawn 2.5D Extruded Sprite */,
             false,
         )
-        .on_hover_text("Create a new SpriteExtrudeComp entity from this image")
+        .on_hover_text(t("preview.viewer.create_new_spriteextrudecomp_entity_from") /* Create a new SpriteExtrudeComp entity from this image */)
         .clicked()
         {
             actions.spawn_sprite_uri = Some(format!("res://{rel_path}"));
@@ -387,12 +389,19 @@ fn draw_mesh3d_viewer(
 
     ui.add_space(5.0);
     let sz = data.model.bounds_size();
+    let fmt_display = if data.model.format_label == "Prefab Baked Splats" {
+        t("preview.viewer.prefab_baked_splats") /* Prefab Baked Splats */.to_string()
+    } else if let Some(rest) = data.model.format_label.strip_prefix("Volume .cvol ") {
+        tf("preview.viewer.volume_cvol_rest", &[("rest", &rest)]) /* Volume .cvol {rest} */
+    } else {
+        data.model.format_label.clone()
+    };
     draw_meta_grid(ui, ("mesh_meta", rel_path), &[
-        ("Format", data.model.format_label.clone()),
-        ("Splats / Cells", format!("{}", data.model.total_splats)),
-        ("Bounds (W×H×D)", format!("{:.2} × {:.2} × {:.2}", sz.x, sz.y, sz.z)),
+        (t("preview.viewer.format") /* Format */, fmt_display),
+        (t("preview.viewer.splats_cells") /* Splats / Cells */, format!("{}", data.model.total_splats)),
+        (t("preview.viewer.bounds_w_h_d") /* Bounds (W×H×D) */, format!("{:.2} × {:.2} × {:.2}", sz.x, sz.y, sz.z)),
         (
-            "GPU Footprint",
+            t("preview.viewer.gpu_footprint") /* GPU Footprint */,
             format!("{:.1} KB", data.model.estimated_memory_bytes() as f64 / 1024.0),
         ),
     ]);
@@ -405,7 +414,7 @@ fn draw_mesh3d_viewer(
                 ui,
                 IconKind::Import,
                 theme::CAT_MESH,
-                "Import Into Scene",
+                t("preview.viewer.import_into_scene") /* Import Into Scene */,
                 false,
             )
             .clicked()
@@ -424,13 +433,16 @@ fn draw_turntable_widget(
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.toggle_value(&mut data.cam.auto_rotate, "Spin");
-        ui.toggle_value(&mut data.cam.show_grid, "Grid");
-        ui.toggle_value(&mut data.cam.show_bounds, "AABB");
-        if ui.small_button(format!("BG: {}", data.cam.bg.label())).clicked() {
+        ui.toggle_value(&mut data.cam.auto_rotate, t("preview.viewer.spin") /* Spin */);
+        ui.toggle_value(&mut data.cam.show_grid, t("preview.viewer.grid") /* Grid */);
+        ui.toggle_value(&mut data.cam.show_bounds, t("preview.viewer.aabb") /* AABB */);
+        if ui
+            .small_button(tf("preview.viewer.bg_label", &[("label", &data.cam.bg.label())]) /* BG: {label} */)
+            .clicked()
+        {
             data.cam.bg = data.cam.bg.next();
         }
-        if ui.small_button("Reset").clicked() {
+        if ui.small_button(t("common.reset") /* Reset */).clicked() {
             data.cam = super::turntable::TurntableCamera::default();
         }
     });
@@ -478,7 +490,7 @@ fn draw_turntable_widget(
     ui.painter().text(
         pos2(rect.left() + 6.0, rect.bottom() - 6.0),
         Align2::LEFT_BOTTOM,
-        "Drag to orbit · Scroll to zoom",
+        t("preview.viewer.drag_orbit_scroll_zoom") /* Drag to orbit · Scroll to zoom */,
         FontId::proportional(10.0),
         Color32::from_rgba_unmultiplied(220, 228, 240, 165),
     );
@@ -501,7 +513,7 @@ fn draw_prefab_viewer(
                 ui,
                 IconKind::Prefab,
                 theme::CAT_PREFAB,
-                "Spawn in Scene",
+                t("preview.viewer.spawn_in_scene") /* Spawn in Scene */,
                 false,
             )
             .clicked()
@@ -509,7 +521,7 @@ fn draw_prefab_viewer(
                 actions.spawn_prefab_uri = Some(format!("res://{rel_path}"));
             }
         });
-        ui.toggle_value(&mut data.show_raw, "Raw RON");
+        ui.toggle_value(&mut data.show_raw, t("preview.viewer.raw_ron") /* Raw RON */);
     });
     ui.add_space(4.0);
 
@@ -535,10 +547,17 @@ fn draw_prefab_viewer(
 
     let bp = &data.blueprint;
     draw_meta_grid(ui, ("prefab_meta", rel_path), &[
-        ("Name", bp.name.clone()),
-        ("Active", if bp.active { "Yes".into() } else { "No".into() }),
+        (t("preview.viewer.name") /* Name */, bp.name.clone()),
         (
-            "Tags",
+            t("preview.viewer.active") /* Active */,
+            if bp.active {
+                t("preview.viewer.yes") /* Yes */.into()
+            } else {
+                t("preview.viewer.no") /* No */.into()
+            },
+        ),
+        (
+            t("preview.viewer.tags") /* Tags */,
             if bp.tags.is_empty() {
                 "—".into()
             } else {
@@ -546,7 +565,7 @@ fn draw_prefab_viewer(
             },
         ),
         (
-            "Scale",
+            t("preview.viewer.scale") /* Scale */,
             format!(
                 "({:.2}, {:.2}, {:.2})",
                 bp.transform.scale[0], bp.transform.scale[1], bp.transform.scale[2]
@@ -556,14 +575,22 @@ fn draw_prefab_viewer(
 
     ui.add_space(5.0);
     ui.label(
-        egui::RichText::new(format!("Components ({})", bp.components.len()))
-            .strong()
-            .size(11.5)
-            .color(theme::TEXT_SECONDARY),
+        egui::RichText::new(tf("preview.viewer.components_components_count", &[("components_count", &bp.components.len())]) /* Components ({components_count}) */)
+        .strong()
+        .size(11.5)
+        .color(theme::TEXT_SECONDARY),
     );
     ui.horizontal_wrapped(|ui| {
         for key in bp.components.keys() {
             let (ic, col) = icons::component_icon_and_color(key);
+            let comp_label = {
+                let localized = component_display_title(key, "");
+                if localized.is_empty() {
+                    key.as_str()
+                } else {
+                    localized
+                }
+            };
             egui::Frame::new()
                 .fill(theme::BG_CARD)
                 .stroke(Stroke::new(1.0, col.gamma_multiply(0.55)))
@@ -573,7 +600,11 @@ fn draw_prefab_viewer(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         icons::draw_inline_icon(ui, 11.0, ic, col);
-                        ui.label(egui::RichText::new(key).size(11.0).color(theme::TEXT_PRIMARY));
+                        ui.label(
+                            egui::RichText::new(comp_label)
+                                .size(11.0)
+                                .color(theme::TEXT_PRIMARY),
+                        );
                     });
                 });
         }
@@ -590,12 +621,18 @@ fn draw_scene_viewer(
     actions: &mut AssetPreviewActions,
 ) {
     ui.horizontal(|ui| {
-        if icons::icon_label_button(ui, IconKind::Scene, theme::CAT_SCENE, "Open Scene", false)
-            .clicked()
+        if icons::icon_label_button(
+            ui,
+            IconKind::Scene,
+            theme::CAT_SCENE,
+            t("preview.viewer.open_scene") /* Open Scene */,
+            false,
+        )
+        .clicked()
         {
             actions.open_scene_uri = Some(format!("res://{rel_path}"));
         }
-        ui.toggle_value(&mut data.show_raw, "Raw Source");
+        ui.toggle_value(&mut data.show_raw, t("preview.viewer.raw_source") /* Raw Source */);
     });
     ui.add_space(4.0);
 
@@ -605,14 +642,14 @@ fn draw_scene_viewer(
     }
 
     draw_meta_grid(ui, ("scene_meta", rel_path), &[
-        ("Scene Name", data.doc.meta.name.clone()),
-        ("Entities", format!("{}", data.entity_count)),
-        ("Schema", format!("v{}", data.doc.schema_version)),
+        (t("preview.viewer.scene_name") /* Scene Name */, data.doc.meta.name.clone()),
+        (t("preview.viewer.entities") /* Entities */, format!("{}", data.entity_count)),
+        (t("preview.viewer.schema") /* Schema */, format!("v{}", data.doc.schema_version)),
     ]);
 
     ui.add_space(6.0);
     ui.label(
-        egui::RichText::new("Component Breakdown")
+        egui::RichText::new(t("preview.viewer.component_breakdown") /* Component Breakdown */)
             .strong()
             .size(11.5)
             .color(theme::TEXT_SECONDARY),
@@ -622,8 +659,9 @@ fn draw_scene_viewer(
         if *count == 0 {
             continue;
         }
+        let cat_lbl = scene_category_label(*label);
         ui.horizontal(|ui| {
-            ui.add_sized([74.0, 14.0], egui::Label::new(egui::RichText::new(*label).size(11.0).color(theme::TEXT_MUTED)));
+            ui.add_sized([74.0, 14.0], egui::Label::new(egui::RichText::new(cat_lbl).size(11.0).color(theme::TEXT_MUTED)));
             let bar_w = (ui.available_width() - 36.0).max(40.0);
             let (rect, _) = ui.allocate_exact_size(vec2(bar_w, 10.0), Sense::hover());
             ui.painter().rect_filled(rect, CornerRadius::same(2), theme::BG_INPUT);
@@ -639,7 +677,7 @@ fn draw_scene_viewer(
 
     ui.add_space(6.0);
     ui.label(
-        egui::RichText::new("Scene Entities")
+        egui::RichText::new(t("preview.viewer.scene_entities") /* Scene Entities */)
             .strong()
             .size(11.5)
             .color(theme::TEXT_SECONDARY),
@@ -667,9 +705,23 @@ fn draw_scene_viewer(
                 });
             }
             if data.doc.entities.len() > 60 {
-                ui.weak(format!("... +{} more entities", data.doc.entities.len() - 60));
+                let extra = data.doc.entities.len() - 60;
+                ui.weak(tf("preview.viewer.extra_more_entities", &[("extra", &extra)]) /* ... +{extra} more entities */);
             }
         });
+}
+
+fn scene_category_label(en: &'static str) -> &'static str {
+    match en {
+        "Geometry" => t("preview.viewer.geometry") /* Geometry */,
+        "Lights" => t("preview.viewer.lights") /* Lights */,
+        "Cameras" => t("preview.viewer.cameras") /* Cameras */,
+        "Physics" => t("preview.viewer.physics") /* Physics */,
+        "Scripts/GAS" => t("preview.viewer.scripts_gas") /* Scripts/GAS */,
+        "Audio" => t("common.audio") /* Audio */,
+        "VFX/Seq" => t("preview.viewer.vfx_seq") /* VFX/Seq */,
+        _ => en,
+    }
 }
 
 // ─────────────────────────── 5. Luau Script Viewer & Editor ───────────────────────────
@@ -688,7 +740,7 @@ fn draw_script_viewer(
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        if ui.button("Check Syntax").clicked() {
+        if ui.button(t("preview.viewer.check_syntax") /* Check Syntax */).clicked() {
             let src = if data.editing {
                 data.edit_draft.as_str()
             } else {
@@ -696,19 +748,24 @@ fn draw_script_viewer(
             };
             let res = host.scripts.check_syntax(src, &format!("res://{rel_path}"));
             match &res {
-                Ok(()) => actions.status_message = Some(format!("Luau syntax OK: res://{rel_path}")),
-                Err(e) => actions.status_message = Some(format!("Luau syntax error: {e}")),
+                Ok(()) => {
+                    actions.status_message = Some(tf("preview.viewer.luau_syntax_ok_res_rel", &[("rel_path", &rel_path)]) /* Luau syntax OK: res://{rel_path} */);
+                }
+                Err(e) => {
+                    actions.status_message = Some(tf("preview.viewer.luau_syntax_error_e", &[("e", &e)]) /* Luau syntax error: {e} */);
+                }
             }
             data.syntax_status = Some(res);
         }
 
         if let Some(eid) = selected_entity {
             ui.add_enabled_ui(!is_playing, |ui| {
+                let attach_lbl = tf("preview.viewer.attach_to_eid", &[("eid", &eid.0)]) /* Attach to #{eid} */;
                 if icons::icon_label_button(
                     ui,
                     IconKind::Script,
                     theme::CAT_SCRIPT,
-                    &format!("Attach to #{eid}", eid = eid.0),
+                    &attach_lbl,
                     false,
                 )
                 .clicked()
@@ -718,7 +775,7 @@ fn draw_script_viewer(
             });
         }
 
-        if ui.small_button("Reload Scripts").clicked() {
+        if ui.small_button(t("preview.viewer.reload_scripts") /* Reload Scripts */).clicked() {
             actions.reload_scripts = true;
         }
     });
@@ -727,10 +784,16 @@ fn draw_script_viewer(
         ui.add_space(3.0);
         match st {
             Ok(()) => {
-                ui.colored_label(theme::PLAY_GREEN, "Syntax OK — valid Luau module");
+                ui.colored_label(
+                    theme::PLAY_GREEN,
+                    t("preview.viewer.syntax_ok_valid_luau_module") /* Syntax OK — valid Luau module */,
+                );
             }
             Err(err) => {
-                ui.colored_label(theme::ERROR_RED, format!("Syntax Error: {err}"));
+                ui.colored_label(
+                    theme::ERROR_RED,
+                    tf("preview.viewer.syntax_error_err", &[("err", &err)]) /* Syntax Error: {err} */,
+                );
             }
         }
     }
@@ -766,11 +829,17 @@ fn draw_audio_viewer(
 
     if data.is_soundbank {
         draw_meta_grid(ui, ("bnk_meta", rel_path), &[
-            ("Type", data.format_label.clone()),
-            ("Size", format!("{:.1} KB", data.file_bytes as f64 / 1024.0)),
+            (
+                t("preview.viewer.type") /* Type */,
+                t("preview.viewer.wwise_soundbank_bnk") /* Wwise SoundBank (.bnk) */.to_string(),
+            ),
+            (
+                t("preview.viewer.size") /* Size */,
+                format!("{:.1} KB", data.file_bytes as f64 / 1024.0),
+            ),
         ]);
         ui.add_space(6.0);
-        ui.weak("Wwise SoundBank binary. Manage banks and event mappings in Audio Mixer.");
+        ui.weak(t("preview.viewer.wwise_soundbank_binary_manage_banks") /* Wwise SoundBank binary. Manage banks and event mappings in Audio Mixer. */);
         return;
     }
 
@@ -778,11 +847,25 @@ fn draw_audio_viewer(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         if this_playing {
-            if icons::icon_label_button(ui, IconKind::Stop, theme::ERROR_RED, "Stop", true).clicked() {
+            if icons::icon_label_button(
+                ui,
+                IconKind::Stop,
+                theme::ERROR_RED,
+                t("preview.viewer.stop") /* Stop */,
+                true,
+            )
+            .clicked()
+            {
                 actions.stop_audio = true;
             }
-        } else if icons::icon_label_button(ui, IconKind::Play, theme::PLAY_GREEN, "Play", false)
-            .clicked()
+        } else if icons::icon_label_button(
+            ui,
+            IconKind::Play,
+            theme::PLAY_GREEN,
+            t("preview.viewer.play") /* Play */,
+            false,
+        )
+        .clicked()
         {
             actions.play_audio = Some((
                 rel_path.to_string(),
@@ -791,8 +874,12 @@ fn draw_audio_viewer(
                 data.duration_sec,
             ));
         }
-        ui.checkbox(&mut data.looping, "Loop");
-        ui.label(egui::RichText::new("Vol").size(11.0).color(theme::TEXT_MUTED));
+        ui.checkbox(&mut data.looping, t("common.loop") /* Loop */);
+        ui.label(
+            egui::RichText::new(t("preview.viewer.vol") /* Vol */)
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+        );
         ui.add(
             egui::Slider::new(&mut data.volume_db, -36.0..=6.0)
                 .suffix(" dB")
@@ -855,10 +942,10 @@ fn draw_audio_viewer(
 
     ui.add_space(5.0);
     draw_meta_grid(ui, ("aud_meta", rel_path), &[
-        ("Format", data.format_label.clone()),
-        ("Duration", format!("{:.2} s", data.duration_sec)),
-        ("Sample Rate", format!("{} Hz", data.sample_rate)),
-        ("Peak / RMS", format!("{:.1} dB / {:.1} dB", data.peak_db, data.rms_db)),
+        (t("preview.viewer.format") /* Format */, data.format_label.clone()),
+        (t("preview.viewer.duration") /* Duration */, format!("{:.2} s", data.duration_sec)),
+        (t("preview.viewer.sample_rate") /* Sample Rate */, format!("{} Hz", data.sample_rate)),
+        (t("preview.viewer.peak_rms") /* Peak / RMS */, format!("{:.1} dB / {:.1} dB", data.peak_db, data.rms_db)),
     ]);
 
     ui.add_space(6.0);
@@ -867,7 +954,7 @@ fn draw_audio_viewer(
             ui,
             IconKind::Audio,
             theme::CAT_AUDIO,
-            "Spawn AudioSource Entity",
+            t("preview.viewer.spawn_audiosource_entity") /* Spawn AudioSource Entity */,
             false,
         )
         .clicked()
@@ -894,7 +981,7 @@ fn draw_vfx_viewer(
                 ui,
                 IconKind::Vfx,
                 theme::CAT_VFX,
-                "Spawn VFX Emitter",
+                t("preview.viewer.spawn_vfx_emitter") /* Spawn VFX Emitter */,
                 false,
             )
             .clicked()
@@ -902,7 +989,7 @@ fn draw_vfx_viewer(
                 actions.spawn_vfx_uri = Some(format!("res://{rel_path}"));
             }
         });
-        ui.toggle_value(&mut data.show_raw, "Raw RON");
+        ui.toggle_value(&mut data.show_raw, t("preview.viewer.raw_ron") /* Raw RON */);
     });
     ui.add_space(4.0);
 
@@ -923,15 +1010,23 @@ fn draw_vfx_viewer(
 
     // 2D Live Particle Mini-Simulation Canvas
     ui.horizontal(|ui| {
-        if ui.small_button(if data.sim_paused { "Resume" } else { "Pause" }).clicked() {
+        if ui
+            .small_button(if data.sim_paused {
+                t("preview.viewer.resume") /* Resume */
+            } else {
+                t("preview.viewer.pause") /* Pause */
+            })
+            .clicked()
+        {
             data.sim_paused = !data.sim_paused;
         }
-        if ui.small_button("Replay Burst").clicked() {
+        if ui.small_button(t("preview.viewer.replay_burst") /* Replay Burst */).clicked() {
             data.particles.clear();
             data.sim_time = 0.0;
             data.spawn_acc = 0.0;
         }
-        ui.weak(format!("{} live particles", data.particles.len()));
+        let n_p = data.particles.len();
+        ui.weak(tf("preview.viewer.n_p_live_particles", &[("n_p", &n_p)]) /* {n_p} live particles */);
     });
     ui.add_space(3.0);
 
@@ -985,12 +1080,10 @@ fn draw_vfx_viewer(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong(&layer.name);
-                    ui.weak(format!(
-                        "rate {:.0}/s · bursts {} · g={:.1}",
-                        layer.emission.rate_over_time,
-                        layer.emission.bursts.len(),
-                        layer.kinematics.gravity_mult
-                    ));
+                    let rate = layer.emission.rate_over_time;
+                    let bursts = layer.emission.bursts.len();
+                    let grav = layer.kinematics.gravity_mult;
+                    ui.weak(tf("preview.viewer.rate_rate_s_bursts_bursts", &[("rate", &format!("{:.0}", rate)), ("bursts", &bursts), ("grav", &format!("{:.1}", grav))]) /* rate {rate}/s · bursts {bursts} · g={grav} */);
                 });
                 // Gradient bar
                 let gw = ui.available_width().max(80.0);
@@ -1013,7 +1106,7 @@ fn draw_vfx_viewer(
                 ui.add_space(3.0);
                 draw_mini_curve_strip(
                     ui,
-                    "Size & Alpha",
+                    t("preview.viewer.size_alpha") /* Size & Alpha */,
                     &layer.appearance.size_over_life,
                     &layer.appearance.alpha_over_life,
                 );
@@ -1137,9 +1230,10 @@ fn draw_contacts_viewer(
 ) {
     ui.horizontal(|ui| {
         ui.strong(&data.matrix.name);
-        ui.weak(format!("({} rules)", data.matrix.rules.len()));
+        let n_rules = data.matrix.rules.len();
+        ui.weak(tf("preview.viewer.n_rules_rules", &[("n_rules", &n_rules)]) /* ({n_rules} rules) */);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.toggle_value(&mut data.show_raw, "Raw RON");
+            ui.toggle_value(&mut data.show_raw, t("preview.viewer.raw_ron") /* Raw RON */);
         });
     });
     ui.add_space(4.0);
@@ -1163,7 +1257,12 @@ fn draw_contacts_viewer(
         .striped(true)
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
-            for h in ["Surface Pair", "VFX", "Audio", "Rumble"] {
+            for h in [
+                t("preview.viewer.surface_pair") /* Surface Pair */,
+                t("preview.viewer.vfx") /* VFX */,
+                t("common.audio") /* Audio */,
+                t("preview.viewer.rumble") /* Rumble */,
+            ] {
                 ui.label(egui::RichText::new(h).strong().size(11.0).color(theme::TEXT_MUTED));
             }
             ui.end_row();
@@ -1210,7 +1309,7 @@ fn draw_sequence_viewer(
             ui,
             IconKind::Sequence,
             theme::CAT_SEQUENCE,
-            "Open Sequencer",
+            t("preview.viewer.open_sequencer") /* Open Sequencer */,
             false,
         )
         .clicked()
@@ -1218,11 +1317,14 @@ fn draw_sequence_viewer(
             actions.focus_sequencer = true;
         }
         ui.add_enabled_ui(!is_playing, |ui| {
-            if ui.small_button("+ Spawn Sequencer").clicked() {
+            if ui
+                .small_button(t("preview.viewer.spawn_sequencer") /* + Spawn Sequencer */)
+                .clicked()
+            {
                 actions.spawn_sequencer_uri = Some(format!("res://{rel_path}"));
             }
         });
-        ui.toggle_value(&mut data.show_raw, "Raw RON");
+        ui.toggle_value(&mut data.show_raw, t("preview.viewer.raw_ron") /* Raw RON */);
     });
     ui.add_space(4.0);
 
@@ -1243,10 +1345,13 @@ fn draw_sequence_viewer(
 
     let seq = &data.asset;
     draw_meta_grid(ui, ("seq_meta", rel_path), &[
-        ("Name", seq.name.clone()),
-        ("Duration", format!("{:.2} s @ {:.0} fps", seq.duration, seq.fps)),
-        ("Tracks", format!("{}", seq.tracks.len())),
-        ("Loop Mode", format!("{:?}", seq.loop_mode)),
+        (t("preview.viewer.name") /* Name */, seq.name.clone()),
+        (t("preview.viewer.duration") /* Duration */, format!("{:.2} s @ {:.0} fps", seq.duration, seq.fps)),
+        (t("preview.viewer.tracks") /* Tracks */, format!("{}", seq.tracks.len())),
+        (
+            t("preview.viewer.loop_mode") /* Loop Mode */,
+            sequence_loop_mode_label(seq.loop_mode).to_string(),
+        ),
     ]);
 
     ui.add_space(6.0);
@@ -1280,6 +1385,14 @@ fn draw_sequence_viewer(
                 ui.painter().add(egui::Shape::convex_polygon(diamond, col, Stroke::NONE));
             }
         });
+    }
+}
+
+fn sequence_loop_mode_label(mode: engine_cinematics::SequenceLoopMode) -> &'static str {
+    match mode {
+        engine_cinematics::SequenceLoopMode::Once => t("preview.viewer.once") /* Once */,
+        engine_cinematics::SequenceLoopMode::Loop => t("preview.viewer.loop") /* Loop */,
+        engine_cinematics::SequenceLoopMode::PingPong => t("preview.viewer.pingpong") /* PingPong */,
     }
 }
 
@@ -1330,14 +1443,14 @@ fn draw_input_viewer(
             ui,
             IconKind::Input,
             theme::CAT_INPUT,
-            "Open Input Debugger",
+            t("preview.viewer.open_input_debugger") /* Open Input Debugger */,
             false,
         )
         .clicked()
         {
             actions.focus_input_panel = true;
         }
-        ui.toggle_value(&mut data.show_raw, "Raw RON");
+        ui.toggle_value(&mut data.show_raw, t("preview.viewer.raw_ron") /* Raw RON */);
     });
     ui.add_space(4.0);
 
@@ -1357,9 +1470,9 @@ fn draw_input_viewer(
     }
 
     draw_meta_grid(ui, ("input_meta", rel_path), &[
-        ("Actions", format!("{}", data.asset.actions.len())),
-        ("Contexts", format!("{}", data.asset.contexts.len())),
-        ("Schemes", format!("{}", data.asset.control_schemes.len())),
+        (t("preview.viewer.actions") /* Actions */, format!("{}", data.asset.actions.len())),
+        (t("preview.viewer.contexts") /* Contexts */, format!("{}", data.asset.contexts.len())),
+        (t("preview.viewer.schemes") /* Schemes */, format!("{}", data.asset.control_schemes.len())),
     ]);
 
     ui.add_space(6.0);
@@ -1372,11 +1485,9 @@ fn draw_input_viewer(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong(ctx_name);
-                    ui.weak(format!(
-                        "prio {} · {} bindings",
-                        ctx.default_priority,
-                        ctx.mappings.len()
-                    ));
+                    let prio = ctx.default_priority;
+                    let n_map = ctx.mappings.len();
+                    ui.weak(tf("preview.viewer.prio_prio_n_map_bindings", &[("prio", &prio), ("n_map", &n_map)]) /* prio {prio} · {n_map} bindings */);
                 });
                 ui.separator();
                 for m in &ctx.mappings {
@@ -1416,27 +1527,27 @@ fn draw_markdown_viewer(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         if ui
-            .selectable_label(data.mode == MarkdownViewMode::Rendered, "Preview")
+            .selectable_label(data.mode == MarkdownViewMode::Rendered, t("preview.viewer.preview") /* Preview */)
             .clicked()
         {
             data.mode = MarkdownViewMode::Rendered;
         }
         if ui
-            .selectable_label(data.mode == MarkdownViewMode::Raw, "Raw")
+            .selectable_label(data.mode == MarkdownViewMode::Raw, t("preview.viewer.raw") /* Raw */)
             .clicked()
         {
             data.mode = MarkdownViewMode::Raw;
         }
         if writable {
             if ui
-                .selectable_label(data.mode == MarkdownViewMode::Edit, "Edit")
+                .selectable_label(data.mode == MarkdownViewMode::Edit, t("preview.viewer.edit") /* Edit */)
                 .clicked()
             {
                 data.mode = MarkdownViewMode::Edit;
             }
             if data.mode == MarkdownViewMode::Edit {
                 let save_clicked = ui
-                    .add_enabled(dirty, egui::Button::new("Save"))
+                    .add_enabled(dirty, egui::Button::new(t("common.save") /* Save */))
                     .clicked();
                 let ctrl_s = ui.input(|i| {
                     (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::S)
@@ -1444,15 +1555,16 @@ fn draw_markdown_viewer(
                 if (save_clicked || (ctrl_s && dirty)) && dirty {
                     actions.save_text_file = Some((rel_path.to_string(), data.edit_draft.clone()));
                 }
-                if dirty && ui.small_button("Revert").clicked() {
+                if dirty && ui.small_button(t("preview.viewer.revert") /* Revert */).clicked() {
                     data.edit_draft = data.raw_text.clone();
                 }
             }
         } else {
-            ui.weak("Read-only (.splaxpak)");
+            ui.weak(t("preview.viewer.read_only_splaxpak") /* Read-only (.splaxpak) */);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.weak(format!("{} lines", data.raw_text.lines().count()));
+            let n_lines = data.raw_text.lines().count();
+            ui.weak(tf("preview.viewer.n_lines_lines", &[("n_lines", &n_lines)]) /* {n_lines} lines */);
         });
     });
     ui.add_space(5.0);
@@ -1602,14 +1714,15 @@ fn draw_text_data_viewer(
                 .size(11.0)
                 .color(theme::CAT_DATA),
         );
-        ui.weak(format!("{} lines", data.raw_text.lines().count()));
+        let n_lines = data.raw_text.lines().count();
+        ui.weak(tf("preview.viewer.n_lines_lines", &[("n_lines", &n_lines)]) /* {n_lines} lines */);
         if let Some(ref st) = data.validation_status {
             match st {
                 Ok(()) => {
-                    ui.colored_label(theme::PLAY_GREEN, "Valid");
+                    ui.colored_label(theme::PLAY_GREEN, t("preview.viewer.valid") /* Valid */);
                 }
                 Err(e) => {
-                    ui.colored_label(theme::ERROR_RED, "Parse Error")
+                    ui.colored_label(theme::ERROR_RED, t("preview.viewer.parse_error") /* Parse Error */)
                         .on_hover_text(e);
                 }
             }
@@ -1637,9 +1750,9 @@ fn draw_text_data_viewer(
 
 fn draw_binary_info_viewer(ui: &mut Ui, info: &BinaryInfoData) {
     ui.label(
-        egui::RichText::new(format!("Binary Asset ({} bytes)", info.size_bytes))
-            .strong()
-            .color(theme::TEXT_SECONDARY),
+        egui::RichText::new(tf("preview.viewer.binary_asset_size_bytes_bytes", &[("size_bytes", &info.size_bytes)]) /* Binary Asset ({size_bytes} bytes) */)
+        .strong()
+        .color(theme::TEXT_SECONDARY),
     );
     ui.add_space(4.0);
     egui::Frame::new()
@@ -1648,12 +1761,22 @@ fn draw_binary_info_viewer(ui: &mut Ui, info: &BinaryInfoData) {
         .corner_radius(CornerRadius::same(4))
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(&info.hex_head)
+            if info.size_bytes as usize > super::MAX_PREVIEW_FILE_BYTES {
+                let mb = info.size_bytes as f64 / (1024.0 * 1024.0);
+                ui.label(
+                    egui::RichText::new(tf("preview.viewer.file_too_large_live_preview", &[("mb", &format!("{:.1}", mb))]) /* File too large for live preview ({mb} MB > 32 MB limit) */)
                     .monospace()
                     .size(10.5)
                     .color(theme::TEXT_MUTED),
-            );
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(&info.hex_head)
+                        .monospace()
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                );
+            }
         });
 }
 
@@ -1683,26 +1806,26 @@ fn draw_editable_code_block(
     let dirty = *editing && edit_draft != raw_text;
     ui.horizontal(|ui| {
         if writable {
-            if ui.selectable_label(!*editing, "View").clicked() {
+            if ui.selectable_label(!*editing, t("preview.viewer.view") /* View */).clicked() {
                 *editing = false;
             }
-            if ui.selectable_label(*editing, "Edit").clicked() {
+            if ui.selectable_label(*editing, t("preview.viewer.edit") /* Edit */).clicked() {
                 *editing = true;
             }
             if *editing {
                 let save_clicked = ui
-                    .add_enabled(dirty, egui::Button::new("Save"))
+                    .add_enabled(dirty, egui::Button::new(t("common.save") /* Save */))
                     .clicked();
                 let ctrl_s = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::S));
                 if (save_clicked || (ctrl_s && dirty)) && dirty {
                     actions.save_text_file = Some((rel_path.to_string(), edit_draft.clone()));
                 }
-                if dirty && ui.small_button("Revert").clicked() {
+                if dirty && ui.small_button(t("preview.viewer.revert") /* Revert */).clicked() {
                     *edit_draft = raw_text.to_string();
                 }
             }
         } else {
-            ui.weak("Read-only (.splaxpak)");
+            ui.weak(t("preview.viewer.read_only_splaxpak") /* Read-only (.splaxpak) */);
         }
     });
     ui.add_space(3.0);
@@ -1858,8 +1981,9 @@ fn highlight_code_job(text: &str, syntax: CodeSyntax) -> egui::text::LayoutJob {
     }
 
     if text.lines().count() > 500 {
+        let omitted = text.lines().count() - 500;
         job.append(
-            &format!("... ({} more lines omitted in preview; switch to Edit to inspect full file)\n", text.lines().count() - 500),
+            &tf("preview.viewer.omitted_more_lines_preview_switch", &[("omitted", &omitted)]) /* ... ({omitted} more lines omitted in preview; switch to Edit to inspect full file)\n */,
             0.0,
             fmt(cmt_col),
         );

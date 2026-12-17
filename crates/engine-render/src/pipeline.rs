@@ -17107,8 +17107,8 @@ impl SplatRenderer {
             cpu_gen,
             &mut graph,
             pool,
-            vw,
-            vh,
+            prep.render_w,
+            prep.render_h,
             prep.cpu_draw_count,
             prep.sh_eval_active,
             prep.split_shading_normal,
@@ -17127,8 +17127,8 @@ impl SplatRenderer {
             Some(imported),
             imported.materials,
             &prep,
-            vw,
-            vh,
+            prep.render_w,
+            prep.render_h,
             settings.debug_view,
             false,
             Some(dyn_tex),
@@ -17182,6 +17182,232 @@ impl SplatRenderer {
             self.res.cluster_culler.finish_frame();
         }
         self.dynamic_textures.mark_content_dirty(slot);
+    }
+
+    /// Render a secondary viewport (e.g., Studio simultaneous Scene + RunTime dual view) directly
+    /// into an external `Rgba8UnormSrgb` `TextureView` without disturbing the primary viewport's
+    /// temporal TAA / GI / shadow history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_secondary_frame_to_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        output_view: &wgpu::TextureView,
+        out_w: u32,
+        out_h: u32,
+        target_generation: u64,
+        pool: &GpuSplatPool,
+        cpu_splats_for_cpu_sort: &[SplatGpu],
+        camera: &OrbitCamera,
+        settings: &RenderSettings,
+        elapsed_time: f32,
+        render_ui_overlay: bool,
+    ) {
+        let saved_vw = self.virtual_w;
+        let saved_vh = self.virtual_h;
+        let scale = settings.effective_pixel_scale().max(1);
+        self.ensure_virtual_size(device, out_w.max(64), out_h.max(64), scale);
+        let vw = self.virtual_w;
+        let vh = self.virtual_h;
+        let saved_vp = self.prev_view_proj;
+        let saved_eye = self.prev_cam_eye;
+        let saved_fwd = self.prev_cam_forward;
+        let saved_jitter = self.prev_jitter_px;
+        let saved_mode = self.prev_upscaler_mode;
+        let saved_rdims = self.prev_render_dims;
+        let saved_has_prev = self.has_prev_frame;
+        let saved_frame_time = self.prev_frame_time;
+        let saved_wrc_ping = self.wrc_ping;
+        let saved_wrc_ready = self.wrc_ready;
+        let saved_wrc_force_reset = self.wrc_force_reset;
+        let saved_wrc_tick = self.wrc_frame_tick;
+        let saved_prev_wrc_bounds = self.prev_wrc_clip_bounds;
+        let saved_prev_wrc_origin = self.prev_wrc_clip_origin;
+        let saved_prev_far_rc_bounds = self.prev_far_rc_bounds;
+        let saved_gi_static = self.gi_static_frames;
+        let saved_gi_burst = self.gi_burst_frames;
+        let saved_gi_sig = self.last_gi_scene_sig;
+        let saved_gi_light_sig = self.last_gi_light_sig;
+        let saved_gi_pool = self.last_gi_pool_gen;
+        let saved_sbvh_hist = self.shadow_bvh.history_valid;
+        let saved_sbvh_ping = self.shadow_bvh.ping;
+        let saved_sbvh_fc = self.shadow_bvh.frame_counter;
+        let saved_sbvh_sun = self.shadow_bvh.last_sun_dir;
+        let saved_sbvh_params_sig = self.shadow_bvh.last_params_sig;
+        let saved_ml_hist = self.megalights.history_valid;
+        let saved_ml_ping = self.megalights.ping;
+        let saved_ml_fc = self.megalights.frame_counter;
+        let saved_ml_sig = self.megalights.last_light_sig;
+        let saved_rtg_hist = self.rt_glossy.history_valid;
+        let saved_rtg_ping = self.rt_glossy.ping;
+        let saved_rtg_fc = self.rt_glossy.frame_counter;
+
+        let mut prep = self.prepare_frame_inputs(
+            device,
+            queue,
+            pool,
+            cpu_splats_for_cpu_sort,
+            camera,
+            settings,
+            elapsed_time,
+            settings.pixel_scale.max(1),
+            true,
+            false,
+        );
+
+        self.prev_view_proj = saved_vp;
+        self.prev_cam_eye = saved_eye;
+        self.prev_cam_forward = saved_fwd;
+        self.prev_jitter_px = saved_jitter;
+        self.prev_upscaler_mode = saved_mode;
+        self.prev_render_dims = saved_rdims;
+        self.has_prev_frame = saved_has_prev;
+        self.prev_frame_time = saved_frame_time;
+        self.wrc_ping = saved_wrc_ping;
+        self.wrc_ready = saved_wrc_ready;
+        self.wrc_force_reset = saved_wrc_force_reset;
+        self.wrc_frame_tick = saved_wrc_tick;
+        self.prev_wrc_clip_bounds = saved_prev_wrc_bounds;
+        self.prev_wrc_clip_origin = saved_prev_wrc_origin;
+        self.prev_far_rc_bounds = saved_prev_far_rc_bounds;
+        self.gi_static_frames = saved_gi_static;
+        self.gi_burst_frames = saved_gi_burst;
+        self.last_gi_scene_sig = saved_gi_sig;
+        self.last_gi_light_sig = saved_gi_light_sig;
+        self.last_gi_pool_gen = saved_gi_pool;
+        self.shadow_bvh.history_valid = saved_sbvh_hist;
+        self.shadow_bvh.ping = saved_sbvh_ping;
+        self.shadow_bvh.frame_counter = saved_sbvh_fc;
+        self.shadow_bvh.last_sun_dir = saved_sbvh_sun;
+        self.shadow_bvh.last_params_sig = saved_sbvh_params_sig;
+        self.megalights.history_valid = saved_ml_hist;
+        self.megalights.ping = saved_ml_ping;
+        self.megalights.frame_counter = saved_ml_fc;
+        self.megalights.last_light_sig = saved_ml_sig;
+        self.rt_glossy.history_valid = saved_rtg_hist;
+        self.rt_glossy.ping = saved_rtg_ping;
+        self.rt_glossy.frame_counter = saved_rtg_fc;
+        prep.run_world_rc = false;
+        prep.wrc_update_active = false;
+        prep.wrc_ping = saved_wrc_ping;
+
+        let res = &self.res;
+        let dyn_tex = &self.dynamic_textures;
+        let cpu_buf = &self.cpu_sort_staging_buf;
+        let cpu_gen = self.cpu_sort_staging_gen;
+        let shadows = ShadowMapBundle {
+            shadow_bvh: &self.shadow_bvh,
+            megalights: &self.megalights,
+            rt_glossy: &self.rt_glossy,
+        };
+        let wrc_targets = &self.wrc_targets;
+        let vol_pool = &self.vol_pool;
+
+        let mut graph = RenderGraphBuilder::new();
+        graph.blackboard_mut().insert(FrameResolutionConfig {
+            shadow_res: shadows.shadow_bvh.half_w,
+            virtual_w: vw,
+            virtual_h: vh,
+            output_w: out_w.max(64),
+            output_h: out_h.max(64),
+            pixel_scale: settings.pixel_scale.max(1),
+        });
+
+        let (gbuf, imported) = Self::build_geometry_passes(
+            res,
+            cpu_buf,
+            cpu_gen,
+            &mut graph,
+            pool,
+            prep.render_w,
+            prep.render_h,
+            prep.cpu_draw_count,
+            prep.sh_eval_active,
+            prep.split_shading_normal,
+            prep.compact_32b_active,
+            prep.opaque_earlyz_active,
+            prep.cluster_cull_active,
+            None,
+        );
+        let lighting = Self::build_phase3_lighting_and_gi_passes(
+            res,
+            shadows,
+            wrc_targets,
+            vol_pool,
+            &mut graph,
+            gbuf,
+            Some(imported),
+            imported.materials,
+            &prep,
+            prep.render_w,
+            prep.render_h,
+            settings.debug_view,
+            false,
+            Some(dyn_tex),
+        );
+        const SECONDARY_VIEWPORT_PHYS_ID: u64 = 0xFFFF_F001;
+        let target_tex = graph.import_texture(
+            "studio_secondary_viewport",
+            ExternalTexture::view_only(
+                output_view,
+                PhysicalId(SECONDARY_VIEWPORT_PHYS_ID),
+                out_w.max(64),
+                out_h.max(64),
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            )
+            .with_generation(target_generation),
+        );
+        let bloom_kernel_refs = BloomKernelGpuRefs {
+            src_buf: &self.bloom_kernel_src_buf,
+            src_gen: self.bloom_kernel_src_gen,
+            freq_buf: &self.bloom_kernel_freq_buf,
+            freq_gen: self.bloom_kernel_freq_gen,
+            energy_buf: &self.bloom_kernel_energy_buf,
+        };
+        Self::build_resolve_pass(
+            res,
+            bloom_kernel_refs,
+            None,
+            None,
+            &mut graph,
+            gbuf,
+            lighting,
+            Some(imported),
+            imported.materials,
+            target_tex,
+            &prep,
+            vw,
+            vh,
+            settings.debug_view,
+            true,
+            false,
+            None,
+        );
+        let _ = graph.execute(
+            device,
+            queue,
+            encoder,
+            &mut self.rg_pool,
+            &mut self.bind_cache,
+            &mut self.extracted,
+        );
+        if prep.cluster_cull_active {
+            self.res.cluster_culler.finish_frame();
+        }
+        if render_ui_overlay && !self.pending_ui_verts.is_empty() && !self.pending_ui_indices.is_empty() {
+            self.ui_overlay_live.render(
+                device,
+                queue,
+                encoder,
+                output_view,
+                &self.pending_ui_verts,
+                &self.pending_ui_indices,
+            );
+        }
+        // Restore primary viewport virtual dims cleanly so primary temporal history stays intact
+        self.virtual_w = saved_vw;
+        self.virtual_h = saved_vh;
     }
 
     /// Execute a complete single-submission RenderGraph frame directly into an RGBA8 byte buffer.

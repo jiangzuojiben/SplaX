@@ -7,8 +7,8 @@ pub mod sequence;
 
 pub use camera_rig::{
     CameraAimMode, CameraBlendDef, CameraBodyMode, CameraBrainComp, CameraBrainRuntime,
-    CameraLensDef, CameraNoiseProfile, CameraWorldInput, ResolvedCameraPose, SpringArmConfig,
-    VirtualCameraComp, VirtualCameraSnapshot,
+    CameraDebugTelemetry, CameraLensDef, CameraNoiseProfile, CameraWorldInput, ResolvedCameraPose,
+    SpringArmConfig, VirtualCameraComp, VirtualCameraSnapshot,
 };
 pub use player::{
     EvaluatedAudioRtpc, EvaluatedCameraCut, EvaluatedLightingStyle, EvaluatedSkeletalAnim,

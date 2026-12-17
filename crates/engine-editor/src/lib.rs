@@ -8,6 +8,7 @@ pub mod environment_panel;
 pub mod fonts;
 pub mod gizmos;
 pub mod graphics_settings_panel;
+pub mod i18n;
 pub mod icons;
 pub mod import_dialog;
 pub mod input_panel;

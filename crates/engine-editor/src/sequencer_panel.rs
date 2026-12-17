@@ -2,6 +2,7 @@
 //! Displays CameraCut bars, Transform / SkeletalAnim / Lighting / Audio / VFX / EventMarker / SubSequence
 //! tracks, interactive timeline scrubber with non-destructive Edit preview & Reset Preview.
 
+use crate::i18n::{t, tf};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use engine_cinematics::{SequenceTrack, SequencerComp};
 use engine_ecs::components::{EntityId, Name};
@@ -47,7 +48,7 @@ pub fn draw_sequencer_panel(
     if seq_entities.is_empty() {
         ui.vertical_centered(|ui| {
             ui.add_space(12.0);
-            ui.weak("No SequencerComp in scene. Add a 'Sequencer' component to any entity to author multi-track cutscenes.");
+            ui.weak(t("sequencer.no_sequencercomp_scene_add_sequencer") /* No SequencerComp in scene. Add a 'Sequencer' component to any entity to author multi-track cutscenes. */);
         });
         return;
     }
@@ -80,7 +81,10 @@ pub fn draw_sequencer_panel(
     }
 
     let Some(asset) = asset_opt else {
-        ui.colored_label(Color32::LIGHT_RED, "Selected SequencerComp has no SequenceAsset.");
+        ui.colored_label(
+            Color32::LIGHT_RED,
+            t("sequencer.selected_sequencercomp_has_no_sequenceasset") /* Selected SequencerComp has no SequenceAsset. */,
+        );
         return;
     };
     let duration = asset.duration.max(0.1);
@@ -92,7 +96,7 @@ pub fn draw_sequencer_panel(
             .iter()
             .find(|(id, _)| *id == sel_id)
             .map(|(_, n)| n.as_str())
-            .unwrap_or("Sequencer");
+            .unwrap_or_else(|| t("sequencer.sequencer") /* Sequencer */);
         egui::ComboBox::from_id_salt("seq_panel_entity")
             .selected_text(cur_label)
             .width(135.0)
@@ -106,7 +110,11 @@ pub fn draw_sequencer_panel(
 
         if host.mode.is_playing() {
             if ui
-                .button(if sc_playing { "⏸ Pause" } else { "▶ Play" })
+                .button(if sc_playing {
+                    t("sequencer.pause") /* ⏸ Pause */
+                } else {
+                    t("sequencer.play") /* ▶ Play */
+                })
                 .clicked()
             {
                 if let Some(ref mut pw) = host.play_world {
@@ -120,7 +128,7 @@ pub fn draw_sequencer_panel(
                     }
                 }
             }
-            if ui.button("⏹ Stop").clicked() {
+            if ui.button(t("sequencer.stop") /* ⏹ Stop */).clicked() {
                 if let Some(ref mut pw) = host.play_world {
                     if let Some(e) = pw.hecs_entity(sel_id) {
                         if let Ok(mut sc) = pw.ecs.get::<&mut SequencerComp>(e) {
@@ -131,7 +139,7 @@ pub fn draw_sequencer_panel(
                 host.camera_brain.clear_forced_vcam();
             }
         } else {
-            if ui.button("↺ Reset Preview").clicked() {
+            if ui.button(t("sequencer.reset_preview") /* ↺ Reset Preview */).clicked() {
                 state.scrub_time = 0.0;
                 state.pending_reset_preview = true;
             }
@@ -154,7 +162,7 @@ pub fn draw_sequencer_panel(
             ui.separator();
             ui.colored_label(
                 Color32::from_rgb(120, 220, 255),
-                format!("🎥 VCam #{active_cam}"),
+                tf("sequencer.vcam_active_cam", &[("active_cam", &active_cam)]) /* 🎥 VCam #{active_cam} */,
             );
         }
     });
@@ -188,7 +196,7 @@ pub fn draw_sequencer_panel(
                     Vec2::new(label_w, row_h),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.colored_label(kind_col, format!("[{}]", track.kind_label()));
+                        ui.colored_label(kind_col, format!("[{}]", sequence_track_kind_label(track)));
                         ui.small(track.name());
                     },
                 );
@@ -305,4 +313,18 @@ pub fn draw_sequencer_panel(
             });
         }
     });
+}
+
+fn sequence_track_kind_label(track: &SequenceTrack) -> &'static str {
+    match track {
+        SequenceTrack::CameraCut { .. } => t("sequencer.camera_cut") /* camera_cut */,
+        SequenceTrack::Transform { .. } => t("sequencer.transform") /* transform */,
+        SequenceTrack::SkeletalAnim { .. } => t("sequencer.skeletal_anim") /* skeletal_anim */,
+        SequenceTrack::LightingAndStyle { .. } => t("sequencer.lighting_style") /* lighting_style */,
+        SequenceTrack::AudioRtpc { .. } => t("sequencer.audio_rtpc") /* audio_rtpc */,
+        SequenceTrack::VfxAndVolume { .. } => t("sequencer.vfx_volume") /* vfx_volume */,
+        SequenceTrack::AudioEvent { .. } => t("sequencer.audio_event") /* audio_event */,
+        SequenceTrack::EventMarker { .. } => t("sequencer.event_marker") /* event_marker */,
+        SequenceTrack::SubSequence { .. } => t("sequencer.sub_sequence") /* sub_sequence */,
+    }
 }

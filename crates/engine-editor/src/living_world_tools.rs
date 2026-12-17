@@ -1,3 +1,4 @@
+use crate::i18n::{t, tf};
 use engine_chemistry::{ElementKind, EnvironmentFieldComp};
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
@@ -50,11 +51,11 @@ pub enum ViewportToolTab {
 impl ViewportToolTab {
     pub fn label(self) -> &'static str {
         match self {
-            ViewportToolTab::SelectGizmo => "Select",
-            ViewportToolTab::SplatPaint => "Splat Paint",
-            ViewportToolTab::TerrainSculpt => "Terrain",
-            ViewportToolTab::ChemBrush => "Chem Brush",
-            ViewportToolTab::DestructTool => "Destruct",
+            ViewportToolTab::SelectGizmo => t("living_world.select") /* Select */,
+            ViewportToolTab::SplatPaint => t("living_world.splat_paint") /* Splat Paint */,
+            ViewportToolTab::TerrainSculpt => t("living_world.terrain") /* Terrain */,
+            ViewportToolTab::ChemBrush => t("living_world.chem_brush") /* Chem Brush */,
+            ViewportToolTab::DestructTool => t("living_world.destruct") /* Destruct */,
         }
     }
 }
@@ -71,14 +72,14 @@ fn clamp_finite(v: f32, min: f32, max: f32, default: f32) -> f32 {
 /// Label for an `ElementKind` shown in Studio UI buttons & viewport badges.
 pub fn element_label(el: ElementKind) -> &'static str {
     match el {
-        ElementKind::Fire => "🔥 Fire",
-        ElementKind::Water => "💧 Water",
-        ElementKind::Oil => "🛢 Oil",
-        ElementKind::Frost => "❄ Frost",
-        ElementKind::Electricity => "⚡ Electric",
-        ElementKind::Extinguish => "🧯 Extinguish",
-        ElementKind::Wind => "💨 Wind",
-        ElementKind::Fuel => "🌿 Fuel",
+        ElementKind::Fire => t("living_world.fire") /* 🔥 Fire */,
+        ElementKind::Water => t("living_world.water") /* 💧 Water */,
+        ElementKind::Oil => t("living_world.oil") /* 🛢 Oil */,
+        ElementKind::Frost => t("living_world.frost") /* ❄ Frost */,
+        ElementKind::Electricity => t("living_world.electric") /* ⚡ Electric */,
+        ElementKind::Extinguish => t("living_world.extinguish") /* 🧯 Extinguish */,
+        ElementKind::Wind => t("living_world.wind") /* 💨 Wind */,
+        ElementKind::Fuel => t("living_world.fuel") /* 🌿 Fuel */,
     }
 }
 
@@ -180,9 +181,9 @@ pub fn draw_chem_brush_toolbar(
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        ui.strong("🔥 Chem Brush:");
+        ui.strong(t("living_world.chem_brush_2") /* 🔥 Chem Brush: */);
 
-        if ui.selectable_label(!brush.active, "Off").clicked() {
+        if ui.selectable_label(!brush.active, t("living_world.off") /* Off */).clicked() {
             brush.active = false;
             brush.end_stroke();
         }
@@ -201,13 +202,13 @@ pub fn draw_chem_brush_toolbar(
         }
 
         ui.separator();
-        ui.label("Radius");
+        ui.label(t("common.radius") /* Radius */);
         ui.add(
             egui::Slider::new(&mut brush.radius, CHEM_RADIUS_MIN..=CHEM_RADIUS_MAX)
                 .max_decimals(2)
                 .clamping(egui::SliderClamping::Always),
         );
-        ui.label("Strength");
+        ui.label(t("common.strength") /* Strength */);
         ui.add(
             egui::Slider::new(&mut brush.strength, CHEM_STRENGTH_MIN..=CHEM_STRENGTH_MAX)
                 .max_decimals(2)
@@ -215,17 +216,18 @@ pub fn draw_chem_brush_toolbar(
         );
 
         ui.add_enabled_ui(!is_playing, |ui| {
-            ui.checkbox(&mut brush.edit_persistent, "Persistent")
-                .on_hover_text(
-                    "When checked in Edit mode, strokes commit directly to EnvironmentFieldComp sparse overrides (with Undo/Redo). Uncheck or enter Play mode for transient live simulation.",
-                );
+            ui.checkbox(&mut brush.edit_persistent, t("living_world.persistent") /* Persistent */)
+                .on_hover_text(t("living_world.when_checked_edit_mode_strokes") /* When checked in Edit mode, strokes commit directly to EnvironmentFieldComp sparse overrides (with Undo/Redo). Uncheck or enter Play mode for transient live simulation. */);
         });
 
         ui.separator();
         let effective_persistent = !is_playing && brush.edit_persistent;
         if ui
-            .add_enabled(has_chem_field, egui::Button::new("⏭ Step 15 Ticks"))
-            .on_hover_text("Advance cellular chemistry reactions by 15 deterministic ticks")
+            .add_enabled(
+                has_chem_field,
+                egui::Button::new(t("living_world.step_15_ticks") /* ⏭ Step 15 Ticks */),
+            )
+            .on_hover_text(t("living_world.advance_cellular_chemistry_reactions_15") /* Advance cellular chemistry reactions by 15 deterministic ticks */)
             .clicked()
         {
             commands_out.push((
@@ -238,13 +240,16 @@ pub fn draw_chem_brush_toolbar(
             ));
         }
         if ui
-            .add_enabled(has_chem_field, egui::Button::new("🗺 Export Heatmap"))
-            .on_hover_text("Export an RGBA8 diagnostic heatmap PNG of all active elemental layers")
+            .add_enabled(
+                has_chem_field,
+                egui::Button::new(t("living_world.export_heatmap") /* 🗺 Export Heatmap */),
+            )
+            .on_hover_text(t("living_world.export_rgba8_diagnostic_heatmap_png") /* Export an RGBA8 diagnostic heatmap PNG of all active elemental layers */)
             .clicked()
         {
             if let Some(p) = rfd::FileDialog::new()
                 .set_file_name("chemistry_heatmap.png")
-                .add_filter("PNG Image", &["png"])
+                .add_filter(t("common.png_image") /* PNG Image */, &["png"])
                 .save_file()
             {
                 out.export_heatmap = Some(p);
@@ -254,10 +259,10 @@ pub fn draw_chem_brush_toolbar(
         if !has_chem_field {
             ui.colored_label(
                 egui::Color32::from_rgb(245, 195, 75),
-                "⚠ No Chemistry Field in scene (click '+ Chemistry Field' in Hierarchy)",
+                t("living_world.no_chemistry_field_scene_click") /* ⚠ No Chemistry Field in scene (click '+ Chemistry Field' in Hierarchy) */,
             );
         } else if brush.active {
-            ui.weak("(LMB paint, RMB pan)");
+            ui.weak(t("living_world.lmb_paint_rmb_pan") /* (LMB paint, RMB pan) */);
         }
     });
 
@@ -279,9 +284,9 @@ pub enum DestructToolMode {
 impl DestructToolMode {
     pub fn label(self) -> &'static str {
         match self {
-            DestructToolMode::Off => "Off",
-            DestructToolMode::Blast => "💥 Blast (Play)",
-            DestructToolMode::Carve => "⛏ Carve (Edit)",
+            DestructToolMode::Off => t("living_world.off") /* Off */,
+            DestructToolMode::Blast => t("living_world.blast_play") /* 💥 Blast (Play) */,
+            DestructToolMode::Carve => t("living_world.carve_edit") /* ⛏ Carve (Edit) */,
         }
     }
 
@@ -359,7 +364,7 @@ pub fn draw_destruct_tool_toolbar(
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        ui.strong("💥 Destruct Tool:");
+        ui.strong(t("living_world.destruct_tool") /* 💥 Destruct Tool: */);
 
         if ui
             .selectable_label(tool.mode == DestructToolMode::Off, DestructToolMode::Off.label())
@@ -372,7 +377,7 @@ pub fn draw_destruct_tool_toolbar(
                 tool.mode == DestructToolMode::Blast,
                 DestructToolMode::Blast.label(),
             )
-            .on_hover_text("Click a destructible voxel structure to trigger explosive fracture & dynamic rigid collapse")
+            .on_hover_text(t("living_world.click_destructible_voxel_structure_trigger") /* Click a destructible voxel structure to trigger explosive fracture & dynamic rigid collapse */)
             .clicked()
         {
             tool.mode = DestructToolMode::Blast;
@@ -385,20 +390,20 @@ pub fn draw_destruct_tool_toolbar(
                     DestructToolMode::Carve.label(),
                 ),
             )
-            .on_hover_text("Edit mode only: persistently carve voxel damage into sparse RON overrides (with Undo/Redo)")
+            .on_hover_text(t("living_world.edit_mode_only_persistently_carve") /* Edit mode only: persistently carve voxel damage into sparse RON overrides (with Undo/Redo) */)
             .clicked()
         {
             tool.mode = DestructToolMode::Carve;
         }
 
         ui.separator();
-        ui.label("Radius");
+        ui.label(t("common.radius") /* Radius */);
         ui.add(
             egui::Slider::new(&mut tool.radius, DESTRUCT_RADIUS_MIN..=DESTRUCT_RADIUS_MAX)
                 .max_decimals(2)
                 .clamping(egui::SliderClamping::Always),
         );
-        ui.label("Power");
+        ui.label(t("living_world.power") /* Power */);
         ui.add(
             egui::Slider::new(&mut tool.power, DESTRUCT_POWER_MIN..=DESTRUCT_POWER_MAX)
                 .max_decimals(1)
@@ -408,10 +413,10 @@ pub fn draw_destruct_tool_toolbar(
         if !has_destructibles {
             ui.colored_label(
                 egui::Color32::from_rgb(245, 195, 75),
-                "⚠ No Destructible Voxel in scene (spawn '+ Watchtower' / '+ WoodenBridge' / '+ OilBarrel')",
+                t("living_world.no_destructible_voxel_scene_spawn") /* ⚠ No Destructible Voxel in scene (spawn '+ Watchtower' / '+ WoodenBridge' / '+ OilBarrel') */,
             );
         } else if tool.is_active() {
-            ui.weak("(LMB click voxel structure, LMB drag orbit, RMB pan)");
+            ui.weak(t("living_world.lmb_click_voxel_structure_lmb") /* (LMB click voxel structure, LMB drag orbit, RMB pan) */);
         }
     });
 
@@ -600,10 +605,11 @@ pub fn interact_and_draw_chem_brush(
     ) {
         painter.circle_filled(c2, 3.5, ring_col);
         painter.line_segment([c2, tip2], egui::Stroke::new(1.8, egui::Color32::WHITE));
+        let el_label = element_label(brush.element);
         painter.text(
             c2 + egui::vec2(8.0, -14.0),
             egui::Align2::LEFT_CENTER,
-            format!("{} r={radius:.1}", element_label(brush.element)),
+            tf("living_world.el_label_r_radius", &[("el_label", &el_label), ("radius", &format!("{:.1}", radius))]) /* {el_label} r={radius} */,
             egui::FontId::proportional(11.0),
             ring_col,
         );
@@ -740,16 +746,15 @@ pub fn interact_and_draw_destruct_tool(
 
         if let Some(c2) = project_world_pt(vp, viewport_rect, hit_w) {
             painter.circle_filled(c2, 4.0, col);
-            let target_name = rhit.entity_name.as_deref().unwrap_or("Voxel");
+            let target_name = rhit
+                .entity_name
+                .as_deref()
+                .unwrap_or_else(|| t("living_world.voxel") /* Voxel */);
+            let mode_label = tool.mode.label();
             painter.text(
                 c2 + egui::vec2(8.0, -14.0),
                 egui::Align2::LEFT_CENTER,
-                format!(
-                    "{} #{} {} (r={radius:.1}, p={power:.1})",
-                    tool.mode.label(),
-                    target_id.0,
-                    target_name
-                ),
+                tf("living_world.mode_label_target_id_target", &[("mode_label", &mode_label), ("target_id", &target_id.0), ("target_name", &target_name), ("radius", &format!("{:.1}", radius)), ("power", &format!("{:.1}", power))]) /* {mode_label} #{target_id} {target_name} (r={radius}, p={power}) */,
                 egui::FontId::proportional(11.0),
                 col,
             );
