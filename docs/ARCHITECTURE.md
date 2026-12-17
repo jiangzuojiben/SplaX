@@ -71,3 +71,10 @@ SplaX enforces **unidirectional, data-only decoupling** between core engine syst
 
 - **Compile-Time Modular Locale Tables**: All Studio (`engine-editor`, `splax-studio`) and Agent Harness (`splax-harness`) UI strings are centralized in 5 modular JSON tables under `assets/i18n/{zh_cn,en_us}/{common,studio,panels,inspector,harness}.json`, embedded via `include_str!` into a `OnceLock<LocaleStore>` (default `UiLanguage::ZhCn`, zero runtime disk dependency, zero per-frame allocation via `t("key") -> &'static str`, 100% WebGPU/WASM safe).
 - **Developer Contract & Automated Gate**: Inline bilingual calls are disallowed; every call site uses semantic keys with mandatory inline `/* English wording */` comments (`t("...") /* ... */` / `tf("...", &[...]) /* ... */`), enforced on every run by `cargo test -p engine-core -p engine-editor i18n -- --test-threads=1`. See [docs/I18N_GUIDE.md](./I18N_GUIDE.md) for the complete specification, glossary, and SOP.
+
+---
+
+## 6. Studio `RunTime` Viewport & Third-Person Cinemachine Camera
+
+- **Zero-Black-Frame Split `Scene` / `RunTime` Architecture**: `splax-studio` runs `egui_dock` layout first, resizes both `Scene` and `RunTime` offscreen targets to the current frame's exact pixel extents, and renders both active viewports immediately (with `encode_secondary_frame_to_view` dynamically syncing virtual render size for PBR & stylized passes), ensuring live non-black Edit-mode preview and seamless `Edit ↔ Play` switching.
+- **L1 Pure-CPU Cinemachine / *A Short Hike* Camera Rig (`engine-cinematics`)**: `CameraBodyMode::ThirdPersonOrbit` provides Framing Transposer Dead/Soft Zones, per-axis X/Y/Z damping, velocity lookahead, 3-ring FreeLook pitch-distance curve, dynamic speed zoom/FOV boost, elevation pull-back, subtree-aware `SpringArm` anti-clipping (`raycast_solids_with_radius_ignoring`), plus live 2D `RunTime` Guides, 3D `Scene` Trajectory Cage, and Live Camera Tuner drawer. See [docs/THIRD_PERSON_RUNTIME_GUIDE.md](./THIRD_PERSON_RUNTIME_GUIDE.md) for full contracts and regression gates.

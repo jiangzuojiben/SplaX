@@ -8,6 +8,7 @@ pub mod infra_debug_preset;
 pub mod living_world_preset;
 pub mod presets;
 pub mod render_physics_presets;
+pub mod snow_stoat_preset;
 pub mod ui_input_preset;
 pub mod water_presets;
 pub mod wind_preset;
@@ -31,6 +32,10 @@ pub use presets::{
     preset_mpm_playground, preset_terrain_valley,
 };
 pub use render_physics_presets::preset_mpm_stress_lab;
+pub use snow_stoat_preset::{
+    SNOW_STOAT_PAINTER_LUAU, SNOW_STOAT_PAINTER_MODULE, preset_snow_stoat_painter,
+    snow_stoat_editor_camera, snow_stoat_render_settings, spawn_snow_stoat_rig,
+};
 pub use ui_input_preset::{
     UI_SANDBOX_HUD_LUAU, UI_SANDBOX_HUD_MODULE, preset_ui_input_sandbox,
 };
@@ -75,6 +80,7 @@ pub const BUILTIN_PRESETS: &[&str] = &[
     "water_ocean_coast",
     "water_river_waterfall",
     "water_night_canal",
+    "snow_stoat_painter",
 ];
 
 pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
@@ -115,6 +121,9 @@ pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
         }
         "ui_input_sandbox" | "ui-input-sandbox" | "ui_input" | "ui" | "input" => {
             return Some(preset_ui_input_sandbox());
+        }
+        "snow_stoat_painter" | "snow-stoat-painter" | "snow_stoat" | "stoat" => {
+            return Some(preset_snow_stoat_painter());
         }
         "chemistry_destruct_lab" | "chemistry-destruct-lab" | "chemistry" | "destruct" => {
             return Some(preset_chemistry_destruct_lab());

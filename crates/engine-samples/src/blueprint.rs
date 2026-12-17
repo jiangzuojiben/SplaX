@@ -87,6 +87,7 @@ pub struct SampleBlueprint {
     pub arch_build: Option<ArchBuildComp>,
     pub wind_field: Option<WindFieldComp>,
     pub wind_responder: Option<WindResponderComp>,
+    pub dynamic_splat: Option<DynamicSplatComp>,
 }
 
 impl Default for SampleBlueprint {
@@ -154,6 +155,7 @@ impl Default for SampleBlueprint {
             arch_build: None,
             wind_field: None,
             wind_responder: None,
+            dynamic_splat: None,
         }
     }
 }
@@ -232,6 +234,7 @@ impl From<SampleBlueprint> for CoreEntityBlueprint {
         opt!(arch_build, "arch_build");
         opt!(wind_field, "wind_field");
         opt!(wind_responder, "wind_responder");
+        opt!(dynamic_splat, "dynamic_splat");
         bp
     }
 }

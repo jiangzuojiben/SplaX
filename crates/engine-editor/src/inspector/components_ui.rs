@@ -9956,6 +9956,236 @@ impl ComponentInspector for VirtualCameraInspector {
                 changed = true;
             }
         });
+        // Camera Body Mode selector (Fixed / FollowTarget / DollyOnSpline / ThirdPersonOrbit)
+        let body_label = match vc.body {
+            engine_cinematics::CameraBodyMode::Fixed => {
+                t("inspector.virtual_camera.body_fixed") /* Fixed */
+            }
+            engine_cinematics::CameraBodyMode::FollowTarget { .. } => {
+                t("inspector.virtual_camera.body_follow") /* Follow Target */
+            }
+            engine_cinematics::CameraBodyMode::DollyOnSpline { .. } => {
+                t("inspector.virtual_camera.body_dolly") /* Dolly On Spline */
+            }
+            engine_cinematics::CameraBodyMode::ThirdPersonOrbit { .. } => {
+                t("inspector.virtual_camera.body_third_person") /* Third-Person Orbit */
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label(t("inspector.virtual_camera.body_mode") /* Body Mode: */);
+            let mut mode_idx: u8 = match vc.body {
+                engine_cinematics::CameraBodyMode::Fixed => 0,
+                engine_cinematics::CameraBodyMode::FollowTarget { .. } => 1,
+                engine_cinematics::CameraBodyMode::DollyOnSpline { .. } => 2,
+                engine_cinematics::CameraBodyMode::ThirdPersonOrbit { .. } => 3,
+            };
+            let prev_idx = mode_idx;
+            egui::ComboBox::from_id_salt(("vcam_body_mode", id.0))
+                .selected_text(body_label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut mode_idx,
+                        0,
+                        t("inspector.virtual_camera.body_fixed") /* Fixed */,
+                    );
+                    ui.selectable_value(
+                        &mut mode_idx,
+                        1,
+                        t("inspector.virtual_camera.body_follow") /* Follow Target */,
+                    );
+                    ui.selectable_value(
+                        &mut mode_idx,
+                        2,
+                        t("inspector.virtual_camera.body_dolly") /* Dolly On Spline */,
+                    );
+                    ui.selectable_value(
+                        &mut mode_idx,
+                        3,
+                        t("inspector.virtual_camera.body_third_person") /* Third-Person Orbit */,
+                    );
+                });
+            if mode_idx != prev_idx {
+                let prev_target = match vc.body {
+                    engine_cinematics::CameraBodyMode::FollowTarget { target_entity, .. }
+                    | engine_cinematics::CameraBodyMode::ThirdPersonOrbit { target_entity, .. } => {
+                        target_entity
+                    }
+                    _ => 1,
+                };
+                vc.body = match mode_idx {
+                    0 => engine_cinematics::CameraBodyMode::Fixed,
+                    1 => engine_cinematics::CameraBodyMode::FollowTarget {
+                        target_entity: prev_target,
+                        offset: [0.0, 2.2, -5.0],
+                        world_space_offset: true,
+                        damping: [6.0, 6.0, 6.0],
+                    },
+                    2 => engine_cinematics::CameraBodyMode::DollyOnSpline {
+                        spline_entity: prev_target,
+                        path_t: 0.0,
+                        auto_dolly_target: None,
+                        damping: 6.0,
+                        apply_spline_bank: false,
+                    },
+                    _ => engine_cinematics::CameraBodyMode::third_person_short_hike(prev_target),
+                };
+                changed = true;
+            }
+        });
+        let mut apply_short_hike_preset: Option<u64> = None;
+        if let engine_cinematics::CameraBodyMode::ThirdPersonOrbit {
+            ref mut target_entity,
+            ref mut pivot_offset,
+            ref mut yaw_deg,
+            ref mut pitch_deg,
+            ref mut distance,
+            ref mut follow_damping,
+            ref mut shoulder_offset,
+            ref mut mouse_sensitivity,
+            ref mut zoom_speed,
+            ref mut orbit_requires_rmb,
+            ref mut damping_xyz,
+            ref mut dead_zone_size,
+            ref mut soft_zone_size,
+            ref mut lookahead_time,
+            ref mut lookahead_smoothing,
+            ref mut lookahead_ignore_y,
+            ref mut rig_top_scale,
+            ref mut rig_bottom_scale,
+            ref mut speed_zoom_out,
+            ref mut speed_fov_boost,
+            ref mut elevation_pull_back,
+            ref mut auto_align_strength,
+            ..
+        } = vc.body
+        {
+            ui.horizontal(|ui| {
+                ui.label(t("inspector.virtual_camera.target_id") /* Target Entity ID: */);
+                changed |= ui.add(egui::DragValue::new(target_entity)).changed();
+                ui.label(t("inspector.virtual_camera.distance") /* Distance: */);
+                changed |= ui
+                    .add(egui::DragValue::new(distance).speed(0.08).range(0.5..=60.0))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("inspector.virtual_camera.yaw_pitch") /* Yaw / Pitch°: */);
+                changed |= ui.add(egui::DragValue::new(yaw_deg).speed(0.5)).changed();
+                changed |= ui
+                    .add(egui::DragValue::new(pitch_deg).speed(0.5).range(-80.0..=80.0))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("inspector.virtual_camera.pivot_offset") /* Pivot Offset: */);
+                for v in pivot_offset.iter_mut() {
+                    changed |= ui.add(egui::DragValue::new(v).speed(0.03)).changed();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("inspector.virtual_camera.shoulder_offset") /* Shoulder Offset: */);
+                changed |= ui
+                    .add(egui::DragValue::new(shoulder_offset).speed(0.02))
+                    .changed();
+                ui.label(t("inspector.virtual_camera.damping") /* Damping: */);
+                changed |= ui
+                    .add(egui::DragValue::new(follow_damping).speed(0.2).range(0.0..=40.0))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("inspector.virtual_camera.damping_xyz") /* Damping X/Y/Z: */);
+                for v in damping_xyz.iter_mut() {
+                    changed |= ui
+                        .add(egui::DragValue::new(v).speed(0.15).range(0.0..=40.0))
+                        .changed();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("inspector.virtual_camera.dead_zone") /* Dead Zone X/Y/Z: */);
+                for v in dead_zone_size.iter_mut() {
+                    changed |= ui
+                        .add(egui::DragValue::new(v).speed(0.02).range(0.0..=6.0))
+                        .changed();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("inspector.virtual_camera.soft_zone") /* Soft Zone X/Y/Z: */);
+                for v in soft_zone_size.iter_mut() {
+                    changed |= ui
+                        .add(egui::DragValue::new(v).speed(0.04).range(0.05..=12.0))
+                        .changed();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("inspector.virtual_camera.lookahead") /* Lookahead s / Smooth: */);
+                changed |= ui
+                    .add(egui::DragValue::new(lookahead_time).speed(0.02).range(0.0..=2.5))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(lookahead_smoothing).speed(0.15).range(0.5..=30.0))
+                    .changed();
+            });
+            changed |= ui
+                .checkbox(
+                    lookahead_ignore_y,
+                    t("inspector.virtual_camera.lookahead_ignore_y") /* Lookahead Ignore Y */,
+                )
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label(t("inspector.virtual_camera.rig_scales") /* Rig Curve (Bot/Top): */);
+                changed |= ui
+                    .add(egui::DragValue::new(rig_bottom_scale).speed(0.02).range(0.45..=2.0))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(rig_top_scale).speed(0.02).range(0.5..=2.5))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("inspector.virtual_camera.speed_zoom_fov") /* Speed Zoom / FOV+: */);
+                changed |= ui
+                    .add(egui::DragValue::new(speed_zoom_out).speed(0.05).range(0.0..=10.0))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(speed_fov_boost).speed(0.2).range(0.0..=25.0))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("inspector.virtual_camera.elev_align") /* Elev Pull / AutoAlign: */);
+                changed |= ui
+                    .add(egui::DragValue::new(elevation_pull_back).speed(0.03).range(0.0..=3.0))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(auto_align_strength).speed(0.05).range(0.0..=5.0))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("inspector.virtual_camera.sensitivity") /* Mouse Sens: */);
+                changed |= ui
+                    .add(egui::DragValue::new(mouse_sensitivity).speed(0.01).range(0.0..=3.0))
+                    .changed();
+                ui.label(t("inspector.virtual_camera.zoom_speed") /* Zoom Speed: */);
+                changed |= ui
+                    .add(egui::DragValue::new(zoom_speed).speed(0.02).range(0.0..=4.0))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .checkbox(
+                        orbit_requires_rmb,
+                        t("inspector.virtual_camera.rmb_orbit") /* Orbit Requires RMB */,
+                    )
+                    .changed();
+                if ui
+                    .small_button(t("inspector.virtual_camera.preset_short_hike") /* Apply A Short Hike Preset */)
+                    .clicked()
+                {
+                    apply_short_hike_preset = Some(*target_entity);
+                }
+            });
+        }
+        if let Some(tid) = apply_short_hike_preset {
+            vc.body = engine_cinematics::CameraBodyMode::third_person_short_hike(tid);
+            vc.lens.fov_y_deg = 43.0;
+            changed = true;
+        }
         if let Some(ref mut sa) = vc.spring_arm {
             ui.horizontal(|ui| {
                 ui.label(t("inspector.virtual_camera.probe_r") /* Probe R: */);

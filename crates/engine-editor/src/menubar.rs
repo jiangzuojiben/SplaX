@@ -119,6 +119,10 @@ pub const MODULE_LAB_GROUPS: &[(&str, &[(&str, LabTarget)])] = &[
     (
         "Gameplay, UI, Input & Audio",
         &[
+            (
+                "Snow Stoat Painter (3rd-Person)",
+                LabTarget::SceneUri("res://scenes/snow_stoat_painter.ron"),
+            ),
             ("GAS Arena", LabTarget::Preset("gas_arena")),
             ("Gameplay Arena", LabTarget::Preset("gameplay_arena")),
             ("UI & Input Sandbox", LabTarget::Preset("ui_input_sandbox")),
@@ -172,6 +176,7 @@ pub fn lab_entry_label(en: &'static str) -> &'static str {
         "Curve & Spline Lab" => t("lab.entry.curve_spline_lab") /* Curve & Spline Lab */,
         "VFX & Contact Lab" => t("lab.entry.vfx_contact_lab") /* VFX & Contact Lab */,
         "Cinematics Studio Lab" => t("lab.entry.cinematics_studio_lab") /* Cinematics Studio Lab */,
+        "Snow Stoat Painter (3rd-Person)" => t("lab.entry.snow_stoat_painter") /* Snow Stoat Painter (3rd-Person) */,
         "GAS Arena" => t("lab.entry.gas_arena") /* GAS Arena */,
         "Gameplay Arena" => t("lab.entry.gameplay_arena") /* Gameplay Arena */,
         "UI & Input Sandbox" => t("lab.entry.ui_input_sandbox") /* UI & Input Sandbox */,
@@ -1442,6 +1447,7 @@ pub fn draw_shortcuts_modal(ctx: &egui::Context, open: &mut bool) {
                 .spacing([18.0, 6.0])
                 .show(ui, |ui| {
                     for (key, desc) in [
+                        ("F5", t("shortcuts.play_stop_runtime") /* Play / Stop in RunTime Window */),
                         ("Ctrl + Space", t("shortcuts.toggle_ue5_content_drawer") /* Toggle UE5 Content Drawer */),
                         ("Ctrl + P", t("shortcuts.open_command_palette") /* Open Command Palette */),
                         ("Ctrl + S", t("shortcuts.quick_save_scene") /* Quick Save Scene */),

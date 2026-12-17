@@ -1156,6 +1156,402 @@ impl GizmoSystem {
             }
         }
     }
+
+    /// Render Unity Cinemachine + *A Short Hike* 3D camera trajectory gizmos directly inside
+    /// the Scene viewport: 3-ring FreeLook orbit cage, vertical pitch-distance meridian curve,
+    /// Dead/Soft Zone boxes, Lookahead vector, SpringArm ray + clip marker, camera frustum & trail.
+    pub fn draw_cinemachine_scene_trajectory(
+        &self,
+        ui: &mut egui::Ui,
+        viewport_rect: egui::Rect,
+        scene_camera: &OrbitCamera,
+        virt_size: (u32, u32),
+        tele: &engine_cinematics::CameraDebugTelemetry,
+        eye_trail: &[[f32; 3]],
+    ) {
+        let painter = ui.painter_at(viewport_rect);
+        let proj = Projector::new(
+            scene_camera,
+            viewport_rect,
+            virt_size.0.max(1),
+            virt_size.1.max(1),
+        );
+
+        let raw_pivot = Vec3::from(tele.raw_pivot);
+        let damped_pivot = Vec3::from(tele.damped_pivot);
+        let aim_pivot = Vec3::from(tele.aim_pivot);
+        let desired_eye = Vec3::from(tele.desired_eye);
+        let final_eye = Vec3::from(tele.final_eye);
+        let lookahead = Vec3::from(tele.lookahead_offset);
+
+        // 1. Live camera eye trajectory ribbon (fading gold -> bright amber)
+        if eye_trail.len() >= 2 {
+            let n = eye_trail.len();
+            for i in 1..n {
+                let t = i as f32 / (n - 1) as f32;
+                let a = (35.0 + 185.0 * t) as u8;
+                let col = egui::Color32::from_rgba_unmultiplied(255, 200, 75, a);
+                proj.line(
+                    &painter,
+                    Vec3::from(eye_trail[i - 1]),
+                    Vec3::from(eye_trail[i]),
+                    egui::Stroke::new(1.2_f32 + 1.0_f32 * t, col),
+                );
+            }
+        }
+
+        // 2. Third-Person 3-Ring Cinemachine FreeLook Orbit Cage + Pitch Meridian Curve
+        if tele.is_third_person {
+            let mid_pitch = 0.5 * (tele.min_pitch_deg + tele.max_pitch_deg);
+            let rings = [
+                (
+                    tele.max_pitch_deg,
+                    tele.base_distance * tele.rig_top_scale,
+                    egui::Color32::from_rgba_unmultiplied(88, 224, 255, 130),
+                ),
+                (
+                    mid_pitch,
+                    tele.base_distance,
+                    egui::Color32::from_rgba_unmultiplied(70, 155, 255, 165),
+                ),
+                (
+                    tele.min_pitch_deg,
+                    tele.base_distance * tele.rig_bottom_scale,
+                    egui::Color32::from_rgba_unmultiplied(92, 236, 178, 125),
+                ),
+            ];
+            let segs = 40;
+            for (p_deg, dist, col) in rings {
+                let p_rad = p_deg.clamp(-80.0, 85.0).to_radians();
+                let ring_r = dist * p_rad.cos();
+                let ring_y = aim_pivot.y + dist * p_rad.sin();
+                let stroke = egui::Stroke::new(1.1_f32, col);
+                let mut prev: Option<Vec3> = None;
+                for s in 0..=segs {
+                    let a = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                    let pt = Vec3::new(
+                        aim_pivot.x - a.sin() * ring_r,
+                        ring_y,
+                        aim_pivot.z - a.cos() * ring_r,
+                    );
+                    if let Some(p0) = prev {
+                        proj.line(&painter, p0, pt, stroke);
+                    }
+                    prev = Some(pt);
+                }
+            }
+
+            // Vertical pitch-to-distance meridian curve along current yaw
+            let yaw = tele.yaw_deg.to_radians();
+            let meridian_stroke =
+                egui::Stroke::new(1.8_f32, egui::Color32::from_rgba_unmultiplied(255, 214, 96, 210));
+            let mut prev_m: Option<Vec3> = None;
+            for s in 0..=20 {
+                let u = s as f32 / 20.0;
+                let p_deg = tele.min_pitch_deg + (tele.max_pitch_deg - tele.min_pitch_deg) * u;
+                let rs = engine_cinematics::CameraBodyMode::eval_rig_distance_scale(
+                    p_deg,
+                    tele.min_pitch_deg,
+                    tele.max_pitch_deg,
+                    tele.rig_bottom_scale,
+                    tele.rig_top_scale,
+                );
+                let d = tele.base_distance * rs + tele.dynamic_zoom;
+                let pr = p_deg.clamp(-80.0, 85.0).to_radians();
+                let arm = Vec3::new(-yaw.sin() * pr.cos(), pr.sin(), -yaw.cos() * pr.cos());
+                let pt = aim_pivot + arm * d;
+                if let Some(p0) = prev_m {
+                    proj.line(&painter, p0, pt, meridian_stroke);
+                }
+                prev_m = Some(pt);
+            }
+
+            // 3. Dead Zone (cyan wireframe box) & Soft Zone (amber wireframe box) aligned to camera yaw
+            let fwd_xz = Vec3::new(yaw.sin(), 0.0, yaw.cos());
+            let right_xz = fwd_xz.cross(Vec3::Y).normalize_or_zero();
+            let draw_oriented_box = |center: Vec3, half: [f32; 3], col: egui::Color32, w: f32| {
+                let hx = right_xz * half[0];
+                let hy = Vec3::Y * half[1];
+                let hz = fwd_xz * half[2];
+                let c = [
+                    center - hx - hy - hz,
+                    center + hx - hy - hz,
+                    center + hx + hy - hz,
+                    center - hx + hy - hz,
+                    center - hx - hy + hz,
+                    center + hx - hy + hz,
+                    center + hx + hy + hz,
+                    center - hx + hy + hz,
+                ];
+                let st = egui::Stroke::new(w, col);
+                for (a, b) in [
+                    (0, 1), (1, 2), (2, 3), (3, 0),
+                    (4, 5), (5, 6), (6, 7), (7, 4),
+                    (0, 4), (1, 5), (2, 6), (3, 7),
+                ] {
+                    proj.line(&painter, c[a], c[b], st);
+                }
+            };
+            draw_oriented_box(
+                damped_pivot,
+                tele.dead_zone_size,
+                egui::Color32::from_rgba_unmultiplied(64, 232, 255, 190),
+                1.2_f32,
+            );
+            draw_oriented_box(
+                damped_pivot,
+                tele.soft_zone_size,
+                egui::Color32::from_rgba_unmultiplied(255, 178, 66, 120),
+                1.0_f32,
+            );
+
+            // 4. Lookahead target arrow (magenta)
+            if lookahead.length_squared() > 0.002 {
+                proj.arrow(
+                    &painter,
+                    raw_pivot,
+                    raw_pivot + lookahead,
+                    egui::Color32::from_rgb(245, 108, 224),
+                    2.0_f32,
+                );
+            }
+        }
+
+        // 5. Boom Arm + SpringArm clip indicator
+        let arm_col = if tele.spring_arm_clipped {
+            egui::Color32::from_rgb(255, 176, 64)
+        } else {
+            egui::Color32::from_rgb(76, 224, 136)
+        };
+        proj.line(&painter, aim_pivot, final_eye, egui::Stroke::new(1.8_f32, arm_col));
+        if tele.spring_arm_clipped {
+            proj.line(
+                &painter,
+                final_eye,
+                desired_eye,
+                egui::Stroke::new(1.4_f32, egui::Color32::from_rgba_unmultiplied(255, 76, 86, 210)),
+            );
+            if let Some(p_clip) = proj.project(final_eye) {
+                painter.circle_stroke(
+                    p_clip,
+                    6.0_f32,
+                    egui::Stroke::new(1.8_f32, egui::Color32::from_rgb(255, 76, 86)),
+                );
+            }
+        }
+
+        // 6. Active Game Camera Frustum Pyramid at `final_eye`
+        let look_dir = (aim_pivot - final_eye).normalize_or_zero();
+        if look_dir.length_squared() > 0.25 {
+            let right = look_dir.cross(Vec3::Y).normalize_or_zero();
+            let up = right.cross(look_dir).normalize_or_zero();
+            let depth = 1.15f32;
+            let hh = (tele.effective_fov_deg.to_radians() * 0.5).tan() * depth;
+            let hw = hh * 1.6;
+            let fc = final_eye + look_dir * depth;
+            let corners = [
+                fc - right * hw - up * hh,
+                fc + right * hw - up * hh,
+                fc + right * hw + up * hh,
+                fc - right * hw + up * hh,
+            ];
+            let f_stroke = egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 232, 130));
+            for i in 0..4 {
+                proj.line(&painter, final_eye, corners[i], f_stroke);
+                proj.line(&painter, corners[i], corners[(i + 1) % 4], f_stroke);
+            }
+        }
+    }
+
+    /// Render authentic Unity Cinemachine Game Window Guides (Dead Zone / Soft Zone / Target Reticle /
+    /// Lookahead Marker / Live Telemetry HUD) directly inside the `RunTime` window.
+    pub fn draw_cinemachine_runtime_guides(
+        ui: &mut egui::Ui,
+        display_rect: egui::Rect,
+        game_cam: &OrbitCamera,
+        tele: &engine_cinematics::CameraDebugTelemetry,
+    ) {
+        let painter = ui.painter_at(display_rect);
+        let w = display_rect.width().max(1.0);
+        let h = display_rect.height().max(1.0);
+        let proj = Projector::new(game_cam, display_rect, w as u32, h as u32);
+
+        if tele.is_third_person {
+            // Compute screen-space half-extents of Dead Zone & Soft Zone at `effective_distance`
+            let dist = tele.effective_distance.max(0.5);
+            let half_h_world = (tele.effective_fov_deg.clamp(15.0, 120.0).to_radians() * 0.5).tan() * dist;
+            let aspect = w / h;
+            let half_w_world = half_h_world * aspect;
+
+            let dz_nx = (tele.dead_zone_size[0] / half_w_world.max(0.1)).clamp(0.02, 0.45);
+            let dz_ny = (tele.dead_zone_size[1] / half_h_world.max(0.1)).clamp(0.02, 0.45);
+            let sz_nx = (tele.soft_zone_size[0] / half_w_world.max(0.1)).clamp(dz_nx + 0.03, 0.48);
+            let sz_ny = (tele.soft_zone_size[1] / half_h_world.max(0.1)).clamp(dz_ny + 0.03, 0.48);
+
+            let c = display_rect.center();
+            let dz_rect = egui::Rect::from_center_size(c, egui::vec2(dz_nx * w * 2.0, dz_ny * h * 2.0));
+            let sz_rect = egui::Rect::from_center_size(c, egui::vec2(sz_nx * w * 2.0, sz_ny * h * 2.0));
+
+            // Unity Cinemachine translucent red/amber soft-zone border strips outside `sz_rect`
+            let outside_tint = egui::Color32::from_rgba_unmultiplied(220, 68, 76, 32);
+            painter.rect_filled(
+                egui::Rect::from_min_max(display_rect.min, egui::pos2(display_rect.max.x, sz_rect.min.y)),
+                0.0,
+                outside_tint,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(display_rect.min.x, sz_rect.max.y), display_rect.max),
+                0.0,
+                outside_tint,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(display_rect.min.x, sz_rect.min.y), egui::pos2(sz_rect.min.x, sz_rect.max.y)),
+                0.0,
+                outside_tint,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(sz_rect.max.x, sz_rect.min.y), egui::pos2(display_rect.max.x, sz_rect.max.y)),
+                0.0,
+                outside_tint,
+            );
+
+            // Soft Zone frame (amber) & Dead Zone frame (cyan)
+            painter.rect_stroke(
+                sz_rect,
+                0.0,
+                egui::Stroke::new(1.2_f32, egui::Color32::from_rgba_unmultiplied(255, 168, 66, 175)),
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                dz_rect,
+                0.0,
+                egui::Stroke::new(1.4_f32, egui::Color32::from_rgba_unmultiplied(72, 232, 255, 210)),
+                egui::StrokeKind::Inside,
+            );
+
+            // Project live raw target & lookahead point into RunTime screen space
+            let raw_p = Vec3::from(tele.raw_pivot);
+            let la_p = raw_p + Vec3::from(tele.lookahead_offset);
+            if let Some(p_tgt) = proj.project(raw_p) {
+                let dot_col = if tele.zone_violation <= 0.01 {
+                    egui::Color32::from_rgb(76, 235, 138)
+                } else if tele.zone_violation <= 1.0 {
+                    egui::Color32::from_rgb(255, 198, 68)
+                } else {
+                    egui::Color32::from_rgb(255, 86, 92)
+                };
+                painter.circle_filled(p_tgt, 4.5_f32, dot_col);
+                painter.circle_stroke(
+                    p_tgt,
+                    7.0_f32,
+                    egui::Stroke::new(1.2_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
+                );
+                if let Some(p_la) = proj.project(la_p) {
+                    if p_tgt.distance(p_la) > 3.0 {
+                        let la_col = egui::Color32::from_rgb(245, 110, 225);
+                        painter.line_segment([p_tgt, p_la], egui::Stroke::new(1.6_f32, la_col));
+                        painter.circle_stroke(p_la, 4.5_f32, egui::Stroke::new(1.5_f32, la_col));
+                    }
+                }
+            }
+        }
+
+        // Top-left compact Cinemachine live telemetry card
+        let card_rect = egui::Rect::from_min_size(
+            egui::pos2(display_rect.left() + 10.0, display_rect.top() + 10.0),
+            egui::vec2(316.0, 96.0),
+        );
+        painter.rect_filled(
+            card_rect,
+            egui::CornerRadius::same(6),
+            egui::Color32::from_rgba_unmultiplied(12, 16, 24, 214),
+        );
+        painter.rect_stroke(
+            card_rect,
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(72, 214, 255, 150)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            egui::pos2(card_rect.left() + 8.0, card_rect.top() + 13.0),
+            egui::Align2::LEFT_CENTER,
+            format!(
+                "{} · {}",
+                t("shell.runtime.guide_title") /* Cinemachine Telemetry */,
+                tele.active_vcam_name
+            ),
+            egui::FontId::proportional(11.0),
+            egui::Color32::from_rgb(86, 224, 255),
+        );
+        let la_mag = Vec3::from(tele.lookahead_offset).length();
+        let zone_str = if tele.zone_violation <= 0.01 {
+            t("shell.runtime.guide_zone_dead") /* DEAD */
+        } else if tele.zone_violation <= 1.0 {
+            t("shell.runtime.guide_zone_soft") /* SOFT */
+        } else {
+            t("shell.runtime.guide_zone_clamp") /* CLAMP */
+        };
+        let line1 = tf(
+            "shell.runtime.guide_dist",
+            &[
+                ("eff", &format!("{:.2}", tele.effective_distance)),
+                ("base", &format!("{:.1}", tele.base_distance)),
+                ("rig", &format!("{:.2}", tele.rig_scale)),
+                ("dyn", &format!("{:.2}", tele.dynamic_zoom)),
+            ],
+        ) /* Dist: {eff}m (Base {base} × Rig {rig} + Dyn {dyn}) */;
+        let line2 = tf(
+            "shell.runtime.guide_angles",
+            &[
+                ("yaw", &format!("{:.0}", tele.yaw_deg)),
+                ("pitch", &format!("{:.1}", tele.pitch_deg)),
+                ("fov", &format!("{:.1}", tele.effective_fov_deg)),
+            ],
+        ) /* Yaw {yaw}° · Pitch {pitch}° · FOV {fov}° */;
+        let line3 = tf(
+            "shell.runtime.guide_motion",
+            &[
+                ("spd", &format!("{:.1}", tele.target_speed)),
+                ("la", &format!("{:.2}", la_mag)),
+                ("zone", &zone_str),
+            ],
+        ) /* Spd {spd}m/s · Lead {la}m · Zone {zone} */;
+        let line4 = if tele.spring_arm_clipped {
+            tf(
+                "shell.runtime.guide_spring_clip",
+                &[("d", &format!("{:.2}", tele.spring_arm_distance))],
+            ) /* SpringArm: CLIPPED ({d}m) */
+        } else {
+            tf(
+                "shell.runtime.guide_spring_ok",
+                &[("d", &format!("{:.2}", tele.spring_arm_distance))],
+            ) /* SpringArm: Clear ({d}m) */
+        };
+        for (idx, (txt, col)) in [
+            (line1, crate::theme::TEXT_PRIMARY),
+            (line2, crate::theme::TEXT_SECONDARY),
+            (line3, egui::Color32::from_rgb(235, 190, 255)),
+            (
+                line4,
+                if tele.spring_arm_clipped {
+                    egui::Color32::from_rgb(255, 112, 108)
+                } else {
+                    egui::Color32::from_rgb(96, 232, 148)
+                },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            painter.text(
+                egui::pos2(card_rect.left() + 8.0, card_rect.top() + 31.0 + idx as f32 * 16.5),
+                egui::Align2::LEFT_CENTER,
+                txt,
+                egui::FontId::monospace(10.0),
+                col,
+            );
+        }
+    }
 }
 
 // ─────────────────────────── Projection & Component Drawers ───────────────────────────

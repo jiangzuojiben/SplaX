@@ -7,7 +7,7 @@ use crate::theme;
 use egui::Color32;
 use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
 use engine_chemistry::EnvironmentFieldComp;
-use engine_cinematics::{SequencerComp, VirtualCameraComp};
+use engine_cinematics::{CameraBodyMode, SequencerComp, SpringArmConfig, VirtualCameraComp};
 use engine_core::render_settings::FootprintShape;
 use engine_curve::SplineComp;
 use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
@@ -191,6 +191,7 @@ impl ActorTemplate {
             // Cinematics, VFX & Splines
             "camera" => t("actor.camera.label") /* Game Camera */,
             "virtual_camera" => t("actor.virtual_camera.label") /* Virtual Camera Rig */,
+            "third_person_camera" => t("actor.third_person_camera.label") /* Third-Person Camera Rig */,
             "sequencer" => t("actor.sequencer.label") /* Level Sequencer */,
             "spline" => t("actor.spline.label") /* 3D Parametric Spline */,
             "vfx_emitter" => t("actor.vfx_emitter.label") /* VFX Recipe Emitter */,
@@ -272,6 +273,7 @@ impl ActorTemplate {
             // Cinematics, VFX & Splines
             "camera" => t("actor.camera.desc") /* Primary gameplay camera entity */,
             "virtual_camera" => t("actor.virtual_camera.desc") /* Cinemachine-style VirtualCameraComp with SpringArm & priority blending */,
+            "third_person_camera" => t("actor.third_person_camera.desc") /* Third-person mouse-orbit VirtualCameraComp with SpringArm anti-clipping */,
             "sequencer" => t("actor.sequencer.desc") /* Multi-track nested cutscene Level Sequencer actor */,
             "spline" => t("actor.spline.desc") /* Arc-length parameterized 3D Catmull-Rom / Bezier spline */,
             "vfx_emitter" => t("actor.vfx_emitter.desc") /* Data-driven .vfx.ron particle emitter */,
@@ -1715,6 +1717,37 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
                     ..Default::default()
                 }
                 .with_comp("virtual_camera", &VirtualCameraComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "third_person_camera",
+            label: "Third-Person Camera Rig",
+            category: ActorCategory::CinematicsAndVfx,
+            icon: IconKind::Camera,
+            tooltip: "Third-person mouse-orbit VirtualCameraComp with SpringArm anti-clipping",
+            build: |n, _| {
+                let mut vcam = VirtualCameraComp::default();
+                vcam.priority = 20;
+                vcam.lens.fov_y_deg = 43.0;
+                vcam.body = CameraBodyMode::third_person_short_hike(1);
+                vcam.spring_arm = Some(SpringArmConfig {
+                    enabled: true,
+                    probe_radius: 0.25,
+                    min_dist: 1.8,
+                    pull_in_speed: 14.0,
+                    return_speed: 4.5,
+                });
+                EntityBlueprint {
+                    name: format!("ThirdPersonCamera_{}", n + 1),
+                    tags: vec!["camera".into(), "vcam".into(), "third_person".into()],
+                    transform: Transform {
+                        pos: [0.0, 4.6, -7.8],
+                        rot_deg: [-26.0, 0.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    ..Default::default()
+                }
+                .with_comp("virtual_camera", &vcam)
             },
         },
         ActorTemplate {

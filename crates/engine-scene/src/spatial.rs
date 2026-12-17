@@ -712,6 +712,22 @@ impl WorldSpatialCache {
         probe_radius: f32,
         ignore_entity: Option<EntityId>,
     ) -> Option<f32> {
+        let mut ignore_set = std::collections::HashSet::new();
+        if let Some(id) = ignore_entity {
+            ignore_set.insert(id);
+        }
+        self.raycast_solids_with_radius_ignoring(origin, dir, max_dist, probe_radius, &ignore_set)
+    }
+
+    /// Sphere-swept SDF raycast ignoring an entire entity subtree (e.g. player character + all child limbs/props).
+    pub fn raycast_solids_with_radius_ignoring(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        probe_radius: f32,
+        ignore_entities: &std::collections::HashSet<EntityId>,
+    ) -> Option<f32> {
         if self.solids.is_empty()
             || !origin.is_finite()
             || !dir.is_finite()
@@ -733,7 +749,7 @@ impl WorldSpatialCache {
             let p = origin + dir * t;
             let mut best_d = f32::INFINITY;
             for ((eid, _, node), cs) in self.solids.iter().zip(self.solid_spatial.iter()) {
-                if ignore_entity == Some(*eid) {
+                if ignore_entities.contains(eid) {
                     continue;
                 }
                 if matches!(node.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. }) {

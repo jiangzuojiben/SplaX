@@ -10,7 +10,8 @@
 > - [Build, WebGPU & Packaging Guide](docs/BUILD_AND_PACKAGING.md) — Engine SDK distribution (`cargo xtask`), L1–L3 dependency-culling & multi-pak chunking (`splax pack analyze` / `splax build`), WebGPU & Xiaohongshu/Bilibili publishing, Android/iOS templates, and device-free multi-platform CI.
 > - [CLI & Render Debugging Guide](docs/CLI_AND_DEBUGGING.md) — Dual-mode `splax` CLI (offline GPU & live `--attach auto` JSON-RPC 2.0), 42 Render Debug Views, `Render Debugger`, and `--debug-sheet` contact sheets.
 > - [UI Internationalization & Locale Table Guide](docs/I18N_GUIDE.md) — Table-driven bilingual i18n (`zh_cn` default / `en_us` live switch), 5 modular JSON tables under `assets/i18n/`, semantic key naming, mandatory `/* English wording */` comments, glossary, and automated integrity gate.
-> - [28 Showcase & Lab Scenes Index](Contents/README.md) — Technical guides and regression gates for all 28 scenes under `scenes/`.
+> - [RunTime Window, Third-Person Camera & Fine Character Sculpting Guide](docs/THIRD_PERSON_RUNTIME_GUIDE.md) — Unity-style zero-black-frame `RunTime` game viewport, *A Short Hike* + Unity Cinemachine third-person camera rig & 3D/2D live debugging tools, 5 mm adaptive SDF/CSG organic sculpting, and the dual-stance `snow_stoat_painter` showcase.
+> - [32 Showcase & Lab Scenes Index](Contents/README.md) — Technical guides and regression gates for all 32 scenes under `scenes/`.
 
 ---
 

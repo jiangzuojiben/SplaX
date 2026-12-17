@@ -295,6 +295,8 @@ pub struct EngineHost {
     pub status_message: String,
     /// When true, renders using the active primary `CameraComp` entity instead of the free editor camera.
     pub preview_game_camera: bool,
+    /// Optional per-frame camera + UI overlay override used by Studio's dual Scene / RunTime viewports.
+    render_camera_override: Option<(OrbitCamera, bool)>,
     pub pending_rest_to_live_copy: bool,
     pub pending_mpm_live_sync: bool,
     pub pending_mpm_reset: bool,
@@ -783,6 +785,7 @@ impl EngineHost {
             frame_ms: 16.6,
             status_message,
             preview_game_camera: false,
+            render_camera_override: None,
             pending_rest_to_live_copy: false,
             pending_mpm_live_sync: false,
             pending_mpm_reset: false,
@@ -2969,6 +2972,173 @@ impl EngineHost {
         resolve_effective_render_settings(self.active_world(), base)
     }
 
+    /// Scene Editor viewport camera: respects Edit Sequencer preview or explicit Edit-mode
+    /// `preview_game_camera`, otherwise ALWAYS stays on the free editor `state.camera` even during Play
+    /// so Studio's `Scene` view never gets hijacked by the `RunTime` game camera.
+    pub fn scene_camera(&self) -> OrbitCamera {
+        if let Some(ref seq_cam) = self.edit_seq_preview_camera {
+            return seq_cam.clone();
+        }
+        if !self.mode.is_playing() && self.preview_game_camera {
+            return self.game_camera();
+        }
+        self.state.camera.clone()
+    }
+
+    /// Runtime Game viewport camera (used by Studio's Unity-style `RunTime` window & gameplay input basis):
+    /// resolves `CameraBrainRuntime` (or Edit-mode read-only `VirtualCameraComp` preview) ->
+    /// primary `CameraComp` -> fallback `saved_edit_camera` / `state.camera`, plus live trauma shake.
+    pub fn game_camera(&self) -> OrbitCamera {
+        let mut cam = if let Some(ref pose) = self.camera_brain.current_pose {
+            pose.to_orbit_camera()
+        } else if let Some(pose) = self.evaluate_camera_brain_preview(self.active_world()) {
+            pose.to_orbit_camera()
+        } else if let Some((c, _)) = self.active_primary_camera() {
+            c
+        } else if let Some(ref saved) = self.saved_edit_camera {
+            saved.clone()
+        } else {
+            self.state.camera.clone()
+        };
+        if let Some((amp, rem, dur, freq)) = self.camera_shake {
+            let decay = (rem / dur.max(1e-4)).clamp(0.0, 1.0);
+            let phase = (dur - rem) * freq * std::f32::consts::TAU;
+            let mag = amp * decay;
+            cam.target.x += phase.sin() * mag;
+            cam.target.y += (phase * 1.37).cos() * mag * 0.7;
+        }
+        cam
+    }
+
+    /// Returns true if the active world defines at least one active `VirtualCameraComp` or `CameraComp`.
+    pub fn has_game_camera(&self) -> bool {
+        let world = self.active_world();
+        let has_vcam = world
+            .ecs
+            .query::<(&EffectiveActive, &engine_cinematics::VirtualCameraComp)>()
+            .iter()
+            .any(|(_, (eff, vc))| eff.0 && vc.enabled);
+        has_vcam || self.active_primary_camera().is_some()
+    }
+
+    /// Display name of the currently active Game Camera (`VirtualCameraComp` or primary `CameraComp`).
+    pub fn active_game_camera_name(&self) -> Option<String> {
+        let world = self.active_world();
+        if let Some(vid) = self.camera_brain.active_vcam {
+            if let Some(s) = world.entity_summary(EntityId(vid)) {
+                return Some(s.name);
+            }
+        }
+        let mut best_vcam: Option<(i32, u64, String)> = None;
+        for (_, (&id, &eff, nm, vc)) in world
+            .ecs
+            .query::<(
+                &EntityId,
+                &EffectiveActive,
+                Option<&engine_ecs::components::Name>,
+                &engine_cinematics::VirtualCameraComp,
+            )>()
+            .iter()
+        {
+            if !eff.0 || !vc.enabled {
+                continue;
+            }
+            let name = nm
+                .map(|n| n.0.clone())
+                .unwrap_or_else(|| format!("VCam_{}", id.0));
+            let better = match best_vcam {
+                None => true,
+                Some((bp, bid, _)) => vc.priority > bp || (vc.priority == bp && id.0 < bid),
+            };
+            if better {
+                best_vcam = Some((vc.priority, id.0, name));
+            }
+        }
+        if let Some((_, _, name)) = best_vcam {
+            return Some(name);
+        }
+        self.active_primary_camera()
+            .and_then(|(_, cid)| world.entity_summary(cid).map(|s| s.name))
+    }
+
+    /// Return the currently active `VirtualCameraComp` entity ID (Play or Edit preview).
+    pub fn active_virtual_camera_id(&self) -> Option<EntityId> {
+        if let Some(vid) = self.camera_brain.active_vcam {
+            return Some(EntityId(vid));
+        }
+        let world = self.active_world();
+        let mut best: Option<(i32, u64)> = None;
+        for (_, (&id, &eff, vc)) in world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &engine_cinematics::VirtualCameraComp)>()
+            .iter()
+        {
+            if !eff.0 || !vc.enabled {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((bp, bid)) => vc.priority > bp || (vc.priority == bp && id.0 < bid),
+            };
+            if better {
+                best = Some((vc.priority, id.0));
+            }
+        }
+        best.map(|(_, id)| EntityId(id))
+    }
+
+    /// Clone the currently active `VirtualCameraComp` (for live Cinemachine tuning sliders).
+    pub fn active_virtual_camera_comp(&self) -> Option<(EntityId, engine_cinematics::VirtualCameraComp)> {
+        let cid = self.active_virtual_camera_id()?;
+        let world = self.active_world();
+        let e = world.hecs_entity(cid)?;
+        let vc = (*world
+            .ecs
+            .get::<&engine_cinematics::VirtualCameraComp>(e)
+            .ok()?)
+        .clone();
+        Some((cid, vc))
+    }
+
+    /// Live-tune a `VirtualCameraComp` in BOTH `play_world` (instant Play response!) and
+    /// optionally persist into `state.world` so Edit/Play tuning never gets lost.
+    pub fn patch_live_virtual_camera(
+        &mut self,
+        id: EntityId,
+        mut vcam: engine_cinematics::VirtualCameraComp,
+        persist_to_edit_world: bool,
+    ) {
+        vcam.sanitize();
+        if let Some(ref mut pw) = self.play_world {
+            if let Some(e) = pw.hecs_entity(id) {
+                if let Ok(mut comp) = pw.ecs.get::<&mut engine_cinematics::VirtualCameraComp>(e) {
+                    *comp = vcam.clone();
+                }
+            }
+        }
+        if persist_to_edit_world || !self.mode.is_playing() {
+            if let Some(e) = self.state.world.hecs_entity(id) {
+                if let Ok(mut comp) = self
+                    .state
+                    .world
+                    .ecs
+                    .get::<&mut engine_cinematics::VirtualCameraComp>(e)
+                {
+                    *comp = vcam;
+                }
+            }
+        }
+    }
+
+    /// Live Cinemachine / *A Short Hike* debug telemetry (Play-mode live or Edit-mode preview).
+    pub fn active_camera_telemetry(&self) -> Option<engine_cinematics::CameraDebugTelemetry> {
+        if let Some(ref tele) = self.camera_brain.last_telemetry {
+            return Some(tele.clone());
+        }
+        self.evaluate_camera_brain_preview_with_telemetry(self.active_world())
+            .and_then(|(_, tele)| tele)
+    }
+
     /// Effective frame camera: respects Edit Sequencer preview, active Cinemachine `CameraBrainRuntime`
     /// in Play / game-camera preview, legacy primary `CameraComp`, or free editor `state.camera`.
     pub fn effective_camera(&self) -> OrbitCamera {
@@ -2982,7 +3152,7 @@ impl EngineHost {
                 .as_ref()
                 .unwrap()
                 .to_orbit_camera()
-        } else if self.preview_game_camera {
+        } else if self.mode.is_playing() || self.preview_game_camera {
             if let Some((c, _)) = self.active_primary_camera() {
                 c
             } else {
@@ -8772,7 +8942,7 @@ impl EngineHost {
                 let step_time = start_t + ((t + 1) as f32) * tick_dt;
                 if rem_script > 0 {
                     rem_script -= 1;
-                    let eff_cam = self.effective_camera();
+                    let eff_cam = self.game_camera();
                     if let Some(mut pw) = self.play_world.take() {
                         let has_script_or_gas = pw
                             .ecs
@@ -8897,6 +9067,7 @@ impl EngineHost {
                             out.cues.clear();
                         }
                         step_play_audio_tick(&mut pw, &mut self.audio, &eff_cam, tick_dt);
+                        self.apply_third_person_camera_input(&mut pw, tick_dt);
                         self.input.clear_edge_triggers();
                         self.enhanced_input.clear_edge_triggers();
                         self.play_world = Some(pw);
@@ -9616,7 +9787,10 @@ impl EngineHost {
         encoder: &mut wgpu::CommandEncoder,
         output_view: &wgpu::TextureView,
     ) {
-        let eff_cam = self.effective_camera();
+        let (eff_cam, include_ui_overlay) = match self.render_camera_override.as_ref() {
+            Some((cam, ui_on)) => (cam.clone(), *ui_on),
+            None => (self.effective_camera(), true),
+        };
         let eff_settings = self.effective_render_settings();
         let dir_cookie_uri = self.sync_scene_lighting_inner(&eff_settings);
         self.sync_dir_cookie_uri(device, queue, &dir_cookie_uri);
@@ -9642,7 +9816,11 @@ impl EngineHost {
             );
         }
         let (vw, vh) = self.last_viewport_size;
-        self.sync_ui_overlay_to_renderer(&eff_cam, vw.max(64), vh.max(64));
+        if include_ui_overlay {
+            self.sync_ui_overlay_to_renderer(&eff_cam, vw.max(64), vh.max(64));
+        } else {
+            self.renderer.set_ui_overlay_batch(Vec::new(), Vec::new());
+        }
         self.renderer.encode_frame(
             device,
             queue,
@@ -9671,6 +9849,63 @@ impl EngineHost {
         self.profiler
             .record_scope_us("Render", "gpu", t_r.elapsed().as_micros() as u64);
         self.profiler.end_frame();
+    }
+
+    /// Primary render pass using an explicit camera & UI-overlay switch (used by Studio's split
+    /// `Scene` vs `RunTime` windows so Scene keeps its editor camera and RunTime renders Game camera + HUD).
+    pub fn encode_render_to_view_with_camera(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        output_view: &wgpu::TextureView,
+        camera: OrbitCamera,
+        include_ui_overlay: bool,
+    ) {
+        self.render_camera_override = Some((camera, include_ui_overlay));
+        self.encode_render_to_view(device, queue, encoder, output_view);
+        self.render_camera_override = None;
+    }
+
+    /// Temporal-history-preserving secondary viewport render pass (for Studio when BOTH `Scene`
+    /// and `RunTime` tabs are simultaneously visible side-by-side). Must be submitted in its own
+    /// `CommandEncoder` after the primary pass so camera uniforms never alias!
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_secondary_render_to_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        output_view: &wgpu::TextureView,
+        out_w: u32,
+        out_h: u32,
+        target_generation: u64,
+        camera: &OrbitCamera,
+        include_ui_overlay: bool,
+    ) {
+        let eff_settings = self.effective_render_settings();
+        let dir_cookie_uri = self.sync_scene_lighting_inner(&eff_settings);
+        self.sync_dir_cookie_uri(device, queue, &dir_cookie_uri);
+        if include_ui_overlay {
+            self.sync_ui_overlay_to_renderer(camera, out_w.max(64), out_h.max(64));
+        } else {
+            self.renderer.set_ui_overlay_batch(Vec::new(), Vec::new());
+        }
+        self.renderer.encode_secondary_frame_to_view(
+            device,
+            queue,
+            encoder,
+            output_view,
+            out_w,
+            out_h,
+            target_generation,
+            &self.pool,
+            &self.pool_splats_cpu,
+            camera,
+            &eff_settings,
+            self.elapsed_anim,
+            include_ui_overlay,
+        );
     }
 
     /// Drain incoming JSON-RPC 2.0 requests from `IpcServer` on the main loop (zero locks!).

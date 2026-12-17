@@ -107,6 +107,10 @@ pub fn sample_builtin_scripts() -> &'static [(&'static str, &'static str)] {
             "behaviors/infra_debug_probe",
             crate::infra_debug_preset::INFRA_DEBUG_PROBE_LUAU,
         ),
+        (
+            crate::snow_stoat_preset::SNOW_STOAT_PAINTER_MODULE,
+            crate::snow_stoat_preset::SNOW_STOAT_PAINTER_LUAU,
+        ),
     ]
 }
 

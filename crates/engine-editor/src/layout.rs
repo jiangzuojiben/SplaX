@@ -11,6 +11,8 @@ pub const STUDIO_LAYOUT_REL_PATH: &str = ".splax/studio_layout.ron";
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EditorTab {
     Viewport,
+    #[serde(alias = "Game")]
+    Runtime,
     #[serde(alias = "Outliner")]
     Hierarchy,
     #[serde(alias = "Details")]
@@ -38,6 +40,7 @@ pub enum EditorTab {
 impl EditorTab {
     pub const ALL: &'static [EditorTab] = &[
         EditorTab::Viewport,
+        EditorTab::Runtime,
         EditorTab::AssetViewer,
         EditorTab::Hierarchy,
         EditorTab::Inspector,
@@ -69,6 +72,7 @@ impl EditorTab {
     pub fn title(self) -> &'static str {
         match self {
             EditorTab::Viewport => t("layout.tab.viewport") /* Viewport */,
+            EditorTab::Runtime => t("layout.tab.runtime") /* RunTime */,
             EditorTab::AssetViewer => t("layout.tab.asset_viewer") /* Asset Viewer */,
             EditorTab::Hierarchy => t("layout.tab.outliner") /* Outliner */,
             EditorTab::Inspector => t("layout.tab.details") /* Details */,
@@ -94,6 +98,7 @@ impl EditorTab {
     pub fn title_en(self) -> &'static str {
         match self {
             EditorTab::Viewport => t_lang(UiLanguage::EnUs, "layout.tab.viewport") /* Viewport */,
+            EditorTab::Runtime => t_lang(UiLanguage::EnUs, "layout.tab.runtime") /* RunTime */,
             EditorTab::AssetViewer => t_lang(UiLanguage::EnUs, "layout.tab.asset_viewer") /* Asset Viewer */,
             EditorTab::Hierarchy => t_lang(UiLanguage::EnUs, "layout.tab.outliner") /* Outliner */,
             EditorTab::Inspector => t_lang(UiLanguage::EnUs, "layout.tab.details") /* Details */,
@@ -134,6 +139,7 @@ impl EditorTab {
     pub fn menu_group(self) -> &'static str {
         match self {
             EditorTab::Viewport
+            | EditorTab::Runtime
             | EditorTab::AssetViewer
             | EditorTab::Hierarchy
             | EditorTab::Inspector
@@ -220,7 +226,7 @@ impl WorkspacePreset {
 
 /// Construct a clean `DockState<EditorTab>` for the requested `WorkspacePreset`.
 pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
-    let mut dock = DockState::new(vec![EditorTab::Viewport]);
+    let mut dock = DockState::new(vec![EditorTab::Viewport, EditorTab::Runtime]);
     let s = dock.main_surface_mut();
     match preset {
         WorkspacePreset::DefaultUe5 => {
@@ -375,7 +381,7 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
             EditorTab::AudioMixer,
             EditorTab::InputDebugger,
         ],
-        EditorTab::AssetViewer => &[EditorTab::Viewport],
+        EditorTab::AssetViewer | EditorTab::Runtime => &[EditorTab::Viewport],
         EditorTab::Viewport => &[],
     };
 
@@ -471,6 +477,14 @@ pub fn load_layout_ron(path: &Path) -> Option<DockState<EditorTab>> {
     if parsed.dock_state.find_tab(&EditorTab::Viewport).is_none() {
         return None;
     }
+    // Auto-inject Unity-style `RunTime` tab beside `Viewport` when loading older saved layouts.
+    if parsed.dock_state.find_tab(&EditorTab::Runtime).is_none() {
+        if let Some((surf, node, vp_idx)) = parsed.dock_state.find_tab(&EditorTab::Viewport) {
+            parsed.dock_state.set_focused_node_and_surface((surf, node));
+            parsed.dock_state.push_to_focused_leaf(EditorTab::Runtime);
+            parsed.dock_state.set_active_tab((surf, node, vp_idx));
+        }
+    }
     Some(parsed.dock_state)
 }
 
@@ -486,6 +500,10 @@ mod tests {
             assert!(
                 is_tab_open(&dock, EditorTab::Viewport),
                 "Preset {preset:?} must include Viewport"
+            );
+            assert!(
+                is_tab_open(&dock, EditorTab::Runtime),
+                "Preset {preset:?} must include RunTime tab"
             );
             // Toggle Sequencer open & closed cleanly
             let was_open = is_tab_open(&dock, EditorTab::Sequencer);

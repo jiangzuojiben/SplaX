@@ -5,9 +5,10 @@
 use crate::host::EngineHost;
 use engine_anim::AnimPlayerComp;
 use engine_cinematics::{
-    CameraAimMode, CameraBodyMode, CameraBrainComp, CameraWorldInput, ResolvedCameraPose,
-    SequenceAsset, SequenceEvalOutput, SequenceImpulse, SequencerComp, TrackBinding,
-    VirtualCameraComp, VirtualCameraSnapshot, evaluate_sequence_scrub, step_sequencer,
+    CameraAimMode, CameraBodyMode, CameraBrainComp, CameraDebugTelemetry, CameraWorldInput,
+    ResolvedCameraPose, SequenceAsset, SequenceEvalOutput, SequenceImpulse, SequencerComp,
+    TrackBinding, VirtualCameraComp, VirtualCameraSnapshot, evaluate_sequence_scrub,
+    step_sequencer,
 };
 use engine_curve::{ArcLengthLut, Easing, SplineComp};
 use engine_ecs::components::{
@@ -21,7 +22,7 @@ use engine_splat::PixelMaterialComp;
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -933,7 +934,8 @@ impl EngineHost {
             }
             match vc.body {
                 CameraBodyMode::Fixed => {}
-                CameraBodyMode::FollowTarget { target_entity, .. } => {
+                CameraBodyMode::FollowTarget { target_entity, .. }
+                | CameraBodyMode::ThirdPersonOrbit { target_entity, .. } => {
                     if !entity_transforms.contains_key(&target_entity) {
                         if let Some(m) = lookup_transform(target_entity) {
                             entity_transforms.insert(target_entity, m);
@@ -990,12 +992,15 @@ impl EngineHost {
                                 ignore_ent: Option<u64>|
          -> Option<f32> {
             let cache = spatial_cache.get_or_init(|| WorldSpatialCache::build(world));
-            let mut best = cache.raycast_solids_with_radius(
+            let ignore_set = ignore_ent
+                .map(|id| collect_entity_subtree(world, EntityId(id)))
+                .unwrap_or_default();
+            let mut best = cache.raycast_solids_with_radius_ignoring(
                 origin,
                 dir,
                 max_dist,
                 probe_radius,
-                ignore_ent.map(EntityId),
+                &ignore_set,
             );
             if let Some(thit) = cache.raycast_terrains(origin, dir, max_dist) {
                 best = Some(best.map(|b| b.min(thit)).unwrap_or(thit));
@@ -1010,6 +1015,205 @@ impl EngineHost {
             spring_arm_probe: &spring_arm_probe,
         };
         self.camera_brain.step(dt, &brain_cfg, &input)
+    }
+
+    /// Apply live Play-mode mouse orbit (`mouse_delta`), scroll zoom (`mouse_wheel`), and optional
+    /// *A Short Hike* gentle movement auto-align to active `ThirdPersonOrbit` virtual cameras.
+    pub(crate) fn apply_third_person_camera_input(&self, world: &mut GameWorld, dt: f32) {
+        let dx = self.input.mouse_delta[0];
+        let dy = self.input.mouse_delta[1];
+        let wheel = self.input.mouse_wheel;
+        let rmb = self.input.mouse_pressed[1];
+        let locked = self.input.cursor_locked;
+        let has_manual = dx.abs() > 1e-4 || dy.abs() > 1e-4 || wheel.abs() > 1e-4;
+
+        // Pre-query character horizontal velocity for optional gentle auto-align behind motion
+        let mut char_velocities: HashMap<u64, [f32; 3]> = HashMap::new();
+        for (_, (&id, kcc)) in world
+            .ecs
+            .query::<(&EntityId, &engine_gameplay::CharacterControllerComp)>()
+            .iter()
+        {
+            char_velocities.insert(id.0, kcc.runtime.velocity);
+        }
+
+        for (_, (eff, vc)) in world
+            .ecs
+            .query_mut::<(&EffectiveActive, &mut VirtualCameraComp)>()
+        {
+            if !eff.0 || !vc.enabled {
+                continue;
+            }
+            if let CameraBodyMode::ThirdPersonOrbit {
+                target_entity,
+                orbit_requires_rmb,
+                auto_align_strength,
+                ..
+            } = vc.body
+            {
+                let allow_orbit = locked || !orbit_requires_rmb || rmb;
+                if has_manual {
+                    let odx = if allow_orbit { dx } else { 0.0 };
+                    let ody = if allow_orbit { dy } else { 0.0 };
+                    vc.body.apply_third_person_input(odx, ody, wheel);
+                }
+                // Gentle auto-align behind lateral character motion when user is not orbiting with RMB
+                if !rmb && auto_align_strength > 1e-4 && dt > 0.0 {
+                    if let Some(vel) = char_velocities.get(&target_entity) {
+                        let spd = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
+                        if spd > 1.2 {
+                            let move_yaw = vel[0].atan2(vel[2]).to_degrees().rem_euclid(360.0);
+                            if let CameraBodyMode::ThirdPersonOrbit { ref mut yaw_deg, .. } = vc.body {
+                                let mut diff = (move_yaw - *yaw_deg + 540.0).rem_euclid(360.0) - 180.0;
+                                // Avoid fighting backward-walking toward camera (`|diff| > 135°`)
+                                if diff.abs() < 135.0 {
+                                    let rate = 1.0 - (-auto_align_strength * dt).exp();
+                                    diff *= rate;
+                                    *yaw_deg = (*yaw_deg + diff).rem_euclid(360.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read-only instant evaluation of the active `VirtualCameraComp` stack for Edit-mode
+    /// `RunTime` window live preview (zero mutation to `self.camera_brain`).
+    pub fn evaluate_camera_brain_preview(&self, world: &GameWorld) -> Option<ResolvedCameraPose> {
+        self.evaluate_camera_brain_preview_with_telemetry(world)
+            .map(|(pose, _)| pose)
+    }
+
+    /// Read-only Edit-mode preview returning BOTH resolved pose and Cinemachine debug telemetry.
+    pub fn evaluate_camera_brain_preview_with_telemetry(
+        &self,
+        world: &GameWorld,
+    ) -> Option<(ResolvedCameraPose, Option<CameraDebugTelemetry>)> {
+        if world.ecs.query::<&VirtualCameraComp>().iter().next().is_none() {
+            return None;
+        }
+        let mut virtual_cameras: Vec<(u64, String, VirtualCameraComp)> = world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, Option<&Name>, &VirtualCameraComp)>()
+            .iter()
+            .filter_map(|(_, (&id, &eff, nm, vc))| {
+                if !eff.0 {
+                    return None;
+                }
+                let name = nm
+                    .map(|n| n.0.clone())
+                    .unwrap_or_else(|| format!("VCam_{}", id.0));
+                Some((id.0, name, vc.clone()))
+            })
+            .collect();
+        if virtual_cameras.is_empty() {
+            return None;
+        }
+        virtual_cameras.sort_unstable_by_key(|(id, _, _)| *id);
+
+        let mut brain_cfg = CameraBrainComp::default();
+        let mut best_brain_id: Option<u64> = None;
+        for (_, (&id, &eff, bc)) in world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &CameraBrainComp)>()
+            .iter()
+        {
+            if eff.0 && best_brain_id.map(|b| id.0 >= b).unwrap_or(true) {
+                best_brain_id = Some(id.0);
+                brain_cfg = bc.clone();
+            }
+        }
+
+        let mut entity_transforms: HashMap<u64, Mat4> =
+            HashMap::with_capacity(virtual_cameras.len() * 3);
+        let mut splines: HashMap<u64, (Mat4, ArcLengthLut)> = HashMap::new();
+        let lookup_transform = |eid: u64| -> Option<Mat4> {
+            let e = world.hecs_entity(EntityId(eid))?;
+            Some(
+                world
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|gt| gt.0)
+                    .or_else(|_| world.ecs.get::<&Transform>(e).map(|t| t.to_mat4()))
+                    .unwrap_or(Mat4::IDENTITY),
+            )
+        };
+        for (cid, _, vc) in &virtual_cameras {
+            if let Some(m) = lookup_transform(*cid) {
+                entity_transforms.insert(*cid, m);
+            }
+            match vc.body {
+                CameraBodyMode::Fixed => {}
+                CameraBodyMode::FollowTarget { target_entity, .. }
+                | CameraBodyMode::ThirdPersonOrbit { target_entity, .. } => {
+                    if let Some(m) = lookup_transform(target_entity) {
+                        entity_transforms.insert(target_entity, m);
+                    }
+                }
+                CameraBodyMode::DollyOnSpline {
+                    spline_entity,
+                    auto_dolly_target,
+                    ..
+                } => {
+                    if let Some(m) = lookup_transform(spline_entity) {
+                        entity_transforms.insert(spline_entity, m);
+                    }
+                    if let Some(se) = world.hecs_entity(EntityId(spline_entity)) {
+                        if let Ok(sp) = world.ecs.get::<&SplineComp>(se) {
+                            let sg = entity_transforms
+                                .get(&spline_entity)
+                                .copied()
+                                .unwrap_or(Mat4::IDENTITY);
+                            splines.insert(spline_entity, (sg, (*sp.lut_readonly()).clone()));
+                        }
+                    }
+                    if let Some(tid) = auto_dolly_target {
+                        if let Some(m) = lookup_transform(tid) {
+                            entity_transforms.insert(tid, m);
+                        }
+                    }
+                }
+            }
+            if let CameraAimMode::LookAtTarget { target_entity, .. } = vc.aim {
+                if let Some(m) = lookup_transform(target_entity) {
+                    entity_transforms.insert(target_entity, m);
+                }
+            }
+        }
+        let spatial_cache: OnceCell<WorldSpatialCache> = OnceCell::new();
+        let spring_arm_probe = |origin: Vec3,
+                                dir: Vec3,
+                                max_dist: f32,
+                                probe_radius: f32,
+                                ignore_ent: Option<u64>|
+         -> Option<f32> {
+            let cache = spatial_cache.get_or_init(|| WorldSpatialCache::build(world));
+            let ignore_set = ignore_ent
+                .map(|id| collect_entity_subtree(world, EntityId(id)))
+                .unwrap_or_default();
+            let mut best = cache.raycast_solids_with_radius_ignoring(
+                origin,
+                dir,
+                max_dist,
+                probe_radius,
+                &ignore_set,
+            );
+            if let Some(thit) = cache.raycast_terrains(origin, dir, max_dist) {
+                best = Some(best.map(|b| b.min(thit)).unwrap_or(thit));
+            }
+            best
+        };
+        let input = CameraWorldInput {
+            entity_transforms: &entity_transforms,
+            splines: &splines,
+            virtual_cameras: &virtual_cameras,
+            spring_arm_probe: &spring_arm_probe,
+        };
+        let mut preview_brain = engine_cinematics::CameraBrainRuntime::default();
+        let pose = preview_brain.step(0.0, &brain_cfg, &input)?;
+        Some((pose, preview_brain.last_telemetry))
     }
 
     /// Non-destructive Edit-mode Sequencer scrub preview: clones `self.state.world` onto a transient
@@ -1333,4 +1537,19 @@ impl EngineHost {
 
         Ok(manifest)
     }
+}
+
+/// Recursively collect `root` and all its child/descendant `EntityId`s so SpringArm never
+/// self-collides with an articulated character's head, torso, tail, or held tools.
+fn collect_entity_subtree(world: &GameWorld, root: EntityId) -> HashSet<EntityId> {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if visited.insert(id) {
+            for child in world.children_of(id) {
+                stack.push(child);
+            }
+        }
+    }
+    visited
 }

@@ -102,9 +102,83 @@ impl PlayTool {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum RuntimeAspectPreset {
+    #[default]
+    Free,
+    Ratio16x9,
+    Ratio16x10,
+    Ratio4x3,
+    Ratio9x16,
+}
+
+impl RuntimeAspectPreset {
+    pub const ALL: &'static [Self] = &[
+        Self::Free,
+        Self::Ratio16x9,
+        Self::Ratio16x10,
+        Self::Ratio4x3,
+        Self::Ratio9x16,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => t("shell.runtime.aspect_free") /* Free Aspect */,
+            Self::Ratio16x9 => t("shell.runtime.aspect_16_9") /* 16:9 HD */,
+            Self::Ratio16x10 => t("shell.runtime.aspect_16_10") /* 16:10 Wide */,
+            Self::Ratio4x3 => t("shell.runtime.aspect_4_3") /* 4:3 Classic */,
+            Self::Ratio9x16 => t("shell.runtime.aspect_9_16") /* 9:16 Mobile */,
+        }
+    }
+
+    pub fn ratio(self) -> Option<f32> {
+        match self {
+            Self::Free => None,
+            Self::Ratio16x9 => Some(16.0 / 9.0),
+            Self::Ratio16x10 => Some(16.0 / 10.0),
+            Self::Ratio4x3 => Some(4.0 / 3.0),
+            Self::Ratio9x16 => Some(9.0 / 16.0),
+        }
+    }
+}
+
+/// Persistent UI state for Studio's dedicated Unity-style `RunTime` (Game) window.
+#[derive(Clone, Debug)]
+pub struct RuntimeViewState {
+    pub aspect: RuntimeAspectPreset,
+    pub maximize_on_play: bool,
+    pub mute_audio: bool,
+    pub show_stats: bool,
+    pub show_camera_debug: bool,
+    pub show_camera_tuner: bool,
+    pub tuner_persist_to_scene: bool,
+    pub auto_return_to_scene_on_stop: bool,
+    pub focused: bool,
+}
+
+impl Default for RuntimeViewState {
+    fn default() -> Self {
+        Self {
+            aspect: RuntimeAspectPreset::Free,
+            maximize_on_play: false,
+            mute_audio: false,
+            show_stats: false,
+            show_camera_debug: false,
+            show_camera_tuner: false,
+            tuner_persist_to_scene: true,
+            auto_return_to_scene_on_stop: true,
+            focused: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct EditorFrameOutput {
     pub desired_viewport_size: Option<(u32, u32)>,
+    pub desired_runtime_viewport_size: Option<(u32, u32)>,
+    pub scene_viewport_visible: bool,
+    pub runtime_viewport_visible: bool,
+    pub runtime_viewport_hovered: bool,
     pub pick_virtual_px: Option<(u32, u32)>,
     pub commands: Vec<(EngineCommand, Option<String>)>,
     pub open_file: Option<PathBuf>,
@@ -174,6 +248,7 @@ pub struct EditorShell {
     pub show_shortcuts_modal: bool,
     pub saved_gizmo_visibility: Option<GizmoVisibility>,
     pub import_dialog: crate::import_dialog::ImportDialogState,
+    pub runtime_ui: RuntimeViewState,
 }
 
 impl EditorShell {
@@ -216,6 +291,7 @@ impl EditorShell {
             show_shortcuts_modal: false,
             saved_gizmo_visibility: None,
             import_dialog: crate::import_dialog::ImportDialogState::default(),
+            runtime_ui: RuntimeViewState::default(),
         }
     }
 
@@ -449,6 +525,7 @@ impl EditorShell {
             key_e,
             key_r,
             key_x,
+            key_f5,
         ) = ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
             let no_mod = !ctrl && !i.modifiers.alt;
@@ -469,6 +546,7 @@ impl EditorShell {
                 no_mod && i.key_pressed(egui::Key::E),
                 no_mod && i.key_pressed(egui::Key::R),
                 no_mod && i.key_pressed(egui::Key::X),
+                i.key_pressed(egui::Key::F5),
             )
         });
 
@@ -499,6 +577,18 @@ impl EditorShell {
         }
         if ctrl_s {
             out.quick_save_scene = true;
+        }
+        if key_f5 {
+            out.commands.push((
+                EngineCommand::SetSimControl {
+                    control: if is_playing {
+                        SimControl::Stop
+                    } else {
+                        SimControl::Play
+                    },
+                },
+                None,
+            ));
         }
 
         if !is_playing {
@@ -558,6 +648,7 @@ impl EditorShell {
         ctx: &egui::Context,
         host: &mut EngineHost,
         viewport: &EditorViewport,
+        runtime_viewport: &EditorViewport,
     ) -> EditorFrameOutput {
         let mut out = EditorFrameOutput::default();
         self.asset_preview.begin_frame();
@@ -756,10 +847,11 @@ impl EditorShell {
             });
         let status_bar_height = status_bar_resp.response.rect.height();
 
-        // ── 4. Docked Multi-Pane Workspace (UE5 Dark Slate style) ──
+        // ── 4. Docked Multi-Pane Workspace (or Maximized RunTime while Playing) ──
         let mut viewer = StudioTabViewer {
             host,
             viewport,
+            runtime_viewport,
             selected_entity: &mut self.selected_entity,
             play_tool: self.play_tool,
             viewport_tool_tab: &mut self.viewport_tool_tab,
@@ -785,13 +877,22 @@ impl EditorShell {
             env_panel_ui: &mut self.env_panel_ui,
             post_panel_ui: &mut self.post_panel_ui,
             project_ui: &mut self.project_ui,
+            runtime_ui: &mut self.runtime_ui,
             collapsed_nodes: &mut self.collapsed_nodes,
             checkpoint_name: &mut self.checkpoint_name,
             out: &mut out,
         };
-        DockArea::new(&mut self.dock_state)
-            .style(theme::ue5_dock_style(ctx.style().as_ref()))
-            .show(ctx, &mut viewer);
+        if viewer.runtime_ui.maximize_on_play && viewer.host.mode.is_playing() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG_VOID).inner_margin(egui::Margin::same(4)))
+                .show(ctx, |ui| {
+                    viewer.ui_runtime(ui);
+                });
+        } else {
+            DockArea::new(&mut self.dock_state)
+                .style(theme::ue5_dock_style(ctx.style().as_ref()))
+                .show(ctx, &mut viewer);
+        }
 
         // ── 5. Floating UE5 Content Drawer (`Ctrl+Space`) ──
         let screen_rect = ctx.screen_rect();
@@ -1160,11 +1261,18 @@ impl EditorShell {
                         ..
                     }
             );
+            let was_playing_before_cmd = host.mode.is_playing();
             let entering_play = matches!(
                 cmd,
                 EngineCommand::SetSimControl {
                     control: SimControl::Play | SimControl::Pause,
                 } | EngineCommand::StepSim { .. }
+            );
+            let stopping_play = matches!(
+                cmd,
+                EngineCommand::SetSimControl {
+                    control: SimControl::Stop | SimControl::Edit,
+                }
             );
             let cancels_active_paint = entering_play
                 || matches!(
@@ -1207,6 +1315,16 @@ impl EditorShell {
                         self.chem_brush.end_stroke();
                         if self.destruct_tool.mode == DestructToolMode::Carve {
                             self.destruct_tool.mode = DestructToolMode::Blast;
+                        }
+                        // Unity Game-window workflow: entering Play automatically activates the dedicated `RunTime` window!
+                        if !was_playing_before_cmd {
+                            focus_or_open_tab(&mut self.dock_state, EditorTab::Runtime);
+                            self.runtime_ui.focused = true;
+                        }
+                    } else if stopping_play && was_playing_before_cmd {
+                        self.runtime_ui.focused = false;
+                        if self.runtime_ui.auto_return_to_scene_on_stop {
+                            focus_or_open_tab(&mut self.dock_state, EditorTab::Viewport);
                         }
                     }
                     if let Some(ent) = receipt.affected_entity {
@@ -2046,6 +2164,7 @@ fn apply_content_browser_actions(
 struct StudioTabViewer<'a> {
     host: &'a mut EngineHost,
     viewport: &'a EditorViewport,
+    runtime_viewport: &'a EditorViewport,
     selected_entity: &'a mut Option<EntityId>,
     play_tool: PlayTool,
     viewport_tool_tab: &'a mut ViewportToolTab,
@@ -2071,6 +2190,7 @@ struct StudioTabViewer<'a> {
     env_panel_ui: &'a mut EnvironmentPanelState,
     post_panel_ui: &'a mut PostProcessPanelState,
     project_ui: &'a mut ProjectUiState,
+    runtime_ui: &'a mut RuntimeViewState,
     collapsed_nodes: &'a mut HashSet<EntityId>,
     checkpoint_name: &'a mut String,
     out: &'a mut EditorFrameOutput,
@@ -2086,6 +2206,7 @@ impl TabViewer for StudioTabViewer<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab {
             EditorTab::Viewport => self.ui_viewport(ui),
+            EditorTab::Runtime => self.ui_runtime(ui),
             EditorTab::AssetViewer => self.ui_asset_viewer(ui),
             EditorTab::Hierarchy => self.ui_hierarchy(ui),
             EditorTab::PlaceActors => self.ui_place_actors(ui),
@@ -2175,7 +2296,536 @@ impl TabViewer for StudioTabViewer<'_> {
 }
 
 impl StudioTabViewer<'_> {
+    /// Dedicated Unity-style `RunTime` (Game) window:
+    /// - Renders strictly through the active Game Camera (`CameraBrain` / `VirtualCameraComp` / primary `CameraComp`)
+    /// - Zero editor gizmos or selection outlines; displays live `UiCanvasComp` HUD
+    /// - Captures Play-mode mouse position, delta, buttons, and scroll wheel cleanly into `host.input`
+    /// - Provides aspect-ratio letterboxing, Maximize-on-Play, Mute Audio, and live Stats HUD
+    fn ui_runtime(&mut self, ui: &mut egui::Ui) {
+        self.out.runtime_viewport_visible = true;
+        let is_playing = self.host.mode.is_playing();
+        let is_paused = matches!(self.host.mode, engine_runtime::host::EngineMode::Play { paused: true });
+
+        // ── Unity-Style RunTime Top Control Bar ──
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            let (badge_text, badge_col) = if is_paused {
+                (t("shell.runtime.status_paused") /* ⏸ PAUSED */, theme::PAUSE_AMBER)
+            } else if is_playing {
+                (t("shell.runtime.status_playing") /* ● PLAYING */, theme::PLAY_GREEN)
+            } else {
+                (t("shell.runtime.status_preview") /* ● PREVIEW */, theme::TEXT_MUTED)
+            };
+            ui.label(egui::RichText::new(badge_text).size(11.0).strong().color(badge_col));
+
+            ui.separator();
+
+            // Quick Transport (Play / Pause / Step / Stop)
+            if icons::icon_label_button(
+                ui,
+                IconKind::Play,
+                if is_playing && !is_paused {
+                    theme::PLAY_GREEN
+                } else {
+                    theme::TEXT_PRIMARY
+                },
+                "",
+                is_playing && !is_paused,
+            )
+            .on_hover_text(t("shell.runtime.play_tooltip") /* Play in RunTime window (F5) */)
+            .clicked()
+            {
+                self.out.commands.push((
+                    EngineCommand::SetSimControl {
+                        control: SimControl::Play,
+                    },
+                    None,
+                ));
+            }
+            if icons::icon_label_button(
+                ui,
+                IconKind::Pause,
+                if is_paused {
+                    theme::PAUSE_AMBER
+                } else {
+                    theme::TEXT_PRIMARY
+                },
+                "",
+                is_paused,
+            )
+            .on_hover_text(t("shell.runtime.pause_tooltip") /* Pause / Resume Play */)
+            .clicked()
+            {
+                self.out.commands.push((
+                    EngineCommand::SetSimControl {
+                        control: SimControl::Pause,
+                    },
+                    None,
+                ));
+            }
+            if icons::icon_label_button(ui, IconKind::Step, theme::TEXT_PRIMARY, "", false)
+                .on_hover_text(t("shell.runtime.step_tooltip") /* Step One Frame */)
+                .clicked()
+            {
+                self.out.commands.push((
+                    EngineCommand::StepSim {
+                        frames: 1,
+                        dt: None,
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .add_enabled_ui(is_playing, |ui| {
+                    icons::icon_label_button(
+                        ui,
+                        IconKind::Stop,
+                        if is_playing {
+                            theme::ERROR_RED
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                        "",
+                        false,
+                    )
+                    .on_hover_text(t("shell.runtime.stop_tooltip") /* Stop Play & Return to Scene (F5) */)
+                })
+                .inner
+                .clicked()
+            {
+                self.out.commands.push((
+                    EngineCommand::SetSimControl {
+                        control: SimControl::Stop,
+                    },
+                    None,
+                ));
+            }
+
+            ui.separator();
+
+            // Aspect Ratio selector
+            egui::ComboBox::from_id_salt("runtime_aspect_preset")
+                .width(105.0)
+                .selected_text(self.runtime_ui.aspect.label())
+                .show_ui(ui, |ui| {
+                    for &preset in RuntimeAspectPreset::ALL {
+                        ui.selectable_value(&mut self.runtime_ui.aspect, preset, preset.label());
+                    }
+                });
+
+            // Maximize on Play
+            ui.toggle_value(
+                &mut self.runtime_ui.maximize_on_play,
+                t("shell.runtime.maximize_on_play") /* Maximize on Play */,
+            )
+            .on_hover_text(t("shell.runtime.maximize_on_play_tip") /* Automatically maximize RunTime while playing and restore layout on Stop */);
+
+            // Mute Audio
+            if ui
+                .toggle_value(
+                    &mut self.runtime_ui.mute_audio,
+                    t("shell.runtime.mute_audio") /* Mute */,
+                )
+                .changed()
+            {
+                self.out.commands.push((
+                    EngineCommand::AudioBusSet {
+                        bus: "Master".to_string(),
+                        volume_db: None,
+                        mute: Some(self.runtime_ui.mute_audio),
+                        solo: None,
+                        bypass_fx: None,
+                    },
+                    None,
+                ));
+            }
+
+            // Stats HUD toggle
+            ui.toggle_value(
+                &mut self.runtime_ui.show_stats,
+                t("shell.runtime.stats") /* Stats */,
+            );
+
+            // Cinemachine Camera Debug Guides toggle (Dead/Soft Zone + Lookahead + Scene 3D Trajectory)
+            ui.toggle_value(
+                &mut self.runtime_ui.show_camera_debug,
+                t("shell.runtime.cam_debug") /* Cam Debug */,
+            )
+            .on_hover_text(t("shell.runtime.cam_debug_tip") /* Show Unity Cinemachine Dead/Soft Zone guides, lookahead & Scene 3D trajectory cage */);
+
+            // Live Cinemachine / A Short Hike Camera Tuner Drawer toggle
+            ui.toggle_value(
+                &mut self.runtime_ui.show_camera_tuner,
+                t("shell.runtime.cam_tuner") /* Cam Tuner */,
+            )
+            .on_hover_text(t("shell.runtime.cam_tuner_tip") /* Open live Cinemachine & A Short Hike camera tuning drawer (live in Edit & Play) */);
+
+            // Active Game Camera readout (right-aligned)
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let cam_label = match self.host.active_game_camera_name() {
+                    Some(name) => tf("shell.runtime.cam_badge", &[("name", &name)]) /* Cam: {name} */,
+                    None => t("shell.runtime.no_game_cam") /* Fallback View (No Camera Comp) */.to_string(),
+                };
+                ui.label(
+                    egui::RichText::new(cam_label)
+                        .size(10.5)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+        });
+        ui.separator();
+
+        // ── Letterboxed RunTime Canvas ──
+        let avail = ui.available_size();
+        let (outer_rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+        ui.painter().rect_filled(outer_rect, 0.0, egui::Color32::from_rgb(10, 12, 16));
+
+        let display_size = if let Some(target_aspect) = self.runtime_ui.aspect.ratio() {
+            let cur_aspect = outer_rect.width() / outer_rect.height().max(1.0);
+            if cur_aspect > target_aspect {
+                let h = outer_rect.height().max(64.0);
+                egui::vec2((h * target_aspect).max(64.0), h)
+            } else {
+                let w = outer_rect.width().max(64.0);
+                egui::vec2(w, (w / target_aspect).max(64.0))
+            }
+        } else {
+            egui::vec2(outer_rect.width().max(64.0), outer_rect.height().max(64.0))
+        };
+        let display_rect = egui::Rect::from_center_size(outer_rect.center(), display_size);
+
+        let ppp = ui.ctx().pixels_per_point();
+        let phys_w = (display_rect.width() * ppp).round().max(64.0) as u32;
+        let phys_h = (display_rect.height() * ppp).round().max(64.0) as u32;
+        self.out.desired_runtime_viewport_size = Some((phys_w, phys_h));
+
+        let resp = ui.put(
+            display_rect,
+            egui::Image::new((self.runtime_viewport.texture_id, display_rect.size()))
+                .sense(egui::Sense::click_and_drag()),
+        );
+        self.out.runtime_viewport_hovered = resp.hovered();
+
+        // Subtle emerald border while live Playing so it's unmistakable from the Scene tab
+        if is_playing {
+            let stroke_col = if is_paused {
+                theme::PAUSE_AMBER.gamma_multiply(0.75)
+            } else {
+                theme::PLAY_GREEN.gamma_multiply(0.75)
+            };
+            ui.painter().rect_stroke(
+                display_rect.shrink(1.0),
+                0.0,
+                egui::Stroke::new(2.0_f32, stroke_col),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        // ── Play-mode Mouse & Focus Forwarding to `host.input` (zero editor orbit hijacking!) ──
+        if is_playing {
+            if resp.clicked() || resp.drag_started() {
+                self.runtime_ui.focused = true;
+            }
+            let pointer_active = resp.hovered()
+                || resp.dragged()
+                || resp.is_pointer_button_down_on()
+                || self.runtime_ui.focused;
+            if pointer_active && !ui.ctx().wants_keyboard_input() {
+                ui.input(|i| {
+                    if let Some(pos) = i.pointer.latest_pos() {
+                        let lx = (pos.x - display_rect.min.x).clamp(0.0, display_rect.width());
+                        let ly = (pos.y - display_rect.min.y).clamp(0.0, display_rect.height());
+                        self.host.input.mouse_pos = [lx * ppp, ly * ppp];
+                    }
+                    if resp.hovered() || resp.dragged() || resp.is_pointer_button_down_on() {
+                        let delta = i.pointer.delta();
+                        if delta.x.abs() > 1e-4 || delta.y.abs() > 1e-4 {
+                            self.host.input.add_mouse_delta(delta.x, delta.y);
+                        }
+                        self.host
+                            .input
+                            .set_mouse_button(0, i.pointer.primary_down());
+                        self.host
+                            .input
+                            .set_mouse_button(1, i.pointer.secondary_down());
+                        self.host
+                            .input
+                            .set_mouse_button(2, i.pointer.middle_down());
+                        let scroll = i.raw_scroll_delta.y;
+                        if scroll.abs() > 0.01 {
+                            self.host.input.add_mouse_wheel(scroll / 40.0);
+                        }
+                    } else {
+                        self.host.input.set_mouse_button(0, false);
+                        self.host.input.set_mouse_button(1, false);
+                        self.host.input.set_mouse_button(2, false);
+                    }
+                });
+            }
+        }
+
+        // ── Optional Unity-Style RunTime Stats Overlay ──
+        if self.runtime_ui.show_stats {
+            let stats_rect = egui::Rect::from_min_size(
+                egui::pos2(display_rect.right() - 228.0, display_rect.top() + 10.0),
+                egui::vec2(218.0, 66.0),
+            );
+            ui.painter().rect_filled(
+                stats_rect,
+                egui::CornerRadius::same(5),
+                egui::Color32::from_rgba_unmultiplied(14, 17, 24, 212),
+            );
+            ui.painter().rect_stroke(
+                stats_rect,
+                egui::CornerRadius::same(5),
+                egui::Stroke::new(1.0_f32, theme::BORDER_STRONG),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                egui::pos2(stats_rect.left() + 8.0, stats_rect.top() + 12.0),
+                egui::Align2::LEFT_CENTER,
+                t("shell.runtime.stats_title") /* RunTime Stats */,
+                egui::FontId::proportional(11.0),
+                theme::ACCENT_BLUE,
+            );
+            ui.painter().text(
+                egui::pos2(stats_rect.left() + 8.0, stats_rect.top() + 31.0),
+                egui::Align2::LEFT_CENTER,
+                tf(
+                    "shell.runtime.stats_fps",
+                    &[
+                        ("fps", &format!("{:.1}", self.host.fps_smooth)),
+                        ("ms", &format!("{:.2}", self.host.frame_ms)),
+                    ],
+                ) /* FPS: {fps} ({ms} ms) */,
+                egui::FontId::monospace(10.5),
+                theme::TEXT_PRIMARY,
+            );
+            let splats = self.host.pool.splat_count;
+            ui.painter().text(
+                egui::pos2(stats_rect.left() + 8.0, stats_rect.top() + 50.0),
+                egui::Align2::LEFT_CENTER,
+                tf(
+                    "shell.runtime.stats_res",
+                    &[("w", &phys_w), ("h", &phys_h), ("splats", &splats)],
+                ) /* Res: {w}×{h}  Splats: {splats} */,
+                egui::FontId::monospace(10.5),
+                theme::TEXT_SECONDARY,
+            );
+        }
+
+        // ── Optional Unity Cinemachine Game Window Guides (Dead/Soft Zone + Lookahead + Telemetry) ──
+        if self.runtime_ui.show_camera_debug {
+            if let Some(tele) = self.host.active_camera_telemetry() {
+                let game_cam = self.host.game_camera();
+                crate::gizmos::GizmoSystem::draw_cinemachine_runtime_guides(
+                    ui,
+                    display_rect,
+                    &game_cam,
+                    &tele,
+                );
+            }
+        }
+
+        // ── Optional Live Cinemachine / A Short Hike Camera Tuner Panel (Works LIVE in Edit & Play!) ──
+        if self.runtime_ui.show_camera_tuner {
+            if let Some((vcam_id, mut vc)) = self.host.active_virtual_camera_comp() {
+                let mut changed = false;
+                let mut clear_trail = false;
+                egui::Window::new(t("shell.runtime.tuner_title") /* Cinemachine / A Short Hike Live Tuner */)
+                    .id(egui::Id::new("splax_runtime_cinemachine_tuner"))
+                    .collapsible(true)
+                    .resizable(false)
+                    .default_width(310.0)
+                    .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -44.0))
+                    .show(ui.ctx(), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button(t("shell.runtime.tuner_preset_short_hike") /* A Short Hike Airy */)
+                                .clicked()
+                            {
+                                let tgt = match vc.body {
+                                    engine_cinematics::CameraBodyMode::ThirdPersonOrbit { target_entity, .. }
+                                    | engine_cinematics::CameraBodyMode::FollowTarget { target_entity, .. } => target_entity,
+                                    _ => 1,
+                                };
+                                vc.body = engine_cinematics::CameraBodyMode::third_person_short_hike(tgt);
+                                vc.lens.fov_y_deg = 43.0;
+                                changed = true;
+                            }
+                            if ui
+                                .small_button(t("shell.runtime.tuner_preset_ots") /* Over-Shoulder */)
+                                .clicked()
+                            {
+                                if let engine_cinematics::CameraBodyMode::ThirdPersonOrbit {
+                                    ref mut distance,
+                                    ref mut pitch_deg,
+                                    ref mut shoulder_offset,
+                                    ref mut dead_zone_size,
+                                    ref mut lookahead_time,
+                                    ..
+                                } = vc.body
+                                {
+                                    *distance = 5.4;
+                                    *pitch_deg = 16.0;
+                                    *shoulder_offset = 0.48;
+                                    *dead_zone_size = [0.22, 0.30, 0.22];
+                                    *lookahead_time = 0.24;
+                                    vc.lens.fov_y_deg = 46.0;
+                                    changed = true;
+                                }
+                            }
+                            if ui
+                                .small_button(t("shell.runtime.tuner_preset_bird") /* Scenic Vista */)
+                                .clicked()
+                            {
+                                if let engine_cinematics::CameraBodyMode::ThirdPersonOrbit {
+                                    ref mut distance,
+                                    ref mut pitch_deg,
+                                    ref mut shoulder_offset,
+                                    ref mut speed_zoom_out,
+                                    ..
+                                } = vc.body
+                                {
+                                    *distance = 12.5;
+                                    *pitch_deg = 36.0;
+                                    *shoulder_offset = 0.0;
+                                    *speed_zoom_out = 2.6;
+                                    vc.lens.fov_y_deg = 40.0;
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.separator();
+                        if let engine_cinematics::CameraBodyMode::ThirdPersonOrbit {
+                            ref mut distance,
+                            ref mut pitch_deg,
+                            ref mut shoulder_offset,
+                            ref mut damping_xyz,
+                            ref mut dead_zone_size,
+                            ref mut soft_zone_size,
+                            ref mut lookahead_time,
+                            ref mut lookahead_smoothing,
+                            ref mut rig_bottom_scale,
+                            ref mut rig_top_scale,
+                            ref mut speed_zoom_out,
+                            ref mut speed_fov_boost,
+                            ref mut elevation_pull_back,
+                            ref mut auto_align_strength,
+                            ..
+                        } = vc.body
+                        {
+                            changed |= ui
+                                .add(egui::Slider::new(distance, 3.0..=22.0).text(t("inspector.virtual_camera.distance") /* Distance: */))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(pitch_deg, -10.0..=68.0).text(t("inspector.virtual_camera.yaw_pitch") /* Yaw / Pitch°: */))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut vc.lens.fov_y_deg, 24.0..=80.0).text(t("inspector.virtual_camera.fov") /* FOV: */))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(shoulder_offset, -1.5..=1.5).text(t("inspector.virtual_camera.shoulder_offset") /* Shoulder Offset: */))
+                                .changed();
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.damping_xyz") /* Damping X/Y/Z: */);
+                                for v in damping_xyz.iter_mut() {
+                                    changed |= ui.add(egui::DragValue::new(v).speed(0.15).range(0.0..=30.0)).changed();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.dead_zone") /* Dead Zone X/Y/Z: */);
+                                for v in dead_zone_size.iter_mut() {
+                                    changed |= ui.add(egui::DragValue::new(v).speed(0.02).range(0.0..=4.0)).changed();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.soft_zone") /* Soft Zone X/Y/Z: */);
+                                for v in soft_zone_size.iter_mut() {
+                                    changed |= ui.add(egui::DragValue::new(v).speed(0.04).range(0.1..=8.0)).changed();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.lookahead") /* Lookahead s / Smooth: */);
+                                changed |= ui.add(egui::DragValue::new(lookahead_time).speed(0.02).range(0.0..=1.8)).changed();
+                                changed |= ui.add(egui::DragValue::new(lookahead_smoothing).speed(0.15).range(0.5..=25.0)).changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.rig_scales") /* Rig Curve (Bot/Top): */);
+                                changed |= ui.add(egui::DragValue::new(rig_bottom_scale).speed(0.02).range(0.45..=1.6)).changed();
+                                changed |= ui.add(egui::DragValue::new(rig_top_scale).speed(0.02).range(0.6..=2.2)).changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.speed_zoom_fov") /* Speed Zoom / FOV+: */);
+                                changed |= ui.add(egui::DragValue::new(speed_zoom_out).speed(0.05).range(0.0..=8.0)).changed();
+                                changed |= ui.add(egui::DragValue::new(speed_fov_boost).speed(0.2).range(0.0..=20.0)).changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(t("inspector.virtual_camera.elev_align") /* Elev Pull / AutoAlign: */);
+                                changed |= ui.add(egui::DragValue::new(elevation_pull_back).speed(0.03).range(0.0..=2.5)).changed();
+                                changed |= ui.add(egui::DragValue::new(auto_align_strength).speed(0.05).range(0.0..=4.0)).changed();
+                            });
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.runtime_ui.tuner_persist_to_scene,
+                                t("shell.runtime.tuner_persist") /* Keep Edits on Stop */,
+                            );
+                            if ui
+                                .small_button(t("shell.runtime.tuner_clear_trail") /* Clear Trail */)
+                                .clicked()
+                            {
+                                clear_trail = true;
+                            }
+                        });
+                    });
+                if changed {
+                    self.host.patch_live_virtual_camera(
+                        vcam_id,
+                        vc,
+                        self.runtime_ui.tuner_persist_to_scene,
+                    );
+                }
+                if clear_trail {
+                    self.host.camera_brain.recent_eye_trail.clear();
+                }
+            }
+        }
+
+        // ── Bottom Status Hint Pill (Edit preview vs Play focus reminder) ──
+        let hint_text = if !is_playing {
+            Some(t("shell.runtime.edit_preview_hint") /* RunTime Preview · Click ▶ Play (F5) to run */)
+        } else if !self.runtime_ui.focused && !resp.hovered() {
+            Some(t("shell.runtime.click_to_focus_hint") /* Click canvas to focus · WASD Move · Space Jump · RMB Orbit · LMB Action */)
+        } else {
+            None
+        };
+        if let Some(hint) = hint_text {
+            let pill_w = (display_rect.width() - 24.0).clamp(180.0, 520.0);
+            let pill_rect = egui::Rect::from_center_size(
+                egui::pos2(display_rect.center().x, display_rect.bottom() - 22.0),
+                egui::vec2(pill_w, 24.0),
+            );
+            ui.painter().rect_filled(
+                pill_rect,
+                egui::CornerRadius::same(12),
+                egui::Color32::from_rgba_unmultiplied(15, 18, 26, 200),
+            );
+            ui.painter().text(
+                pill_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                hint,
+                egui::FontId::proportional(11.0),
+                theme::TEXT_PRIMARY,
+            );
+        }
+    }
+
     fn ui_viewport(&mut self, ui: &mut egui::Ui) {
+        self.out.scene_viewport_visible = true;
         let active_cam_id = self.host.active_primary_camera().map(|(_, id)| id);
         let active_cam_name = active_cam_id.and_then(|cid| {
             self.host
@@ -2607,8 +3257,8 @@ impl StudioTabViewer<'_> {
             && !terrain_brush_active
             && !chem_brush_active
             && !destruct_tool_active;
-        let previewing_game_cam = self.host.preview_game_camera && active_cam_id.is_some();
-        let eff_cam = self.host.effective_camera();
+        let previewing_game_cam = !is_playing && self.host.preview_game_camera && active_cam_id.is_some();
+        let eff_cam = self.host.scene_camera();
         let empty_preview = HashMap::new();
         let preview_bones = if is_playing {
             &empty_preview
@@ -2635,6 +3285,32 @@ impl StudioTabViewer<'_> {
             self.host.renderer.virtual_size(),
             &self.host.debug_draw,
         );
+        // Unity Cinemachine + A Short Hike 3D Trajectory Cage in Scene viewport
+        // (visible when Cam Debug is enabled OR when a VirtualCameraComp entity is selected)
+        let selected_is_vcam = (*self.selected_entity).is_some_and(|sid| {
+            self.host
+                .active_world()
+                .hecs_entity(sid)
+                .is_some_and(|e| {
+                    self.host
+                        .active_world()
+                        .ecs
+                        .get::<&engine_cinematics::VirtualCameraComp>(e)
+                        .is_ok()
+                })
+        });
+        if self.runtime_ui.show_camera_debug || selected_is_vcam {
+            if let Some(tele) = self.host.active_camera_telemetry() {
+                self.gizmos.draw_cinemachine_scene_trajectory(
+                    ui,
+                    resp.rect,
+                    &eff_cam,
+                    self.host.renderer.virtual_size(),
+                    &tele,
+                    &self.host.camera_brain.recent_eye_trail,
+                );
+            }
+        }
 
         let mut open_render_debugger = false;
         let debug_overlay_consumed = draw_viewport_debug_overlays(

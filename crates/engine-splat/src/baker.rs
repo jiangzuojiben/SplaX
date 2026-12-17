@@ -156,7 +156,7 @@ pub fn bake_scene_script_with_stats(
     script: &SceneScript,
     res_override: Option<f32>,
 ) -> (WorldBuffer, BakeBrickStats) {
-    let res = res_override.unwrap_or(script.default_res).clamp(0.035, 0.45);
+    let mut res = res_override.unwrap_or(script.default_res).clamp(0.005, 0.45);
     let mut splats = Vec::with_capacity(16_384);
     let mut rng = FastRng::new(0x1337_CAFE);
     let mut stats = BakeBrickStats::default();
@@ -165,7 +165,20 @@ pub fn bake_scene_script_with_stats(
         let compiled = CompiledCsgScene::compile(&script.solids);
         let full_tape: Vec<usize> = (0..compiled.solids.len()).collect();
 
-        let (bmin, bmax) = scene_aabb(&script.solids, res * 2.0);
+        let (mut bmin, mut bmax) = scene_aabb(&script.solids, res * 2.0);
+        // Adaptively guard grid density so fine-detail character parts (eyes, nose, claws, whiskers)
+        // can bake down to 5 mm without overflowing the 220^3 brick grid on large architecture.
+        let max_extent = (bmax.x - bmin.x)
+            .max(bmax.y - bmin.y)
+            .max(bmax.z - bmin.z)
+            .max(1e-3);
+        let min_safe_res = (max_extent / 180.0).max(0.005);
+        if res < min_safe_res {
+            res = min_safe_res;
+            let (nbmin, nbmax) = scene_aabb(&script.solids, res * 2.0);
+            bmin = nbmin;
+            bmax = nbmax;
+        }
         let nx = (((bmax.x - bmin.x) / res).ceil() as usize).clamp(1, 220);
         let ny = (((bmax.y - bmin.y) / res).ceil() as usize).clamp(1, 220);
         let nz = (((bmax.z - bmin.z) / res).ceil() as usize).clamp(1, 220);
