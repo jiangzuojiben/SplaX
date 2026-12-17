@@ -228,7 +228,7 @@ fn cs_megalights_restir_temporal(@builtin(global_invocation_id) gid: vec3<u32>) 
     let is_full = (half_dims.x == full_dims.x && half_dims.y == full_dims.y);
     let full_px = select(clamp(hpx * 2, vec2<i32>(0), full_dims - vec2<i32>(1)), hpx, is_full);
     let depth = textureLoad(gbuf_depth, full_px, 0).r;
-    if (depth >= 900.0) {
+    if (depth >= 50000.0) {
         res_out[pix_idx] = rs_empty_reservoir();
         return;
     }
@@ -254,7 +254,7 @@ fn cs_megalights_restir_temporal(@builtin(global_invocation_id) gid: vec3<u32>) 
     let n_cur = decode_octahedral_normal(textureLoad(gbuf_normal, full_px, 0).xy);
     let n_prev = decode_octahedral_normal(pg.yz);
     let d_rel = abs(depth - pg.x) / max(depth, 0.25);
-    if (pg.x >= 900.0 || d_rel > 0.08 || dot(n_cur, n_prev) < 0.85) {
+    if (pg.x >= 50000.0 || d_rel > 0.08 || dot(n_cur, n_prev) < 0.85) {
         res_out[pix_idx] = cur_r;
         return;
     }
@@ -320,7 +320,7 @@ fn cs_megalights_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
     let is_full = (half_dims.x == full_dims.x && half_dims.y == full_dims.y);
     let full_px = select(clamp(hpx * 2, vec2<i32>(0), full_dims - vec2<i32>(1)), hpx, is_full);
     let depth = textureLoad(gbuf_depth, full_px, 0).r;
-    if (depth >= 900.0) {
+    if (depth >= 50000.0) {
         res_out[pix_idx] = rs_empty_reservoir();
         return;
     }
@@ -357,7 +357,7 @@ fn cs_megalights_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let n_full = select(clamp(npx * 2, vec2<i32>(0), full_dims - vec2<i32>(1)), npx, is_full);
         let nd = textureLoad(gbuf_depth, n_full, 0).r;
-        if (nd >= 900.0 || abs(depth - nd) / max(depth, 0.25) > 0.08) {
+        if (nd >= 50000.0 || abs(depth - nd) / max(depth, 0.25) > 0.08) {
             continue;
         }
         let nn = decode_octahedral_normal(textureLoad(gbuf_normal, n_full, 0).xy);

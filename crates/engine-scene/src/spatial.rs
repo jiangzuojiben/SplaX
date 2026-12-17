@@ -1155,6 +1155,9 @@ pub fn query_splats_aabb_instanced(
         let mut p = s.position();
         let (mut kind, _, _) = unpack_kind_footprint(s.cov1_kind[3]);
         if let Some(&inst_idx) = splat_instance_ids.get(idx) {
+            if inst_idx == u32::MAX {
+                continue;
+            }
             if let Some(inst) = instances.get(inst_idx as usize) {
                 if !inst.is_active() {
                     continue;

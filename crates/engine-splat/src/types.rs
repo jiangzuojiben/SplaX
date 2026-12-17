@@ -205,6 +205,9 @@ pub const INSTANCE_FLAG_OCT12_NORMALS: u32 = 1 << 8;
 pub const INSTANCE_FLAG_HAS_PBR_SIDEBAND: u32 = 1 << 9;
 /// P1: Instance owns a valid GStex per-splat UV & texture atlas slice (`gstex_uv_buf`).
 pub const INSTANCE_FLAG_HAS_GSTEX: u32 = 1 << 10;
+/// When set, this instance is excluded from GI scene bounds and Surfel GI injection
+/// (used for celestial/skybox/distant backdrops so they never inflate GI cascades or trigger Play GI resets).
+pub const INSTANCE_FLAG_NO_GI: u32 = 1 << 11;
 
 /// Bit flags packed into `MaterialGpu::packed_ext[0]` bits 30..31.
 pub const MAT_FLAG_PIXEL_OVERRIDE: u32 = 1 << 0;
@@ -454,6 +457,36 @@ impl GpuInstance {
     #[inline]
     pub fn is_volumetric_media(&self) -> bool {
         (self.entity_id_flags[2] & INSTANCE_FLAG_VOLUMETRIC_MEDIA) != 0
+    }
+
+    /// Exclude this instance from opaque/RT shadows (`INSTANCE_FLAG_NO_SHADOW`).
+    pub fn with_no_shadow(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.entity_id_flags[2] |= INSTANCE_FLAG_NO_SHADOW;
+        } else {
+            self.entity_id_flags[2] &= !INSTANCE_FLAG_NO_SHADOW;
+        }
+        self
+    }
+
+    #[inline]
+    pub fn is_no_shadow(&self) -> bool {
+        (self.entity_id_flags[2] & INSTANCE_FLAG_NO_SHADOW) != 0
+    }
+
+    /// Exclude this instance from GI bounds and Surfel GI injection (`INSTANCE_FLAG_NO_GI`).
+    pub fn with_no_gi(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.entity_id_flags[2] |= INSTANCE_FLAG_NO_GI;
+        } else {
+            self.entity_id_flags[2] &= !INSTANCE_FLAG_NO_GI;
+        }
+        self
+    }
+
+    #[inline]
+    pub fn is_no_gi(&self) -> bool {
+        (self.entity_id_flags[2] & INSTANCE_FLAG_NO_GI) != 0
     }
 
     /// Tag this instance to bypass screen-space normal bilateral smoothing (crisp custom normal map).

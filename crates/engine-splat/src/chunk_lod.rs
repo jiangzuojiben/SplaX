@@ -101,7 +101,9 @@ pub struct ChunkLodTree {
     pub bounds_max: [f32; 3],
 }
 
-/// Compute conservative 3-sigma AABB for a chunk of splats.
+/// Compute conservative per-axis 3-sigma AABB for a chunk of splats.
+/// Uses exact per-axis Gaussian ellipsoid support radii (`3 * sqrt(cov_ii)`) instead of
+/// isotropic `3 * sqrt(trace)`, eliminating up to `sqrt(3)` AABB bloat on flat 2DGS surfels.
 pub fn compute_chunk_aabb_3sigma(splats: &[SplatGpu]) -> ([f32; 3], [f32; 3]) {
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
@@ -110,11 +112,14 @@ pub fn compute_chunk_aabb_3sigma(splats: &[SplatGpu]) -> ([f32; 3], [f32; 3]) {
         if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
             continue;
         }
-        let trace = (s.cov0_color[0] + s.cov1_kind[0] + s.cov1_kind[2]).max(0.0);
-        let inflate = (3.0 * trace.sqrt()).max(1e-3);
+        let inflate = [
+            (3.0 * s.cov0_color[0].max(0.0).sqrt()).max(1e-3),
+            (3.0 * s.cov1_kind[0].max(0.0).sqrt()).max(1e-3),
+            (3.0 * s.cov1_kind[2].max(0.0).sqrt()).max(1e-3),
+        ];
         for k in 0..3 {
-            bmin[k] = bmin[k].min(p[k] - inflate);
-            bmax[k] = bmax[k].max(p[k] + inflate);
+            bmin[k] = bmin[k].min(p[k] - inflate[k]);
+            bmax[k] = bmax[k].max(p[k] + inflate[k]);
         }
     }
     if !bmin[0].is_finite() {
@@ -122,6 +127,84 @@ pub fn compute_chunk_aabb_3sigma(splats: &[SplatGpu]) -> ([f32; 3], [f32; 3]) {
     } else {
         (bmin, bmax)
     }
+}
+
+/// Partition `splats` top-down along the longest weighted world axis (`extent * axis_scale`)
+/// into `max_leaf`-aligned spatially disjoint leaf chunks in DFS order.
+///
+/// Returns `(order, ranges)` where:
+/// - `order` is an exact permutation of `0..splats.len() as u32`;
+/// - `ranges` has `ceil(splats.len() / max_leaf)` contiguous `(lo, hi)` slices of `order`,
+///   each with `1 <= hi - lo <= max_leaf` (and every non-final slice has exact length `max_leaf`).
+///
+/// Using `max_leaf`-aligned median cuts (`left_chunks = num_chunks / 2; mid = left_chunks * max_leaf`)
+/// achieves the full spatial-disjointness of KD-split while keeping cluster count minimal (`ceil(N/256)`)
+/// and keeping DFS sibling leaves contiguous for 4-way bottom-up LOD coarsening.
+pub fn kd_split_indices_by_axis(
+    splats: &[SplatGpu],
+    axis_scale: Vec3,
+    max_leaf: usize,
+) -> (Vec<u32>, Vec<(usize, usize)>) {
+    let n = splats.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let leaf_cap = max_leaf.max(1);
+    let safe_scale = Vec3::new(
+        if axis_scale.x.is_finite() && axis_scale.x > 1e-6 { axis_scale.x } else { 1.0 },
+        if axis_scale.y.is_finite() && axis_scale.y > 1e-6 { axis_scale.y } else { 1.0 },
+        if axis_scale.z.is_finite() && axis_scale.z > 1e-6 { axis_scale.z } else { 1.0 },
+    );
+
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n.div_ceil(leaf_cap));
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(64);
+    stack.push((0, n));
+
+    while let Some((lo, hi)) = stack.pop() {
+        let len = hi - lo;
+        if len <= leaf_cap {
+            ranges.push((lo, hi));
+            continue;
+        }
+        let slice = &mut order[lo..hi];
+        let mut pmin = Vec3::splat(f32::INFINITY);
+        let mut pmax = Vec3::splat(f32::NEG_INFINITY);
+        for &idx in slice.iter() {
+            let s = &splats[idx as usize];
+            let p = Vec3::new(s.pos_density[0], s.pos_density[1], s.pos_density[2]);
+            if p.is_finite() {
+                pmin = pmin.min(p);
+                pmax = pmax.max(p);
+            }
+        }
+        let wext = if pmin.x.is_finite() {
+            (pmax - pmin) * safe_scale
+        } else {
+            Vec3::X
+        };
+        let axis = if wext.x >= wext.y && wext.x >= wext.z {
+            0usize
+        } else if wext.y >= wext.z {
+            1usize
+        } else {
+            2usize
+        };
+        let num_chunks = len.div_ceil(leaf_cap);
+        let left_chunks = (num_chunks / 2).max(1);
+        let mid = (left_chunks * leaf_cap).min(len - 1);
+        slice.select_nth_unstable_by(mid, |&a, &b| {
+            let va = splats[a as usize].pos_density[axis];
+            let vb = splats[b as usize].pos_density[axis];
+            let fa = if va.is_finite() { va } else { 0.0 };
+            let fb = if vb.is_finite() { vb } else { 0.0 };
+            fa.total_cmp(&fb).then_with(|| a.cmp(&b))
+        });
+        // Push right first so left pops first (spatially contiguous DFS leaf ordering).
+        stack.push((lo + mid, hi));
+        stack.push((lo, lo + mid));
+    }
+    (order, ranges)
 }
 
 #[inline]
@@ -296,7 +379,7 @@ pub fn sort_chunk_by_boundary_importance(chunk: &mut [SplatGpu]) -> (Vec<f32>, u
 }
 
 /// Variant of `sort_chunk_by_boundary_importance` that also permutes `src_indices` and optional `pbr` in lockstep.
-fn sort_chunk_by_boundary_importance_indexed(
+pub fn sort_chunk_by_boundary_importance_indexed(
     chunk: &mut [SplatGpu],
     src_indices: &mut [u32],
     mut pbr: Option<&mut [u32]>,
@@ -797,56 +880,33 @@ pub fn build_boundary_aware_chunk_lod_with_pbr(
 
     let has_pbr = pbr_sideband.is_some_and(|p| p.len() == splats.len());
 
-    // 1. Global Morton sort for tight spatial locality across 256-splat leaf chunks,
-    //    tracking original input indices for exact SH1-3 & skin_weights permutation!
+    // 1. Top-down longest-axis median KD-split into spatially disjoint <= 256-splat leaf chunks,
+    //    tracking original input indices for exact SH1-3, PBR, GStex & skin_weights permutation!
+    //    Eliminates anisotropic Morton Z-curve jumps & elongated leaf bloat on thin/wide assets.
     let leaf_splat_count = splats.len() as u32;
-    let (bmin, bmax) = compute_bounds(&splats);
-    let extent = (bmax - bmin).max(Vec3::splat(1e-5));
-    let inv = Vec3::new(1023.0 / extent.x, 1023.0 / extent.y, 1023.0 / extent.z);
-    let mut keyed: Vec<(u32, u32)> = splats
-        .iter()
-        .enumerate()
-        .map(|(idx, s)| {
-            let p = s.position();
-            let qx = if p.x.is_finite() { ((p.x - bmin.x) * inv.x).clamp(0.0, 1023.0) as u32 } else { 0 };
-            let qy = if p.y.is_finite() { ((p.y - bmin.y) * inv.y).clamp(0.0, 1023.0) as u32 } else { 0 };
-            let qz = if p.z.is_finite() { ((p.z - bmin.z) * inv.z).clamp(0.0, 1023.0) as u32 } else { 0 };
-            (morton_code_3d(qx, qy, qz), idx as u32)
-        })
-        .collect();
-    keyed.sort_unstable_by_key(|&(code, idx)| (code, idx));
-    let mut morton_splats = Vec::with_capacity(splats.len());
-    let mut morton_pbr = Vec::with_capacity(if has_pbr { splats.len() } else { 0 });
-    let mut morton_indices = Vec::with_capacity(splats.len());
-    for (_, src_idx) in keyed {
-        morton_splats.push(splats[src_idx as usize]);
-        if has_pbr {
-            morton_pbr.push(pbr_sideband.unwrap()[src_idx as usize]);
-        }
-        morton_indices.push(src_idx);
-    }
-    drop(splats);
+    let (kd_order, kd_ranges) = kd_split_indices_by_axis(&splats, Vec3::ONE, CHUNK_LOD_SIZE);
 
-    // 2. Build LOD 0 leaf chunks & boundary-sort each 256-splat chunk (parallel on native).
-    let raw_leaf_slices: Vec<(Vec<SplatGpu>, Vec<u32>, Vec<u32>)> = (0..morton_splats.len())
-        .step_by(CHUNK_LOD_SIZE)
-        .map(|start| {
-            let end = (start + CHUNK_LOD_SIZE).min(morton_splats.len());
-            let cp = if has_pbr {
-                morton_pbr[start..end].to_vec()
-            } else {
-                Vec::new()
-            };
-            (
-                morton_splats[start..end].to_vec(),
-                cp,
-                morton_indices[start..end].to_vec(),
-            )
+    // 2. Build LOD 0 leaf chunks & boundary-sort each <= 256-splat chunk (parallel on native),
+    //    preserving `CLUSTER_FLAG_BOUNDARY_ORDERED` prefix silhouette ordering.
+    let raw_leaf_slices: Vec<(Vec<SplatGpu>, Vec<u32>, Vec<u32>)> = kd_ranges
+        .into_iter()
+        .map(|(lo, hi)| {
+            let len = hi - lo;
+            let mut cs = Vec::with_capacity(len);
+            let mut cp = Vec::with_capacity(if has_pbr { len } else { 0 });
+            let mut ci = Vec::with_capacity(len);
+            for &src_idx in &kd_order[lo..hi] {
+                cs.push(splats[src_idx as usize]);
+                if has_pbr {
+                    cp.push(pbr_sideband.unwrap()[src_idx as usize]);
+                }
+                ci.push(src_idx);
+            }
+            (cs, cp, ci)
         })
         .collect();
-    drop(morton_splats);
-    drop(morton_pbr);
-    drop(morton_indices);
+    drop(kd_order);
+    drop(splats);
 
     let leaf_chunks: Vec<TempChunk> = build_leaf_chunks_parallel(raw_leaf_slices, config.oct12_normals);
     let leaf_chunk_count = leaf_chunks.len();
@@ -1308,5 +1368,58 @@ mod tests {
         assert!((r_flat - 0.12).abs() < 0.015, "flat merge should keep ~0.12 roughness, got {r_flat}");
         assert!(r_curved > r_flat + 0.15, "curved normal variance must inflate Toksvig roughness: flat={r_flat}, curved={r_curved}");
         assert!((m_flat - 0.9).abs() < 0.02 && (m_curved - 0.9).abs() < 0.02);
+    }
+
+    #[test]
+    fn kd_split_reduces_elongated_leaf_spread_and_preserves_boundary_order() {
+        // Elongated 240m x 30m x 0m canal-like sheet (4,096 splats = 16 chunks of 256):
+        // Old anisotropic Morton produced ~120m jumps; longest-axis KD-split must keep every leaf <= ~24m!
+        let mut splats = Vec::with_capacity(4096);
+        for iz in 0..128u32 {
+            for ix in 0..32u32 {
+                let x = (ix as f32 / 31.0) * 30.0;
+                let z = (iz as f32 / 127.0) * 240.0;
+                splats.push(make_splat(Vec3::new(x, 0.0, z), Vec3::Y, [60, 140, 200], 0.25, 0.95));
+            }
+        }
+        let tree = build_boundary_aware_chunk_lod(&splats, ChunkLodConfig::default());
+        assert_eq!(tree.leaf_splat_count, 4096);
+        assert_eq!(tree.leaf_chunk_count, 16);
+
+        // Verify exact bijective permutation in `leaf_source_indices`
+        let mut seen = vec![false; 4096];
+        for &src in &tree.leaf_source_indices {
+            let i = src as usize;
+            assert!(!seen[i], "duplicate source index {i}");
+            seen[i] = true;
+        }
+        assert!(seen.iter().all(|&v| v));
+
+        // Every leaf chunk must have compact world extent (<= 24m vs 120m under old Morton) and non-zero boundary_count
+        let leaf_start = tree.leaf_chunk_start as usize;
+        let leaf_end = leaf_start + tree.leaf_chunk_count as usize;
+        let mut max_leaf_axis = 0.0f32;
+        for c in &tree.chunks[leaf_start..leaf_end] {
+            let ext = Vec3::from(c.aabb_max) - Vec3::from(c.aabb_min);
+            max_leaf_axis = max_leaf_axis.max(ext.max_element());
+            assert!(c.boundary_count > 0, "KD-split leaf must preserve boundary-ordered metadata");
+        }
+        assert!(
+            max_leaf_axis < 33.0,
+            "KD-split 240x30m sheet (16 leaves -> optimal 30x15m tiles + 3-sigma) must be < 33m (got {max_leaf_axis:.2}m)"
+        );
+
+        // Edge cases: empty, 1 splat, non-finite position, non-power-of-two (513 splats)
+        let (empty_o, empty_r) = kd_split_indices_by_axis(&[], Vec3::ONE, 256);
+        assert!(empty_o.is_empty() && empty_r.is_empty());
+
+        let mut odd = splats[..513].to_vec();
+        odd[7].pos_density[0] = f32::NAN;
+        let (odd_o, odd_r) = kd_split_indices_by_axis(&odd, Vec3::new(1.0, 2.0, 0.5), 256);
+        assert_eq!(odd_o.len(), 513);
+        assert_eq!(odd_r.len(), 3); // ceil(513/256) = 3
+        assert_eq!(odd_r[0], (0, 256));
+        assert_eq!(odd_r[1], (256, 512));
+        assert_eq!(odd_r[2], (512, 513));
     }
 }

@@ -1326,27 +1326,46 @@ pub fn build_mpm_world_with_assets(
             .get(mat_base as usize)
             .map(|m| m.is_volumetric_media())
             .unwrap_or(false);
+        let (exclude_from_gi, exclude_from_shadows) =
+            engine_scene::scene_doc::resolve_entity_gi_shadow_exclusions(world, eid);
         *inst = inst
             .with_material_id(mat_base, per_splat_mat)
-            .with_volumetric_media(is_vol);
+            .with_volumetric_media(is_vol)
+            .with_no_gi(exclude_from_gi)
+            .with_no_shadow(exclude_from_shadows || inst.is_no_shadow());
     }
 
     let (mut bmin, mut bmax) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    let (mut all_min, mut all_max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
     for (s, &inst_idx) in splats.iter().zip(splat_instance_ids.iter()) {
+        if inst_idx == u32::MAX {
+            continue;
+        }
         let mut p = s.position();
+        let mut is_no_gi = false;
         if let Some(inst) = instances.get(inst_idx as usize) {
+            is_no_gi = inst.is_no_gi();
             if !inst.is_world_space_live() {
                 let m = Mat4::from_cols_array_2d(&inst.model);
                 p = m.transform_point3(p);
             }
         }
-        bmin = bmin.min(p);
-        bmax = bmax.max(p);
+        all_min = all_min.min(p);
+        all_max = all_max.max(p);
+        if !is_no_gi {
+            bmin = bmin.min(p);
+            bmax = bmax.max(p);
+        }
     }
     if !bmin.is_finite() || !bmax.is_finite() {
-        let (fb_min, fb_max) = compute_bounds(&splats);
-        bmin = fb_min;
-        bmax = fb_max;
+        if all_min.is_finite() && all_max.is_finite() {
+            bmin = all_min;
+            bmax = all_max;
+        } else {
+            let (fb_min, fb_max) = compute_bounds(&splats);
+            bmin = fb_min;
+            bmax = fb_max;
+        }
     }
     let mut wb = WorldBuffer::from_splats(world.meta.name.clone(), splats);
     wb.bounds_min = bmin;

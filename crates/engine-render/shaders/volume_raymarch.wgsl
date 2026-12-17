@@ -5,7 +5,7 @@
 // - 4x4 Adaptive Sampling Groups in workgroup shared memory (Full -> Half -> Quarter lighting share + Blue Noise lerp)
 // - Full Direct Lighting from 16x9x16 Clustered Froxel Light Grid (Sun + Point + Spot + Rect)
 // - Dual-Lobe Henyey-Greenstein Phase + Multi-Scattering Octave + Physical Blackbody Fire Emission
-// - Indirect GI from 32^3 4-Mip Surfel Radiance Volume * GI Occlusion Grid + Sky L2 SH
+// - Indirect GI from 4-Level World RC Clipmap SH (`wrc_clipmap_sh`) * GI Occlusion Grid + Sky L2 SH
 // - Unified Volumetric Fusion directly into `out_scene_hdr` (Pixel & Painterly modes)
 // - Reserved Phase 3 (4-Moment MBOIT VolShadow), Phase 4 (Froxel VolFog), Phase 5 (DynamicSim 3D) slots!
 
@@ -65,11 +65,12 @@ struct LightingUniform {
 @group(0) @binding(8) var<storage, read> cluster_indices: array<u32>;
 @group(0) @binding(9) var<storage, read> vol_shadow_slots: array<VolShadowSlotGpu>;
 @group(0) @binding(10) var<storage, read> area_lights: array<GpuAreaLight>;
+@group(0) @binding(11) var<uniform> wrc_u: WorldRcUniform;
 
 // Group 1: 8/16 Sampled Textures + 1 Sampler + 2/4 Storage Textures
 @group(1) @binding(0) var scene_hdr_in: texture_2d<f32>;
 @group(1) @binding(1) var gbuf_depth: texture_2d<f32>;
-@group(1) @binding(2) var surfel_vol: texture_3d<f32>;
+@group(1) @binding(2) var wrc_clipmap_sh: texture_3d<f32>;
 @group(1) @binding(3) var blue_noise: texture_2d<f32>;
 @group(1) @binding(4) var linear_sampler: sampler;
 @group(1) @binding(5) var vol_shadow_m0_atlas: texture_2d<f32>;
@@ -227,23 +228,37 @@ fn sample_volume_at_world(vol: VolumeInstanceGpu, world_pos: vec3<f32>, time: f3
     return vec3<f32>(max(dt.r, 0.0), max(dt.g, 0.0), gi_occ);
 }
 
-// Unified Sky L2 SH + Surfel L1 GI evaluation: single `sample_surfel_l1_fog` at mip 1.5 (6 fetches vs 18!)
+// Unified Sky L2 SH + 4-Level World RC Clipmap SH (`wrc_clipmap_sh`) indirect GI evaluation (O(1) hardware trilinear).
 fn eval_vol_indirect_gi(world_pos: vec3<f32>) -> vec3<f32> {
     let want_sky = (light_u.debug_flags.x & 4u) != 0u && light_u.sky_zenith.w > 1e-4;
-    let want_gi = light_u.gi_flags.y != 0u && (light_u.debug_flags.x & 8u) != 0u;
+    let want_gi = light_u.gi_flags.y != 0u && ((light_u.debug_flags.x & (8u | 1024u)) != 0u);
     if (!want_sky && !want_gi) {
         return vec3<f32>(0.0);
     }
-    let l1_gi = sample_surfel_l1_fog(surfel_vol, linear_sampler, world_pos, 1.5, light_u.surfel_cascades);
-    var total = vec3<f32>(0.0);
-    if (want_sky) {
-        let sky_dc = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
-        total = total + sky_dc * clamp(1.0 - l1_gi.sky_occ, 0.0, 1.0);
+    let sky_dc = select(
+        vec3<f32>(0.0),
+        max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0)),
+        want_sky
+    );
+    let wrc_active = (wrc_u.screen_meta.w & 1u) != 0u && light_u.gi_flags.y >= 1u;
+    if (wrc_active) {
+        let cov = wrc_clipmap_total_coverage(world_pos, wrc_u.clip_bounds);
+        if (cov > 0.02) {
+            let rc_sh = sample_wrc_clipmap_atlas(wrc_clipmap_sh, linear_sampler, world_pos, wrc_u.clip_bounds);
+            let rc_conf = clamp(rc_sh.sh3.w, 0.0, 1.0);
+            let rc_w = clamp(cov * smoothstep(0.01, 0.15, rc_conf), 0.0, 1.0);
+            if (rc_w > 0.01) {
+                let inv_c = 1.0 / max(rc_conf, 1e-4);
+                let sky_t = clamp(rc_sh.sh0.w * inv_c, 0.0, 1.0);
+                if (want_gi) {
+                    let rc_l0 = max(rc_sh.sh0.rgb * inv_c, vec3<f32>(0.0));
+                    return mix(sky_dc, rc_l0, rc_w);
+                }
+                return sky_dc * mix(1.0, sky_t, rc_w);
+            }
+        }
     }
-    if (want_gi) {
-        total = total + l1_gi.irrad_dc * light_u.gi_weights.x;
-    }
-    return total;
+    return sky_dc;
 }
 
 // Compute 16x9x16 Clustered Froxel index matching `cluster_froxel.wgsl`
@@ -461,7 +476,7 @@ fn eval_volume_lighting(
         }
     }
 
-    // 3. Unified Multi-Tier Indirect GI: single 6-face L1 Surfel fetch + Sky L2 SH modulated by GI Occlusion Grid!
+    // 3. Unified Multi-Tier Indirect GI: O(1) 4-level World RC Clipmap SH + Sky L2 SH modulated by GI Occlusion Grid!
     let gi_total = eval_vol_indirect_gi(world_pos) * gi_occ * vol_u.params_b.x;
     in_scatter = in_scatter + gi_total;
 
@@ -492,7 +507,7 @@ fn cs_volume_raymarch(
                 let raw_depth = textureLoad(gbuf_depth, ipx, 0).r;
                 let uv = (vec2<f32>(clamped_px) + vec2<f32>(0.5)) / vec2<f32>(vdims);
                 let far_plane = max(cam.params.z, 120.0);
-                let pix_lin_depth = select(raw_depth, far_plane, raw_depth <= 1e-4 || raw_depth >= 9999.0);
+                let pix_lin_depth = select(raw_depth, far_plane, raw_depth <= 1e-4 || raw_depth >= 50000.0);
                 let near_p = max(cam.params.y, 0.05);
                 let eff_near = max(near_p, vol_u.start_params.x);
                 if (pix_lin_depth > eff_near) {
@@ -537,7 +552,7 @@ fn cs_volume_raymarch(
     let raw_depth = textureLoad(gbuf_depth, ipx, 0).r;
     let uv = (vec2<f32>(clamped_px) + vec2<f32>(0.5)) / vec2<f32>(vdims);
     let far_plane = max(cam.params.z, 120.0);
-    let pix_lin_depth = select(raw_depth, far_plane, raw_depth <= 1e-4 || raw_depth >= 9999.0);
+    let pix_lin_depth = select(raw_depth, far_plane, raw_depth <= 1e-4 || raw_depth >= 50000.0);
     let pix_max_t = linear_depth_to_ray_t(uv, pix_lin_depth);
 
     let seg_count = (tile.seg_masks >> 28u) & 0xFu;
@@ -843,7 +858,7 @@ fn cs_volume_raymarch(
             dbg = vec3<f32>(s_norm, clamp(1.0 - abs(s_norm - 0.5) * 2.0, 0.0, 1.0) * select(0.0, 1.0, seg_count > 0u), select(0.0, 0.25, seg_count > 0u));
         } else if (debug_view == 12u) {
             // VolumeShadows visualization (4-Moment MBOIT volumetric shadow transmittance on opaque scene + volume density tint)
-            if (raw_depth > 1e-4 && raw_depth < 900.0) {
+            if (raw_depth > 1e-4 && raw_depth < 50000.0) {
                 let surf_pos = ro + rd * pix_max_t;
                 let vs = sample_sun_vol_shadow(surf_pos);
                 let base_shadow = mix(vec3<f32>(0.12, 0.16, 0.42), vec3<f32>(0.96, 0.96, 0.94), vs);

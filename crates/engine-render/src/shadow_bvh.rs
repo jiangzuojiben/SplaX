@@ -11,8 +11,8 @@
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::splat_pool::{
     CLUSTER_FLAG_DYNAMIC, CLUSTER_FLAG_HAS_VOL, CLUSTER_FLAG_OPAQUE_ONLY, CLUSTER_FLAG_SUBDIVIDED,
-    GpuInstance, INSTANCE_FLAG_ACTIVE, INSTANCE_FLAG_NO_SHADOW, INSTANCE_FLAG_VOLUMETRIC_MEDIA,
-    INSTANCE_FLAG_WORLD_SPACE_LIVE, SplatClusterGpu,
+    GpuInstance, INSTANCE_FLAG_ACTIVE, INSTANCE_FLAG_NO_GI, INSTANCE_FLAG_NO_SHADOW,
+    INSTANCE_FLAG_VOLUMETRIC_MEDIA, INSTANCE_FLAG_WORLD_SPACE_LIVE, SplatClusterGpu,
 };
 use glam::{Mat4, Vec3};
 
@@ -20,7 +20,16 @@ use crate::graph::PhysicalId;
 
 pub const SUB_CLUSTER_BUCKET_STRIDE: u32 = 36;
 pub const SUB_CLUSTER_PERM_WORDS: u32 = 64;
+/// WebGPU Core `maxComputeWorkgroupsPerDimension` limit (`65,535`) for 2D `cs_subcluster_build` dispatch.
+pub const SUB_CLUSTER_MAX_WG_X: u32 = 65_535;
 const SAH_BINS: usize = 8;
+
+/// Leaf flags packed into `ShadowBvhNodeGpu::meta` bits `[8..16]` (exact match with `common/ray_gaussian.wgsl`).
+pub const BVH_LEAF_FLAG_WORLD_LIVE: u32 = 1 << 0;
+pub const BVH_LEAF_FLAG_DYNAMIC: u32 = 1 << 1;
+pub const BVH_LEAF_FLAG_OPAQUE_ONLY: u32 = 1 << 2;
+pub const BVH_LEAF_FLAG_NO_SHADOW: u32 = 1 << 3;
+pub const BVH_LEAF_FLAG_NO_GI: u32 = 1 << 4;
 
 /// 32-byte world-space TLAS BVH2 node (exact match with `common/ray_gaussian.wgsl`).
 #[repr(C)]
@@ -58,6 +67,99 @@ impl ShadowBvhNodeGpu {
 pub struct QuantizedAabb8B {
     pub min_xyz_max_x: u32,
     pub max_yz_meta: u32,
+}
+
+/// Option 2B 8-byte pre-baked surfel card per 8-splat leaf bucket (32) and 64-splat macro-group (4)
+/// (`36 * 8 = 288 B / cluster`, exact match with `common/ray_gaussian.wgsl`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct BucketSurfel8B {
+    /// Shared-exponent HDR linear RGB9E5 (`linear_albedo + emissive`).
+    pub rgb9e5_rad: u32,
+    /// `bits[0..8]=oct_x, bits[8..16]=oct_y (instance-local normal), bits[16..24]=fill_u8, bits[24..32]=sphere_ratio_u8`.
+    pub oct16_fill_sph: u32,
+}
+
+impl BucketSurfel8B {
+    #[inline]
+    pub fn unpack_rgb9e5(&self) -> [f32; 3] {
+        if self.rgb9e5_rad == 0 {
+            return [0.0; 3];
+        }
+        let exp_shared = ((self.rgb9e5_rad >> 27) & 0x1F) as i32;
+        let scale = 2.0f32.powi(exp_shared - 15 - 9);
+        let r = (self.rgb9e5_rad & 0x1FF) as f32;
+        let g = ((self.rgb9e5_rad >> 9) & 0x1FF) as f32;
+        let b = ((self.rgb9e5_rad >> 18) & 0x1FF) as f32;
+        [r * scale, g * scale, b * scale]
+    }
+
+    #[inline]
+    pub fn fill_factor(&self) -> f32 {
+        ((self.oct16_fill_sph >> 16) & 0xFF) as f32 / 255.0
+    }
+
+    #[inline]
+    pub fn sphere_ratio(&self) -> f32 {
+        ((self.oct16_fill_sph >> 24) & 0xFF) as f32 / 255.0
+    }
+}
+
+/// Compute WebGPU Core compliant 2D workgroup dispatch `(wg_x, wg_y)` for `cs_subcluster_build`
+/// (`wg_x <= 65,535`, matching `wg_id.x + wg_id.y * 65535u` in `shadow_bvh_build.wgsl`).
+#[inline]
+pub fn subcluster_dispatch_2d(workgroups: u32) -> (u32, u32) {
+    let n = workgroups.max(1);
+    (n.min(SUB_CLUSTER_MAX_WG_X), n.div_ceil(SUB_CLUSTER_MAX_WG_X))
+}
+
+/// Summary overlap & leaf-extent diagnostics over the live TLAS BVH leaves.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct TlasLeafStats {
+    pub leaf_count: usize,
+    pub p50_axis: f32,
+    pub p75_axis: f32,
+    pub p95_axis: f32,
+    pub max_axis: f32,
+    pub avg_overlap: f32,
+    pub max_overlap: usize,
+}
+
+#[inline]
+fn instance_excluded_from_bvh(inst_flags: u32) -> bool {
+    if (inst_flags & INSTANCE_FLAG_ACTIVE) == 0 {
+        return true;
+    }
+    if (inst_flags & INSTANCE_FLAG_VOLUMETRIC_MEDIA) != 0 {
+        return true;
+    }
+    // Decoupled Shadow vs GI gating: only exclude when excluded from BOTH Shadow AND GI
+    // (e.g. celestial/skybox backdrops). Non-shadow-casting GI contributors (e.g. water/emissive)
+    // remain in the shared BVH with `BVH_LEAF_FLAG_NO_SHADOW` so shadow tracers skip them in O(1).
+    let no_shadow = (inst_flags & INSTANCE_FLAG_NO_SHADOW) != 0;
+    let no_gi = (inst_flags & INSTANCE_FLAG_NO_GI) != 0;
+    no_shadow && no_gi
+}
+
+#[inline]
+fn pack_instance_leaf_flags(inst_flags: u32, cflags: u32) -> u32 {
+    let mut leaf_flags = 0u32;
+    if (inst_flags & INSTANCE_FLAG_WORLD_SPACE_LIVE) != 0 {
+        leaf_flags |= BVH_LEAF_FLAG_WORLD_LIVE;
+    }
+    if (cflags & CLUSTER_FLAG_DYNAMIC) != 0 {
+        leaf_flags |= BVH_LEAF_FLAG_DYNAMIC;
+    }
+    if (cflags & CLUSTER_FLAG_OPAQUE_ONLY) != 0 {
+        leaf_flags |= BVH_LEAF_FLAG_OPAQUE_ONLY;
+    }
+    if (inst_flags & INSTANCE_FLAG_NO_SHADOW) != 0 {
+        leaf_flags |= BVH_LEAF_FLAG_NO_SHADOW;
+    }
+    if (inst_flags & INSTANCE_FLAG_NO_GI) != 0 {
+        leaf_flags |= BVH_LEAF_FLAG_NO_GI;
+    }
+    leaf_flags
 }
 
 #[repr(C)]
@@ -202,9 +304,7 @@ pub fn refit_cluster_tlas_bottom_up(
             return false;
         };
         let inst_flags = inst.entity_id_flags[2];
-        if (inst_flags & INSTANCE_FLAG_ACTIVE) == 0
-            || (inst_flags & (INSTANCE_FLAG_VOLUMETRIC_MEDIA | INSTANCE_FLAG_NO_SHADOW)) != 0
-        {
+        if instance_excluded_from_bvh(inst_flags) {
             return false;
         }
         let pad = Vec3::splat(extra_scale * 3.0 * c.max_scale.max(0.0));
@@ -223,16 +323,7 @@ pub fn refit_cluster_tlas_bottom_up(
             return false;
         }
 
-        let mut leaf_flags = 0u32;
-        if is_world_live {
-            leaf_flags |= 1 << 0;
-        }
-        if (cflags & CLUSTER_FLAG_DYNAMIC) != 0 {
-            leaf_flags |= 1 << 1;
-        }
-        if (cflags & CLUSTER_FLAG_OPAQUE_ONLY) != 0 {
-            leaf_flags |= 1 << 2;
-        }
+        let leaf_flags = pack_instance_leaf_flags(inst_flags, cflags);
         let leaf_idx = leaf_idx_u32 as usize;
         nodes[leaf_idx].aabb_min = wmin.to_array();
         nodes[leaf_idx].aabb_max = wmax.to_array();
@@ -282,10 +373,7 @@ fn build_cluster_tlas_sah_inner(
             continue;
         };
         let inst_flags = inst.entity_id_flags[2];
-        if (inst_flags & INSTANCE_FLAG_ACTIVE) == 0 {
-            continue;
-        }
-        if (inst_flags & (INSTANCE_FLAG_VOLUMETRIC_MEDIA | INSTANCE_FLAG_NO_SHADOW)) != 0 {
+        if instance_excluded_from_bvh(inst_flags) {
             continue;
         }
         if (cflags & CLUSTER_FLAG_HAS_VOL) != 0 && (cflags & CLUSTER_FLAG_OPAQUE_ONLY) == 0 && c.max_opacity_u8() == 0 {
@@ -309,16 +397,7 @@ fn build_cluster_tlas_sah_inner(
             continue;
         }
 
-        let mut leaf_flags = 0u32;
-        if is_world_live {
-            leaf_flags |= 1 << 0;
-        }
-        if (cflags & CLUSTER_FLAG_DYNAMIC) != 0 {
-            leaf_flags |= 1 << 1;
-        }
-        if (cflags & CLUSTER_FLAG_OPAQUE_ONLY) != 0 {
-            leaf_flags |= 1 << 2;
-        }
+        let leaf_flags = pack_instance_leaf_flags(inst_flags, cflags);
 
         prims.push(LeafPrim {
             aabb_min: wmin,
@@ -620,6 +699,8 @@ pub struct ShadowBvhSystem {
 
     pub sub_buckets_buf: wgpu::Buffer,
     pub sub_perm_buf: wgpu::Buffer,
+    /// Option 2B: Pre-baked 8-byte `BucketSurfel8B` cards (`36 x 8B = 288 B / cluster`, `@binding(8)`).
+    pub sub_surfel_cards_buf: wgpu::Buffer,
     pub sub_cluster_cap: u32,
     pub sub_buffers_gen: u64,
     /// P2: Dirty dynamic cluster index list for incremental O(D) GPU subcluster micro-BVH refit.
@@ -648,6 +729,7 @@ pub struct ShadowBvhSystem {
     pub output_pid: PhysicalId,
     pub sub_buckets_pid: PhysicalId,
     pub sub_perm_pid: PhysicalId,
+    pub sub_surfel_cards_pid: PhysicalId,
     pub subcluster_layout_key: crate::graph::LayoutKey,
     pub trace_layout_key: crate::graph::LayoutKey,
     pub denoise_layout_key: crate::graph::LayoutKey,
@@ -686,6 +768,7 @@ impl ShadowBvhSystem {
                 storage_entry(5, false),
                 storage_entry(6, false),
                 storage_entry(7, true),
+                storage_entry(8, false), // sub_surfel_cards (strictly 8/8 WebGPU Core SB!)
             ],
         });
         let subcluster_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -823,6 +906,16 @@ impl ShadowBvhSystem {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let sub_surfel_cards_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow_sub_surfel_cards"),
+            size: (init_clusters as u64)
+                * (SUB_CLUSTER_BUCKET_STRIDE as u64)
+                * (std::mem::size_of::<BucketSurfel8B>() as u64),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let dirty_clusters_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadow_dirty_clusters"),
             size: (init_clusters as u64) * 4,
@@ -855,6 +948,7 @@ impl ShadowBvhSystem {
             bvh_nodes_gen: 1,
             sub_buckets_buf,
             sub_perm_buf,
+            sub_surfel_cards_buf,
             sub_cluster_cap: init_clusters,
             sub_buffers_gen: 1,
             dirty_clusters_buf,
@@ -880,6 +974,7 @@ impl ShadowBvhSystem {
             output_pid: PhysicalId::next(),
             sub_buckets_pid: PhysicalId::next(),
             sub_perm_pid: PhysicalId::next(),
+            sub_surfel_cards_pid: PhysicalId::next(),
             subcluster_layout_key: crate::graph::LayoutKey::next(),
             trace_layout_key: crate::graph::LayoutKey::next(),
             denoise_layout_key: crate::graph::LayoutKey::next(),
@@ -961,6 +1056,16 @@ impl ShadowBvhSystem {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        self.sub_surfel_cards_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow_sub_surfel_cards"),
+            size: (cap as u64)
+                * (SUB_CLUSTER_BUCKET_STRIDE as u64)
+                * (std::mem::size_of::<BucketSurfel8B>() as u64),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         self.sub_cluster_cap = cap;
         self.sub_buffers_gen = self.sub_buffers_gen.wrapping_add(1).max(1);
         self.last_subcluster_sig = 0; // force rebuild into new buffers
@@ -1007,18 +1112,42 @@ impl ShadowBvhSystem {
 
         // P2: Fast O(D log N) incremental dynamic refit when static topology is unchanged & only dynamic clusters moved!
         let mut used_incremental_refit = false;
+        let mut no_bvh_dirty_changes = false;
         let mut dirty_list: Vec<u32> = Vec::new();
         if tlas_sig != self.last_tlas_sig {
             if static_topo_sig == self.last_static_topo_sig
                 && !self.tlas_nodes.is_empty()
                 && self.cluster_to_leaf.len() == clusters.len()
             {
+                let mut dynamic_topo_changed = false;
                 for (cid, c) in clusters.iter().enumerate() {
-                    if (c.flags() & CLUSTER_FLAG_DYNAMIC) != 0 && (c.flags() & CLUSTER_FLAG_SUBDIVIDED) == 0 && c.count() > 0 {
+                    if (c.flags() & CLUSTER_FLAG_DYNAMIC) != 0
+                        && (c.flags() & CLUSTER_FLAG_SUBDIVIDED) == 0
+                        && c.count() > 0
+                    {
+                        let excluded = instances
+                            .get(c.instance_idx as usize)
+                            .is_none_or(|i| instance_excluded_from_bvh(i.entity_id_flags[2]));
+                        let has_leaf = self.cluster_to_leaf[cid] != u32::MAX;
+                        if excluded {
+                            if has_leaf {
+                                dynamic_topo_changed = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        if !has_leaf {
+                            dynamic_topo_changed = true;
+                            break;
+                        }
                         dirty_list.push(cid as u32);
                     }
                 }
-                if !dirty_list.is_empty()
+                if !dynamic_topo_changed && dirty_list.is_empty() {
+                    // Only BVH-excluded dynamic clusters (e.g. volumetric smoke or NO_SHADOW|NO_GI backdrop) moved.
+                    used_incremental_refit = true;
+                    no_bvh_dirty_changes = true;
+                } else if !dynamic_topo_changed
                     && dirty_list.len() * 4 < clusters.len().max(1)
                     && refit_cluster_tlas_bottom_up(
                         &mut self.tlas_nodes,
@@ -1062,9 +1191,13 @@ impl ShadowBvhSystem {
         }
 
         let sub_sig = tlas_sig;
+        if no_bvh_dirty_changes && self.last_subcluster_sig != 0 {
+            self.last_subcluster_sig = sub_sig;
+            return false;
+        }
         let need_subcluster_build = cluster_count > 0 && sub_sig != self.last_subcluster_sig;
         if need_subcluster_build {
-            if used_incremental_refit && !dirty_list.is_empty() {
+            if used_incremental_refit && !dirty_list.is_empty() && self.last_subcluster_sig != 0 {
                 let needed_dirty = dirty_list.len() as u32;
                 if needed_dirty > self.dirty_clusters_cap {
                     let cap = needed_dirty.next_power_of_two().max(64);
@@ -1255,6 +1388,60 @@ impl ShadowBvhSystem {
     pub fn active_dir_shadow_pid(&self) -> PhysicalId {
         self.output_pid
     }
+
+    /// Compute exact sweep-and-prune overlap & leaf-extent statistics over all live TLAS leaves.
+    pub fn tlas_leaf_stats(&self) -> TlasLeafStats {
+        let mut leaf_aabbs: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        let mut max_axes: Vec<f32> = Vec::new();
+        for node in &self.tlas_nodes {
+            if !node.is_leaf() {
+                continue;
+            }
+            let ext_x = (node.aabb_max[0] - node.aabb_min[0]).max(0.0);
+            let ext_y = (node.aabb_max[1] - node.aabb_min[1]).max(0.0);
+            let ext_z = (node.aabb_max[2] - node.aabb_min[2]).max(0.0);
+            max_axes.push(ext_x.max(ext_y).max(ext_z));
+            leaf_aabbs.push((node.aabb_min, node.aabb_max));
+        }
+        if leaf_aabbs.is_empty() {
+            return TlasLeafStats::default();
+        }
+        max_axes.sort_by(|a, b| a.total_cmp(b));
+        let pct = |q: f32| -> f32 {
+            let idx = ((max_axes.len() - 1) as f32 * q).round() as usize;
+            max_axes[idx.min(max_axes.len() - 1)]
+        };
+        let mut order: Vec<usize> = (0..leaf_aabbs.len()).collect();
+        order.sort_by(|&a, &b| leaf_aabbs[a].0[0].total_cmp(&leaf_aabbs[b].0[0]));
+        let mut overlap = vec![0usize; leaf_aabbs.len()];
+        for (i, &a) in order.iter().enumerate() {
+            let (amin, amax) = leaf_aabbs[a];
+            for &b in &order[(i + 1)..] {
+                let (bmin, bmax) = leaf_aabbs[b];
+                if bmin[0] > amax[0] {
+                    break;
+                }
+                if amin[1] <= bmax[1]
+                    && amax[1] >= bmin[1]
+                    && amin[2] <= bmax[2]
+                    && amax[2] >= bmin[2]
+                {
+                    overlap[a] += 1;
+                    overlap[b] += 1;
+                }
+            }
+        }
+        let avg_overlap = overlap.iter().sum::<usize>() as f32 / overlap.len() as f32;
+        TlasLeafStats {
+            leaf_count: leaf_aabbs.len(),
+            p50_axis: pct(0.50),
+            p75_axis: pct(0.75),
+            p95_axis: pct(0.95),
+            max_axis: max_axes.last().copied().unwrap_or(0.0),
+            avg_overlap,
+            max_overlap: overlap.iter().copied().max().unwrap_or(0),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1321,8 +1508,191 @@ mod tests {
     fn gpu_struct_sizes_match_wgsl_layout() {
         assert_eq!(std::mem::size_of::<ShadowBvhNodeGpu>(), 32);
         assert_eq!(std::mem::size_of::<QuantizedAabb8B>(), 8);
+        assert_eq!(std::mem::size_of::<BucketSurfel8B>(), 8);
         assert_eq!(std::mem::size_of::<SubClusterBuildUniform>(), 32);
         assert_eq!(std::mem::size_of::<RtShadowUniform>(), 112);
+    }
+
+    #[test]
+    fn subcluster_2d_dispatch_handles_over_65535_clusters() {
+        assert_eq!(subcluster_dispatch_2d(0), (1, 1));
+        assert_eq!(subcluster_dispatch_2d(1), (1, 1));
+        assert_eq!(subcluster_dispatch_2d(65_535), (65_535, 1));
+        assert_eq!(subcluster_dispatch_2d(65_536), (65_535, 2));
+        assert_eq!(subcluster_dispatch_2d(131_071), (65_535, 3));
+        let (x, y) = subcluster_dispatch_2d(200_000);
+        assert!(x <= SUB_CLUSTER_MAX_WG_X && y <= SUB_CLUSTER_MAX_WG_X);
+        assert!(u64::from(x) * u64::from(y) >= 200_000);
+    }
+
+    #[test]
+    fn decoupled_no_shadow_and_no_gi_flags_in_tlas() {
+        let instances = vec![
+            // 0: Normal (Shadow + GI)
+            GpuInstance {
+                model: Mat4::IDENTITY.to_cols_array_2d(),
+                entity_id_flags: [1, 0, INSTANCE_FLAG_ACTIVE, 0],
+                tint_material: [1.0; 4],
+            },
+            // 1: Water / GI-only (NO_SHADOW, contributes GI!) -> MUST stay in BVH with NO_SHADOW bit!
+            GpuInstance {
+                model: Mat4::IDENTITY.to_cols_array_2d(),
+                entity_id_flags: [2, 0, INSTANCE_FLAG_ACTIVE | INSTANCE_FLAG_NO_SHADOW, 0],
+                tint_material: [1.0; 4],
+            },
+            // 2: Shadow-only (NO_GI, casts shadow) -> MUST stay in BVH with NO_GI bit!
+            GpuInstance {
+                model: Mat4::IDENTITY.to_cols_array_2d(),
+                entity_id_flags: [3, 0, INSTANCE_FLAG_ACTIVE | INSTANCE_FLAG_NO_GI, 0],
+                tint_material: [1.0; 4],
+            },
+            // 3: Skybox / Backdrop (NO_SHADOW | NO_GI) -> MUST be excluded from BVH!
+            GpuInstance {
+                model: Mat4::IDENTITY.to_cols_array_2d(),
+                entity_id_flags: [
+                    4,
+                    0,
+                    INSTANCE_FLAG_ACTIVE | INSTANCE_FLAG_NO_SHADOW | INSTANCE_FLAG_NO_GI,
+                    0,
+                ],
+                tint_material: [1.0; 4],
+            },
+        ];
+        let clusters: Vec<SplatClusterGpu> = (0..4u32)
+            .map(|i| SplatClusterGpu {
+                aabb_min: [i as f32 * 4.0, 0.0, 0.0],
+                max_scale: 0.1,
+                aabb_max: [i as f32 * 4.0 + 1.0, 1.0, 1.0],
+                instance_idx: i,
+                first_splat: i * 64,
+                count_opacity_flags: SplatClusterGpu::pack_meta(64, 255, 0),
+                sphere_radius: 0.9,
+                lod_budget: 64.0,
+            })
+            .collect();
+        let nodes = build_cluster_tlas_sah(&clusters, &instances, 1.0);
+        let leaves: Vec<&ShadowBvhNodeGpu> = nodes.iter().filter(|n| n.is_leaf()).collect();
+        assert_eq!(leaves.len(), 3, "only NO_SHADOW|NO_GI backdrop must be excluded");
+
+        let find_leaf = |cid: u32| leaves.iter().find(|n| n.left_or_cluster == cid).copied();
+        let l0 = find_leaf(0).expect("normal leaf");
+        let l1 = find_leaf(1).expect("NO_SHADOW GI leaf");
+        let l2 = find_leaf(2).expect("NO_GI shadow leaf");
+        assert!(find_leaf(3).is_none(), "NO_SHADOW|NO_GI leaf must be excluded");
+
+        assert_eq!((l0.meta >> 8) & (BVH_LEAF_FLAG_NO_SHADOW | BVH_LEAF_FLAG_NO_GI), 0);
+        assert_ne!((l1.meta >> 8) & BVH_LEAF_FLAG_NO_SHADOW, 0);
+        assert_eq!((l1.meta >> 8) & BVH_LEAF_FLAG_NO_GI, 0);
+        assert_eq!((l2.meta >> 8) & BVH_LEAF_FLAG_NO_SHADOW, 0);
+        assert_ne!((l2.meta >> 8) & BVH_LEAF_FLAG_NO_GI, 0);
+    }
+
+    #[test]
+    fn incremental_refit_handles_no_shadow_gi_and_excluded_dynamic_clusters() {
+        let gpu = engine_gpu::context::GpuContext::new_headless().expect("headless gpu");
+        let subcluster_wgsl = format!(
+            "{}\n{}\n{}\n{}",
+            include_str!("../shaders/common/pbr_brdf.wgsl"),
+            include_str!("../shaders/common/splat_anim.wgsl"),
+            include_str!("../shaders/common/ray_gaussian.wgsl"),
+            include_str!("../shaders/shadow_bvh_build.wgsl"),
+        );
+        let trace_wgsl = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            include_str!("../shaders/common/pbr_brdf.wgsl"),
+            include_str!("../shaders/common/splat_anim.wgsl"),
+            include_str!("../shaders/common/hiz_trace.wgsl"),
+            include_str!("../shaders/common/ray_gaussian.wgsl"),
+            include_str!("../shaders/rt_shadow_trace.wgsl"),
+        );
+        let denoise_wgsl = format!(
+            "{}\n{}",
+            include_str!("../shaders/common/pbr_brdf.wgsl"),
+            include_str!("../shaders/rt_shadow_denoise.wgsl"),
+        );
+        let mut sys = ShadowBvhSystem::new(&gpu.device, &subcluster_wgsl, &trace_wgsl, &denoise_wgsl);
+
+        // 6 static clusters + 1 dynamic NO_SHADOW GI cluster (water) + 1 dynamic VOLUMETRIC_MEDIA cluster (excluded)
+        let mut instances: Vec<GpuInstance> = (0..6u32)
+            .map(|i| GpuInstance {
+                model: Mat4::IDENTITY.to_cols_array_2d(),
+                entity_id_flags: [i + 1, 0, INSTANCE_FLAG_ACTIVE, 0],
+                tint_material: [1.0; 4],
+            })
+            .collect();
+        instances.push(GpuInstance {
+            model: Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)).to_cols_array_2d(),
+            entity_id_flags: [10, 0, INSTANCE_FLAG_ACTIVE | INSTANCE_FLAG_NO_SHADOW, 0],
+            tint_material: [1.0; 4],
+        });
+        instances.push(GpuInstance {
+            model: Mat4::from_translation(Vec3::new(5.0, 1.0, 0.0)).to_cols_array_2d(),
+            entity_id_flags: [11, 0, INSTANCE_FLAG_ACTIVE | INSTANCE_FLAG_VOLUMETRIC_MEDIA, 0],
+            tint_material: [1.0; 4],
+        });
+        let clusters: Vec<SplatClusterGpu> = (0..8u32)
+            .map(|i| {
+                let flags = if i >= 6 { CLUSTER_FLAG_DYNAMIC } else { 0 };
+                SplatClusterGpu {
+                    aabb_min: [i as f32 * 3.0, 0.0, 0.0],
+                    max_scale: 0.1,
+                    aabb_max: [i as f32 * 3.0 + 1.0, 1.0, 1.0],
+                    instance_idx: i,
+                    first_splat: i * 32,
+                    count_opacity_flags: SplatClusterGpu::pack_meta(32, 255, flags),
+                    sphere_radius: 0.9,
+                    lod_budget: 32.0,
+                }
+            })
+            .collect();
+
+        // Initial full build
+        let need0 = sys.prepare_bvh(
+            &gpu.device,
+            &gpu.queue,
+            &clusters,
+            &instances,
+            1,
+            1,
+            1,
+            1.0,
+            0.25,
+            0,
+            256,
+            false,
+            0.0,
+        );
+        assert!(need0);
+        assert_eq!(sys.subcluster_dispatch_count, 8, "initial build dispatches all 8 clusters");
+        assert_eq!(sys.tlas_leaf_stats().leaf_count, 7, "volumetric cluster must be excluded from TLAS");
+
+        // Move BOTH the dynamic NO_SHADOW GI cluster AND the dynamic VOLUMETRIC_MEDIA cluster:
+        // must take O(D log N) incremental refit (dispatching ONLY the 1 BVH-resident dynamic cluster)!
+        instances[6].model = Mat4::from_translation(Vec3::new(0.0, 2.5, 0.0)).to_cols_array_2d();
+        instances[7].model = Mat4::from_translation(Vec3::new(5.0, 4.0, 0.0)).to_cols_array_2d();
+        let need1 = sys.prepare_bvh(
+            &gpu.device,
+            &gpu.queue,
+            &clusters,
+            &instances,
+            1,
+            1,
+            2,
+            1.0,
+            0.25,
+            0,
+            256,
+            false,
+            0.0,
+        );
+        assert!(need1);
+        assert_eq!(
+            sys.subcluster_dispatch_count, 1,
+            "excluded dynamic volumetric cluster must NOT abort incremental dirty-list refit"
+        );
+        let leaf6 = sys.tlas_nodes[sys.cluster_to_leaf[6] as usize];
+        assert!((leaf6.aabb_min[1] - 2.5).abs() < 1e-4, "NO_SHADOW dynamic leaf must refit bounds");
+        assert_ne!((leaf6.meta >> 8) & BVH_LEAF_FLAG_NO_SHADOW, 0);
     }
 
     #[test]

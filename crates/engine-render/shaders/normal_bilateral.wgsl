@@ -40,7 +40,7 @@ fn fs_main(in: VsOut) -> @location(0) vec2<f32> {
     }
 
     let raw_d = textureLoad(gbuf_depth, px, 0).r;
-    if (raw_d >= 900.0) {
+    if (raw_d >= 50000.0) {
         return raw_oct;
     }
 

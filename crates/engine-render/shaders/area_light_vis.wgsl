@@ -110,7 +110,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let uv_px = in.clip_pos.xy / max(cam.viewport_focal.xy, vec2<f32>(1.0));
     let px = clamp(vec2<i32>(floor(uv_px * vec2<f32>(gdims))), vec2<i32>(0), gdims - vec2<i32>(1));
     let raw_depth = textureLoad(gbuf_depth, px, 0).r;
-    let has_opaque = raw_depth > 1e-4 && raw_depth < 9999.0;
+    let has_opaque = raw_depth > 1e-4 && raw_depth < 50000.0;
     if (has_opaque && in.lin_z >= raw_depth) {
         discard;
     }

@@ -1728,12 +1728,22 @@ impl EngineHost {
                 cam_world
             };
             // Prefer disk path for zero-RAM random-access seeking when not shipping VFS-only.
+            let axis_scale = Vec3::new(
+                model.x_axis.truncate().length().max(1e-4),
+                model.y_axis.truncate().length().max(1e-4),
+                model.z_axis.truncate().length().max(1e-4),
+            );
             let disk_path = self.state.assets.resolve_uri_path(uri);
             let streamer_opt = if disk_path.is_file() && is_spxg_v2_file(&disk_path) {
-                SpxgV2Streamer::open_path(&disk_path, local_cam).ok()
+                SpxgV2Streamer::open_path_with_axis_scale(&disk_path, local_cam, axis_scale).ok()
             } else if let Ok(bytes) = self.state.assets.read_raw_uri_bytes(uri) {
                 if is_spxg_v2_bytes(&bytes) {
-                    SpxgV2Streamer::open_bytes(Arc::from(bytes.into_boxed_slice()), local_cam).ok()
+                    SpxgV2Streamer::open_bytes_with_axis_scale(
+                        Arc::from(bytes.into_boxed_slice()),
+                        local_cam,
+                        axis_scale,
+                    )
+                    .ok()
                 } else {
                     None
                 }
@@ -2609,8 +2619,8 @@ impl EngineHost {
                     };
                     if let Some(cur) = self.pool.instances_cpu.get(inst_idx as usize) {
                         new_inst.entity_id_flags[3] = cur.entity_id_flags[3];
-                        new_inst.entity_id_flags[2] |= cur.entity_id_flags[2]
-                            & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT;
+                        new_inst.entity_id_flags[2] |=
+                            cur.entity_id_flags[2] & PLAY_SYNC_PRESERVED_INSTANCE_FLAGS;
                     }
                     let is_vol = self
                         .state
@@ -2654,12 +2664,16 @@ impl EngineHost {
                             )
                         })
                         .unwrap_or((0, false));
-                    if let Some(new_inst) = build_entity_gpu_instance_with_mat(
+                    if let Some(mut new_inst) = build_entity_gpu_instance_with_mat(
                         &self.state.world,
                         eid,
                         mat_id,
                         per_splat_mat,
                     ) {
+                        if let Some(cur) = self.pool.instances_cpu.get(inst_idx as usize) {
+                            new_inst.entity_id_flags[2] |=
+                                cur.entity_id_flags[2] & ASSET_PRESERVED_INSTANCE_FLAGS;
+                        }
                         let changed = self
                             .pool
                             .instances_cpu
@@ -2762,9 +2776,13 @@ impl EngineHost {
                     )
                 })
                 .unwrap_or((0, false));
-            if let Some(new_inst) =
+            if let Some(mut new_inst) =
                 build_entity_gpu_instance_with_mat(&self.state.world, eid, mat_id, per_splat_mat)
             {
+                if let Some(cur) = self.pool.instances_cpu.get(inst_idx as usize) {
+                    new_inst.entity_id_flags[2] |=
+                        cur.entity_id_flags[2] & ASSET_PRESERVED_INSTANCE_FLAGS;
+                }
                 let changed = self
                     .pool
                     .instances_cpu
@@ -5636,6 +5654,10 @@ impl EngineHost {
                 if let Some(mut new_inst) =
                     build_entity_gpu_instance_with_mat(pw, eid, mat_id, per_splat_mat)
                 {
+                    if let Some(cur) = self.pool.instances_cpu.get(inst_idx as usize) {
+                        new_inst.entity_id_flags[2] |=
+                            cur.entity_id_flags[2] & ASSET_PRESERVED_INSTANCE_FLAGS;
+                    }
                     let is_external = pw
                         .hecs_entity(eid)
                         .map(|e| pw.ecs.get::<&SplatAssetRefComp>(e).is_ok())
@@ -8447,6 +8469,10 @@ impl EngineHost {
             if let Some(mut new_inst) =
                 build_entity_gpu_instance_with_mat(pw, eid, mat_id, per_splat_mat)
             {
+                if let Some(cur) = pool.instances_cpu.get(inst_idx as usize) {
+                    new_inst.entity_id_flags[2] |=
+                        cur.entity_id_flags[2] & ASSET_PRESERVED_INSTANCE_FLAGS;
+                }
                 let is_external = pw
                     .hecs_entity(eid)
                     .map(|e| pw.ecs.get::<&SplatAssetRefComp>(e).is_ok())
@@ -18726,12 +18752,19 @@ fn inject_terrain_trail_into_world(
 /// Immutable per-instance GPU feature bits preserved when Play-mode instance sync rebuilds
 /// a `GpuInstance` from transforms / active state (prevents wiping volumetric, shadow, crisp-normal,
 /// oct12-normal, or PBR sideband flags on MPM & static entities).
+/// Asset-baked per-instance GPU format bits (set at SPXG v2 / asset assembly time, not stored on
+/// ECS transform/tag components) that must be preserved whenever `build_entity_gpu_instance_with_mat`
+/// rebuilds an instance during Edit/Play sync.
+const ASSET_PRESERVED_INSTANCE_FLAGS: u32 = engine_splat::types::INSTANCE_FLAG_OCT12_NORMALS
+    | engine_splat::types::INSTANCE_FLAG_HAS_PBR_SIDEBAND
+    | engine_splat::types::INSTANCE_FLAG_HAS_GSTEX;
+
 const PLAY_SYNC_PRESERVED_INSTANCE_FLAGS: u32 = engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT
     | engine_splat::types::INSTANCE_FLAG_VOLUMETRIC_MEDIA
     | engine_splat::types::INSTANCE_FLAG_CRISP_NORMALS
     | engine_splat::types::INSTANCE_FLAG_NO_SHADOW
-    | engine_splat::types::INSTANCE_FLAG_OCT12_NORMALS
-    | engine_splat::types::INSTANCE_FLAG_HAS_PBR_SIDEBAND;
+    | ASSET_PRESERVED_INSTANCE_FLAGS
+    | engine_splat::types::INSTANCE_FLAG_NO_GI;
 
 struct PendingDebrisIslandSpawn {
     parent_name: String,

@@ -81,7 +81,7 @@ fn cs_rt_dir_shadow_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Store current geometry guide for next frame's disocclusion validation
     textureStore(out_geom, hpx, vec4<f32>(cur_depth, cur_oct_n.x, cur_oct_n.y, cur_inst_h));
 
-    if (cur_raw.a < 0.5 || cur_depth >= 900.0) {
+    if (cur_raw.a < 0.5 || cur_depth >= 50000.0) {
         textureStore(out_shadow, hpx, vec4<f32>(1.0, 0.0, 1.0, 1.0));
         return;
     }
@@ -171,7 +171,7 @@ fn cs_rt_dir_shadow_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             let wx = select(1.0 - frac.x, frac.x, dx != 0);
             let ppx = clamp(base_p + vec2<i32>(dx, dy), vec2<i32>(0), half_dims - vec2<i32>(1));
             let pg = textureLoad(prev_geom_tex, ppx, 0);
-            if (pg.x >= 900.0) {
+            if (pg.x >= 50000.0) {
                 continue;
             }
             let d_ok = abs(pg.x - cur_depth) <= depth_thresh;
@@ -201,7 +201,7 @@ fn cs_rt_dir_shadow_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var k = 0; k < 4; k = k + 1) {
             let ppx = clamp(hpx + offs[k], vec2<i32>(0), half_dims - vec2<i32>(1));
             let pg = textureLoad(prev_geom_tex, ppx, 0);
-            if (pg.x >= 900.0) {
+            if (pg.x >= 50000.0) {
                 continue;
             }
             let d_ok = abs(pg.x - cur_depth) <= depth_thresh;
@@ -295,7 +295,7 @@ fn cs_rt_dir_shadow_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
         is_full_res
     );
     let c_depth = textureLoad(gbuf_depth, full_px, 0).r;
-    if (c_depth >= 900.0) {
+    if (c_depth >= 50000.0) {
         textureStore(out_shadow, hpx, center);
         return;
     }
@@ -332,7 +332,7 @@ fn cs_rt_dir_shadow_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
                 is_full_res
             );
             let nd = textureLoad(gbuf_depth, nfpx, 0).r;
-            if (nd >= 900.0) {
+            if (nd >= 50000.0) {
                 continue;
             }
             let nn = decode_octahedral_normal(textureLoad(gbuf_normal, nfpx, 0).xy);

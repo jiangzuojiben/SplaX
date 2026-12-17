@@ -1,9 +1,9 @@
-// Prepended with `common/pbr_brdf.wgsl` + `common/volume_shadow.wgsl` + `common/volume_sample.wgsl` + `common/vol_splat_math.wgsl`.
+// Prepended with `common/pbr_brdf.wgsl` + `common/light_eval.wgsl` + `common/ltc_area.wgsl` + `common/volume_shadow.wgsl` + `common/volume_sample.wgsl` + `common/vol_splat_math.wgsl` + `common/ray_gaussian.wgsl` + `common/world_rc.wgsl`.
 // Track B Native Volumetric Gaussian Per-Splat Shading Pass (`@workgroup_size(256)`):
 // - Runs ONCE per visible VolumetricMedia splat (eliminating redundant per-fragment light loops!)
-// - Evaluates: Sun CSM + 4-Moment MBOIT Volumetric Shadow + 16x9x16 Clustered Local Lights (with Spot/Omni MBOIT!)
-//   + Dual-Lobe Henyey-Greenstein + Multi-Scatter Octave + 32^3 Surfel GI + Sky L2 SH + Planck Blackbody + Global Froxel Fog
-// - Updates `projected[splat_idx]` IN-PLACE (8/8 storage buffers, ZERO extra GPU buffer allocation!).
+// - Evaluates: Coarse TLAS BVH Sun Shadow + 4-Moment MBOIT Volumetric Shadow + 16x9x24 Clustered Local Lights (with Spot/Omni MBOIT!)
+//   + Dual-Lobe Henyey-Greenstein + Multi-Scatter Octave + World RC Clipmap SH (`wrc_clipmap_sh`) + Sky L2 SH + Planck Blackbody + Global Froxel Fog
+// - Updates `projected[splat_idx]` IN-PLACE (8/8 storage buffers, 7/12 uniforms, ZERO extra GPU buffer allocation!).
 
 struct CameraUniform {
     view: mat4x4<f32>,
@@ -70,7 +70,7 @@ struct DualDrawIndirectArgs {
     vol: DrawIndirectArgs,
 };
 
-// Group 0: 5 Uniforms + 8/8 Storage Buffers (strictly <= wgpu Limits::default()!)
+// Group 0: 7/12 Uniforms + 8/8 Storage Buffers (strictly <= wgpu Limits::default()!)
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> light_u: LightingUniform;
 @group(0) @binding(2) var<uniform> vol_u: VolumePassUniform;
@@ -82,33 +82,49 @@ struct DualDrawIndirectArgs {
 @group(0) @binding(8) var<storage, read> lights: array<GpuLight>;
 @group(0) @binding(9) var<storage, read> cluster_counts: array<u32>;
 @group(0) @binding(10) var<storage, read> cluster_indices: array<u32>;
-@group(0) @binding(11) var<storage, read> vol_shadow_slots: array<VolShadowSlotGpu>;
+@group(0) @binding(11) var<uniform> vol_shadow_slots: array<VolShadowSlotGpu, 14>;
 @group(0) @binding(12) var<uniform> area_lights: array<GpuAreaLight, 128>;
+@group(0) @binding(13) var<uniform> wrc_u: WorldRcUniform;
+@group(0) @binding(14) var<storage, read> bvh_nodes: array<ShadowBvhNodeGpu>;
 
 // Group 1: 4/16 Sampled Textures + 1 Sampler
-@group(1) @binding(0) var surfel_vol: texture_3d<f32>;
+@group(1) @binding(0) var wrc_clipmap_sh: texture_3d<f32>;
 @group(1) @binding(1) var vol_shadow_m0_atlas: texture_2d<f32>;
 @group(1) @binding(2) var vol_shadow_m14_atlas: texture_2d<f32>;
 @group(1) @binding(3) var volfog_integrated_3d: texture_3d<f32>;
 @group(1) @binding(5) var linear_sampler: sampler;
 
-// Unified Sky L2 SH + Surfel L1 GI evaluation: single `sample_surfel_l1_fog` at mip 1.5 (6 fetches vs 18!)
+// Unified Sky L2 SH + World RC 4-level Clipmap SH (`wrc_clipmap_sh`) indirect GI evaluation (O(1) hardware trilinear).
 fn eval_vol_splat_indirect_gi(world_pos: vec3<f32>) -> vec3<f32> {
     let want_sky = (light_u.debug_flags.x & 4u) != 0u && light_u.sky_zenith.w > 1e-4;
-    let want_gi = light_u.gi_flags.y != 0u && (light_u.debug_flags.x & 8u) != 0u;
+    let want_gi = light_u.gi_flags.y != 0u && ((light_u.debug_flags.x & (8u | 1024u)) != 0u);
     if (!want_sky && !want_gi) {
         return vec3<f32>(0.0);
     }
-    let l1_gi = sample_surfel_l1_fog(surfel_vol, linear_sampler, world_pos, 1.5, light_u.surfel_cascades);
-    var total = vec3<f32>(0.0);
-    if (want_sky) {
-        let sky_dc = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
-        total = total + sky_dc * clamp(1.0 - l1_gi.sky_occ, 0.0, 1.0);
+    let sky_dc = select(
+        vec3<f32>(0.0),
+        max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0)),
+        want_sky
+    );
+    let wrc_active = (wrc_u.screen_meta.w & 1u) != 0u && light_u.gi_flags.y >= 1u;
+    if (wrc_active) {
+        let cov = wrc_clipmap_total_coverage(world_pos, wrc_u.clip_bounds);
+        if (cov > 0.02) {
+            let rc_sh = sample_wrc_clipmap_atlas(wrc_clipmap_sh, linear_sampler, world_pos, wrc_u.clip_bounds);
+            let rc_conf = clamp(rc_sh.sh3.w, 0.0, 1.0);
+            let rc_w = clamp(cov * smoothstep(0.01, 0.15, rc_conf), 0.0, 1.0);
+            if (rc_w > 0.01) {
+                let inv_c = 1.0 / max(rc_conf, 1e-4);
+                let sky_t = clamp(rc_sh.sh0.w * inv_c, 0.0, 1.0);
+                if (want_gi) {
+                    let rc_l0 = max(rc_sh.sh0.rgb * inv_c, vec3<f32>(0.0));
+                    return mix(sky_dc, rc_l0, rc_w);
+                }
+                return sky_dc * mix(1.0, sky_t, rc_w);
+            }
+        }
     }
-    if (want_gi) {
-        total = total + l1_gi.irrad_dc * light_u.gi_weights.x;
-    }
-    return total;
+    return sky_dc;
 }
 
 fn cluster_index_for_vs(uv: vec2<f32>, lin_z: f32) -> u32 {
@@ -129,50 +145,84 @@ fn cluster_index_for_vs(uv: vec2<f32>, lin_z: f32) -> u32 {
     return (cz * ny + cy) * nx + cx;
 }
 
-// 6-step anisotropic Surfel Clipmap voxel-cone directional shadow (0 extra storage buffers!).
-fn sample_dir_voxel_shadow_vs(world_pos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+// Coarse TLAS Cluster-BVH directional sun shadow (replaces retired Surfel Clipmap voxel-cone shadow).
+fn sample_dir_bvh_shadow_vs(world_pos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
     if ((light_u.shadow_flags.x & 2u) == 0u) {
         return 1.0;
     }
-    let local_vox = surfel_local_voxel_size(world_pos, light_u.surfel_cascades);
-    let tan_half = 0.22;
-    let max_dist = local_vox * 18.0;
-    var dist = local_vox * 1.25;
-    var occ = 0.0;
-
-    for (var step_i = 0; step_i < 6; step_i = step_i + 1) {
-        if (occ > 0.96 || dist >= max_dist) {
-            break;
-        }
-        let diam = max(2.0 * dist * tan_half, local_vox);
-        let dt = min(clamp(diam * 0.85, local_vox * 0.9, max_dist * 0.35), max_dist - dist);
-        if (dt <= 1e-4) {
-            break;
-        }
-        let sp = world_pos + sun_dir * (dist + 0.5 * dt);
-        let s = sample_surfel_smooth_aniso(
-            surfel_vol,
-            linear_sampler,
-            sp,
-            -sun_dir,
-            diam,
-            light_u.surfel_cascades
-        );
-        let raw_a = clamp(s.a, 0.0, 0.99);
-        let step_occ = 1.0 - pow(max(1.0 - raw_a, 1e-4), 1.15 * (dt / max(diam, local_vox)));
-        occ = occ + (1.0 - occ) * step_occ;
-        dist = dist + dt;
+    let node_count = u32(max(light_u.dir_shadow_splits.x, 0.0));
+    if (node_count == 0u) {
+        return 1.0;
     }
-    return clamp(1.0 - smoothstep(0.05, 0.92, occ), 0.0, 1.0);
+    let inv_rd = safe_inv_dir(sun_dir);
+    let t_max = max(light_u.dir_shadow_splits.w, 64.0);
+
+    var stack: array<u32, 32>;
+    var sp = 0u;
+    let root = bvh_nodes[0u];
+    let root_hit = ray_aabb_slab(world_pos, inv_rd, root.aabb_min, root.aabb_max, 0.02, t_max);
+    if (root_hit.x <= root_hit.y) {
+        stack[0u] = 0u;
+        sp = 1u;
+    }
+
+    var trans = 1.0;
+    while (sp > 0u) {
+        sp = sp - 1u;
+        let idx = stack[sp];
+        if (idx >= node_count) {
+            continue;
+        }
+        let node = bvh_nodes[idx];
+        let is_leaf = (node.node_meta & 0x80000000u) != 0u;
+        if (is_leaf) {
+            if ((node.node_meta & BVH_LEAF_FLAG_NO_SHADOW) != 0u) {
+                continue;
+            }
+            let hit = ray_aabb_slab(world_pos, inv_rd, node.aabb_min, node.aabb_max, 0.02, t_max);
+            if (hit.x <= hit.y) {
+                let max_op = f32(node.node_meta & 0xFFu) / 255.0;
+                trans = trans * (1.0 - clamp(max_op * 1.05, 0.0, 1.0));
+                if (trans < 0.03) {
+                    return 0.0;
+                }
+            }
+        } else {
+            let left_idx = node.left_or_cluster;
+            let right_idx = left_idx + 1u;
+            var hit_l = vec2<f32>(1.0, 0.0);
+            var hit_r = vec2<f32>(1.0, 0.0);
+            if (left_idx < node_count) {
+                let nl = bvh_nodes[left_idx];
+                hit_l = ray_aabb_slab(world_pos, inv_rd, nl.aabb_min, nl.aabb_max, 0.02, t_max);
+            }
+            if (right_idx < node_count) {
+                let nr = bvh_nodes[right_idx];
+                hit_r = ray_aabb_slab(world_pos, inv_rd, nr.aabb_min, nr.aabb_max, 0.02, t_max);
+            }
+            let ok_l = hit_l.x <= hit_l.y;
+            let ok_r = hit_r.x <= hit_r.y;
+            if (ok_l && ok_r) {
+                if (hit_l.x < hit_r.x) {
+                    if (sp + 1u < 32u) { stack[sp] = right_idx; sp = sp + 1u; }
+                    if (sp + 1u < 32u) { stack[sp] = left_idx; sp = sp + 1u; }
+                } else {
+                    if (sp + 1u < 32u) { stack[sp] = left_idx; sp = sp + 1u; }
+                    if (sp + 1u < 32u) { stack[sp] = right_idx; sp = sp + 1u; }
+                }
+            } else if (ok_l && sp + 1u < 32u) {
+                stack[sp] = left_idx; sp = sp + 1u;
+            } else if (ok_r && sp + 1u < 32u) {
+                stack[sp] = right_idx; sp = sp + 1u;
+            }
+        }
+    }
+    return clamp(trans, 0.0, 1.0);
 }
 
 // O(1) direct MBOIT Volumetric Shadow lookup by packed `vol_slot` (0..13)
 fn sample_mboit_vol_shadow_slot_direct_vs(vol_slot: u32, world_pos: vec3<f32>) -> f32 {
-    if (vol_slot >= 15u || (vol_u.counts.z & 4u) == 0u) {
-        return 1.0;
-    }
-    let slot_count = arrayLength(&vol_shadow_slots);
-    if (vol_slot >= slot_count) {
+    if (vol_slot >= 14u || (vol_u.counts.z & 4u) == 0u) {
         return 1.0;
     }
     let sl = vol_shadow_slots[vol_slot];
@@ -217,7 +267,7 @@ fn sample_mboit_vol_shadow_slot_direct_vs(vol_slot: u32, world_pos: vec3<f32>) -
 
 // O(1) fast-path Sun MBOIT Volumetric Shadow lookup (Sun Ortho slot is always index 0 with meta.x == 0xFFFFu)
 fn sample_mboit_sun_vol_shadow_vs(world_pos: vec3<f32>) -> f32 {
-    if ((vol_u.counts.z & 4u) == 0u || arrayLength(&vol_shadow_slots) == 0u) {
+    if ((vol_u.counts.z & 4u) == 0u) {
         return 1.0;
     }
     let sl = vol_shadow_slots[0u];
@@ -319,7 +369,7 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
             let p2 = mix(p1, 1.0 / (4.0 * VOL_PI), 0.65);
             var vis = 1.0;
             if (receive_shadows) {
-                vis = sample_dir_voxel_shadow_vs(world_pos, sun_dir_w) * sample_mboit_sun_vol_shadow_vs(world_pos);
+                vis = sample_dir_bvh_shadow_vs(world_pos, sun_dir_w) * sample_mboit_sun_vol_shadow_vs(world_pos);
             }
             let energy = vis * p1 + pow(max(vis, 0.0), 0.35) * p2 * (multi_scatter * 0.65);
             in_scatter = in_scatter + sun_l.color_intensity.rgb * energy;
@@ -409,7 +459,7 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // 3. Unified Indirect GI: single 6-face L1 Surfel fetch + Sky L2 SH
+    // 3. Unified Indirect GI: O(1) 4-level World RC Clipmap SH + Sky L2 SH
     let indirect = eval_vol_splat_indirect_gi(world_pos) * vol_u.params_b.x;
     in_scatter = in_scatter + indirect;
 

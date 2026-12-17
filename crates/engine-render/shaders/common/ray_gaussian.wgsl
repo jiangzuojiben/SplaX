@@ -1,5 +1,5 @@
 // Shared 8-Splat Sub-Cluster BVH + Singularity-Free Adjugate Ray-Gaussian Shadow Intersection Library.
-// Used by `rt_shadow_trace.wgsl`, `megalights_trace.wgsl`, `surfel_gi.wgsl`, and `volfog_inject.wgsl`.
+// Used by `rt_shadow_trace.wgsl`, `rt_glossy_trace.wgsl`, `megalights_trace.wgsl`, `world_rc.wgsl`, `vol_splat_shade.wgsl`, and `volfog_inject.wgsl`.
 //
 // Hierarchy per 256-splat `SplatClusterGpu`:
 //   - TLAS (`ShadowBvhNodeGpu`, 32B): World-space SAH-Binned BVH2 over active clusters.
@@ -10,6 +10,13 @@
 
 const SUB_CLUSTER_BUCKET_STRIDE: u32 = 36u; // 4 macro groups + 32 leaf buckets of 8 splats
 const SUB_CLUSTER_PERM_WORDS: u32 = 64u;    // 256 x u8 packed into 64 u32 words
+
+// Leaf flags packed into `ShadowBvhNodeGpu.node_meta` bits [8..16]:
+const BVH_LEAF_FLAG_WORLD_LIVE: u32 = 1u << 8u;
+const BVH_LEAF_FLAG_DYNAMIC: u32 = 1u << 9u;
+const BVH_LEAF_FLAG_OPAQUE_ONLY: u32 = 1u << 10u;
+const BVH_LEAF_FLAG_NO_SHADOW: u32 = 1u << 11u;
+const BVH_LEAF_FLAG_NO_GI: u32 = 1u << 12u;
 
 struct ShadowBvhNodeGpu {
     aabb_min: vec3<f32>,
@@ -22,6 +29,71 @@ struct QuantizedAabb8B {
     min_xyz_max_x: u32, // [min_x:u8 | min_y:u8 | min_z:u8 | max_x:u8]
     max_yz_meta: u32,   // [max_y:u8 | max_z:u8 | (count_u4 | (max_op_q4 << 4)) | flags:u8]
 };
+
+// Option 2B 8-byte pre-baked surfel card per 8-splat bucket (32) and 64-splat macro-group (4) = 288 B / cluster.
+struct BucketSurfel8B {
+    // Shared-exponent HDR linear RGB9E5 (linear albedo + emissive)
+    rgb9e5_rad: u32,
+    // bits[0..8]=oct_x, bits[8..16]=oct_y (instance-local normal), bits[16..24]=fill_u8, bits[24..32]=sphere_ratio_u8
+    oct16_fill_sph: u32,
+};
+
+fn pack_rgb9e5(rgb_in: vec3<f32>) -> u32 {
+    let safe_in = vec3<f32>(
+        select(0.0, rgb_in.r, rgb_in.r > 0.0),
+        select(0.0, rgb_in.g, rgb_in.g > 0.0),
+        select(0.0, rgb_in.b, rgb_in.b > 0.0),
+    );
+    let rgb = min(safe_in, vec3<f32>(65408.0));
+    let max_c = max(max(rgb.r, rgb.g), rgb.b);
+    if (!(max_c > 1e-7)) {
+        return 0u;
+    }
+    let exp_shared = clamp(i32(floor(log2(max_c))) + 16, 0, 31);
+    let denom = exp2(f32(exp_shared - 15 - 9));
+    let rm = min(u32(floor(rgb.r / denom + 0.5)), 511u);
+    let gm = min(u32(floor(rgb.g / denom + 0.5)), 511u);
+    let bm = min(u32(floor(rgb.b / denom + 0.5)), 511u);
+    return rm | (gm << 9u) | (bm << 18u) | (u32(exp_shared) << 27u);
+}
+
+fn unpack_rgb9e5(bits: u32) -> vec3<f32> {
+    if (bits == 0u) {
+        return vec3<f32>(0.0);
+    }
+    let exp_shared = i32((bits >> 27u) & 0x1Fu);
+    let scale = exp2(f32(exp_shared - 15 - 9));
+    let r = f32(bits & 0x1FFu);
+    let g = f32((bits >> 9u) & 0x1FFu);
+    let b = f32((bits >> 18u) & 0x1FFu);
+    return vec3<f32>(r, g, b) * scale;
+}
+
+fn oct_encode_u16(n_in: vec3<f32>) -> u32 {
+    let len2 = dot(n_in, n_in);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), n_in * inverseSqrt(len2), len2 > 1e-6);
+    var p = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    if (n.z < 0.0) {
+        let sx = select(-1.0, 1.0, p.x >= 0.0);
+        let sy = select(-1.0, 1.0, p.y >= 0.0);
+        p = (vec2<f32>(1.0) - abs(p.yx)) * vec2<f32>(sx, sy);
+    }
+    let uv = clamp(p * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+    let ox = u32(round(uv.x * 255.0)) & 0xFFu;
+    let oy = u32(round(uv.y * 255.0)) & 0xFFu;
+    return ox | (oy << 8u);
+}
+
+fn oct_decode_u16(bits: u32) -> vec3<f32> {
+    let uv = vec2<f32>(f32(bits & 0xFFu), f32((bits >> 8u) & 0xFFu)) * (1.0 / 255.0);
+    let f = uv * 2.0 - vec2<f32>(1.0);
+    var n = vec3<f32>(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    let t = max(-n.z, 0.0);
+    n.x = n.x + select(t, -t, n.x >= 0.0);
+    n.y = n.y + select(t, -t, n.y >= 0.0);
+    let len2 = dot(n, n);
+    return select(vec3<f32>(0.0, 1.0, 0.0), n * inverseSqrt(len2), len2 > 1e-6);
+}
 
 struct RayHitGaussian {
     t: f32,

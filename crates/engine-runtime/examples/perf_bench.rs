@@ -21,6 +21,10 @@ struct BenchConfig {
     filter: Option<String>,
     mode: String,
     json_out: Option<PathBuf>,
+    project_dir: Option<PathBuf>,
+    custom_scene: Option<String>,
+    custom_play: Option<bool>,
+    no_orbit: bool,
 }
 
 impl BenchConfig {
@@ -32,6 +36,10 @@ impl BenchConfig {
             filter: None,
             mode: "all".to_string(),
             json_out: None,
+            project_dir: None,
+            custom_scene: None,
+            custom_play: None,
+            no_orbit: false,
         };
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut i = 0;
@@ -73,6 +81,27 @@ impl BenchConfig {
                         i += 1;
                     }
                 }
+                "--project" => {
+                    if let Some(v) = args.get(i + 1) {
+                        cfg.project_dir = Some(PathBuf::from(v));
+                        i += 1;
+                    }
+                }
+                "--scene" => {
+                    if let Some(v) = args.get(i + 1) {
+                        cfg.custom_scene = Some(v.clone());
+                        i += 1;
+                    }
+                }
+                "--play" => {
+                    cfg.custom_play = Some(true);
+                }
+                "--edit" => {
+                    cfg.custom_play = Some(false);
+                }
+                "--no-orbit" => {
+                    cfg.no_orbit = true;
+                }
                 _ => {}
             }
             i += 1;
@@ -110,7 +139,25 @@ struct ScenarioReport {
     gpu_unaccounted_ms: f32,
     pass_60fps: bool,
     top_gpu_passes: Vec<(String, f32)>,
+    all_gpu_passes: Vec<(String, f32)>,
     top_cpu_stages: Vec<(String, f32)>,
+    scene_bounds_min: [f32; 3],
+    scene_bounds_max: [f32; 3],
+    bvh_leaf_stats: BvhLeafStats,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+struct BvhLeafStats {
+    total_clusters: usize,
+    subdivided_parent_clusters: usize,
+    active_bvh_leaves: usize,
+    active_instances: usize,
+    leaf_max_axis_p50: f32,
+    leaf_max_axis_p75: f32,
+    leaf_max_axis_p95: f32,
+    leaf_max_axis_max: f32,
+    avg_overlapping_leaves_per_leaf: f32,
+    max_overlapping_leaves_per_leaf: usize,
 }
 
 fn percentile(sorted: &[f32], p: f32) -> f32 {
@@ -140,8 +187,8 @@ enum StressAugment {
 }
 
 struct ScenarioSpec {
-    name: &'static str,
-    scene: &'static str,
+    name: String,
+    scene: String,
     play_mode: bool,
     orbit_camera: bool,
     augment: StressAugment,
@@ -363,9 +410,10 @@ fn augment_host(host: &mut EngineHost, gpu: &GpuContext, augment: StressAugment)
 }
 
 fn run_scenario(gpu: &GpuContext, spec: &ScenarioSpec, cfg: &BenchConfig) -> ScenarioReport {
-    let scene_path = Path::new(spec.scene);
+    let scene_path = Path::new(&spec.scene);
     let output_format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let project = ProjectContext::open_dir(Path::new(".")).expect("open workspace project");
+    let project_root = cfg.project_dir.as_deref().unwrap_or_else(|| Path::new("."));
+    let project = ProjectContext::open_dir(project_root).expect("open workspace project");
     let mut host = EngineHost::new_with_project(
         &gpu.device,
         &gpu.queue,
@@ -575,14 +623,15 @@ fn run_scenario(gpu: &GpuContext, spec: &ScenarioSpec, cfg: &BenchConfig) -> Sce
         .map(|s| (s.name.clone(), s.avg_ms))
         .collect();
 
-    let mut top_gpu_passes: Vec<(String, f32)> = gpu_pass_acc
+    let mut all_gpu_passes: Vec<(String, f32)> = gpu_pass_acc
         .into_iter()
         .map(|(k, v)| {
             let avg = v.iter().sum::<f32>() / v.len().max(1) as f32;
             (k, avg)
         })
         .collect();
-    top_gpu_passes.sort_by(|a, b| b.1.total_cmp(&a.1));
+    all_gpu_passes.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut top_gpu_passes = all_gpu_passes.clone();
     top_gpu_passes.truncate(15);
 
     let avg = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
@@ -611,10 +660,111 @@ fn run_scenario(gpu: &GpuContext, spec: &ScenarioSpec, cfg: &BenchConfig) -> Sce
 
     let splat_count = host.pool.splat_count;
     let entity_count = host.active_world().entity_ids().len();
+    let scene_bounds_min = host.state.bounds_min.to_array();
+    let scene_bounds_max = host.state.bounds_max.to_array();
+
+    // Compute ShadowBvh leaf cluster statistics (for Option 2B feasibility & SPXG v2 parent audit)
+    let bvh_leaf_stats = {
+        use engine_gpu::splat_pool::CLUSTER_FLAG_SUBDIVIDED;
+        use engine_splat::types::{
+            INSTANCE_FLAG_ACTIVE, INSTANCE_FLAG_NO_SHADOW,
+            INSTANCE_FLAG_VOLUMETRIC_MEDIA, INSTANCE_FLAG_WORLD_SPACE_LIVE,
+        };
+        let clusters = &host.pool.clusters_cpu;
+        let instances = &host.pool.instances_cpu;
+        let active_instances = instances
+            .iter()
+            .filter(|inst| (inst.entity_id_flags[2] & INSTANCE_FLAG_ACTIVE) != 0)
+            .count();
+        let mut subdivided_parent_clusters = 0usize;
+        let mut leaf_aabbs: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        let mut max_axes: Vec<f32> = Vec::new();
+        for c in clusters {
+            if c.count() == 0 {
+                continue;
+            }
+            if (c.flags() & CLUSTER_FLAG_SUBDIVIDED) != 0 {
+                subdivided_parent_clusters += 1;
+                continue;
+            }
+            let Some(inst) = instances.get(c.instance_idx as usize) else {
+                continue;
+            };
+            let iflags = inst.entity_id_flags[2];
+            if (iflags & INSTANCE_FLAG_ACTIVE) == 0
+                || (iflags & (INSTANCE_FLAG_VOLUMETRIC_MEDIA | INSTANCE_FLAG_NO_SHADOW)) != 0
+            {
+                continue;
+            }
+            let lmin = Vec3::from(c.aabb_min);
+            let lmax = Vec3::from(c.aabb_max);
+            if !lmin.is_finite() || !lmax.is_finite() || lmin.x > lmax.x {
+                continue;
+            }
+            let (wmin, wmax) = if (iflags & INSTANCE_FLAG_WORLD_SPACE_LIVE) != 0 {
+                (lmin, lmax)
+            } else {
+                let m = glam::Mat4::from_cols_array_2d(&inst.model);
+                let center = (lmin + lmax) * 0.5;
+                let half = (lmax - lmin) * 0.5;
+                let wc = m.transform_point3(center);
+                let ax = m.x_axis.truncate().abs() * half.x;
+                let ay = m.y_axis.truncate().abs() * half.y;
+                let az = m.z_axis.truncate().abs() * half.z;
+                let wh = ax + ay + az;
+                (wc - wh, wc + wh)
+            };
+            let ext = wmax - wmin;
+            max_axes.push(ext.x.max(ext.y).max(ext.z));
+            leaf_aabbs.push((wmin.to_array(), wmax.to_array()));
+        }
+        max_axes.sort_by(|a, b| a.total_cmp(b));
+        // Exact sweep-and-prune overlap count along X axis
+        let mut order: Vec<usize> = (0..leaf_aabbs.len()).collect();
+        order.sort_by(|&a, &b| leaf_aabbs[a].0[0].total_cmp(&leaf_aabbs[b].0[0]));
+        let mut overlap_counts = vec![0usize; leaf_aabbs.len()];
+        for i in 0..order.len() {
+            let a = order[i];
+            let (amin, amax) = leaf_aabbs[a];
+            for j in (i + 1)..order.len() {
+                let b = order[j];
+                let (bmin, bmax) = leaf_aabbs[b];
+                if bmin[0] > amax[0] {
+                    break;
+                }
+                if amin[1] <= bmax[1]
+                    && amax[1] >= bmin[1]
+                    && amin[2] <= bmax[2]
+                    && amax[2] >= bmin[2]
+                {
+                    overlap_counts[a] += 1;
+                    overlap_counts[b] += 1;
+                }
+            }
+        }
+        let avg_overlap = if overlap_counts.is_empty() {
+            0.0
+        } else {
+            overlap_counts.iter().sum::<usize>() as f32 / overlap_counts.len() as f32
+        };
+        let max_overlap = overlap_counts.iter().copied().max().unwrap_or(0);
+        BvhLeafStats {
+            total_clusters: clusters.len(),
+            subdivided_parent_clusters,
+            active_bvh_leaves: leaf_aabbs.len(),
+            active_instances,
+            leaf_max_axis_p50: percentile(&max_axes, 0.50),
+            leaf_max_axis_p75: percentile(&max_axes, 0.75),
+            leaf_max_axis_p95: percentile(&max_axes, 0.95),
+            leaf_max_axis_max: max_axes.last().copied().unwrap_or(0.0),
+            avg_overlapping_leaves_per_leaf: avg_overlap,
+            max_overlapping_leaves_per_leaf: max_overlap,
+        }
+    };
 
     ScenarioReport {
-        name: spec.name.to_string(),
-        scene: spec.scene.to_string(),
+        name: spec.name.clone(),
+        scene: spec.scene.clone(),
         width: cfg.width,
         height: cfg.height,
         splat_count,
@@ -640,7 +790,11 @@ fn run_scenario(gpu: &GpuContext, spec: &ScenarioSpec, cfg: &BenchConfig) -> Sce
         gpu_unaccounted_ms,
         pass_60fps: pipelined_avg_ms <= 16.67 && pipelined_p95_ms <= 16.67 && gpu_prof_p95_ms <= 16.67,
         top_gpu_passes,
+        all_gpu_passes,
         top_cpu_stages,
+        scene_bounds_min,
+        scene_bounds_max,
+        bvh_leaf_stats,
     }
 }
 
@@ -659,191 +813,91 @@ fn main() {
     );
 
     let mut specs: Vec<ScenarioSpec> = Vec::new();
+    if let Some(ref custom_scene) = cfg.custom_scene {
+        let orbit = !cfg.no_orbit;
+        match cfg.custom_play {
+            Some(play_mode) => {
+                specs.push(ScenarioSpec {
+                    name: if play_mode {
+                        "custom_play".to_string()
+                    } else {
+                        "custom_edit".to_string()
+                    },
+                    scene: custom_scene.clone(),
+                    play_mode,
+                    orbit_camera: orbit,
+                    augment: StressAugment::None,
+                });
+            }
+            None => {
+                specs.push(ScenarioSpec {
+                    name: "custom_edit".to_string(),
+                    scene: custom_scene.clone(),
+                    play_mode: false,
+                    orbit_camera: orbit,
+                    augment: StressAugment::None,
+                });
+                specs.push(ScenarioSpec {
+                    name: "custom_play".to_string(),
+                    scene: custom_scene.clone(),
+                    play_mode: true,
+                    orbit_camera: orbit,
+                    augment: StressAugment::None,
+                });
+            }
+        }
+    } else {
+    let mk = |name: &str, scene: &str, play_mode: bool, orbit_camera: bool, augment: StressAugment| {
+        ScenarioSpec {
+            name: name.to_string(),
+            scene: scene.to_string(),
+            play_mode,
+            orbit_camera,
+            augment,
+        }
+    };
     if cfg.mode == "all" || cfg.mode == "scenes" {
         specs.extend([
-            ScenarioSpec {
-                name: "bistro_showcase",
-                scene: "scenes/bistro_showcase.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::None,
-            },
-            ScenarioSpec {
-                name: "sponza_showcase",
-                scene: "scenes/sponza_showcase.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::None,
-            },
-            ScenarioSpec {
-                name: "painterly_impasto",
-                scene: "scenes/painterly_impasto_showcase.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::None,
-            },
-            ScenarioSpec {
-                name: "pbr_lighting",
-                scene: "scenes/pbr_lighting_showcase.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::None,
-            },
-            ScenarioSpec {
-                name: "dual_track_volumetric",
-                scene: "scenes/dual_track_volumetric_showcase.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::None,
-            },
-            ScenarioSpec {
-                name: "smolder_volumetric",
-                scene: "scenes/smolder_volumetric_showcase.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::None,
-            },
-            ScenarioSpec {
-                name: "mpm_stress_lab",
-                scene: "scenes/mpm_stress_lab.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::MpmImpulses,
-            },
-            ScenarioSpec {
-                name: "living_world",
-                scene: "scenes/living_world.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::None,
-            },
-            ScenarioSpec {
-                name: "chemistry_destruct",
-                scene: "scenes/chemistry_destruct_lab.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::None,
-            },
-            ScenarioSpec {
-                name: "vfx_contact_lab",
-                scene: "scenes/vfx_contact_lab.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::None,
-            },
-            ScenarioSpec {
-                name: "wind_field_lab",
-                scene: "scenes/wind_field_lab.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::None,
-            },
-            ScenarioSpec {
-                name: "diorama_micro_motion",
-                scene: "scenes/diorama_micro_motion_lab.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::None,
-            },
+            mk("bistro_showcase", "scenes/bistro_showcase.ron", true, true, StressAugment::None),
+            mk("sponza_showcase", "scenes/sponza_showcase.ron", true, true, StressAugment::None),
+            mk("painterly_impasto", "scenes/painterly_impasto_showcase.ron", true, true, StressAugment::None),
+            mk("pbr_lighting", "scenes/pbr_lighting_showcase.ron", true, true, StressAugment::None),
+            mk("dual_track_volumetric", "scenes/dual_track_volumetric_showcase.ron", true, true, StressAugment::None),
+            mk("smolder_volumetric", "scenes/smolder_volumetric_showcase.ron", true, true, StressAugment::None),
+            mk("mpm_stress_lab", "scenes/mpm_stress_lab.ron", true, true, StressAugment::MpmImpulses),
+            mk("living_world", "scenes/living_world.ron", true, true, StressAugment::None),
+            mk("chemistry_destruct", "scenes/chemistry_destruct_lab.ron", true, true, StressAugment::None),
+            mk("vfx_contact_lab", "scenes/vfx_contact_lab.ron", true, true, StressAugment::None),
+            mk("wind_field_lab", "scenes/wind_field_lab.ron", true, true, StressAugment::None),
+            mk("diorama_micro_motion", "scenes/diorama_micro_motion_lab.ron", true, true, StressAugment::None),
         ]);
     }
     if cfg.mode == "all" || cfg.mode == "extreme" {
         specs.extend([
-            ScenarioSpec {
-                name: "EXTREME_bistro_mega_lights",
-                scene: "scenes/bistro_showcase.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::OrbitAndExtraLights {
-                    point_lights: 96,
-                    spot_lights: 16,
-                    area_lights: 24,
-                    cast_shadows: true,
-                },
-            },
-            ScenarioSpec {
-                name: "EXTREME_bistro_painterly",
-                scene: "scenes/bistro_showcase.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::PainterlyImpasto,
-            },
-            ScenarioSpec {
-                name: "EXTREME_pbr_256_lights",
-                scene: "scenes/pbr_lighting_showcase.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::OrbitAndExtraLights {
-                    point_lights: 220,
-                    spot_lights: 36,
-                    area_lights: 32,
-                    cast_shadows: true,
-                },
-            },
-            ScenarioSpec {
-                name: "EXTREME_ecs_2000_world",
-                scene: "scenes/living_world.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::EcsWorldStress {
-                    extra_entities: 2000,
-                    point_lights: 64,
-                    area_lights: 16,
-                    mpm_impulses: false,
-                },
-            },
-            ScenarioSpec {
-                name: "EXTREME_bistro_raw_pbr_1080p",
-                scene: "scenes/bistro_showcase.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::NativeRawPbrMega {
-                    upscaler: UpscalerMode::Taa,
-                    render_scale: 1.0,
-                    point_lights: 128,
-                    spot_lights: 16,
-                    area_lights: 24,
-                    vol_fog: true,
-                },
-            },
-            ScenarioSpec {
-                name: "EXTREME_sponza_raw_pbr_1080p",
-                scene: "scenes/sponza_showcase.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::NativeRawPbrMega {
-                    upscaler: UpscalerMode::Fsr2Temporal,
-                    render_scale: 0.75,
-                    point_lights: 64,
-                    spot_lights: 12,
-                    area_lights: 16,
-                    vol_fog: true,
-                },
-            },
-            ScenarioSpec {
-                name: "EXTREME_bistro_paint_mega",
-                scene: "scenes/bistro_showcase.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::PainterlyMegaLights {
-                    point_lights: 96,
-                    area_lights: 16,
-                    vol_fog: true,
-                },
-            },
-            ScenarioSpec {
-                name: "EXTREME_all_systems_mega",
-                scene: "scenes/living_world.ron",
-                play_mode: true,
-                orbit_camera: true,
-                augment: StressAugment::EcsWorldStress {
-                    extra_entities: 2000,
-                    point_lights: 96,
-                    area_lights: 24,
-                    mpm_impulses: true,
-                },
-            },
+            mk("EXTREME_bistro_mega_lights", "scenes/bistro_showcase.ron", true, true, StressAugment::OrbitAndExtraLights {
+                point_lights: 96, spot_lights: 16, area_lights: 24, cast_shadows: true,
+            }),
+            mk("EXTREME_bistro_painterly", "scenes/bistro_showcase.ron", true, true, StressAugment::PainterlyImpasto),
+            mk("EXTREME_pbr_256_lights", "scenes/pbr_lighting_showcase.ron", true, true, StressAugment::OrbitAndExtraLights {
+                point_lights: 220, spot_lights: 36, area_lights: 32, cast_shadows: true,
+            }),
+            mk("EXTREME_ecs_2000_world", "scenes/living_world.ron", true, true, StressAugment::EcsWorldStress {
+                extra_entities: 2000, point_lights: 64, area_lights: 16, mpm_impulses: false,
+            }),
+            mk("EXTREME_bistro_raw_pbr_1080p", "scenes/bistro_showcase.ron", true, true, StressAugment::NativeRawPbrMega {
+                upscaler: UpscalerMode::Taa, render_scale: 1.0, point_lights: 128, spot_lights: 16, area_lights: 24, vol_fog: true,
+            }),
+            mk("EXTREME_sponza_raw_pbr_1080p", "scenes/sponza_showcase.ron", true, true, StressAugment::NativeRawPbrMega {
+                upscaler: UpscalerMode::Fsr2Temporal, render_scale: 0.75, point_lights: 64, spot_lights: 12, area_lights: 16, vol_fog: true,
+            }),
+            mk("EXTREME_bistro_paint_mega", "scenes/bistro_showcase.ron", true, true, StressAugment::PainterlyMegaLights {
+                point_lights: 96, area_lights: 16, vol_fog: true,
+            }),
+            mk("EXTREME_all_systems_mega", "scenes/living_world.ron", true, true, StressAugment::EcsWorldStress {
+                extra_entities: 2000, point_lights: 96, area_lights: 24, mpm_impulses: true,
+            }),
         ]);
+    }
     }
 
     let mut reports = Vec::new();
@@ -877,11 +931,26 @@ fn main() {
             let gpu_str: Vec<String> = r
                 .top_gpu_passes
                 .iter()
-                .take(8)
+                .take(12)
                 .map(|(n, ms)| format!("{n}={ms:.2}ms"))
                 .collect();
             println!("   GPU top: {}", gpu_str.join(", "));
         }
+        println!(
+            "   Bounds: min={:?} max={:?} | BVH: total_clusters={} subdivided_parents={} active_leaves={} active_insts={} | leaf_max_axis P50={:.2}m P75={:.2}m P95={:.2}m Max={:.2}m | overlap avg={:.2} max={}",
+            r.scene_bounds_min,
+            r.scene_bounds_max,
+            r.bvh_leaf_stats.total_clusters,
+            r.bvh_leaf_stats.subdivided_parent_clusters,
+            r.bvh_leaf_stats.active_bvh_leaves,
+            r.bvh_leaf_stats.active_instances,
+            r.bvh_leaf_stats.leaf_max_axis_p50,
+            r.bvh_leaf_stats.leaf_max_axis_p75,
+            r.bvh_leaf_stats.leaf_max_axis_p95,
+            r.bvh_leaf_stats.leaf_max_axis_max,
+            r.bvh_leaf_stats.avg_overlapping_leaves_per_leaf,
+            r.bvh_leaf_stats.max_overlapping_leaves_per_leaf,
+        );
         if !r.top_cpu_stages.is_empty() {
             let cpu_str: Vec<String> = r
                 .top_cpu_stages

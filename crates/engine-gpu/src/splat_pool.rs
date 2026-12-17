@@ -2,9 +2,10 @@ use bytemuck::{Pod, Zeroable};
 pub use engine_splat::types::{
     GpuInstance, GstexInstanceMetaGpu, GstexMaterialLayer, INSTANCE_FLAG_ACTIVE,
     INSTANCE_FLAG_HAS_GSTEX, INSTANCE_FLAG_HAS_PBR_SIDEBAND, INSTANCE_FLAG_MAT_OVERRIDE,
-    INSTANCE_FLAG_NO_SHADOW, INSTANCE_FLAG_OCT12_NORMALS, INSTANCE_FLAG_PER_SPLAT_MAT,
-    INSTANCE_FLAG_TINT_OVERRIDE, INSTANCE_FLAG_VOLUMETRIC_MEDIA, INSTANCE_FLAG_WORLD_SPACE_LIVE,
-    MaterialGpu, PbrInstanceMetaGpu, SPLAT_KIND_VOLUMETRIC_MEDIA, SplatCompact32B, SplatGstexUvGpu,
+    INSTANCE_FLAG_NO_GI, INSTANCE_FLAG_NO_SHADOW, INSTANCE_FLAG_OCT12_NORMALS,
+    INSTANCE_FLAG_PER_SPLAT_MAT, INSTANCE_FLAG_TINT_OVERRIDE, INSTANCE_FLAG_VOLUMETRIC_MEDIA,
+    INSTANCE_FLAG_WORLD_SPACE_LIVE, MaterialGpu, PbrInstanceMetaGpu, SPLAT_KIND_VOLUMETRIC_MEDIA,
+    SplatCompact32B, SplatGstexUvGpu,
 };
 use engine_splat::types::{ProjectedSplat, ShInstanceMetaGpu, SplatGpu, SplatSliceHandle};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -1723,12 +1724,19 @@ impl GpuSplatPool {
             if vol_relevant_changed {
                 self.recompute_vol_caches();
             }
-            if self.use_live {
-                // In Play mode, promote moving props to dynamic shadow overlay once so subsequent
-                // frames never rebake the static architecture shadow map!
-                self.mark_instance_dynamic_shadow(instance_idx);
-            } else {
-                self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
+            // Instances excluded from BOTH shadows and GI (e.g. rotating celestial/sky backdrops)
+            // never affect ShadowBvh, Surfel GI, or World RC when moved — skip shadow/GI invalidation!
+            let mask_exempt = INSTANCE_FLAG_NO_SHADOW | INSTANCE_FLAG_NO_GI;
+            let shadow_gi_exempt = (old.entity_id_flags[2] & mask_exempt) == mask_exempt
+                && (instance.entity_id_flags[2] & mask_exempt) == mask_exempt;
+            if !shadow_gi_exempt {
+                if self.use_live {
+                    // In Play mode, promote moving props to dynamic shadow overlay once so subsequent
+                    // frames never rebake the static architecture shadow map!
+                    self.mark_instance_dynamic_shadow(instance_idx);
+                } else {
+                    self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
+                }
             }
         }
         true
@@ -2426,10 +2434,20 @@ impl GpuSplatPool {
                 let ey = (0.5 * (aabb_max[1] - aabb_min[1])).max(0.0);
                 let ez = (0.5 * (aabb_max[2] - aabb_min[2])).max(0.0);
                 let sphere_radius = (ex * ex + ey * ey + ez * ez).sqrt();
-                let max_scale = (sphere_radius * 0.25).max(1e-3);
                 let mut sub_off = 0usize;
                 while sub_off < len {
                     let sub_len = (len - sub_off).min(CLUSTER_SIZE as usize);
+                    // Tight per-splat `max_scale` from L1-resident slice (avoids `sphere_radius * 0.25` bloat!)
+                    let mut max_scale = 1e-3f32;
+                    let sub_slice = &slice[off + sub_off..off + sub_off + sub_len];
+                    for sp in sub_slice {
+                        let s_rad = sp.cov0_color[0]
+                            .max(sp.cov1_kind[0])
+                            .max(sp.cov1_kind[2])
+                            .max(0.0)
+                            .sqrt();
+                        max_scale = max_scale.max(s_rad);
+                    }
                     self.clusters_cpu.push(SplatClusterGpu {
                         aabb_min,
                         max_scale,
@@ -2474,12 +2492,45 @@ impl GpuSplatPool {
         let end_new_cluster = self.clusters_cpu.len() as u32;
         self.record_instance_cluster_range(instance_idx, first_new_cluster as u32, end_new_cluster);
 
-        // Atomically mark every completed parent cluster as SUBDIVIDED so GPU cullers skip it!
+        // Atomically mark every completed parent cluster as SUBDIVIDED so GPU cullers skip it,
+        // and retire its splats' `splat_instance_ids` to `u32::MAX` so flat per-splat passes
+        // (especially `cs_surfel_inject`, which is at 8/8 WebGPU storage buffers) never double-inject
+        // retired coarse parent splats alongside resident leaf splats!
         let mut dirty_parents: Vec<u32> = Vec::with_capacity(subdivided_parent_clusters.len());
+        let mut retired_splat_ranges: Vec<(usize, usize)> =
+            Vec::with_capacity(subdivided_parent_clusters.len());
         for &parent_cid in subdivided_parent_clusters {
             if let Some(p) = self.clusters_cpu.get_mut(parent_cid as usize) {
                 p.set_flag(CLUSTER_FLAG_SUBDIVIDED);
                 dirty_parents.push(parent_cid);
+                let s0 = p.first_splat as usize;
+                let s1 = s0
+                    .saturating_add(p.count() as usize)
+                    .min(self.splat_instance_ids_cpu.len());
+                if s0 < s1 {
+                    self.splat_instance_ids_cpu[s0..s1].fill(u32::MAX);
+                    retired_splat_ranges.push((s0, s1));
+                }
+            }
+        }
+        if !retired_splat_ranges.is_empty() {
+            retired_splat_ranges.sort_unstable_by_key(|&(s0, _)| s0);
+            let mut i = 0usize;
+            while i < retired_splat_ranges.len() {
+                let run_start = retired_splat_ranges[i].0;
+                let mut run_end = retired_splat_ranges[i].1;
+                i += 1;
+                while i < retired_splat_ranges.len() && retired_splat_ranges[i].0 <= run_end + 1024 {
+                    run_end = run_end.max(retired_splat_ranges[i].1);
+                    i += 1;
+                }
+                let id_off = (run_start as u64) * std::mem::size_of::<u32>() as u64;
+                write_buffer_chunked(
+                    queue,
+                    &self.splat_instance_ids_buf,
+                    id_off,
+                    bytemuck::cast_slice(&self.splat_instance_ids_cpu[run_start..run_end]),
+                );
             }
         }
 
@@ -3018,11 +3069,15 @@ fn build_clusters_for_slice(
                     };
                 }
             }
-            let inflate = (3.0 * s_rad + anim_pad).max(1e-3);
+            let inflate = [
+                (3.0 * s.cov0_color[0].max(0.0).sqrt() + anim_pad).max(1e-3),
+                (3.0 * s.cov1_kind[0].max(0.0).sqrt() + anim_pad).max(1e-3),
+                (3.0 * s.cov1_kind[2].max(0.0).sqrt() + anim_pad).max(1e-3),
+            ];
             if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
                 for k in 0..3 {
-                    aabb_min[k] = aabb_min[k].min(p[k] - inflate);
-                    aabb_max[k] = aabb_max[k].max(p[k] + inflate);
+                    aabb_min[k] = aabb_min[k].min(p[k] - inflate[k]);
+                    aabb_max[k] = aabb_max[k].max(p[k] + inflate[k]);
                 }
             }
             max_scale = max_scale.max(s_rad);
@@ -3729,5 +3784,32 @@ mod tests {
                 0
             );
         }
+        // Retired coarse parent splats [0..256] must have splat_instance_ids == u32::MAX
+        // so flat per-splat GI injection never double-injects them alongside leaf splats!
+        assert!(
+            stream_pool.splat_instance_ids_cpu[..256].iter().all(|&id| id == u32::MAX),
+            "subdivided parent cluster splats must retire splat_instance_ids to u32::MAX"
+        );
+        assert!(
+            stream_pool.splat_instance_ids_cpu[256..1280].iter().all(|&id| id == 0),
+            "active leaf splats must retain valid instance_idx"
+        );
+
+        // 3. Moving an instance excluded from BOTH shadows and GI must NOT bump shadow/GI versions
+        let mut sky_inst = GpuInstance::from_transform(99, glam::Mat4::IDENTITY, true)
+            .with_no_shadow(true)
+            .with_no_gi(true);
+        stream_pool.upload_instances(&gpu.device, &gpu.queue, &[sky_inst]);
+        stream_pool.set_use_live(true);
+        let sv_before = stream_pool.static_shadow_ver();
+        let dv_before = stream_pool.dynamic_shadow_ver();
+        sky_inst.model = glam::Mat4::from_rotation_y(0.25).to_cols_array_2d();
+        assert!(stream_pool.update_single_instance(&gpu.queue, 0, sky_inst));
+        assert_eq!(stream_pool.static_shadow_ver(), sv_before);
+        assert_eq!(
+            stream_pool.dynamic_shadow_ver(),
+            dv_before,
+            "NO_SHADOW|NO_GI backdrop rotation must not invalidate ShadowBvh or GI"
+        );
     }
 }

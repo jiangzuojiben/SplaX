@@ -1,4 +1,4 @@
-// Prepended with `common/pbr_brdf.wgsl` + `common/light_eval.wgsl` + `common/ltc_area.wgsl` + `common/volume_shadow.wgsl` + `common/surfel_clipmap.wgsl`.
+// Prepended with `common/pbr_brdf.wgsl` + `common/light_eval.wgsl` + `common/ltc_area.wgsl` + `common/volume_shadow.wgsl`.
 // Phase 3 Deferred Direct PBR Lighting Pass -> `direct_hdr` (Rgba16Float: .rgb = direct + emissive, .a = sun_shadow_vis).
 // Implements:
 // - Directional Sun: Compute 8-Splat Sub-Cluster BVH Ray-Gaussian Soft Shadows + 2x2 Joint-Bilateral Upsample
@@ -239,7 +239,7 @@ fn sample_rt_dir_shadow(px: vec2<i32>, dims: vec2<i32>, linear_depth: f32, n: ve
             let gpx = clamp(np * 2 + q_off, vec2<i32>(0), dims - vec2<i32>(1));
             let nd = textureLoad(gbuf_depth, gpx, 0).r;
             var w = 1e-6;
-            if (nd > 1e-4 && nd < 900.0) {
+            if (nd > 1e-4 && nd < 50000.0) {
                 let nn = decode_octahedral_normal(textureLoad(gbuf_normal, gpx, 0).xy);
                 let d_diff = abs(nd - linear_depth) / depth_sigma;
                 let dw = exp(-d_diff * d_diff);
@@ -307,7 +307,7 @@ fn sample_megalights_bilateral(px: vec2<i32>, dims: vec2<i32>, linear_depth: f32
             let gpx = clamp(np * 2 + q_off, vec2<i32>(0), dims - vec2<i32>(1));
             let nd = textureLoad(gbuf_depth, gpx, 0).r;
             var w = 1e-6;
-            if (nd > 1e-4 && nd < 900.0) {
+            if (nd > 1e-4 && nd < 50000.0) {
                 let nn = decode_octahedral_normal(textureLoad(gbuf_normal, gpx, 0).xy);
                 let d_diff = abs(nd - linear_depth) / depth_sigma;
                 let dw = exp(-d_diff * d_diff);

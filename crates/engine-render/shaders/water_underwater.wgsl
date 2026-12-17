@@ -90,7 +90,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let gdims = vec2<i32>(textureDimensions(gbuf_depth));
     let px = clamp(vec2<i32>(floor(sample_uv * vec2<f32>(gdims))), vec2<i32>(0), gdims - vec2<i32>(1));
     let raw_d = textureLoad(gbuf_depth, px, 0).r;
-    let scene_d = select(45.0, raw_d, raw_d > 1e-4 && raw_d < 900.0);
+    let scene_d = select(45.0, raw_d, raw_d > 1e-4 && raw_d < 50000.0);
 
     let orig_col = textureSampleLevel(scene_hdr_in, linear_clamp_sampler, in.uv, 0.0).rgb;
     var uw_col = textureSampleLevel(scene_hdr_in, linear_clamp_sampler, sample_uv, 0.0).rgb;

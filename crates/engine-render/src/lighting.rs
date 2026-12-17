@@ -66,6 +66,14 @@ pub const SURFEL_ATLAS_H: u32 = SURFEL_GRID_DIM * 2; // 64
 pub const SURFEL_ATLAS_D: u32 = SURFEL_GRID_DIM * SURFEL_CASCADES; // 128 (<= 256 WebGPU 3D limit)
 pub const SURFEL_TOTAL_DIRECTED_VOXELS: u32 = SURFEL_CASCADES * SURFEL_FACES * SURFEL_GRID_VOXELS; // 786432
 
+pub const WRC_CLIPMAP_LEVELS: u32 = 4;
+pub const WRC_CLIPMAP_DIM: u32 = 64;
+pub const WRC_ATLAS_DIM: u32 = 16;
+pub const WRC_MAX_PROBES: u32 = 65_536;
+pub const WRC_MAX_TRACE_PROBES: u32 = 4_096;
+pub const WRC_RAYS_PER_PROBE: u32 = 32;
+pub const WRC_MAX_DIRECT_LOCAL_LIGHTS: usize = 16;
+pub const WRC_MAX_DIRECT_AREA_LIGHTS: usize = 16;
 pub const WRC_C0_DIM: u32 = 64;
 pub const WRC_C1_DIM: u32 = 16;
 pub const WRC_C2_DIM: u32 = 8;
@@ -178,25 +186,129 @@ pub struct LightingUniform {
     pub rc_gi_params: [f32; 4],
 }
 
-/// 112-byte uniform for Dual-Tier World-Space 3D Radiance Cascades (Near RC + Low-Frequency Full-Scene Far RC).
+/// 272-byte uniform for Option 2B Phase 3: 4-Level Camera-Centered Sparse Rolling Clipmap World RC
+/// + Zero-`raw_splats` `BucketSurfel8B` Probe Ray Tracing + Tier 2 `mac64` Far Field.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct WorldRcUniform {
-    /// `[min_x, min_y, min_z, world_size]` of the Near World RC probe lattice.
-    pub bounds: [f32; 4],
-    /// Previous frame Near World RC bounds for `surfel_gi.wgsl` O(1) multi-bounce feedback.
-    pub prev_bounds: [f32; 4],
-    /// Strictly disjoint Near RC interval end distances `[t0_end, t1_end, t2_end, t3_end]`.
-    pub intervals: [f32; 4],
-    /// `[cascade_idx (0..3), probe_dim, oct_dim, prev_c1_sh_valid (0|1)]`
-    pub cascade_meta: [u32; 4],
-    /// `[render_w, render_h, max_c0_probes, flags (bit0=rc_active, bit1=far_rc_valid)]`
+    /// `[min_x, min_y, min_z, world_size]` for each clipmap level `C0..C3` (integer-cell snapped).
+    pub clip_bounds: [[f32; 4]; 4],
+    /// World-space integer grid origin `[ox, oy, oz, 0]` for each clipmap level `C0..C3` (toroidal `ic & 63`).
+    pub clip_origin: [[i32; 4]; 4],
+    /// Previous-frame clipmap bounds `[min_x, min_y, min_z, world_size]` for O(1) `wrc_clipmap_sh` multi-bounce lookup.
+    pub prev_clip_bounds: [[f32; 4]; 4],
+    /// Near-range grazing handover / ray `t_min` per clipmap level `[t_min_c0, t_min_c1, t_min_c2, t_min_c3]`.
+    pub ray_t_min: [f32; 4],
+    /// Tier-1 `surf8` -> Tier-2 `mac64` switch / primary ray `t_max` per clipmap level `[t_c0, t_c1, t_c2, t_c3]`.
+    pub ray_t_max: [f32; 4],
+    /// `[render_w, render_h, max_probes_per_frame, flags]`
+    /// `flags`: bit0=rc_active, bit1=prev_atlas_valid, bit2=mark_2x2_stride, bit3=force_reset, bit4=static_freeze
     pub screen_meta: [u32; 4],
-    /// World-locked full-scene Far World RC bounds `[min_x, min_y, min_z, far_world_size]`.
-    pub far_bounds: [f32; 4],
-    /// `[z_slice_start, z_slice_count, far_reset_flag, far_probe_dim (16)]`
-    pub far_meta: [u32; 4],
+    /// `[frame_tick, bvh_node_count, max_pool_probes, rays_per_probe]`
+    pub trace_meta: [u32; 4],
+    /// `[splat_scale, gi_bounce_gain, c0_fill_scale, far_field_t_max]`
+    pub trace_params: [f32; 4],
 }
+
+/// 2,832-byte uniform carrying the top 16 importance-sorted Punctual lights + top 16 Area lights
+/// for `cs_wrc_probe_trace` direct-hit bounce (keeps `cs_wrc_probe_trace` strictly <= 8/8 SB!).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct WrcDirectLightsUniform {
+    /// `[local_count (<= 16), area_count (<= 16), 0, 0]`
+    pub counts: [u32; 4],
+    pub local_lights: [GpuLight; WRC_MAX_DIRECT_LOCAL_LIGHTS],
+    pub area_lights: [GpuAreaLight; WRC_MAX_DIRECT_AREA_LIGHTS],
+}
+
+impl Default for WrcDirectLightsUniform {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+/// CPU-computed 4-level rolling clipmap geometry for a single frame.
+#[derive(Copy, Clone, Debug)]
+pub struct WrcClipmapFrame {
+    pub clip_bounds: [[f32; 4]; 4],
+    pub clip_origin: [[i32; 4]; 4],
+    pub ray_t_min: [f32; 4],
+    pub ray_t_max: [f32; 4],
+    pub far_field_t_max: f32,
+}
+
+/// Compute 4-level camera-centered sparse rolling clipmap bounds & integer toroidal grid origins.
+///
+/// - Large worlds (`scene_max_axis >= 24 m`): exact `C0=24 m (s=0.375 m)`, `C1=64 m (s=1.0 m)`,
+///   `C2=160 m (s=2.5 m)`, `C3=400 m (s=6.25 m)` with Tier 2 Far Field extending to `max(scene_max_axis * 1.35, 400 m)`.
+/// - Small showcase / test scenes (`scene_max_axis < 24 m`): smoothly scaled down to `[8, 21.33, 53.33, 133.33] m`
+///   so `C0` cell spacing reaches `0.125 m`, preserving razor-sharp thin-wall isolation & room detail.
+/// - Because `scale` depends strictly on `CachedSceneFarBounds.scene_max_axis`, cell sizes `s_c` remain
+///   100% invariant during camera motion so toroidal `(ic & 63)` probe retention never resets the grid!
+pub fn compute_wrc_clipmap_levels(
+    camera: &OrbitCamera,
+    far_bounds: &CachedSceneFarBounds,
+) -> WrcClipmapFrame {
+    const BASE_SIZES: [f32; 4] = [24.0, 64.0, 160.0, 400.0];
+    let scale = (far_bounds.scene_max_axis / 24.0).clamp(1.0 / 3.0, 1.0);
+    let dim_f = WRC_CLIPMAP_DIM as f32;
+    let half_dim_i = (WRC_CLIPMAP_DIM / 2) as i32;
+
+    let mut clip_bounds = [[0.0f32; 4]; 4];
+    let mut clip_origin = [[0i32; 4]; 4];
+    let mut cell_sizes = [0.0f32; 4];
+
+    for c in 0..4usize {
+        let world_size = BASE_SIZES[c] * scale;
+        let s_c = (world_size / dim_f).max(1e-4);
+        cell_sizes[c] = s_c;
+        let focus = compute_cascade_focus(camera, far_bounds, world_size);
+        let cx = (focus.x / s_c).round() as i32;
+        let cy = (focus.y / s_c).round() as i32;
+        let cz = (focus.z / s_c).round() as i32;
+        let ox = cx - half_dim_i;
+        let oy = cy - half_dim_i;
+        let oz = cz - half_dim_i;
+        clip_origin[c] = [ox, oy, oz, 0];
+        clip_bounds[c] = [ox as f32 * s_c, oy as f32 * s_c, oz as f32 * s_c, world_size];
+    }
+
+    // Grazing handover distances (`ray_t_min`):
+    // - C0: 1.05 m on large worlds (hands < 1.05 m grazing contact bounce to Tier 0 SSILVB;
+    //       head-on walls at t < t_min still block sky & record Chebyshev depth!), scaled to 0.35 m on 8 m scenes.
+    // - C1..C3: proportional to cell spacing so self-surface grazing never over-occludes.
+    let ray_t_min = [
+        (cell_sizes[0] * 2.8).clamp(0.25, 1.05),
+        (cell_sizes[1] * 1.2).clamp(0.35, 1.50),
+        (cell_sizes[2] * 1.0).clamp(0.75, 2.75),
+        (cell_sizes[3] * 1.0).clamp(1.50, 6.50),
+    ];
+    // Tier-1 `surf8` -> Tier-2 `mac64` conical-solid-angle switch distance:
+    // Each of the 32 Fibonacci probe rays covers a ~20.4 deg half-angle cone (`diameter ~= 0.74 * t`).
+    // - C0 traces 8-splat `surf8` up to `4.5 m * scale` (min 3.5 m), then seamlessly continues with `mac64` to Far Field.
+    // - C1 traces 8-splat `surf8` up to `7.0 m * scale` (min 5.0 m), then continues with `mac64` to Far Field.
+    // - C2 & C3 trace 100% `mac64` across `[t_min, far_field_t_max]` (Tier 2 Far Field 256 m ~ 3 km+!).
+    let far_field_t_max = (far_bounds.scene_max_axis * 1.35).clamp(256.0, 3500.0);
+    let ray_t_max = [
+        (4.5 * scale).max(3.5),
+        (7.0 * scale).max(5.0),
+        (64.0 * scale).max(24.0),
+        far_field_t_max,
+    ];
+
+    WrcClipmapFrame {
+        clip_bounds,
+        clip_origin,
+        ray_t_min,
+        ray_t_max,
+        far_field_t_max,
+    }
+}
+
+/// Upper cap on Surfel Cascade C3 & Far World RC extent (384 m -> max 12 m C3 voxel, 24 m Far RC probe).
+/// Prevents huge multi-kilometer worlds from turning C3/Far RC into 96m+ blurry mush while keeping
+/// all small/medium scenes (<= 331 m) 100% world-locked at `scene_center`.
+pub const MAX_SURFEL_C3_SIZE: f32 = 384.0;
 
 /// Cached full-scene spatial bounds for world-locked Far Surfel Cascade C3 and Far World RC.
 /// Recomputed only when `scene_bounds_min` / `scene_bounds_max` actually change.
@@ -208,6 +320,7 @@ pub struct CachedSceneFarBounds {
     pub scene_max_axis: f32,
     pub scene_radius: f32,
     pub c3_size: f32,
+    pub c3_is_capped: bool,
     pub c3_bounds: [f32; 4],
     pub far_rc_bounds: [f32; 4],
 }
@@ -230,8 +343,10 @@ impl CachedSceneFarBounds {
         let c0_size = (scene_radius * 0.65).clamp(6.0, 12.0);
         let c1_size = (c0_size * 2.25).clamp(13.5, 28.0);
         let c2_size = (c1_size * 2.25).clamp(28.0, 64.0);
-        // Uncapped full-scene coverage (+16% margin so all geometry stays strictly inside [0.04, 0.96] UVW)
-        let c3_size = (scene_max_axis * 1.16).max(c2_size * 1.5).max(36.0);
+        // +16% margin so scene geometry stays inside [0.04, 0.96] UVW, capped at MAX_SURFEL_C3_SIZE (384 m)
+        let raw_c3 = (scene_max_axis * 1.16).max(c2_size * 1.5).max(36.0);
+        let c3_is_capped = raw_c3 > MAX_SURFEL_C3_SIZE;
+        let c3_size = raw_c3.min(MAX_SURFEL_C3_SIZE);
         let c3_bounds = snap_surfel_cascade(scene_center, c3_size);
         let far_rc_bounds = snap_world_rc_bounds(scene_center, c3_size);
 
@@ -242,10 +357,76 @@ impl CachedSceneFarBounds {
             scene_max_axis,
             scene_radius,
             c3_size,
+            c3_is_capped,
             c3_bounds,
             far_rc_bounds,
         }
     }
+
+    /// Resolve C3 Surfel Cascade and Far World RC bounds for the active camera.
+    /// - Scenes fitting within `MAX_SURFEL_C3_SIZE` stay strictly world-locked on `scene_center`.
+    /// - Larger worlds (`c3_is_capped`) smoothly anchor around the camera foreground focus snapped
+    ///   to Far World RC cell steps (`c3_size / 16`), eliminating jitter while keeping 12m max voxels.
+    pub fn resolved_c3_and_far_rc(&self, camera: &OrbitCamera) -> ([f32; 4], [f32; 4]) {
+        if !self.c3_is_capped {
+            return (self.c3_bounds, self.far_rc_bounds);
+        }
+        let bmin = Vec3::from(self.bounds_min);
+        let bmax = Vec3::from(self.bounds_max);
+        let focus = compute_cascade_focus(camera, self, self.c3_size).clamp(bmin, bmax);
+        let far_rc_bounds = snap_world_rc_bounds(focus, self.c3_size);
+        // Align C3 bounds identically to Far RC bounds so C3 voxel grid & Far RC probe grid stay locked
+        (far_rc_bounds, far_rc_bounds)
+    }
+}
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Smooth `[0, 1]` weight indicating a Perspective camera standing inside a large world
+/// (`scene_max_axis > 64 m`). Returns `1.0` when `eye` is inside `[bounds - 16 m, bounds + 16 m]`
+/// and smoothly glides to `0.0` across a 32 m exterior margin (`16 m .. 48 m`), preventing
+/// discontinuous 100 m cascade teleports when orbiting across the scene boundary.
+fn foreground_persp_weight(
+    camera: &OrbitCamera,
+    far_bounds: &CachedSceneFarBounds,
+) -> f32 {
+    if camera.projection != engine_core::camera::ProjectionMode::Perspective
+        || far_bounds.scene_max_axis <= 64.0
+    {
+        return 0.0;
+    }
+    let eye = camera.eye_position();
+    let bmin = Vec3::from(far_bounds.bounds_min);
+    let bmax = Vec3::from(far_bounds.bounds_max);
+    let dist_outside = (eye - eye.clamp(bmin, bmax)).length();
+    1.0 - smoothstep_f32(16.0, 48.0, dist_outside)
+}
+
+/// Compute the world-space anchor focus for a GI cascade of width `cascade_size`.
+/// Continuously equals `camera.target` whenever `camera.distance <= cascade_size * 0.45`,
+/// for Orthographic cameras, for small/medium worlds (`<= 64 m`), or when orbiting outside
+/// the world — with zero discontinuous step jumps across distance or boundary thresholds.
+pub fn compute_cascade_focus(
+    camera: &OrbitCamera,
+    far_bounds: &CachedSceneFarBounds,
+    cascade_size: f32,
+) -> Vec3 {
+    let bmin = Vec3::from(far_bounds.bounds_min);
+    let bmax = Vec3::from(far_bounds.bounds_max);
+    let target_clamped = camera.target.clamp(bmin, bmax);
+    let fg_w = foreground_persp_weight(camera, far_bounds);
+    if fg_w <= 1e-4 {
+        return target_clamped;
+    }
+    let eye = camera.eye_position();
+    let fwd = (camera.target - eye).normalize_or_zero();
+    let lead = (cascade_size * 0.45).min(camera.distance);
+    let fg_focus = (eye + fwd * lead).clamp(bmin, bmax);
+    target_clamped.lerp(fg_focus, fg_w)
 }
 
 pub fn snap_world_rc_bounds(focus: Vec3, world_size: f32) -> [f32; 4] {
@@ -259,7 +440,7 @@ pub fn snap_world_rc_bounds(focus: Vec3, world_size: f32) -> [f32; 4] {
     [min_corner.x, min_corner.y, min_corner.z, world_size]
 }
 
-/// Compute Near World RC bounds with gentle Perspective camera-forward bias on large worlds.
+/// Compute Near World RC bounds with smooth foreground Perspective anchoring on large worlds.
 pub fn compute_near_rc_bounds(
     camera: &OrbitCamera,
     far_bounds: &CachedSceneFarBounds,
@@ -267,21 +448,31 @@ pub fn compute_near_rc_bounds(
 ) -> [f32; 4] {
     let bmin = Vec3::from(far_bounds.bounds_min);
     let bmax = Vec3::from(far_bounds.bounds_max);
-    let base_focus = camera.target.clamp(bmin, bmax);
     let is_large_persp =
         camera.projection == engine_core::camera::ProjectionMode::Perspective && far_bounds.scene_max_axis > 30.0;
-    let wrc_world_size = if is_large_persp {
+    let fg_w = foreground_persp_weight(camera, far_bounds);
+    let vista_w = fg_w * smoothstep_f32(20.0, 44.0, camera.distance);
+    let base_size = if is_large_persp {
         (surfel_cascades[1][3] * 1.25).clamp(28.0, 36.0)
     } else {
         surfel_cascades[1][3].clamp(12.0, 28.0)
     };
+    let fg_size = (surfel_cascades[1][3] * 1.70).clamp(36.0, 48.0);
+    let wrc_world_size = base_size + (fg_size - base_size) * vista_w;
     let focus = if is_large_persp {
+        let base_focus = camera.target.clamp(bmin, bmax);
         let eye = camera.eye_position();
         let fwd = (camera.target - eye).normalize_or_zero();
         let fwd_xz = Vec3::new(fwd.x, fwd.y * 0.35, fwd.z).normalize_or_zero();
-        (base_focus + fwd_xz * (wrc_world_size * 0.20)).clamp(bmin, bmax)
+        let orbit_focus = (base_focus + fwd_xz * (wrc_world_size * 0.20)).clamp(bmin, bmax);
+        if vista_w > 1e-4 {
+            let fg_focus = compute_cascade_focus(camera, far_bounds, wrc_world_size);
+            orbit_focus.lerp(fg_focus, vista_w)
+        } else {
+            orbit_focus
+        }
     } else {
-        base_focus
+        camera.target.clamp(bmin, bmax)
     };
     snap_world_rc_bounds(focus, wrc_world_size)
 }
@@ -398,8 +589,6 @@ pub fn prepare_frame_lighting_full(
     );
 
     let far_bounds = CachedSceneFarBounds::from_aabb(input.scene_bounds_min, input.scene_bounds_max);
-    let bmin = Vec3::from(far_bounds.bounds_min);
-    let bmax = Vec3::from(far_bounds.bounds_max);
     let scene_center = far_bounds.scene_center;
     let scene_radius = far_bounds.scene_radius;
     // Keep CSM ortho cascade radii bounded so huge scenes retain crisp shadow texel density
@@ -410,16 +599,20 @@ pub fn prepare_frame_lighting_full(
     let surfel_size = surfel_half * 2.0;
     let surfel_min = scene_center - Vec3::splat(surfel_half);
 
-    // 4-Cascade Surfel Clipmap: C0-C2 camera-snapped (smooth ~2.25x ratio), C3 world-locked full scene!
-    let focus = camera.target.clamp(bmin, bmax);
+    // 4-Cascade Surfel Clipmap: C0-C2 camera-snapped (foreground-anchored on large Perspective vistas),
+    // C3 world-locked full scene up to MAX_SURFEL_C3_SIZE (384 m), or coarse-snapped on larger worlds.
     let c0_size = (scene_radius * 0.65).clamp(6.0, 12.0);
     let c1_size = (c0_size * 2.25).clamp(13.5, 28.0);
     let c2_size = (c1_size * 2.25).clamp(28.0, 64.0);
+    let f0 = compute_cascade_focus(camera, &far_bounds, c0_size);
+    let f1 = compute_cascade_focus(camera, &far_bounds, c1_size);
+    let f2 = compute_cascade_focus(camera, &far_bounds, c2_size);
+    let (c3_bounds, _far_rc) = far_bounds.resolved_c3_and_far_rc(camera);
     let surfel_cascades = [
-        snap_surfel_cascade(focus, c0_size),
-        snap_surfel_cascade(focus, c1_size),
-        snap_surfel_cascade(focus, c2_size),
-        far_bounds.c3_bounds,
+        snap_surfel_cascade(f0, c0_size),
+        snap_surfel_cascade(f1, c1_size),
+        snap_surfel_cascade(f2, c2_size),
+        c3_bounds,
     ];
 
     let dir_shadows_on = settings.lighting.shadows_enabled
@@ -936,7 +1129,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuLight>(), 64);
         assert_eq!(std::mem::size_of::<GpuAreaLight>(), 112);
         assert_eq!(std::mem::size_of::<LightingUniform>() % 16, 0);
-        assert_eq!(std::mem::size_of::<WorldRcUniform>(), 112);
+        assert_eq!(std::mem::size_of::<WorldRcUniform>(), 272);
+        assert_eq!(std::mem::size_of::<WrcDirectLightsUniform>(), 2832);
+        assert_eq!(std::mem::size_of::<WrcDirectLightsUniform>() % 16, 0);
     }
 
     #[test]
@@ -1009,5 +1204,145 @@ mod tests {
         let prep_zero_sun = prepare_frame_lighting(&input, &cam, &settings, 512, 0);
         assert!(!prep_zero_sun.dir_shadows_on);
         assert_eq!(prep_zero_sun.uniform.shadow_flags[0] & 2, 0);
+    }
+
+    #[test]
+    fn large_world_c3_is_capped_and_persp_camera_anchors_foreground() {
+        // 1. Small/medium scene (60m): uncapped, world-locked at scene_center
+        let small = CachedSceneFarBounds::from_aabb([-30.0, -2.0, -30.0], [30.0, 15.0, 30.0]);
+        assert!(!small.c3_is_capped);
+        assert!(small.c3_size < MAX_SURFEL_C3_SIZE);
+
+        // 2. Huge scene (2400m): c3_size strictly capped at MAX_SURFEL_C3_SIZE (384 m)
+        let huge = CachedSceneFarBounds::from_aabb([-1200.0, -500.0, -1200.0], [1200.0, 500.0, 1200.0]);
+        assert!(huge.c3_is_capped);
+        assert!((huge.c3_size - MAX_SURFEL_C3_SIZE).abs() < 1e-3);
+
+        // 3. Perspective camera inside a 500m colony looking 112m ahead -> foreground anchored
+        let mut input = SceneLightingInput::default();
+        input.scene_bounds_min = [-250.0, -20.0, -250.0];
+        input.scene_bounds_max = [250.0, 220.0, 250.0];
+        let mut cam = OrbitCamera::new_isometric();
+        cam.projection = engine_core::camera::ProjectionMode::Perspective;
+        cam.target = Vec3::new(-2.0, 22.0, 56.0);
+        cam.yaw = std::f32::consts::PI;
+        cam.pitch = -0.04;
+        cam.distance = 112.0;
+        let settings = RenderSettings::default();
+        let prep = prepare_frame_lighting(&input, &cam, &settings, 100_000, 0);
+        let eye = cam.eye_position();
+        let fwd = (cam.target - eye).normalize();
+        let fg_10m = eye + fwd * 10.0;
+        let fg_25m = eye + fwd * 25.0;
+
+        let contains = |b: [f32; 4], p: Vec3| {
+            p.x >= b[0]
+                && p.y >= b[1]
+                && p.z >= b[2]
+                && p.x <= b[0] + b[3]
+                && p.y <= b[1] + b[3]
+                && p.z <= b[2] + b[3]
+        };
+        assert!(
+            contains(prep.uniform.surfel_cascades[1], fg_10m),
+            "C1 must cover 10m foreground in front of interior Perspective camera"
+        );
+        assert!(
+            contains(prep.uniform.surfel_cascades[2], fg_25m),
+            "C2 must cover 25m foreground in front of interior Perspective camera"
+        );
+        let far_b = CachedSceneFarBounds::from_aabb(input.scene_bounds_min, input.scene_bounds_max);
+        let near_rc = compute_near_rc_bounds(&cam, &far_b, prep.uniform.surfel_cascades);
+        assert!(
+            contains(near_rc, fg_10m) && contains(near_rc, fg_25m),
+            "Near World RC must cover 10m..25m foreground on large interior Perspective vista"
+        );
+
+        // 4. Exterior orbit camera outside the 500m world still anchors on camera.target
+        let mut ext_cam = cam.clone();
+        ext_cam.target = Vec3::ZERO;
+        ext_cam.distance = 600.0;
+        let ext_focus = compute_cascade_focus(&ext_cam, &far_b, 28.0);
+        assert!(
+            (ext_focus - Vec3::ZERO).length() < 1e-3,
+            "Exterior orbit camera must keep anchoring on camera.target"
+        );
+
+        // 5. Continuity check: sweeping distance [5..120] in 0.5m steps and orbiting across the
+        //    bounds boundary [bounds + 0..+64m] must never produce a discontinuous teleport cliff!
+        let mut sweep_cam = cam.clone();
+        sweep_cam.target = Vec3::new(0.0, 20.0, 0.0);
+        for &csize in &[12.0f32, 28.0, 64.0] {
+            sweep_cam.distance = 5.0;
+            let mut prev = compute_cascade_focus(&sweep_cam, &far_b, csize);
+            for step in 1..=230 {
+                sweep_cam.distance = 5.0 + step as f32 * 0.5;
+                let cur = compute_cascade_focus(&sweep_cam, &far_b, csize);
+                let delta = (cur - prev).length();
+                assert!(
+                    delta <= 0.55,
+                    "compute_cascade_focus(csize={csize}) jumped {delta:.2}m at distance={:.1}",
+                    sweep_cam.distance
+                );
+                prev = cur;
+            }
+        }
+        // Boundary exit sweep: target at z=120, distance=112 -> eye moves from z=-220 to z=-320
+        let mut exit_cam = cam.clone();
+        exit_cam.distance = 112.0;
+        exit_cam.target = Vec3::new(0.0, 20.0, -108.0);
+        let mut prev_exit = compute_cascade_focus(&exit_cam, &far_b, 28.0);
+        for step in 1..=100 {
+            exit_cam.target.z = -108.0 - step as f32;
+            let cur = compute_cascade_focus(&exit_cam, &far_b, 28.0);
+            let delta = (cur - prev_exit).length();
+            assert!(
+                delta < 6.0,
+                "Exterior boundary transition must glide smoothly (jumped {delta:.2}m at step {step})"
+            );
+            prev_exit = cur;
+        }
+    }
+
+    #[test]
+    fn wrc_clipmap_levels_scale_and_roll_invariants() {
+        assert_eq!(std::mem::size_of::<WorldRcUniform>(), 272);
+        assert_eq!(std::mem::size_of::<WrcDirectLightsUniform>(), 2832);
+        assert_eq!(std::mem::size_of::<WrcDirectLightsUniform>() % 16, 0);
+        assert_eq!(std::mem::size_of::<WorldRcUniform>() % 16, 0);
+
+        let mut cam = OrbitCamera::new_isometric();
+        cam.projection = engine_core::camera::ProjectionMode::Perspective;
+        cam.target = Vec3::new(10.0, 2.0, -5.0);
+        cam.distance = 8.0;
+
+        // 1. Large world (>= 24m): exact C0=24m, C1=64m, C2=160m, C3=400m + Tier 2 Far Field
+        let large_fb = CachedSceneFarBounds::from_aabb([-1300.0, -50.0, -1300.0], [1300.0, 250.0, 1300.0]);
+        let large = compute_wrc_clipmap_levels(&cam, &large_fb);
+        assert!((large.clip_bounds[0][3] - 24.0).abs() < 1e-4);
+        assert!((large.clip_bounds[1][3] - 64.0).abs() < 1e-4);
+        assert!((large.clip_bounds[2][3] - 160.0).abs() < 1e-4);
+        assert!((large.clip_bounds[3][3] - 400.0).abs() < 1e-4);
+        assert!(large.far_field_t_max >= 2600.0);
+        assert!(large.ray_t_min[0] >= 1.0 && large.ray_t_min[0] <= 1.2);
+
+        // 2. Small scene (<= 8m): smoothly scaled to 1/3 (C0=8m, s0=0.125m) for razor-sharp thin walls
+        let small_fb = CachedSceneFarBounds::from_aabb([-3.0, -1.0, -2.5], [3.5, 2.0, 2.5]);
+        let small = compute_wrc_clipmap_levels(&cam, &small_fb);
+        assert!((small.clip_bounds[0][3] - 8.0).abs() < 1e-3);
+        assert!((small.clip_bounds[1][3] - (64.0 / 3.0)).abs() < 1e-2);
+        assert!(small.ray_t_min[0] <= 0.40);
+
+        // 3. Rolling camera motion preserves exact cell spacing and snaps clip_bounds == clip_origin * s_c
+        cam.target = Vec3::new(37.25, 4.1, -18.7);
+        let rolled = compute_wrc_clipmap_levels(&cam, &large_fb);
+        for c in 0..4usize {
+            assert!((rolled.clip_bounds[c][3] - large.clip_bounds[c][3]).abs() < 1e-6);
+            let s_c = rolled.clip_bounds[c][3] / (WRC_CLIPMAP_DIM as f32);
+            for axis in 0..3usize {
+                let expected = rolled.clip_origin[c][axis] as f32 * s_c;
+                assert!((rolled.clip_bounds[c][axis] - expected).abs() < 1e-4);
+            }
+        }
     }
 }

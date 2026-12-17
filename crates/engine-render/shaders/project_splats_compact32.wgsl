@@ -109,6 +109,10 @@ fn c32_encode_depth_key(depth: f32) -> u32 {
 fn project_one_compact32(idx: u32) -> u32 {
     let s = compact_splats[idx];
     let inst_idx = splat_instance_ids[idx];
+    if (inst_idx >= arrayLength(&instances)) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0);
+        return 0u;
+    }
     let inst = instances[inst_idx];
     let inst_flags = inst.entity_id_flags.z;
     if ((inst_flags & 1u) == 0u) {

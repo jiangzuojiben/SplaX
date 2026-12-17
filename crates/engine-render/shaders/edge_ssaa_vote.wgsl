@@ -536,7 +536,7 @@ fn cs_edge_vote_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         cols[s] = alb.rgb;
         covs[s] = alb.a;
         ids[s] = ss_m.x;
-        depths[s] = select(1000.0, bitcast<f32>(ss_m.y), alb.a >= 0.12);
+        depths[s] = select(61440.0, bitcast<f32>(ss_m.y), alb.a >= 0.12);
         if (alb.a >= 0.25) {
             fg_votes = fg_votes + 1u;
             cov_sum = cov_sum + alb.a;

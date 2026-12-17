@@ -229,7 +229,7 @@ fn fs_main(in: VsOut) -> FsOut {
     }
 
     var vel = textureLoad(gbuf_velocity, best_vpx, 0).xy;
-    if (best_d >= 900.0) {
+    if (best_d >= 50000.0) {
         vel = eval_sky_velocity(in.uv);
     }
     let prev_uv = in.uv - vel;

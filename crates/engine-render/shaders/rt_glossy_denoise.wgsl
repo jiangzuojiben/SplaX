@@ -89,9 +89,9 @@ fn cs_rt_glossy_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rough = clamp(f32(textureLoad(gbuf_pbr, full_px, 0).r) / 255.0, 0.04, 1.0);
     let max_rough = clamp(gl_u.params_a.z, 0.05, 0.75);
 
-    if (depth >= 900.0 || rough >= max_rough) {
+    if (depth >= 50000.0 || rough >= max_rough) {
         textureStore(out_rad, hpx, vec4<f32>(0.0, 0.0, 0.0, 0.0));
-        textureStore(out_geom, hpx, vec4<f32>(1000.0, 0.0, 0.0, 0.0));
+        textureStore(out_geom, hpx, vec4<f32>(61440.0, 0.0, 0.0, 0.0));
         return;
     }
 
@@ -151,7 +151,7 @@ fn cs_rt_glossy_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d_rel = abs(depth - prev_d) / max(depth, 0.25);
     let n_dot = dot(cur_n, prev_n);
 
-    if (prev_d >= 900.0 || d_rel > 0.08 || n_dot < 0.85) {
+    if (prev_d >= 50000.0 || d_rel > 0.08 || n_dot < 0.85) {
         textureStore(out_rad, hpx, vec4<f32>(raw_s.rgb, 1.0));
         textureStore(out_geom, hpx, vec4<f32>(depth, oct_n.x, oct_n.y, 1.0));
         return;
@@ -187,7 +187,7 @@ fn cs_rt_glossy_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rough = clamp(f32(textureLoad(gbuf_pbr, full_px, 0).r) / 255.0, 0.04, 1.0);
     let max_rough = clamp(gl_u.params_a.z, 0.05, 0.75);
 
-    if (depth >= 900.0 || rough >= max_rough || center.a < 0.01) {
+    if (depth >= 50000.0 || rough >= max_rough || center.a < 0.01) {
         textureStore(out_rad, hpx, vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }

@@ -446,7 +446,9 @@ impl GpuVolumePool {
         let vol_shadow_slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("smolder_vol_shadow_slots_buf"),
             size: (MAX_VOL_SHADOW_SLOTS * std::mem::size_of::<VolShadowSlotGpu>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         Self {

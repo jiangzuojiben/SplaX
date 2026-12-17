@@ -43,14 +43,14 @@ fn fs_hiz_down(in: VsOut) -> @location(0) vec4<f32> {
 
     let min_d = min(min(d00.x, d10.x), min(d01.x, d11.x));
 
-    // Preserve tight foreground max depth (ignore background sentinel >= 900.0 if any foreground hit exists)
+    // Preserve tight foreground max depth (ignore background sentinel >= 50000.0 if any foreground hit exists)
     var max_fg = 0.0;
     var has_fg = false;
-    if (d00.y < 900.0) { max_fg = max(max_fg, d00.y); has_fg = true; }
-    if (d10.y < 900.0) { max_fg = max(max_fg, d10.y); has_fg = true; }
-    if (d01.y < 900.0) { max_fg = max(max_fg, d01.y); has_fg = true; }
-    if (d11.y < 900.0) { max_fg = max(max_fg, d11.y); has_fg = true; }
+    if (d00.y < 50000.0) { max_fg = max(max_fg, d00.y); has_fg = true; }
+    if (d10.y < 50000.0) { max_fg = max(max_fg, d10.y); has_fg = true; }
+    if (d01.y < 50000.0) { max_fg = max(max_fg, d01.y); has_fg = true; }
+    if (d11.y < 50000.0) { max_fg = max(max_fg, d11.y); has_fg = true; }
 
-    let max_d = select(1000.0, max_fg, has_fg);
+    let max_d = select(61440.0, max_fg, has_fg);
     return vec4<f32>(min_d, max_d, 0.0, 0.0);
 }

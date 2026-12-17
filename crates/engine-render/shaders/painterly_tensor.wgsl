@@ -89,7 +89,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Fuse world-normal gradients so smooth architectural planes & sculpted creases steer strokes cleanly
     let d_c = load_depth(ipx, dims);
-    let is_bg = d_c <= 1e-4 || d_c >= 900.0;
+    let is_bg = d_c <= 1e-4 || d_c >= 50000.0;
     var depth_edge = 0.0;
     var normal_edge = 0.0;
     var inst_edge = 0.0;

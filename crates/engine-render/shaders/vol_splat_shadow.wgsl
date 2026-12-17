@@ -82,6 +82,10 @@ fn vs_main(
     }
 
     let inst_idx = splat_instance_ids[iid];
+    if (inst_idx >= arrayLength(&instances)) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
     let inst = instances[inst_idx];
     let inst_flags = inst.entity_id_flags.z;
     if ((inst_flags & 1u) == 0u) {

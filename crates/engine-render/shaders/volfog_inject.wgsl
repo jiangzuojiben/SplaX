@@ -4,7 +4,7 @@
 // - Height exponential falloff + animated 3D FBM wisp modulation
 // - Full Direct Sun scattering sampled against BOTH opaque 3DGS CSM Shadows AND Phase 3 4-Moment MBOIT VolShadows (God-Rays!)
 // - Full Clustered Local Light scattering (Point / Spot / Rect) + local volumetric shadows
-// - Indirect GI from Sky L2 SH + 32^3 Surfel Radiance Volume
+// - Indirect GI from Sky L2 SH + 4-Level World RC Clipmap SH (`wrc_clipmap_sh`)
 
 struct CameraUniform {
     view: mat4x4<f32>,
@@ -71,15 +71,13 @@ struct VolFogUniform {
 @group(0) @binding(9) var<storage, read> area_lights: array<GpuAreaLight>;
 @group(0) @binding(10) var<storage, read> bvh_nodes: array<ShadowBvhNodeGpu>;
 
-// Group 1: 7/16 Sampled Textures + 1 Sampler + 1/4 Storage Texture
-@group(1) @binding(2) var surfel_vol: texture_3d<f32>;
+// Group 1: 5/16 Sampled Textures + 1 Sampler + 1/4 Storage Texture
 @group(1) @binding(3) var vol_shadow_m0_atlas: texture_2d<f32>;
 @group(1) @binding(4) var vol_shadow_m14_atlas: texture_2d<f32>;
 @group(1) @binding(5) var linear_sampler: sampler;
 @group(1) @binding(6) var out_scatter_3d: texture_storage_3d<rgba16float, write>;
 @group(1) @binding(7) var dir_cookie_tex: texture_2d<f32>;
-@group(1) @binding(8) var wrc_c1_sh: texture_3d<f32>;
-@group(1) @binding(9) var wrc_far_sh: texture_3d<f32>;
+@group(1) @binding(8) var wrc_clipmap_sh: texture_3d<f32>;
 @group(1) @binding(10) var light_tex_array: texture_2d_array<f32>;
 
 fn eval_dir_cookie_fog(world_pos: vec3<f32>) -> vec3<f32> {
@@ -133,7 +131,7 @@ fn fog_sample_dir_bvh_shadow(world_pos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
         return 1.0;
     }
     let inv_rd = safe_inv_dir(sun_dir);
-    let t_max = 128.0;
+    let t_max = max(light_u.dir_shadow_splits.w, 64.0);
 
     var stack: array<u32, 32>;
     var sp = 0u;
@@ -154,6 +152,9 @@ fn fog_sample_dir_bvh_shadow(world_pos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
         let node = bvh_nodes[idx];
         let is_leaf = (node.node_meta & 0x80000000u) != 0u;
         if (is_leaf) {
+            if ((node.node_meta & BVH_LEAF_FLAG_NO_SHADOW) != 0u) {
+                continue;
+            }
             let hit = ray_aabb_slab(world_pos, inv_rd, node.aabb_min, node.aabb_max, 0.02, t_max);
             if (hit.x <= hit.y) {
                 let max_op = f32(node.node_meta & 0xFFu) / 255.0;
@@ -473,67 +474,42 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // 3. Ambient Sky L2 SH (DC) + Directional L1 Surfel GI (skip 6-fetch `sample_surfel_l1_fog` when RC coverage >= 0.99!)
+    // 3. Ambient Sky L2 SH (DC) + 4-Level World RC Clipmap SH (`wrc_clipmap_sh`) Directional Scattering
     let show_sky = (light_u.debug_flags.x & 4u) != 0u;
-    let show_vct = (light_u.debug_flags.x & 8u) != 0u;
+    let show_gi = ((light_u.debug_flags.x & (8u | 1024u)) != 0u) && light_u.gi_flags.y >= 1u;
     var sky_amb = vec3<f32>(0.0);
     if (show_sky && light_u.sky_zenith.w > 1e-4) {
         sky_amb = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
     }
 
-    let wrc_active = (wrc_u.screen_meta.w & 1u) != 0u;
-    let far_valid = (wrc_u.screen_meta.w & 2u) != 0u && wrc_u.far_bounds.w > 1e-4;
-    let near_cov = select(0.0, wrc_bounds_coverage(wpos, wrc_u.bounds), wrc_active);
-    let far_cov = select(0.0, wrc_bounds_coverage_margin(wpos, wrc_u.far_bounds, 0.04), wrc_active && far_valid);
-    let total_rc_cov = max(near_cov, far_cov);
-    let use_rc = total_rc_cov > 0.05 && light_u.gi_flags.y >= 2u;
-
-    var eff_sky_occ = 0.0;
-    var eff_irrad_dc = vec3<f32>(0.0);
-    var eff_dom_dir = vec3<f32>(0.0, 1.0, 0.0);
-
-    // Skip expensive 6-face 3D surfel fetch whenever World RC completely covers this froxel (`total_rc_cov >= 0.99`)
-    if (!(use_rc && total_rc_cov >= 0.99) && (show_sky || (show_vct && light_u.gi_flags.y >= 1u))) {
-        let l1_gi = sample_surfel_l1_fog(surfel_vol, linear_sampler, wpos, 1.5, light_u.surfel_cascades);
-        eff_sky_occ = clamp(l1_gi.sky_occ, 0.0, 1.0);
-        eff_irrad_dc = l1_gi.irrad_dc * light_u.gi_weights.x;
-        eff_dom_dir = l1_gi.dom_dir;
-    }
-
-    if (use_rc) {
-        var rc_sh = GeomericsL1(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
-        if (near_cov >= 0.99) {
-            rc_sh = sample_wrc_c1_sh(wrc_c1_sh, linear_sampler, wpos, wrc_u.bounds);
-        } else if (near_cov > 1e-4 && far_cov > 1e-4) {
-            let n_sh = sample_wrc_c1_sh(wrc_c1_sh, linear_sampler, wpos, wrc_u.bounds);
-            let f_sh = sample_wrc_c1_sh(wrc_far_sh, linear_sampler, wpos, wrc_u.far_bounds);
-            rc_sh = mix_geomerics_l1(f_sh, n_sh, near_cov);
-        } else if (far_cov > 1e-4) {
-            rc_sh = sample_wrc_c1_sh(wrc_far_sh, linear_sampler, wpos, wrc_u.far_bounds);
-        } else {
-            rc_sh = sample_wrc_c1_sh(wrc_c1_sh, linear_sampler, wpos, wrc_u.bounds);
-        }
-        let rc_dom = rc_sh.sh1.xyz * 0.2126 + rc_sh.sh2.xyz * 0.7152 + rc_sh.sh3.xyz * 0.0722;
-        let rc_dir = select(eff_dom_dir, normalize(rc_dom), dot(rc_dom, rc_dom) > 1e-6);
-        let rc_occ = clamp(1.0 - rc_sh.sh0.w, 0.0, 1.0);
-        if (total_rc_cov >= 0.99) {
-            eff_sky_occ = rc_occ;
-            eff_irrad_dc = rc_sh.sh0.rgb;
-            eff_dom_dir = rc_dir;
-        } else {
-            eff_sky_occ = mix(eff_sky_occ, rc_occ, total_rc_cov);
-            eff_irrad_dc = mix(eff_irrad_dc, rc_sh.sh0.rgb, total_rc_cov);
-            eff_dom_dir = normalize(mix(eff_dom_dir, rc_dir, total_rc_cov));
+    var amb_gi = sky_amb;
+    let wrc_active = (wrc_u.screen_meta.w & 1u) != 0u && light_u.gi_flags.y >= 1u;
+    if (wrc_active && (show_sky || show_gi)) {
+        let total_rc_cov = wrc_clipmap_total_coverage(wpos, wrc_u.clip_bounds);
+        if (total_rc_cov > 0.02) {
+            let rc_sh = sample_wrc_clipmap_atlas(wrc_clipmap_sh, linear_sampler, wpos, wrc_u.clip_bounds);
+            let rc_conf = clamp(rc_sh.sh3.w, 0.0, 1.0);
+            let rc_w = clamp(total_rc_cov * smoothstep(0.01, 0.15, rc_conf), 0.0, 1.0);
+            if (rc_w > 0.01) {
+                let inv_c = 1.0 / max(rc_conf, 1e-4);
+                let sky_t = clamp(rc_sh.sh0.w * inv_c, 0.0, 1.0);
+                if (show_gi) {
+                    let l0_rgb = max(rc_sh.sh0.rgb * inv_c, vec3<f32>(0.0));
+                    let rc_dom = (rc_sh.sh1.xyz * 0.2126 + rc_sh.sh2.xyz * 0.7152 + rc_sh.sh3.xyz * 0.0722) * inv_c;
+                    let dom_len = length(rc_dom);
+                    let l0_lum = max(dot(l0_rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+                    let dir_fac = clamp(dom_len / l0_lum, 0.0, 1.0);
+                    let rc_dir = select(vec3<f32>(0.0, 1.0, 0.0), rc_dom / max(dom_len, 1e-6), dom_len > 1e-6);
+                    let phase_gi = vol_eval_hg(dot(rd, rc_dir), aniso * 0.5);
+                    let gi_dir_rad = l0_rgb * mix(0.85, 1.25 * phase_gi * 4.0, dir_fac);
+                    amb_gi = mix(sky_amb, gi_dir_rad, rc_w);
+                } else {
+                    amb_gi = sky_amb * mix(1.0, sky_t, rc_w);
+                }
+            }
         }
     }
-
-    sky_amb = sky_amb * (1.0 - eff_sky_occ);
-    var surfel_gi = vec3<f32>(0.0);
-    if (show_vct && light_u.gi_flags.y >= 1u) {
-        let phase_gi = vol_eval_hg(dot(rd, eff_dom_dir), aniso * 0.5);
-        surfel_gi = eff_irrad_dc * mix(0.65, 1.35 * phase_gi * 4.0, clamp(length(eff_dom_dir), 0.0, 1.0));
-    }
-    in_light = in_light + (sky_amb + surfel_gi) * ambient_int;
+    in_light = in_light + amb_gi * ambient_int;
 
     let scatter_rgb = in_light * fog_u.scatter_density.rgb * density;
     textureStore(out_scatter_3d, vec3<i32>(gid), vec4<f32>(scatter_rgb, density));

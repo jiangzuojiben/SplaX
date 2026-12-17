@@ -179,6 +179,13 @@ pub struct SplatAssetRefComp {
     pub recompute_normals: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignore_normal_map: Option<bool>,
+    /// Optional explicit override to exclude this asset from GI bounds & Surfel GI injection
+    /// (e.g. celestial/skybox/horizon backdrop meshes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_from_gi: Option<bool>,
+    /// Optional explicit override to exclude this asset from opaque/RT shadow casting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_from_shadows: Option<bool>,
 }
 
 impl Default for SplatAssetRefComp {
@@ -202,6 +209,8 @@ impl Default for SplatAssetRefComp {
             fix_winding: None,
             recompute_normals: None,
             ignore_normal_map: None,
+            exclude_from_gi: None,
+            exclude_from_shadows: None,
         }
     }
 }

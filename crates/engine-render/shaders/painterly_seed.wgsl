@@ -162,7 +162,7 @@ fn eval_candidate(tid: u32) -> SeedCandidate {
         return out;
     }
     let g_depth = textureLoad(gbuf_depth, ipx_i, 0).r;
-    if (g_depth <= 1e-4 || g_depth >= 900.0) {
+    if (g_depth <= 1e-4 || g_depth >= 50000.0) {
         return out;
     }
     let splat_depth = p.center_depth_radius.z;

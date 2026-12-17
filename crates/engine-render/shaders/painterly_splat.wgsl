@@ -235,7 +235,7 @@ fn sample_surface_guarded_hdr(
     let sp = clamp(vec2<i32>(floor(pos_px)), vec2<i32>(0), dims - vec2<i32>(1));
     let sd = textureLoad(gbuf_depth, sp, 0).r;
     let sa = textureLoad(gbuf_albedo, sp, 0).a;
-    if (sa < 0.08 || sd <= 1e-4 || sd >= 900.0) {
+    if (sa < 0.08 || sd <= 1e-4 || sd >= 50000.0) {
         return fallback;
     }
     let si = textureLoad(gbuf_instance, sp, 0).r;
@@ -282,7 +282,7 @@ fn vs_main(
     // Double-check surface visibility
     let g_depth = textureLoad(gbuf_depth, ipx, 0).r;
     let g_alb_center = textureLoad(gbuf_albedo, ipx, 0);
-    if (g_alb_center.a < 0.08 || g_depth <= 1e-4 || g_depth >= 900.0) {
+    if (g_alb_center.a < 0.08 || g_depth <= 1e-4 || g_depth >= 50000.0) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
@@ -672,7 +672,7 @@ fn eval_surface_guard(in: VsOut, overhang_px: f32, relax_watercolor: bool) -> f3
     let dims = vec2<i32>(textureDimensions(gbuf_depth));
     let fpx = clamp(vec2<i32>(floor(in.clip_pos.xy)), vec2<i32>(0), dims - vec2<i32>(1));
     let frag_d = textureLoad(gbuf_depth, fpx, 0).r;
-    let frag_bg = frag_d <= 1e-4 || frag_d >= 900.0;
+    let frag_bg = frag_d <= 1e-4 || frag_d >= 50000.0;
     let stroke_d = in.center_depth_layer.z;
     let min_d = min(stroke_d, max(frag_d, 0.15));
     let depth_tol = max(0.18, min_d * 0.068);

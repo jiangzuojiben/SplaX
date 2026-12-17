@@ -195,7 +195,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n_c = textureLoad(gbuf_normal_tex, g_center, 0).xyz;
     let n_r = textureLoad(gbuf_normal_tex, clamp(g_center + vec2<i32>(g_step_px.x, 0), vec2<i32>(0), ddims - vec2<i32>(1)), 0).xyz;
 
-    let fg_present = select(0.0, 1.0, d_c > 0.0);
+    let fg_present = select(0.0, 1.0, d_c > 1e-4 && d_c < 50000.0);
     let depth_diff = (abs(d_c - d_r) + abs(d_c - d_d)) / max(d_c + 0.25, 0.25);
     let norm_diff = length(n_c - n_r) * 0.5;
     let edge_boost = clamp((depth_diff * 1.4 + norm_diff * 0.5) * u.dims_cell.w * fg_present, 0.0, 0.65);

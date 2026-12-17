@@ -516,7 +516,7 @@ impl DebugView {
             Self::IndirectGi => "Indirect Diffuse (GI)",
             Self::Reflections => "Indirect Specular (Reflections)",
             Self::SkyIbl => "Sky IBL Only",
-            Self::SurfelVct => "Surfel VCT Bounce",
+            Self::SurfelVct => "Near GI (SSILVB)",
             Self::WorldRc => "World 3D RC (Radiance Cascades)",
             Self::Ssr => "Hi-Z SSR Only",
             Self::Ao => "Hybrid AO (Voxel + GTAO)",
@@ -567,7 +567,7 @@ impl DebugView {
             Self::IndirectGi => "Indirect GI",
             Self::Reflections => "Reflections",
             Self::SkyIbl => "Sky IBL",
-            Self::SurfelVct => "Surfel VCT",
+            Self::SurfelVct => "Near GI (SSIL)",
             Self::WorldRc => "World 3D RC",
             Self::Ssr => "SSR",
             Self::Ao => "Hybrid AO",
@@ -619,7 +619,7 @@ impl DebugView {
             "gi" | "indirect_gi" | "indirect_diffuse" => Some(Self::IndirectGi),
             "reflections" | "indirect_specular" | "refl" => Some(Self::Reflections),
             "sky" | "sky_ibl" | "ibl" => Some(Self::SkyIbl),
-            "vct" | "surfel_vct" | "surfel" => Some(Self::SurfelVct),
+            "vct" | "surfel_vct" | "surfel" | "ssil" | "near_gi" => Some(Self::SurfelVct),
             "world_rc" | "world_3d_rc" | "wrc" | "radiance_cascades" | "rc" | "ssrc"
             | "2.5d_ssrc" | "ssgi" => Some(Self::WorldRc),
             "ssr" => Some(Self::Ssr),
@@ -1214,8 +1214,8 @@ impl GiTier {
     pub fn label(self) -> &'static str {
         match self {
             Self::SkyShOnly => "Tier 1: Sky SH + IBL",
-            Self::SurfelVct => "Tier 2: Anisotropic Surfel Clipmap VCT",
-            Self::WorldRcVctSsr => "Tier 3: World 3D RC + VCT + SSR",
+            Self::SurfelVct => "Tier 1: Near SSILVB + World RC (No SSR)",
+            Self::WorldRcVctSsr => "Tier 2: SSILVB + World RC + SSR",
         }
     }
 }

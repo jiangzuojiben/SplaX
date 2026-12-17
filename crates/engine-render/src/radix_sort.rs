@@ -316,6 +316,9 @@ pub fn cpu_counting_sort_back_to_front(
         let mut world_p = Vec4::new(s.pos_density[0], s.pos_density[1], s.pos_density[2], 1.0);
         let mut is_vol = s.is_volumetric_media();
         if let Some(&inst_idx) = splat_instance_ids.get(idx) {
+            if inst_idx == u32::MAX {
+                continue;
+            }
             if let Some(inst) = instances.get(inst_idx as usize) {
                 if !inst.is_active() {
                     continue;

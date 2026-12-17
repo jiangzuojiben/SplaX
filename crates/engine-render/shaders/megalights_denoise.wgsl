@@ -84,7 +84,7 @@ fn cs_megalights_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     textureStore(out_geom, hpx, vec4<f32>(cur_depth, cur_oct_n.x, cur_oct_n.y, cur_inst_h));
 
-    if (cur_depth >= 900.0) {
+    if (cur_depth >= 50000.0) {
         textureStore(out_diff, hpx, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_spec, hpx, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
@@ -103,7 +103,7 @@ fn cs_megalights_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             let np = clamp(hpx + vec2<i32>(dx, dy), vec2<i32>(0), half_dims - vec2<i32>(1));
             let nfpx = clamp(np * 2 + q_off, vec2<i32>(0), full_dims - vec2<i32>(1));
             let nd = textureLoad(gbuf_depth, nfpx, 0).r;
-            if (nd >= 900.0) {
+            if (nd >= 50000.0) {
                 continue;
             }
             let d_diff = abs(nd - cur_depth) / d_sig;
@@ -177,7 +177,7 @@ fn cs_megalights_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             let wx = select(1.0 - frac.x, frac.x, dx != 0);
             let hp = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), half_dims - vec2<i32>(1));
             let pg = textureLoad(prev_geom_tex, hp, 0);
-            if (pg.r >= 900.0 || abs(pg.r - cur_depth) > disocc_d_tol) {
+            if (pg.r >= 50000.0 || abs(pg.r - cur_depth) > disocc_d_tol) {
                 continue;
             }
             let pn = decode_octahedral_normal(pg.gb);
@@ -255,7 +255,7 @@ fn cs_megalights_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
         is_full_res
     );
     let c_depth = textureLoad(gbuf_depth, full_px, 0).r;
-    if (c_depth >= 900.0) {
+    if (c_depth >= 50000.0) {
         textureStore(out_diff, hpx, c_diff);
         textureStore(out_spec, hpx, c_spec);
         return;
@@ -291,7 +291,7 @@ fn cs_megalights_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
                 is_full_res
             );
             let nd = textureLoad(gbuf_depth, nfpx, 0).r;
-            if (nd >= 900.0) {
+            if (nd >= 50000.0) {
                 continue;
             }
             let nn = decode_octahedral_normal(textureLoad(gbuf_normal, nfpx, 0).xy);

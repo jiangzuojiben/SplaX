@@ -186,11 +186,11 @@ fn eval_handmade_ink_outline(px_f: vec2<f32>, dims: vec2<i32>) -> f32 {
     );
 
     var edge_strength = 0.0;
-    let is_bg = d_c <= 1e-4 || d_c >= 900.0;
+    let is_bg = d_c <= 1e-4 || d_c >= 50000.0;
     for (var i = 0; i < 4; i = i + 1) {
         let np = clamp(cpx + offs[i], vec2<i32>(0), dims - vec2<i32>(1));
         let d_n = textureLoad(gbuf_depth, np, 0).r;
-        let n_bg = d_n <= 1e-4 || d_n >= 900.0;
+        let n_bg = d_n <= 1e-4 || d_n >= 50000.0;
         if (is_bg != n_bg) {
             edge_strength = max(edge_strength, 0.95);
             continue;
@@ -288,7 +288,7 @@ fn fs_oil(in: VsOut) -> @location(0) vec4<f32> {
 
     // Fortiche sunlit silhouette rim lift + subtle aerial perspective depth separation
     let d_c = textureLoad(gbuf_depth, ipx, 0).r;
-    if (d_c > 1e-4 && d_c < 900.0) {
+    if (d_c > 1e-4 && d_c < 50000.0) {
         let d_r = textureLoad(gbuf_depth, clamp(ipx + vec2<i32>( 1,  0), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
         let d_l = textureLoad(gbuf_depth, clamp(ipx + vec2<i32>(-1,  0), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
         let d_u = textureLoad(gbuf_depth, clamp(ipx + vec2<i32>( 0, -1), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
@@ -333,7 +333,7 @@ fn combined_height_impasto(px: vec2<i32>, dims: vec2<i32>, relief_scale: f32) ->
     let p = clamp(px, vec2<i32>(0), dims - vec2<i32>(1));
     let h_paint = textureLoad(paint_height, p, 0).r;
     let d_p = textureLoad(gbuf_depth, p, 0).r;
-    let sky_paper_damp = select(1.0, 0.28, d_p <= 1e-4 || d_p >= 900.0);
+    let sky_paper_damp = select(1.0, 0.28, d_p <= 1e-4 || d_p >= 50000.0);
     let p_tex = sample_paper_layer(vec2<f32>(p) + vec2<f32>(0.5), paint_u.impasto_a.w, 1).r;
     let paper_damp = (1.0 - 0.78 * clamp(h_paint, 0.0, 1.0)) * sky_paper_damp;
     return h_paint * relief_scale + (p_tex - 0.5) * paint_u.impasto_a.z * 0.65 * paper_damp;
@@ -384,7 +384,7 @@ fn fs_impasto(in: VsOut) -> @location(0) vec4<f32> {
     let gy2 = (h_d2 - h_u2) * 0.25;
 
     let d_c = textureLoad(gbuf_depth, ipx, 0).r;
-    let sky_paper_damp = select(1.0, 0.28, d_c <= 1e-4 || d_c >= 900.0);
+    let sky_paper_damp = select(1.0, 0.28, d_c <= 1e-4 || d_c >= 50000.0);
     let weave_damp = (1.0 - clamp(ph_center.r * 0.95, 0.0, 0.80)) * sky_paper_damp;
     let paper_n = (paper.ba * 2.0 - vec2<f32>(1.0)) * paint_u.impasto_a.z * 0.42 * weave_damp;
     let gx = (gx1 * 0.65 + gx2 * 0.35) * 2.4 + paper_n.x;
@@ -571,7 +571,7 @@ fn eval_anime_gpen_pair(
 ) -> vec2<f32> {
     let n_clamped = clamp(np, vec2<i32>(0), dims - vec2<i32>(1));
     let d_n = textureLoad(gbuf_depth, n_clamped, 0).r;
-    let n_bg = d_n <= 1e-4 || d_n >= 900.0;
+    let n_bg = d_n <= 1e-4 || d_n >= 50000.0;
 
     if (is_bg != n_bg) {
         // Draw strong silhouette on foreground side; soft subpixel AA fringe on adjacent sky side
@@ -627,7 +627,7 @@ fn eval_anime_gpen_subpixel(px_f: vec2<f32>, dims: vec2<i32>) -> AnimeEdgeResult
     let c_uv = (vec2<f32>(cpx) + vec2<f32>(0.5)) / max(vec2<f32>(dims), vec2<f32>(1.0));
 
     let d_c = textureLoad(gbuf_depth, cpx, 0).r;
-    let is_bg = d_c <= 1e-4 || d_c >= 900.0;
+    let is_bg = d_c <= 1e-4 || d_c >= 50000.0;
     let n_c = select(decode_octahedral_normal(textureLoad(gbuf_normal, cpx, 0).xy), vec3<f32>(0.0, 1.0, 0.0), is_bg);
     let inst_c = textureLoad(gbuf_instance, cpx, 0).r;
     let mk_c = textureLoad(gbuf_mat_kind, cpx, 0).xy;
@@ -661,8 +661,8 @@ fn eval_anime_gpen_subpixel(px_f: vec2<f32>, dims: vec2<i32>) -> AnimeEdgeResult
     let p_d = clamp(cpx + vec2<i32>(0, 1), vec2<i32>(0), dims - vec2<i32>(1));
     let dr = textureLoad(gbuf_depth, p_r, 0).r;
     let dd = textureLoad(gbuf_depth, p_d, 0).r;
-    let r_bg = dr <= 1e-4 || dr >= 900.0;
-    let d_bg = dd <= 1e-4 || dd >= 900.0;
+    let r_bg = dr <= 1e-4 || dr >= 50000.0;
+    let d_bg = dd <= 1e-4 || dd >= 50000.0;
     var roberts_diag_sil = 0.0;
     if (r_bg != d_bg) {
         roberts_diag_sil = 0.72;
@@ -707,7 +707,7 @@ fn eval_anime_gpen_subpixel(px_f: vec2<f32>, dims: vec2<i32>) -> AnimeEdgeResult
         for (var i = 0; i < 4; i = i + 1) {
             let sp = clamp(cpx + n_offs[i], vec2<i32>(0), dims - vec2<i32>(1));
             let sd = textureLoad(gbuf_depth, sp, 0).r;
-            if (sd > 1e-4 && sd < 900.0) {
+            if (sd > 1e-4 && sd < 50000.0) {
                 let a_n = textureLoad(gbuf_albedo, sp, 0);
                 fg_alb = clamp(a_n.rgb / max(a_n.a, 0.12), vec3<f32>(0.02), vec3<f32>(1.0));
                 break;
@@ -747,7 +747,7 @@ fn fs_anime_cel(in: VsOut) -> @location(0) vec4<f32> {
     var lit_col = max(pc.rgb * paper_mod, vec3<f32>(0.0));
 
     let d_c = textureLoad(gbuf_depth, ipx, 0).r;
-    if (d_c > 1e-4 && d_c < 900.0) {
+    if (d_c > 1e-4 && d_c < 50000.0) {
         let wn = decode_octahedral_normal(textureLoad(gbuf_normal, ipx, 0).xy);
         let view_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
         let n_view = normalize(view_rot * wn);
@@ -792,7 +792,7 @@ fn fs_anime_cel(in: VsOut) -> @location(0) vec4<f32> {
                 dims - vec2<i32>(1)
             );
             let d_off = textureLoad(gbuf_depth, off_px, 0).r;
-            let rim_depth_hit = d_off <= 1e-4 || d_off >= 900.0 || d_off > d_c * 1.12;
+            let rim_depth_hit = d_off <= 1e-4 || d_off >= 50000.0 || d_off > d_c * 1.12;
             let grazing = 1.0 - clamp(abs(n_view.z), 0.0, 1.0);
             let rim_geo = select(smoothstep(0.74, 0.90, grazing) * 0.65, 1.0, rim_depth_hit);
             let rim_lit = smoothstep(-0.25, 0.35, sun_ndotl) * mix(0.35, 1.0, shadow_vis);

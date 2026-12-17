@@ -1,5 +1,5 @@
 // Shared Splat Procedural Animation Helpers.
-// Prepended into `project_splats.wgsl`, `splat_shadow.wgsl`, `surfel_gi.wgsl`, and `vol_splat_shadow.wgsl`.
+// Prepended into `project_splats.wgsl`, `shadow_bvh_build.wgsl`, and `vol_splat_shadow.wgsl`.
 
 fn evaluate_splat_animation(pos: vec3<f32>, anim_extra: vec4<f32>, anim_mode: u32, t: f32) -> vec3<f32> {
     let phase = anim_extra.x;

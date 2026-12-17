@@ -269,7 +269,7 @@ fn cs_megalights_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pbr_u = textureLoad(gbuf_pbr, full_px, 0);
     let shading_model = pbr_u.a & 0xFu;
 
-    if (!show_local || alb_a.a < 0.08 || depth >= 900.0 || shading_model == SHADING_UNLIT) {
+    if (!show_local || alb_a.a < 0.08 || depth >= 50000.0 || shading_model == SHADING_UNLIT) {
         for (var s = 0u; s < k_spp; s = s + 1u) {
             light_samples[out_base + s] = LightSampleGpu(0u, 0.0, 0.0, 0.0, vec3<f32>(0.0), 0u);
         }

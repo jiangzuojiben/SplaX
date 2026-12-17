@@ -195,7 +195,7 @@ fn cs_cull_segments(
     let clamped_px = min(px, vdims - vec2<u32>(1u));
     let raw_d = textureLoad(gbuf_depth, vec2<i32>(clamped_px), 0).r;
     let far_plane = max(cam.params.z, 120.0);
-    let pix_d = select(raw_d, far_plane, raw_d <= 1e-4 || raw_d >= 9999.0);
+    let pix_d = select(raw_d, far_plane, raw_d <= 1e-4 || raw_d >= 50000.0);
     // Perspective ray t_max slightly exceeds linear depth at corners (factor 1.45)
     let tile_ray_limit = min(pix_d * 1.45, far_plane);
     atomicMax(&wg_max_depth_bits, bitcast<u32>(tile_ray_limit));

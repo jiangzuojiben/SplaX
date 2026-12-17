@@ -184,6 +184,9 @@ fn trace_bvh_local_shadow_ray(
             continue;
         }
 
+        if ((node.node_meta & BVH_LEAF_FLAG_NO_SHADOW) != 0u) {
+            continue;
+        }
         let cid = node.left_or_cluster;
         let cl = clusters[cid];
         let inst_idx = cl.instance_idx;
@@ -364,7 +367,7 @@ fn cs_megalights_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
 
     let depth = textureLoad(gbuf_depth, full_px, 0).r;
-    if (depth >= 900.0) {
+    if (depth >= 50000.0) {
         return;
     }
 

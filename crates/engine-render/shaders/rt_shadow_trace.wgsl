@@ -130,7 +130,7 @@ fn hiz_short_shadow_pretrace(
         let spx = clamp(vec2<i32>(floor(p.xy * dims_f)), vec2<i32>(0), full_dims - vec2<i32>(1));
         if (abs(spx.x - full_px.x) > 1 || abs(spx.y - full_px.y) > 1) {
             let scene_d = textureLoad(hiz_depth, spx, 0).x;
-            if (scene_d < 900.0) {
+            if (scene_d < 50000.0) {
                 let diff = p.z - scene_d;
                 if (diff >= 0.02 && diff <= thickness) {
                     return t;
@@ -241,6 +241,11 @@ fn trace_bvh_shadow_ray(
         }
 
         // Leaf node: 256-splat cluster -> 4 coarse 64-splat macro-groups -> 32 tight 8-splat buckets
+        // Honor `INSTANCE_FLAG_NO_SHADOW` (bit 11): GI-only non-shadow-casting leaves stay in shared BVH
+        // for GI bounce/reflections without casting spurious shadows!
+        if ((node.node_meta & BVH_LEAF_FLAG_NO_SHADOW) != 0u) {
+            continue;
+        }
         let cid = node.left_or_cluster;
         let cl = clusters[cid];
         let inst_idx = cl.instance_idx;
@@ -494,8 +499,8 @@ fn cs_rt_dir_shadow_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let alb_a = textureLoad(gbuf_albedo, full_px, 0);
     let depth = textureLoad(gbuf_depth, full_px, 0).r;
-    if (alb_a.a < 0.08 || depth >= 900.0) {
-        textureStore(out_raw_shadow, hpx, vec4<f32>(1.0, 1.0, 999.0, 0.0));
+    if (alb_a.a < 0.08 || depth >= 50000.0) {
+        textureStore(out_raw_shadow, hpx, vec4<f32>(1.0, 1.0, 61440.0, 0.0));
         return;
     }
     if (!shadows_on || rt_u.counts_flags.z == 0u) {

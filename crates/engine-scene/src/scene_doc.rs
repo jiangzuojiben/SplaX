@@ -552,6 +552,8 @@ pub fn splat_asset_ref_from_import_options(
         fix_winding: s.fix_winding.then_some(true),
         recompute_normals: s.recompute_normals.then_some(true),
         ignore_normal_map: s.ignore_normal_map.then_some(true),
+        exclude_from_gi: None,
+        exclude_from_shadows: None,
     }
 }
 
@@ -2348,13 +2350,59 @@ impl AssembledScene {
     }
 }
 
+/// Returns true when an entity's semantic tags mark it as a sky/celestial/horizon backdrop
+/// that should not inflate GI world bounds, inject into Surfel GI, or cast world shadows.
+fn has_sky_backdrop_tag(world: &GameWorld, id: EntityId) -> bool {
+    let Some(e) = world.hecs_entity(id) else {
+        return false;
+    };
+    world
+        .ecs
+        .get::<&Tags>(e)
+        .ok()
+        .map(|tags| {
+            tags.0.iter().any(|t| {
+                matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "celestial" | "sky" | "skybox" | "skydome" | "backdrop" | "background_sky"
+                )
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Resolve `(exclude_from_gi, exclude_from_shadows)` for an entity from explicit
+/// `SplatAssetRefComp` overrides or sky/celestial semantic tag defaults.
+pub fn resolve_entity_gi_shadow_exclusions(world: &GameWorld, id: EntityId) -> (bool, bool) {
+    let sky_backdrop = has_sky_backdrop_tag(world, id);
+    let Some(e) = world.hecs_entity(id) else {
+        return (sky_backdrop, sky_backdrop);
+    };
+    world
+        .ecs
+        .get::<&SplatAssetRefComp>(e)
+        .ok()
+        .map(|a| {
+            (
+                a.exclude_from_gi.unwrap_or(sky_backdrop),
+                a.exclude_from_shadows.unwrap_or(sky_backdrop),
+            )
+        })
+        .unwrap_or((sky_backdrop, sky_backdrop))
+}
+
 /// Recompute conservative world-space AABB across active GPU instances in O(instances).
+/// Excludes `INSTANCE_FLAG_NO_GI` sky/celestial backdrops so distant sky domes never inflate
+/// GI cascades or invalidate Far World RC when rotated (falls back to all active instances if
+/// every active instance carries `INSTANCE_FLAG_NO_GI`).
 pub fn compute_instances_world_bounds(
     instances: &[GpuInstance],
     local_bounds: &[(Vec3, Vec3)],
 ) -> (Vec3, Vec3) {
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    let mut all_min = Vec3::splat(f32::INFINITY);
+    let mut all_max = Vec3::splat(f32::NEG_INFINITY);
     for (inst, &(lmin, lmax)) in instances.iter().zip(local_bounds.iter()) {
         if !inst.is_active() {
             continue;
@@ -2365,13 +2413,19 @@ pub fn compute_instances_world_bounds(
             Mat4::from_cols_array_2d(&inst.model)
         };
         let (wmin, wmax) = transform_aabb(lmin, lmax, model);
-        bmin = bmin.min(wmin);
-        bmax = bmax.max(wmax);
+        all_min = all_min.min(wmin);
+        all_max = all_max.max(wmax);
+        if !inst.is_no_gi() {
+            bmin = bmin.min(wmin);
+            bmax = bmax.max(wmax);
+        }
     }
-    if !bmin.is_finite() || !bmax.is_finite() {
-        (Vec3::splat(-1.0), Vec3::splat(1.0))
-    } else {
+    if bmin.is_finite() && bmax.is_finite() {
         (bmin, bmax)
+    } else if all_min.is_finite() && all_max.is_finite() {
+        (all_min, all_max)
+    } else {
+        (Vec3::splat(-1.0), Vec3::splat(1.0))
     }
 }
 
@@ -2569,10 +2623,13 @@ pub fn build_entity_gpu_instance_with_mat(
         .ok()
         .map(|c| c.enabled && c.preserve_crisp_normals && !c.normal_map_uri.trim().is_empty())
         .unwrap_or(false);
+    let (exclude_from_gi, exclude_from_shadows) = resolve_entity_gi_shadow_exclusions(world, id);
     let mut inst = GpuInstance::from_transform(id.0, global, active)
         .with_material_id(material_id, per_splat_mat)
         .with_volumetric_media(is_vol_mat)
-        .with_crisp_normals(has_crisp_normals);
+        .with_crisp_normals(has_crisp_normals)
+        .with_no_gi(exclude_from_gi)
+        .with_no_shadow(exclude_from_shadows);
     let is_external = world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
     let own_active_paint = world
         .ecs
@@ -4510,5 +4567,76 @@ mod tests {
         assert!((out_ovr.sun_shadow_bias - 0.08).abs() < 1e-6);
         assert!((out_ovr.sun_normal_bias - 1.25).abs() < 1e-6);
         assert_eq!(out_ovr.pcss_light_size, Some(0.12));
+    }
+
+    #[test]
+    fn celestial_tags_isolate_gi_and_shadow_bounds() {
+        let mut world = GameWorld::new(SceneMeta::default());
+        let colony_id = world.spawn_blueprint(EntityBlueprint {
+            name: "ColonyDeck".into(),
+            tags: vec!["architecture".into()],
+            transform: Transform {
+                pos: [0.0, 0.0, 0.0],
+                rot_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+            ..Default::default()
+        });
+        let moon_id = world.spawn_blueprint(EntityBlueprint {
+            name: "MoonHorizon".into(),
+            tags: vec!["celestial".into(), "moon".into()],
+            transform: Transform {
+                pos: [0.0, -400.0, 600.0],
+                rot_deg: [0.0, 0.0, 0.0],
+                scale: [10.0, 10.0, 10.0],
+            },
+            ..Default::default()
+        });
+        let override_sky_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ForceGiSky".into(),
+                tags: vec!["skybox".into()],
+                ..Default::default()
+            }
+            .with_comp(
+                "splat_asset",
+                &SplatAssetRefComp {
+                    exclude_from_gi: Some(false),
+                    exclude_from_shadows: Some(true),
+                    ..Default::default()
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        let colony_inst = build_entity_gpu_instance_with_mat(&world, colony_id, 0, false).unwrap();
+        let moon_inst = build_entity_gpu_instance_with_mat(&world, moon_id, 0, false).unwrap();
+        let ovr_inst = build_entity_gpu_instance_with_mat(&world, override_sky_id, 0, false).unwrap();
+
+        assert!(!colony_inst.is_no_gi());
+        assert!(!colony_inst.is_no_shadow());
+        assert!(moon_inst.is_no_gi());
+        assert!(moon_inst.is_no_shadow());
+        assert!(!ovr_inst.is_no_gi(), "Explicit exclude_from_gi=Some(false) must override tag default");
+        assert!(ovr_inst.is_no_shadow());
+
+        // Colony [-50..50] + Moon [-1000..1000]: world GI bounds must ignore Moon!
+        let (bmin, bmax) = compute_instances_world_bounds(
+            &[colony_inst, moon_inst],
+            &[
+                (Vec3::splat(-50.0), Vec3::splat(50.0)),
+                (Vec3::splat(-100.0), Vec3::splat(100.0)),
+            ],
+        );
+        assert!((bmin - Vec3::splat(-50.0)).length() < 1e-3);
+        assert!((bmax - Vec3::splat(50.0)).length() < 1e-3);
+
+        // Edge case: when ALL active instances are NO_GI, bounds fall back cleanly to finite AABB
+        let (fb_min, fb_max) = compute_instances_world_bounds(
+            &[moon_inst],
+            &[(Vec3::splat(-10.0), Vec3::splat(10.0))],
+        );
+        assert!(fb_min.is_finite() && fb_max.is_finite());
+        assert!(fb_max.x > fb_min.x);
     }
 }

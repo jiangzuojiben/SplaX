@@ -1,5 +1,5 @@
 // Hierarchical Hi-Z screen-space interval & specular raymarchers (Perspective + Orthographic parity).
-// `hiz_tex` is Rg32Float (min_view_depth, max_view_depth), with >= 900.0 marking empty background.
+// `hiz_tex` is Rg32Float (min_view_depth, max_view_depth), with >= 50000.0 marking empty background.
 
 fn hiz_project_world(
     cam_view: mat4x4<f32>,
@@ -122,7 +122,7 @@ fn trace_hiz_interval(
         let min_scene_d = hiz.x;
         let max_scene_d = hiz.y;
 
-        if (min_scene_d >= 900.0 || ray_d < min_scene_d - 0.015) {
+        if (min_scene_d >= 50000.0 || ray_d < min_scene_d - 0.015) {
             t_prev = t;
             t = t + base_step * f32(1u << u32(level));
             if (climb_cooldown > 0) {
@@ -147,7 +147,7 @@ fn trace_hiz_interval(
             continue;
         }
         let diff = ray_d - min_scene_d;
-        if (diff >= 0.015 && diff <= thickness && (max_scene_d < 900.0 || diff <= thickness)) {
+        if (diff >= 0.015 && diff <= thickness && (max_scene_d < 50000.0 || diff <= thickness)) {
             return vec4<f32>(uv.x, uv.y, t, 1.0);
         }
         t_prev = t;
@@ -211,7 +211,7 @@ fn trace_hiz_specular_ray(
         let hiz = textureLoad(hiz_tex, mpx, level).rg;
         let min_scene_d = hiz.x;
 
-        if (min_scene_d >= 900.0 || ray_d < min_scene_d - 0.015) {
+        if (min_scene_d >= 50000.0 || ray_d < min_scene_d - 0.015) {
             t_prev = t;
             t = t + base_step * f32(1u << u32(level));
             if (climb_cooldown > 0) {
@@ -250,7 +250,7 @@ fn trace_hiz_specular_ray(
                 }
                 let rpx = clamp(vec2<i32>(floor(mp.xy * dims_f)), vec2<i32>(0), dims - vec2<i32>(1));
                 let rd = textureLoad(hiz_tex, rpx, 0).x;
-                if (rd < 900.0 && mp.z >= rd + 0.008) {
+                if (rd < 50000.0 && mp.z >= rd + 0.008) {
                     hi = mid;
                     if (mp.z - rd <= thickness) {
                         best_uv = mp.xy;

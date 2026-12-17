@@ -1,10 +1,11 @@
 // Prepended with `common/pbr_brdf.wgsl` + ... + `common/world_rc.wgsl`.
-// Multi-Tier Indirect GI & Reflections Composite -> `scene_hdr` (Rgba16Float).
+// Option 2B Multi-Tier Indirect GI & Reflections Composite -> `scene_hdr` (Rgba16Float).
 // Implements:
-// - Tier 1: UE 5.9 Sky L2 SH Diffuse + Roughness-Blurred Procedural Sky Specular IBL
-// - Tier 2 (D2): 3DGS Surfel Radiance Volume 5-Cone Deterministic Voxel Cone Tracing (Diffuse + Glossy Specular)
-// - Tier 3: World-Space 3D Radiance Cascades (Sparse C0 + Dense C1-C3 over Surfel Clipmap VCT, Geomerics L1 SH)
-//           + 3-Band Roughness-Matched Specular (Hi-Z SSR -> Aniso VCT Specular -> Rough RC Directional)
+// - Tier 0: 2DGS Deterministic Screen-Space Contact AO/GI (`ssilvb_contact.wgsl`, `< 1.5 m`)
+// - Tier 1: 4-Level Camera-Centered Sparse Rolling Clipmap World RC (Geomerics L1 SH + Chebyshev depth moments)
+// - Tier 2: Far-Field `mac64` World RC (`256 m ~ 3 km+`) + UE 5.9 Sky L2 SH / HDRI Octahedral PMREM
+// - Reflections: Hi-Z SSR -> Cluster-BVH RT Glossy -> Directional World RC / HDRI PMREM
+// Strictly 14/16 Sampled Textures (retired `surfel_vol` + dead 5-cone VCT for full VGPR occupancy).
 
 struct CameraUniform {
     view: mat4x4<f32>,
@@ -65,17 +66,16 @@ struct LightingUniform {
 @group(0) @binding(9) var gbuf_pbr: texture_2d<u32>;
 @group(0) @binding(10) var gbuf_mat_kind: texture_2d<u32>;
 @group(0) @binding(11) var hiz_depth: texture_2d<f32>;
-@group(0) @binding(12) var surfel_vol: texture_3d<f32>;
 @group(0) @binding(13) var linear_sampler: sampler;
 @group(0) @binding(14) var blue_noise: texture_2d<f32>;
-@group(0) @binding(15) var wrc_c1_sh: texture_3d<f32>;
-@group(0) @binding(16) var<storage, read> wrc_c0_indirection: array<u32>;
-@group(0) @binding(17) var<storage, read> wrc_c0_sh: array<vec4<f32>>;
+@group(0) @binding(15) var wrc_clipmap_sh: texture_3d<f32>;
+@group(0) @binding(16) var<storage, read> wrc_indirection: array<u32>;
+@group(0) @binding(17) var<storage, read> wrc_probe_sh: array<vec4<f32>>;
 @group(0) @binding(18) var<uniform> wrc_u: WorldRcUniform;
-@group(0) @binding(19) var wrc_far_sh: texture_3d<f32>;
 @group(0) @binding(20) var gbuf_shade_normal: texture_2d<f32>;
 @group(0) @binding(21) var env_pmrem_tex: texture_2d<f32>;
 @group(0) @binding(22) var rt_glossy_tex: texture_2d<f32>;
+@group(0) @binding(23) var ssil_rad_tex: texture_2d<f32>; // 14/16 Sampled Textures!
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -117,13 +117,6 @@ fn compute_view_dir_gi(world_pos: vec3<f32>) -> vec3<f32> {
         return normalize(vec3<f32>(cam.view[0].z, cam.view[1].z, cam.view[2].z));
     }
     return normalize(cam.eye_time.xyz - world_pos);
-}
-
-fn build_onb_gi(n: vec3<f32>) -> mat3x3<f32> {
-    let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.96);
-    let t = normalize(cross(up, n));
-    let b = cross(n, t);
-    return mat3x3<f32>(t, b, n);
 }
 
 // UE 5.9 Sloan L2 SH Sky Diffuse Irradiance (SHCommon.ush)
@@ -197,22 +190,6 @@ fn eval_sky_specular(r_dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     return col * sky_i;
 }
 
-// D2: 4-Cascade 6-Face Anisotropic Surfel Cone Trace
-fn trace_surfel_cone(origin: vec3<f32>, dir: vec3<f32>, local_vox: f32, aperture: f32, max_steps: i32) -> vec4<f32> {
-    let max_d = max(light_u.surfel_cascades[3].w * 0.75, 24.0);
-    return trace_aniso_surfel_cone(
-        surfel_vol,
-        linear_sampler,
-        origin,
-        dir,
-        local_vox * 0.85,
-        max_d,
-        aperture,
-        max_steps,
-        light_u.surfel_cascades
-    );
-}
-
 // Karis luminance energy clamp (UE 5.9 SSRTRayCast.ush) to prevent single-pixel fireflies
 fn karis_clamp(rad: vec3<f32>, max_lum: f32) -> vec3<f32> {
     let lum = dot(rad, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -229,103 +206,176 @@ struct WorldRcSample {
     cov: f32,
 };
 
-// Gather Near Sparse C0/Dense C1 World RC Geomerics L1 SH blended seamlessly into Full-Scene Far World RC SH.
+// Sample a single sparse rolling clipmap level `lvl` (0..3) with front-hemisphere normal weighting
+// AND Chebyshev depth-moment visibility weighting (`mean_d = sh1.w`, `mean_d^2 = sh2.w`) for thin-wall anti-leak.
+fn sample_sparse_clipmap_level(
+    lvl: u32,
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>
+) -> GeomericsL1 {
+    let bounds = wrc_u.clip_bounds[lvl];
+    let orig = wrc_u.clip_origin[lvl].xyz;
+    let s = max(bounds.w / f32(WRC_CLIPMAP_DIM), 1e-4);
+    let p_q = world_pos + 0.35 * s * n + 0.10 * s * v;
+    let grid_f = (p_q - bounds.xyz) / s - vec3<f32>(0.5);
+    let base = vec3<i32>(floor(grid_f));
+    let frac = clamp(grid_f - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
+    let max_i = i32(WRC_CLIPMAP_DIM) - 1i;
+
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
+    var w_sum = 0.0;
+
+    if (all(grid_f >= vec3<f32>(-0.5)) && all(grid_f <= vec3<f32>(f32(WRC_CLIPMAP_DIM) - 0.5))) {
+        let max_pool = min(wrc_u.trace_meta.z, WRC_MAX_PROBES);
+        for (var dz = 0i; dz < 2i; dz = dz + 1i) {
+            let wz = select(1.0 - frac.z, frac.z, dz != 0i);
+            for (var dy = 0i; dy < 2i; dy = dy + 1i) {
+                let wy = select(1.0 - frac.y, frac.y, dy != 0i);
+                for (var dx = 0i; dx < 2i; dx = dx + 1i) {
+                    let wx = select(1.0 - frac.x, frac.x, dx != 0i);
+                    let trilin_w = wx * wy * wz;
+                    if (trilin_w <= 1e-5) {
+                        continue;
+                    }
+                    let lc = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0i), vec3<i32>(max_i));
+                    let ic = orig + lc;
+                    let cell_id = wrc_toroidal_cell_id(lvl, ic);
+                    let slot = wrc_indirection[cell_id];
+                    if (slot >= max_pool) {
+                        continue;
+                    }
+                    let b = slot * 4u;
+                    let s3 = wrc_probe_sh[b + 3u];
+                    if (s3.w <= 0.001) {
+                        continue;
+                    }
+                    let corner_pos = (vec3<f32>(ic) + vec3<f32>(0.5)) * s;
+                    let delta = corner_pos - world_pos;
+                    let dist = length(delta);
+
+                    // 1. Front-hemisphere normal gate (rejects probes strictly behind thin walls)
+                    let w_front = smoothstep(-0.02 * s, 0.22 * s, dot(delta, n));
+                    if (w_front <= 1e-5) {
+                        continue;
+                    }
+
+                    // 2. Chebyshev depth-moment anti-leak weight (DDGI cubic crush when `dist > mean_d`)
+                    let s0 = wrc_probe_sh[b + 0u];
+                    let s1 = wrc_probe_sh[b + 1u];
+                    let s2 = wrc_probe_sh[b + 2u];
+                    let mean_d = s1.w;
+                    let mean_d2 = s2.w;
+                    var w_cheb = 1.0;
+                    if (dist > mean_d) {
+                        let var_d = max(mean_d2 - mean_d * mean_d, 1e-4 * s * s);
+                        let diff = dist - mean_d;
+                        let p_cheb = var_d / (var_d + diff * diff);
+                        w_cheb = p_cheb * p_cheb * p_cheb;
+                    }
+
+                    let pw = trilin_w * w_front * max(w_cheb, 0.02);
+                    if (pw > 1e-5) {
+                        acc0 = acc0 + s0 * pw;
+                        acc1 = acc1 + s1 * pw;
+                        acc2 = acc2 + s2 * pw;
+                        acc3 = acc3 + s3 * pw;
+                        w_sum = w_sum + pw;
+                    }
+                }
+            }
+        }
+    }
+
+    if (w_sum > 1e-5) {
+        let inv_w = 1.0 / w_sum;
+        return GeomericsL1(acc0 * inv_w, acc1 * inv_w, acc2 * inv_w, acc3 * inv_w);
+    }
+    let fallback_sh = sample_wrc_clipmap_atlas_level(wrc_clipmap_sh, linear_sampler, p_q, bounds, lvl);
+    if (fallback_sh.sh3.w > 0.05) {
+        let inv_c = 1.0 / fallback_sh.sh3.w;
+        return GeomericsL1(
+            vec4<f32>(fallback_sh.sh0.rgb * inv_c, clamp(fallback_sh.sh0.w * inv_c, 0.0, 1.0)),
+            fallback_sh.sh1 * inv_c,
+            fallback_sh.sh2 * inv_c,
+            vec4<f32>(fallback_sh.sh3.xyz * inv_c, 1.0),
+        );
+    }
+    return GeomericsL1(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+}
+
+// Gather 4-Level Sparse Rolling Clipmap World RC Geomerics L1 SH with smooth 10% cross-clipmap blending
+// and validity-aware coarser-atlas fallback (zero dark transition seams, zero pitch-black unpopulated holes!).
 fn gather_world_rc_gi(
     world_pos: vec3<f32>,
     n: vec3<f32>,
     bent_n: vec3<f32>,
-    v: vec3<f32>
+    v: vec3<f32>,
+    sky_diff_fallback: vec3<f32>
 ) -> WorldRcSample {
     var out: WorldRcSample;
     out.diff_rad = vec3<f32>(0.0);
     out.sky_t = 1.0;
     out.cov = 0.0;
 
-    if ((wrc_u.screen_meta.w & 1u) == 0u || wrc_u.bounds.w <= 1e-4) {
-        return out;
-    }
-    let near_cov = wrc_bounds_coverage(world_pos, wrc_u.bounds);
-    let far_valid = (wrc_u.screen_meta.w & 2u) != 0u && wrc_u.far_bounds.w > 1e-4;
-    let far_cov = select(0.0, wrc_bounds_coverage_margin(world_pos, wrc_u.far_bounds, 0.04), far_valid);
-    let total_cov = max(near_cov, far_cov);
-    if (total_cov <= 1e-4) {
+    if ((wrc_u.screen_meta.w & 1u) == 0u || wrc_u.clip_bounds[0].w <= 1e-4) {
         return out;
     }
 
-    var near_sh = GeomericsL1(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
-    if (near_cov > 1e-4) {
-        let s0 = max(wrc_u.bounds.w / f32(WRC_C0_DIM), 1e-4);
-        let p_q = world_pos + 0.30 * s0 * n + 0.10 * s0 * v;
-        let grid_f = (p_q - wrc_u.bounds.xyz) / s0 - vec3<f32>(0.5);
-        let base = vec3<i32>(floor(grid_f));
-        let frac = clamp(grid_f - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
+    var sh_blend = GeomericsL1(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    var total_cov = 0.0;
 
-        var c0_sh0 = vec4<f32>(0.0);
-        var c0_sh1 = vec4<f32>(0.0);
-        var c0_sh2 = vec4<f32>(0.0);
-        var c0_sh3 = vec4<f32>(0.0);
-        var c0_w = 0.0;
-
-        if (all(grid_f >= vec3<f32>(-0.5)) && all(grid_f <= vec3<f32>(f32(WRC_C0_DIM) - 0.5))) {
-            let max_c0_probes = min(wrc_u.screen_meta.z, WRC_MAX_C0_PROBES);
-            for (var dz = 0; dz < 2; dz = dz + 1) {
-                let wz = select(1.0 - frac.z, frac.z, dz != 0);
-                for (var dy = 0; dy < 2; dy = dy + 1) {
-                    let wy = select(1.0 - frac.y, frac.y, dy != 0);
-                    for (var dx = 0; dx < 2; dx = dx + 1) {
-                        let wx = select(1.0 - frac.x, frac.x, dx != 0);
-                        let trilin_w = wx * wy * wz;
-                        if (trilin_w <= 1e-5) {
-                            continue;
-                        }
-                        let c = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(i32(WRC_C0_DIM) - 1));
-                        let corner_pos = wrc_u.bounds.xyz + (vec3<f32>(c) + vec3<f32>(0.5)) * s0;
-                        let w_front = smoothstep(0.02 * s0, 0.25 * s0, dot(corner_pos - world_pos, n));
-                        let pw = trilin_w * w_front;
-                        if (pw <= 1e-5) {
-                            continue;
-                        }
-                        let cell_id = (u32(c.z) * WRC_C0_DIM + u32(c.y)) * WRC_C0_DIM + u32(c.x);
-                        let slot = wrc_c0_indirection[cell_id];
-                        if (slot < max_c0_probes) {
-                            let b = slot * 4u;
-                            c0_sh0 = c0_sh0 + wrc_c0_sh[b + 0u] * pw;
-                            c0_sh1 = c0_sh1 + wrc_c0_sh[b + 1u] * pw;
-                            c0_sh2 = c0_sh2 + wrc_c0_sh[b + 2u] * pw;
-                            c0_sh3 = c0_sh3 + wrc_c0_sh[b + 3u] * pw;
-                            c0_w = c0_w + pw;
-                        }
-                    }
+    let cov0 = wrc_level_coverage(world_pos, wrc_u.clip_bounds[0]);
+    if (cov0 >= 0.999) {
+        sh_blend = sample_sparse_clipmap_level(0u, world_pos, n, v);
+        total_cov = 1.0;
+    } else if (cov0 > 1e-4) {
+        let s0 = sample_sparse_clipmap_level(0u, world_pos, n, v);
+        let s1 = sample_sparse_clipmap_level(1u, world_pos, n, v);
+        sh_blend = blend_valid_geomerics_l1(s0, s1, cov0, 0.001);
+        total_cov = max(cov0, wrc_level_coverage(world_pos, wrc_u.clip_bounds[1]));
+    } else {
+        let cov1 = wrc_level_coverage(world_pos, wrc_u.clip_bounds[1]);
+        if (cov1 >= 0.999) {
+            sh_blend = sample_sparse_clipmap_level(1u, world_pos, n, v);
+            total_cov = 1.0;
+        } else if (cov1 > 1e-4) {
+            let s1 = sample_sparse_clipmap_level(1u, world_pos, n, v);
+            let s2 = sample_sparse_clipmap_level(2u, world_pos, n, v);
+            sh_blend = blend_valid_geomerics_l1(s1, s2, cov1, 0.001);
+            total_cov = max(cov1, wrc_level_coverage(world_pos, wrc_u.clip_bounds[2]));
+        } else {
+            let cov2 = wrc_level_coverage(world_pos, wrc_u.clip_bounds[2]);
+            if (cov2 >= 0.999) {
+                sh_blend = sample_sparse_clipmap_level(2u, world_pos, n, v);
+                total_cov = 1.0;
+            } else if (cov2 > 1e-4) {
+                let s2 = sample_sparse_clipmap_level(2u, world_pos, n, v);
+                let s3 = sample_sparse_clipmap_level(3u, world_pos, n, v);
+                sh_blend = blend_valid_geomerics_l1(s2, s3, cov2, 0.001);
+                total_cov = max(cov2, wrc_bounds_coverage_margin(world_pos, wrc_u.clip_bounds[3], 0.06));
+            } else {
+                let cov3 = wrc_bounds_coverage_margin(world_pos, wrc_u.clip_bounds[3], 0.06);
+                if (cov3 <= 1e-4) {
+                    return out;
                 }
+                sh_blend = sample_sparse_clipmap_level(3u, world_pos, n, v);
+                total_cov = cov3;
             }
         }
-
-        if (c0_w > 1e-4) {
-            let inv_c0 = 1.0 / c0_w;
-            near_sh.sh0 = c0_sh0 * inv_c0;
-            near_sh.sh1 = c0_sh1 * inv_c0;
-            near_sh.sh2 = c0_sh2 * inv_c0;
-            near_sh.sh3 = c0_sh3 * inv_c0;
-        } else {
-            near_sh = sample_wrc_c1_sh(wrc_c1_sh, linear_sampler, p_q, wrc_u.bounds);
-        }
     }
 
-    var sh_blend = near_sh;
-    if (near_cov < 0.999 && far_cov > 1e-4) {
-        let far_sh = sample_wrc_sh_front_hemisphere(
-            wrc_far_sh,
-            linear_sampler,
-            world_pos,
-            n,
-            wrc_u.far_bounds,
-            WRC_FAR_DIM
-        );
-        if (near_cov > 1e-4) {
-            sh_blend = mix_geomerics_l1(far_sh, near_sh, near_cov);
-        } else {
-            sh_blend = far_sh;
-        }
+    // If neither sparse probes nor coarser atlas fallback had valid radiance at this point (e.g. first-frame
+    // budget warmup or 1-pixel grazing foliage miss inside C0..C3), fall back cleanly to Sky SH diffuse
+    // while keeping `out.cov = total_cov` (zero pitch-black holes AND zero 5-cone VCT warp divergence!).
+    if (sh_blend.sh3.w <= 0.001) {
+        out.diff_rad = sky_diff_fallback;
+        out.sky_t = 1.0;
+        out.cov = total_cov;
+        return out;
     }
 
     let eval_res = eval_geomerics_l1(sh_blend, bent_n);
@@ -430,18 +480,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let ao_dims = vec2<i32>(textureDimensions(ao_bent_tex));
     var ao_bent: vec4<f32>;
+    var ssil_sample: vec4<f32>;
     if (ao_dims.x == dims.x && ao_dims.y == dims.y) {
         ao_bent = textureLoad(ao_bent_tex, px, 0);
+        ssil_sample = textureLoad(ssil_rad_tex, px, 0);
     } else {
-        // Joint depth-aware 2x2 bilateral upsample for half-resolution `hybrid_ao_bent`
-        // (uses `textureLoad` to stay 100% compatible with unfilterable BGL binding 5 while keeping razor-sharp silhouettes!)
+        // Joint depth + normal-aware 2x2 bilateral upsample for half-resolution SSILVB (`ao_bent` + `ssil_rad`)
+        // (uses `textureLoad` to stay 100% compatible with unfilterable bindings while keeping razor-sharp corners!)
         let fcoord = in.uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
         let base = vec2<i32>(floor(fcoord));
         let frac = clamp(fcoord - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
         let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
         let dims_f = vec2<f32>(dims);
         let depth_sigma = max(depth * 0.08, 0.12);
-        var sum_val = vec4<f32>(0.0);
+        var sum_ao = vec4<f32>(0.0);
+        var sum_ssil = vec4<f32>(0.0);
         var sum_w = 0.0;
         for (var dy = 0; dy < 2; dy = dy + 1) {
             let wy = select(1.0 - frac.y, frac.y, dy != 0);
@@ -451,14 +504,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let sample_uv = (vec2<f32>(np) + vec2<f32>(0.5)) * inv_ao_dims;
                 let gpx = clamp(vec2<i32>(floor(sample_uv * dims_f)), vec2<i32>(0), dims - vec2<i32>(1));
                 let nd = textureLoad(gbuf_depth, gpx, 0).r;
+                let nn = decode_octahedral_normal(textureLoad(gbuf_normal, gpx, 0).xy);
                 let d_diff = abs(nd - depth) / depth_sigma;
                 let dw = exp(-d_diff * d_diff);
-                let w = wx * wy * max(dw, 1e-3);
-                sum_val = sum_val + textureLoad(ao_bent_tex, np, 0) * w;
+                let nw = max(dot(n, nn), 0.0);
+                let w = wx * wy * max(dw * (nw * nw), 1e-4);
+                sum_ao = sum_ao + textureLoad(ao_bent_tex, np, 0) * w;
+                sum_ssil = sum_ssil + textureLoad(ssil_rad_tex, np, 0) * w;
                 sum_w = sum_w + w;
             }
         }
-        ao_bent = sum_val / max(sum_w, 1e-4);
+        let inv_sum_w = 1.0 / max(sum_w, 1e-4);
+        ao_bent = sum_ao * inv_sum_w;
+        ssil_sample = sum_ssil * inv_sum_w;
     }
     let combined_ao = select(1.0, clamp(mat_ao * ao_bent.w, 0.05, 1.0), show_ao);
     let bent_n = select(n, normalize(ao_bent.xyz), show_ao && dot(ao_bent.xyz, ao_bent.xyz) > 1e-4);
@@ -498,25 +556,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         r_vec = normalize(r_vec + n * (0.02 - r_dot_g));
     }
 
-    let gi_tier = light_u.gi_flags.y; // 0 = SkyOnly, 1 = SurfelVct, 2 = WorldRcVctSsr (World 3D RC + VCT + SSR)
+    let gi_tier = light_u.gi_flags.y; // 0 = SkyOnly, 1 = Near+WorldRC (legacy SurfelVct), 2 = Full Option 2B (SSILVB + WorldRC + SSR)
 
-    // ─── Tier 1: Sky L2 SH Diffuse + Roughness-Blurred Sky Specular IBL ────────
+    // ─── Sky L2 SH Diffuse + Roughness-Blurred Sky/HDRI Specular IBL ───────────
     // Both `sky_sh` and `eval_sky_specular` already scale once by `sky_zenith.w` (`eff_sky_intensity`).
     let sky_diff = select(vec3<f32>(0.0), eval_sky_sh_diffuse(bent_n), show_sky);
     let sky_spec = select(vec3<f32>(0.0), eval_sky_specular(r_vec, surf.roughness), show_sky);
 
     var indirect_diff = sky_diff;
     var indirect_spec = sky_spec;
-    var vct_only_col = vec3<f32>(0.0);
     var wrc_only_col = vec3<f32>(0.0);
     var ssr_only_col = vec3<f32>(0.0);
 
-    let c0_vox = surfel_voxel_size(0u, light_u.surfel_cascades);
-    let local_vox = surfel_local_voxel_size(world_pos, light_u.surfel_cascades);
-    let coarse_t = clamp((local_vox / max(c0_vox, 1e-4) - 1.0) * 0.5, 0.0, 1.0);
-    let cone_origin = world_pos + n * (local_vox * mix(0.65, 0.95, coarse_t));
-
-    // ─── Diffuse GI Gather (Tier 3: World-Space 3D RC C0/C1; Tier 2 / Border Fallback: 5-Cone Aniso Clipmap VCT) ─
+    // ─── Diffuse GI Gather (Tier 1+2: 4-Level Sparse Rolling Clipmap World RC; fallback: Sky L2 SH) ─
     var wrc_sample = WorldRcSample(
         GeomericsL1(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0)),
         vec3<f32>(0.0),
@@ -525,46 +577,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     );
     var wrc_valid = false;
     var wrc_cov = 0.0;
-    if (gi_tier >= 2u && show_world_rc) {
-        wrc_sample = gather_world_rc_gi(world_pos, n, bent_n, v);
+    let use_world_rc = show_world_rc && (gi_tier >= 2u || (gi_tier == 1u && show_vct));
+    if (use_world_rc) {
+        wrc_sample = gather_world_rc_gi(world_pos, n, bent_n, v, sky_diff);
         wrc_cov = wrc_sample.cov;
         if (wrc_cov > 1e-4) {
             wrc_valid = true;
             wrc_only_col = wrc_sample.diff_rad;
+            indirect_diff = mix(sky_diff, wrc_sample.diff_rad, wrc_cov);
         }
     }
 
-    // Run 5-cone Anisotropic Clipmap VCT when Tier == 2, outside World RC bounds, or `SurfelVct` (25u) debug view
-    let need_vct_diff = (gi_tier == 1u) || (gi_tier >= 2u && wrc_cov < 0.99) || (debug_mode == 25u);
-    var vct_sky_occ = 0.0;
-    var vct_combined_diff = sky_diff;
-    if (show_vct && gi_tier >= 1u && light_u.gi_weights.x > 0.001 && need_vct_diff) {
-        let onb = build_onb_gi(n);
-        let d0 = n;
-        let d1 = normalize(n * 0.5 + onb[0] * 0.866);
-        let d2 = normalize(n * 0.5 - onb[0] * 0.866);
-        let d3 = normalize(n * 0.5 + onb[1] * 0.866);
-        let d4 = normalize(n * 0.5 - onb[1] * 0.866);
-
-        let c0 = trace_surfel_cone(cone_origin, d0, local_vox, 0.577, 10);
-        let c1 = trace_surfel_cone(cone_origin, d1, local_vox, 0.577, 9);
-        let c2 = trace_surfel_cone(cone_origin, d2, local_vox, 0.577, 9);
-        let c3 = trace_surfel_cone(cone_origin, d3, local_vox, 0.577, 9);
-        let c4 = trace_surfel_cone(cone_origin, d4, local_vox, 0.577, 9);
-
-        let vct_diff = (c0.rgb * 0.28 + (c1.rgb + c2.rgb + c3.rgb + c4.rgb) * 0.18) * light_u.gi_weights.x;
-        let vct_occ = clamp(c0.a * 0.28 + (c1.a + c2.a + c3.a + c4.a) * 0.18, 0.0, 1.0);
-        vct_sky_occ = clamp(vct_occ / 0.90, 0.0, 1.0);
-        vct_combined_diff = sky_diff * (1.0 - vct_sky_occ) + vct_diff;
-        vct_only_col = vct_diff;
-    }
-    if (wrc_valid) {
-        indirect_diff = mix(vct_combined_diff, wrc_sample.diff_rad, wrc_cov);
-    } else if (gi_tier >= 1u) {
-        indirect_diff = vct_combined_diff;
-    }
-
-    // ─── 4-Band Specular Reflections: Hi-Z SSR -> Cluster-BVH RT Glossy -> Aniso VCT -> World RC / HDRI PMREM ─
+    // ─── 3-Band Specular Reflections: Hi-Z SSR -> Cluster-BVH RT Glossy -> World RC / HDRI PMREM ─
     let eff_rough = select(surf.roughness, min(surf.roughness, surf.clear_coat_roughness), surf.shading_model == SHADING_CLEAR_COAT);
     let ssr_max_rough = clamp(light_u.rc_gi_params.x, 0.05, 0.75);
     let rt_glossy_on = (light_u.gi_flags.w & 2u) != 0u && show_ssr;
@@ -612,34 +636,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    if (ssr_blend >= 0.90 && debug_mode != 25u) {
+    if (ssr_blend >= 0.90) {
         let base_spec = select(sky_spec * (1.0 - wrc_sky_occ), mix(sky_spec * (1.0 - wrc_sky_occ), rt_glossy_rad, rt_glossy_blend), rt_glossy_blend > 0.0);
         indirect_spec = mix(base_spec, ssr_hit_rad, ssr_blend);
-    } else if (rt_glossy_blend >= 0.95 && debug_mode != 25u) {
+    } else if (rt_glossy_blend >= 0.95) {
         indirect_spec = mix(rt_glossy_rad, ssr_hit_rad, ssr_blend);
     } else {
-        let use_rough_rc_spec = eff_rough >= 0.60 || (eff_rough >= 0.48 && surf.metallic < 0.15);
-        if (wrc_valid && wrc_cov > 0.98 && use_rough_rc_spec) {
-            // Rough / matte dielectric specular: direct World RC directional Geomerics lookup skips VCT specular cone
-            let rough_rc_spec = eval_geomerics_l1(wrc_sample.sh, r_vec).rgb;
-            indirect_spec = mix(sky_spec * (1.0 - wrc_sky_occ), rough_rc_spec, wrc_cov);
-        } else if (show_vct && gi_tier >= 1u && light_u.gi_weights.x > 0.001) {
-            let spec_aperture = clamp(mix(0.08, 0.65, eff_rough * eff_rough), 0.08, 0.65);
-            let vct_spec_c = trace_surfel_cone(cone_origin, r_vec, local_vox, spec_aperture, 9);
-            let vct_spec = vct_spec_c.rgb * light_u.gi_weights.x;
-            let spec_sky_occ = max(max(vct_sky_occ, wrc_sky_occ), clamp(vct_spec_c.a / 0.90, 0.0, 1.0));
-            let vct_or_sky = mix(sky_spec * (1.0 - spec_sky_occ), vct_spec, clamp(vct_spec_c.a, 0.0, 1.0));
-            if (wrc_valid && use_rough_rc_spec) {
-                let rough_rc_spec = eval_geomerics_l1(wrc_sample.sh, r_vec).rgb;
-                indirect_spec = mix(vct_or_sky, rough_rc_spec, wrc_cov);
-            } else {
-                indirect_spec = vct_or_sky;
-            }
-            vct_only_col = vct_only_col + vct_spec * clamp(vct_spec_c.a, 0.0, 1.0) * 0.35;
-        } else if (wrc_valid) {
-            indirect_spec = sky_spec * (1.0 - wrc_sky_occ);
+        var base_spec = sky_spec * (1.0 - wrc_sky_occ);
+        if (wrc_valid && wrc_sample.sh.sh3.w > 0.001) {
+            let wrc_spec = eval_geomerics_l1(wrc_sample.sh, r_vec).rgb;
+            let rough_rc_w = smoothstep(0.32, 0.65, eff_rough) * wrc_cov;
+            let occ_fill = wrc_spec * (wrc_sky_occ * 0.65);
+            base_spec = mix(base_spec + occ_fill, wrc_spec, rough_rc_w);
         }
-
+        indirect_spec = base_spec;
         if (rt_glossy_blend > 0.0) {
             indirect_spec = mix(indirect_spec, rt_glossy_rad, rt_glossy_blend);
         }
@@ -654,9 +664,34 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ao_mb = ao_multi_bounce(surf.base_color, combined_ao);
     let spec_occ = clamp(pow(NoV + combined_ao, exp2(-16.0 * surf.roughness - 1.0)) - 1.0 + combined_ao, 0.0, 1.0);
 
+    // Tier 0 SSILVB Near-Field Contact Bounce & Emissive Color Bleed (< 1.5 m)
+    // Partition-of-unity diffuse indirect: far-field GI is strictly bounded by `1.0 - ssil_cov`
+    // (as well as `ao_mb` when AO is active), guaranteeing exact White Furnace energy conservation
+    // at every `ao_intensity` and albedo while preserving crisp near-field emissive color bleed.
+    let ssil_enabled = ((light_u.gi_flags.w & 8u) != 0u)
+        && (gi_tier >= 1u)
+        && (show_vct || show_world_rc)
+        && (light_u.gi_weights.x > 0.001);
+    var ssil_col = vec3<f32>(0.0);
+    var ssil_cov = 0.0;
+    if (ssil_enabled) {
+        let ssil_raw = karis_clamp(max(ssil_sample.rgb, vec3<f32>(0.0)), 8.0);
+        let ssil_lum = dot(ssil_raw, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let ssil_sat = max(mix(vec3<f32>(ssil_lum), ssil_raw, clamp(light_u.ao_gi_params.w, 0.0, 2.0)), vec3<f32>(0.0));
+        ssil_col = ssil_sat * light_u.gi_weights.x;
+        ssil_cov = clamp(ssil_sample.w, 0.0, 0.95);
+    }
+    let ao_active = show_ao && (light_u.gi_flags.x != 0u);
+    let far_occ_w = select(
+        vec3<f32>(1.0 - ssil_cov),
+        min(ao_mb, vec3<f32>(1.0 - ssil_cov)),
+        ao_active
+    );
+    let combined_ind_diff = indirect_diff * far_occ_w + ssil_col;
+
     // Subtle artistic shadow-tint modulation in shadowed areas (preserves pixel-art warmth/coolness!)
     let shadow_tint = mix(light_u.shadow_tint_voxel.rgb, vec3<f32>(1.0), clamp(direct_s.a * 0.55 + 0.45, 0.0, 1.0));
-    var final_ind_diff = indirect_diff * surf.diffuse_color * energy.diffuse_preserve * ao_mb * shadow_tint;
+    var final_ind_diff = combined_ind_diff * surf.diffuse_color * energy.diffuse_preserve * shadow_tint;
     var final_ind_spec = indirect_spec * env_brdf * energy.w_multiscatter * spec_occ;
     var final_cc_spec = vec3<f32>(0.0);
 
@@ -672,7 +707,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     final_ind_spec = final_ind_spec + final_cc_spec;
 
     if (debug_mode == 9u) {
-        return vec4<f32>(max(indirect_diff * ao_mb, vec3<f32>(0.0)), alb_a.a);
+        return vec4<f32>(max(combined_ind_diff, vec3<f32>(0.0)), alb_a.a);
     }
     if (debug_mode == 10u) {
         return vec4<f32>(max(indirect_spec * spec_occ, vec3<f32>(0.0)), alb_a.a);
@@ -684,7 +719,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(max(sky_diff * ao_mb + sky_spec * env_brdf * spec_occ, vec3<f32>(0.0)), alb_a.a);
     }
     if (debug_mode == 25u) {
-        return vec4<f32>(max(vct_only_col, vec3<f32>(0.0)), alb_a.a);
+        return vec4<f32>(max(ssil_col, vec3<f32>(0.0)), alb_a.a);
     }
     if (debug_mode == 27u) {
         return vec4<f32>(max(ssr_only_col, vec3<f32>(0.0)), alb_a.a);

@@ -1,9 +1,10 @@
-// Prepended with `compose_wgsl` (`pbr_brdf`, `light_eval`, `ltc_area`, `splat_anim`, `surfel_clipmap`, `world_rc`, `gaussian_cell_integral`, `ray_gaussian`).
+// Prepended with `compose_rt_glossy_trace_wgsl` (`pbr_brdf`, `splat_anim`, `ray_gaussian`, `world_rc`).
 // P2: Half-Resolution 1-spp Cluster-BVH Glossy Ray-Gaussian Reflection Tracer.
 // - Zero extra acceleration structure: directly reuses `ShadowBvhSystem` TLAS + 8-Splat Sub-Cluster Micro-Tree.
 // - GGX VNDF importance sampling (Heitz 2018) with spatiotemporal R2 blue noise + geometric horizon guard.
-// - Shades hit splat with direct sun Lambert + 3D Anisotropic Surfel Clipmap indirect radiance; misses sample P0 HDRI Octahedral PMREM!
-// - Strictly 6/8 Storage Buffers, 7/16 Sampled Textures, 1/4 Storage Textures (100% WebGPU Core compliant).
+// - Shades hit splat with direct sun Lambert + pre-baked `sub_surfel_cards` (`PER_SPLAT_MAT` emissive!)
+//   + 4-level World RC Clipmap SH (`wrc_clipmap_sh`) indirect multi-bounce; misses sample P0 HDRI Octahedral PMREM / WRC!
+// - Strictly 5/12 UBOs, 7/8 Storage Buffers, 7/16 Sampled Textures, 1 Sampler, 1 Storage Texture (100% WebGPU Core compliant).
 
 struct CameraUniform {
     view: mat4x4<f32>,
@@ -74,7 +75,20 @@ struct SplatClusterGpu {
     lod_budget: f32,
 };
 
-// 3 UBOs, 6/8 SB, 7/16 Tex, 1 Sampler, 1 Storage Tex
+struct GpuLight {
+    pos_inv_radius: vec4<f32>,
+    color_intensity: vec4<f32>,
+    dir_type_flags: vec4<f32>,
+    spot_params: vec4<f32>,
+};
+
+struct WrcDirectLightsUniform {
+    counts: vec4<u32>, // [local_count <= 16, area_count <= 16, 0, 0] — MUST match `lighting.rs` & `world_rc.wgsl`!
+    local_lights: array<GpuLight, 16>,
+    area_lights: array<GpuAreaLight, 16>,
+};
+
+// 5 UBOs, 7/8 SB, 7/16 Tex, 1 Sampler, 1 Storage Tex
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> light_u: LightingUniform;
 @group(0) @binding(2) var<uniform> gl_u: RtGlossyUniform;
@@ -89,10 +103,13 @@ struct SplatClusterGpu {
 @group(0) @binding(11) var gbuf_shade_normal: texture_2d<f32>;
 @group(0) @binding(12) var gbuf_pbr: texture_2d<u32>;
 @group(0) @binding(13) var blue_noise: texture_2d<f32>;
-@group(0) @binding(14) var surfel_vol: texture_3d<f32>;
+@group(0) @binding(14) var wrc_clipmap_sh: texture_3d<f32>;
 @group(0) @binding(15) var env_pmrem_tex: texture_2d<f32>;
 @group(0) @binding(16) var linear_sampler: sampler;
 @group(0) @binding(17) var out_raw: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(18) var<uniform> wrc_u: WorldRcUniform;
+@group(0) @binding(19) var<storage, read> sub_surfel_cards: array<BucketSurfel8B>;
+@group(0) @binding(20) var<uniform> wrc_lights: WrcDirectLightsUniform;
 
 fn gl_reconstruct_world(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
     let vw = cam.viewport_focal.x;
@@ -125,7 +142,7 @@ fn gl_oct_env_uv(n_in: vec3<f32>) -> vec2<f32> {
 }
 
 fn gl_eval_sky_miss(r_dir: vec3<f32>, rough: f32) -> vec3<f32> {
-    let sky_i = light_u.sky_zenith.w;
+    let sky_i = select(0.0, light_u.sky_zenith.w, (light_u.debug_flags.x & 4u) != 0u);
     if (sky_i <= 1e-4) {
         return vec3<f32>(0.0);
     }
@@ -211,47 +228,58 @@ fn gl_unpack_splat_normal(anim_w: f32, inst_flags: u32) -> vec3<f32> {
     return select(vec3<f32>(0.0, 1.0, 0.0), normalize(n), dot(n, n) > 1e-4);
 }
 
-fn gl_sample_surfel_radiance(world_pos: vec3<f32>, hit_n: vec3<f32>) -> vec3<f32> {
-    let c0_min = light_u.surfel_cascades[0].xyz;
-    let c0_size = max(light_u.surfel_cascades[0].w, 0.1);
-    let c1_min = light_u.surfel_cascades[1].xyz;
-    let c1_size = max(light_u.surfel_cascades[1].w, 0.1);
-    let c2_min = light_u.surfel_cascades[2].xyz;
-    let c2_size = max(light_u.surfel_cascades[2].w, 0.1);
-    let c3_min = light_u.surfel_cascades[3].xyz;
-    let c3_size = max(light_u.surfel_cascades[3].w, 0.1);
+// O(1) 4-level World RC Clipmap SH indirect multi-bounce lookup (returns rgb = irradiance, w = valid weight).
+fn gl_sample_wrc_radiance(world_pos: vec3<f32>, dir_n: vec3<f32>) -> vec4<f32> {
+    if ((wrc_u.screen_meta.w & 1u) == 0u || wrc_u.clip_bounds[0].w <= 1e-4) {
+        return vec4<f32>(0.0);
+    }
+    let cov = wrc_clipmap_total_coverage(world_pos, wrc_u.clip_bounds);
+    if (cov <= 0.02) {
+        return vec4<f32>(0.0);
+    }
+    let sh = sample_wrc_clipmap_atlas(wrc_clipmap_sh, linear_sampler, world_pos, wrc_u.clip_bounds);
+    let conf = clamp(sh.sh3.w, 0.0, 1.0);
+    let w = clamp(cov * smoothstep(0.01, 0.15, conf), 0.0, 1.0);
+    if (w <= 0.02) {
+        return vec4<f32>(0.0);
+    }
+    let inv_c = 1.0 / max(conf, 1e-4);
+    let norm_sh = GeomericsL1(
+        vec4<f32>(sh.sh0.rgb * inv_c, clamp(sh.sh0.w * inv_c, 0.0, 1.0)),
+        sh.sh1 * inv_c,
+        sh.sh2 * inv_c,
+        vec4<f32>(sh.sh3.xyz * inv_c, 1.0),
+    );
+    let irrad = eval_geomerics_l1(norm_sh, dir_n).rgb;
+    return vec4<f32>(max(irrad, vec3<f32>(0.0)), w);
+}
 
-    var casc = 3u;
-    var uvw = (world_pos - c3_min) / c3_size;
-    let u0 = (world_pos - c0_min) / c0_size;
-    let u1 = (world_pos - c1_min) / c1_size;
-    let u2 = (world_pos - c2_min) / c2_size;
-    if (all(u0 > vec3<f32>(0.04)) && all(u0 < vec3<f32>(0.96))) {
-        casc = 0u; uvw = u0;
-    } else if (all(u1 > vec3<f32>(0.04)) && all(u1 < vec3<f32>(0.96))) {
-        casc = 1u; uvw = u1;
-    } else if (all(u2 > vec3<f32>(0.04)) && all(u2 < vec3<f32>(0.96))) {
-        casc = 2u; uvw = u2;
+// Budget-exhausted miss fallback: evaluates directional World RC radiance weighted by sky occlusion.
+fn gl_sample_wrc_miss(world_pos: vec3<f32>, r_dir: vec3<f32>) -> vec4<f32> {
+    if ((wrc_u.screen_meta.w & 1u) == 0u || wrc_u.clip_bounds[0].w <= 1e-4) {
+        return vec4<f32>(0.0);
     }
-    if (any(uvw <= vec3<f32>(0.01)) || any(uvw >= vec3<f32>(0.99))) {
-        return vec3<f32>(0.0);
+    let cov = wrc_clipmap_total_coverage(world_pos, wrc_u.clip_bounds);
+    if (cov <= 0.02) {
+        return vec4<f32>(0.0);
     }
-    let an = abs(hit_n);
-    var face = 2u;
-    if (an.x >= an.y && an.x >= an.z) {
-        face = select(1u, 0u, hit_n.x >= 0.0);
-    } else if (an.y >= an.x && an.y >= an.z) {
-        face = select(3u, 2u, hit_n.y >= 0.0);
-    } else {
-        face = select(5u, 4u, hit_n.z >= 0.0);
+    let sh = sample_wrc_clipmap_atlas(wrc_clipmap_sh, linear_sampler, world_pos, wrc_u.clip_bounds);
+    let conf = clamp(sh.sh3.w, 0.0, 1.0);
+    let w = clamp(cov * smoothstep(0.01, 0.15, conf), 0.0, 1.0);
+    if (w <= 0.02) {
+        return vec4<f32>(0.0);
     }
-    let col = face % 3u;
-    let row = face / 3u;
-    let tex_u = (f32(col) + clamp(uvw.x, 0.02, 0.98)) / 3.0;
-    let tex_v = (f32(row) + clamp(uvw.y, 0.02, 0.98)) / 2.0;
-    let tex_w = (f32(casc) + clamp(uvw.z, 0.02, 0.98)) / 4.0;
-    let s = textureSampleLevel(surfel_vol, linear_sampler, vec3<f32>(tex_u, tex_v, tex_w), 0.5);
-    return max(s.rgb, vec3<f32>(0.0));
+    let inv_c = 1.0 / max(conf, 1e-4);
+    let sky_t = clamp(sh.sh0.w * inv_c, 0.0, 1.0);
+    let occ = clamp(1.0 - sky_t, 0.0, 1.0);
+    let norm_sh = GeomericsL1(
+        vec4<f32>(sh.sh0.rgb * inv_c, sky_t),
+        sh.sh1 * inv_c,
+        sh.sh2 * inv_c,
+        vec4<f32>(sh.sh3.xyz * inv_c, 1.0),
+    );
+    let dir_rad = eval_geomerics_l1(norm_sh, r_dir).rgb;
+    return vec4<f32>(max(dir_rad, vec3<f32>(0.0)), w * occ);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -277,7 +305,7 @@ fn cs_rt_glossy_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
 
     let depth = textureLoad(gbuf_depth, full_px, 0).r;
-    if (depth >= 900.0) {
+    if (depth >= 50000.0) {
         textureStore(out_raw, hpx, vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }
@@ -343,6 +371,8 @@ fn cs_rt_glossy_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     var best_t = max_dist;
     var best_splat = 0xFFFFFFFFu;
     var best_inst = 0u;
+    var best_card_idx = 0u;
+    var best_is_emissive = false;
     var hit_found = false;
 
     // 2-level Cluster-BVH closest-hit Ray-Gaussian traversal (stack depth 32)
@@ -356,6 +386,14 @@ fn cs_rt_glossy_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let inst_len = arrayLength(&instances);
     let splat_len = arrayLength(&raw_splats);
+    // Hit test requires `h.alpha >= 0.35`, so `opacity >= 0.35 => op_q4 >= ceil(0.35 * 15) = 6u` (5u conservative).
+    let min_op_q4 = 5u;
+    var cached_inst = 0xFFFFFFFFu;
+    var lo = ray_o;
+    var ld = r_dir;
+    var inv_ld = inv_d;
+    var loc_valid = true;
+
     var steps = 0u;
     while (sp > 0u && steps < 96u) {
         steps = steps + 1u;
@@ -390,34 +428,52 @@ fn cs_rt_glossy_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
 
+        // Honor `INSTANCE_FLAG_NO_GI` (bit 12): shadow-only non-GI proxies stay in shared BVH
+        // for shadows without appearing in GI/glossy reflections!
+        if ((node.node_meta & BVH_LEAF_FLAG_NO_GI) != 0u) {
+            continue;
+        }
         // Leaf cluster -> traverse 4 macro groups + 32 8-splat leaf buckets in local space
         let cid = node.left_or_cluster;
         let c = clusters[cid];
         let inst_idx = min(c.instance_idx, inst_len - 1u);
-        let inst = instances[inst_idx];
-        let inst_flags = inst.entity_id_flags.z;
-        let is_world_live = (inst_flags & 2u) != 0u;
-        var lo = ray_o;
-        var ld = r_dir;
-        if (!is_world_live) {
-            let xf = transform_ray_to_instance_local(inst.model, ray_o, r_dir);
-            if (!xf.valid) {
-                continue;
+        let is_world_live = (node.node_meta & BVH_LEAF_FLAG_WORLD_LIVE) != 0u;
+        if (is_world_live) {
+            if (cached_inst != 0xFFFFFFFEu) {
+                cached_inst = 0xFFFFFFFEu;
+                lo = ray_o;
+                ld = r_dir;
+                inv_ld = inv_d;
+                loc_valid = true;
             }
-            lo = xf.origin;
-            ld = xf.dir;
+        } else if (cached_inst != inst_idx) {
+            cached_inst = inst_idx;
+            let inst = instances[inst_idx];
+            let xf = transform_ray_to_instance_local(inst.model, ray_o, r_dir);
+            loc_valid = xf.valid;
+            if (loc_valid) {
+                lo = xf.origin;
+                ld = xf.dir;
+                inv_ld = safe_inv_dir(ld);
+            }
         }
-        let inv_ld = safe_inv_dir(ld);
+        if (!loc_valid) {
+            continue;
+        }
         let extra_pad = max(s_mult - 1.0, 0.0) * 3.0 * c.max_scale;
         let p_min = c.aabb_min - vec3<f32>(extra_pad);
         let p_max = c.aabb_max + vec3<f32>(extra_pad);
+        let cl_hit = ray_aabb_slab(lo, inv_ld, p_min, p_max, t_min, best_t);
+        if (cl_hit.x > cl_hit.y) {
+            continue;
+        }
         let p_ext = max(p_max - p_min, vec3<f32>(1e-4));
         let b_base = cid * SUB_CLUSTER_BUCKET_STRIDE;
         let p_base = cid * SUB_CLUSTER_PERM_WORDS;
 
         for (var g = 0u; g < 4u; g = g + 1u) {
             let mg = sub_buckets[b_base + g];
-            if (quantized_aabb_count(mg) == 0u) {
+            if (quantized_aabb_count(mg) == 0u || ((mg.max_yz_meta >> 20u) & 0xFu) < min_op_q4) {
                 continue;
             }
             let gmin = decode_quantized_aabb_min(mg, p_min, p_ext);
@@ -430,7 +486,7 @@ fn cs_rt_glossy_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let b_idx = g * 8u + lb;
                 let lq = sub_buckets[b_base + 4u + b_idx];
                 let lcnt = quantized_aabb_count(lq);
-                if (lcnt == 0u) {
+                if (lcnt == 0u || ((lq.max_yz_meta >> 20u) & 0xFu) < min_op_q4) {
                     continue;
                 }
                 let lmin = decode_quantized_aabb_min(lq, p_min, p_ext);
@@ -470,6 +526,8 @@ fn cs_rt_glossy_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         best_t = h.t;
                         best_splat = s_idx;
                         best_inst = inst_idx;
+                        best_card_idx = b_base + 4u + b_idx;
+                        best_is_emissive = (b_flags & 4u) != 0u;
                         hit_found = true;
                     }
                 }
@@ -478,18 +536,27 @@ fn cs_rt_glossy_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (!hit_found) {
-        let sky_col = gl_eval_sky_miss(r_dir, rough);
-        textureStore(out_raw, hpx, vec4<f32>(sky_col, 0.0));
+        var miss_col = gl_eval_sky_miss(r_dir, rough);
+        // When BVH traversal exhausted its step budget (deep/dense interior), blend directional
+        // World RC Clipmap SH radiance proportional to sky occlusion instead of leaking raw sky!
+        if (steps >= 96u) {
+            let wrc_miss = gl_sample_wrc_miss(world_pos + n_geom * 0.15, r_dir);
+            miss_col = mix(miss_col, wrc_miss.rgb, wrc_miss.w);
+        }
+        textureStore(out_raw, hpx, vec4<f32>(miss_col, 0.0));
         return;
     }
 
-    // Shade hit splat with direct sun + 3D Anisotropic Surfel Clipmap indirect radiance (0 extra ray bounces!)
+    // Shade hit splat with direct sun + pre-baked `sub_surfel_cards` (`PER_SPLAT_MAT` emissive!)
+    // + 4-level World RC Clipmap SH (`wrc_clipmap_sh`) indirect multi-bounce (0 extra ray bounces!)
     let hs = raw_splats[best_splat];
     let hinst = instances[best_inst];
     let hflags = hinst.entity_id_flags.z;
+    // Matches `project_splats.wgsl` & `shadow_bvh_build.wgsl`: only `TINT_OVERRIDE` (bit 2 = 4u)
+    // overrides albedo; `MAT_OVERRIDE` (bit 3 = 8u) scales opacity only and must NOT zero albedo!
     var hit_albedo = gl_unpack_srgb_rgb(hs.cov0_color.w);
-    if ((hflags & 8u) != 0u) {
-        hit_albedo = hit_albedo * hinst.tint_material.rgb;
+    if ((hflags & 4u) != 0u) {
+        hit_albedo = max(hinst.tint_material.rgb, vec3<f32>(0.0));
     }
     var hit_n = gl_unpack_splat_normal(hs.anim_extra.w, hflags);
     if ((hflags & 2u) == 0u) {
@@ -501,17 +568,86 @@ fn cs_rt_glossy_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         hit_n = -hit_n;
     }
 
+    // Read pre-baked `BucketSurfel8B` card for automatic `PER_SPLAT_MAT` emissive reflections (no `materials` SB!)
+    var hit_emissive = vec3<f32>(0.0);
+    let show_emissive = (light_u.debug_flags.x & 128u) != 0u;
+    if (best_is_emissive && show_emissive && best_card_idx < arrayLength(&sub_surfel_cards)) {
+        let card = sub_surfel_cards[best_card_idx];
+        let card_rad = unpack_rgb9e5(card.rgb9e5_rad);
+        hit_emissive = max(card_rad - min(hit_albedo, vec3<f32>(0.95)), vec3<f32>(0.0));
+    }
+
     let hit_pos = ray_o + r_dir * best_t;
-    let surfel_rad = gl_sample_surfel_radiance(hit_pos + hit_n * 0.06, hit_n);
+    let wrc_ind = gl_sample_wrc_radiance(hit_pos + hit_n * 0.06, hit_n);
+    let show_sun = (light_u.debug_flags.x & 1u) != 0u;
+    let show_local = (light_u.debug_flags.x & 2u) != 0u;
+    let show_sky = (light_u.debug_flags.x & 4u) != 0u;
     let sun_dir = normalize(gl_u.sun_dir_int.xyz);
     let ndl = max(dot(hit_n, sun_dir), 0.0);
-    let sun_lit = gl_u.sun_col_step.rgb * gl_u.sun_dir_int.w * (ndl * 0.318309886);
-    let hemi_amb = mix(light_u.sky_ground.rgb, light_u.sky_horizon.rgb, hit_n.y * 0.5 + 0.5)
-        * (light_u.sky_zenith.w * 0.14);
+    let sun_lit = select(
+        vec3<f32>(0.0),
+        gl_u.sun_col_step.rgb * gl_u.sun_dir_int.w * (ndl * 0.318309886),
+        show_sun
+    );
 
-    // Combine cached 3D Surfel radiance (includes bounced GI & local lights!) with crisp hit splat albedo
-    let direct_est = hit_albedo * (sun_lit * 0.65 + hemi_amb);
-    let hit_rad = select(direct_est + surfel_rad * 0.45, mix(direct_est, surfel_rad, 0.55) + hit_albedo * surfel_rad * 0.35, dot(surfel_rad, surfel_rad) > 1e-4);
+    // Direct local punctual + area lights on reflected hit splat (0.00 ms uniform skip when count == 0!)
+    var local_irrad = vec3<f32>(0.0);
+    if (show_local) {
+        let local_cnt = min(wrc_lights.counts.x, 16u);
+        for (var li = 0u; li < local_cnt; li = li + 1u) {
+            let l = wrc_lights.local_lights[li];
+            let inv_r = l.pos_inv_radius.w;
+            if (inv_r <= 0.0) { continue; }
+            let to_l = l.pos_inv_radius.xyz - hit_pos;
+            let dist_sq = dot(to_l, to_l);
+            if (dist_sq * inv_r * inv_r >= 1.0) { continue; }
+            let dist = sqrt(max(dist_sq, 1e-6));
+            let l_dir = to_l / dist;
+            let l_nol = max(dot(hit_n, l_dir), 0.0);
+            if (l_nol <= 1e-4) { continue; }
+            var atten = eval_local_light_attenuation(
+                dist_sq, inv_r, l.color_intensity.w, l.spot_params.z, l.spot_params.w > 0.5
+            );
+            let kind = bitcast<u32>(l.dir_type_flags.w) & 0xFu;
+            if (kind == 1u) {
+                atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
+            }
+            if (atten > 1e-5) {
+                local_irrad = local_irrad + l.color_intensity.rgb * (atten * l_nol);
+            }
+        }
+        let area_cnt = min(wrc_lights.counts.y, 16u);
+        for (var ai = 0u; ai < area_cnt; ai = ai + 1u) {
+            let al = wrc_lights.area_lights[ai];
+            if (al.pos_inv_radius.w <= 0.0) { continue; }
+            let rep = eval_area_light_rep_point(al, hit_pos);
+            if (rep.window_atten <= 1e-5 || rep.facing <= 1e-4) { continue; }
+            let l_nol = max(dot(hit_n, rep.dir), 0.0);
+            if (l_nol <= 1e-4) { continue; }
+            let shape = bitcast<u32>(al.normal_packed.w) & 0xFu;
+            let hw = al.right_half_w.w;
+            let hh = al.up_half_h.w;
+            let tube_r = al.area_params.x;
+            var eff_area = 4.0 * hw * hh;
+            if (shape == AREA_SHAPE_DISK) {
+                eff_area = PI * hw * hh;
+            } else if (shape == AREA_SHAPE_TUBE) {
+                eff_area = 4.0 * hw * tube_r + PI * tube_r * tube_r;
+            }
+            let solid_factor = clamp((eff_area * rep.facing) / max(rep.dist * rep.dist + eff_area * 0.25, 0.08), 0.0, 2.0);
+            local_irrad = local_irrad + al.color_intensity.rgb * (solid_factor * rep.window_atten * l_nol);
+        }
+    }
+
+    let hemi_amb = select(
+        vec3<f32>(0.0),
+        mix(light_u.sky_ground.rgb, light_u.sky_horizon.rgb, hit_n.y * 0.5 + 0.5)
+            * (light_u.sky_zenith.w * 0.14),
+        show_sky
+    );
+
+    let ind_irrad = mix(hemi_amb, wrc_ind.rgb, wrc_ind.w);
+    let hit_rad = hit_albedo * (sun_lit * 0.65 + local_irrad + ind_irrad) + hit_emissive;
     let clamped_rad = min(max(hit_rad, vec3<f32>(0.0)), vec3<f32>(12.0));
     textureStore(out_raw, hpx, vec4<f32>(clamped_rad, best_t));
 }

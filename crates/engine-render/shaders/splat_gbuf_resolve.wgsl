@@ -198,7 +198,7 @@ fn fs_main(in: VsOut) -> FsOut {
     if (vis_id == 0u) {
         out.gbuf_albedo = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         out.gbuf_normal = vec2<f32>(0.0, 0.0);
-        out.gbuf_depth = 1000.0;
+        out.gbuf_depth = 61440.0;
         out.gbuf_pbr = vec4<u32>(0u, 0u, 0u, 0u);
         out.gbuf_mat_kind = vec2<u32>(0u, 0u);
         out.gbuf_instance = 0u;

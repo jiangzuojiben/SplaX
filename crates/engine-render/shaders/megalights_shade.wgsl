@@ -229,7 +229,7 @@ fn cs_megalights_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
             prev_guide = textureLoad(prev_guide_tex, g_px, 0);
         }
     }
-    if (alb_a.a < 0.08 || depth >= 900.0) {
+    if (alb_a.a < 0.08 || depth >= 50000.0) {
         textureStore(out_diff_raw, hpx, vec4<f32>(0.0, 0.0, 0.0, 0.0));
         textureStore(out_spec_raw, hpx, vec4<f32>(0.0, 0.0, 0.0, 0.0));
         textureStore(out_guide_cur, hpx, vec4<f32>(1.0));

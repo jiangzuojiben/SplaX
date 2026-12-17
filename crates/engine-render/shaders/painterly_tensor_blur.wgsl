@@ -45,8 +45,8 @@ struct PainterlyUniform {
 const GAUSS_W = array<f32, 5>(0.227027, 0.194595, 0.121622, 0.054054, 0.016216);
 
 fn depth_weight(d_c: f32, d_n: f32) -> f32 {
-    let c_bg = d_c <= 1e-4 || d_c >= 900.0;
-    let n_bg = d_n <= 1e-4 || d_n >= 900.0;
+    let c_bg = d_c <= 1e-4 || d_c >= 50000.0;
+    let n_bg = d_n <= 1e-4 || d_n >= 50000.0;
     if (c_bg != n_bg) {
         return 0.0;
     }
@@ -135,7 +135,7 @@ fn cs_blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     var size_factor = 1.0;
     if (paint_u.flow_b.w > 0.5) {
         let d_c = textureLoad(gbuf_depth, ipx, 0).r;
-        let is_bg = d_c <= 1e-4 || d_c >= 900.0;
+        let is_bg = d_c <= 1e-4 || d_c >= 50000.0;
         let near_p = max(cam.params.y, 0.05);
         let depth_span = clamp(cam.params.z * 0.25, 14.0, 48.0);
         let depth_t = select(clamp((d_c - near_p) / depth_span, 0.0, 1.0), 1.0, is_bg);

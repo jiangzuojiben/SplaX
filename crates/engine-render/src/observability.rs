@@ -229,7 +229,7 @@ pub enum DebugSheetPreset {
     Lighting,
     /// Final, Base Color, Normals, Roughness, Metallic, Material AO, Emissive, Shading Model, PBR Validator
     Material,
-    /// Final, Direct, Indirect, Sky IBL, Surfel VCT, World 3D RC, SSR, Hybrid AO, Bent Normals
+    /// Final, Direct, Indirect, Sky IBL, Near GI (SSILVB), World 3D RC, SSR, Hybrid AO, Bent Normals
     Gi,
 }
 

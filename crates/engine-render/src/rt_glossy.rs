@@ -206,6 +206,9 @@ impl RtGlossySystem {
                 tex_2d_entry(15, true),
                 sampler_entry(16),
                 storage_tex_rgba16f_entry(17),
+                uniform_entry(18),
+                storage_entry(19, true),
+                uniform_entry(20),
             ],
         });
         let trace_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
