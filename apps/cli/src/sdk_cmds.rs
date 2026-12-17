@@ -410,6 +410,7 @@ fn asset_ext_for_format(fmt: AssetFormat) -> &'static str {
         AssetFormat::Gltf => "gltf",
         AssetFormat::Obj => "obj",
         AssetFormat::Stl => "stl",
+        AssetFormat::Skp => "skp",
         AssetFormat::Vox => "vox",
     }
 }

@@ -18,7 +18,7 @@ use engine_terrain::{HeightfieldGrid, TerrainComp};
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -777,12 +777,73 @@ impl WorldSpatialCache {
     }
 }
 
+/// Collect `root` and all recursive descendant `EntityId`s in `world` (cycle-safe).
+pub fn collect_entity_subtree_ids(world: &GameWorld, root: EntityId) -> HashSet<EntityId> {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        for child in world.children_of(id) {
+            if !visited.contains(&child) {
+                stack.push(child);
+            }
+        }
+    }
+    visited
+}
+
+/// World-space union AABB `(min, max)` across `root` and all active descendants in `world`.
+/// Falls back to a small bounding box around `root`'s world position when no renderable geometry is found.
+pub fn compute_entity_subtree_world_aabb(
+    world: &GameWorld,
+    assets: &mut AssetServer,
+    root: EntityId,
+    default_res: f32,
+) -> Option<(Vec3, Vec3)> {
+    let ids = collect_entity_subtree_ids(world, root);
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    let mut found = false;
+    for id in ids {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        if let Some((lo, hi, _)) =
+            crate::layout_solver::compute_entity_world_aabb(world, assets, id, default_res)
+        {
+            bmin = bmin.min(lo);
+            bmax = bmax.max(hi);
+            found = true;
+        }
+    }
+    if found && bmin.is_finite() && bmax.is_finite() {
+        Some((bmin, bmax))
+    } else {
+        None
+    }
+}
+
 /// Analytic raycast against BOTH the scene's SDF solids and `TerrainComp` heightfields (zero GPU required).
 pub fn raycast_world_sdf(
     world: &GameWorld,
     origin: Vec3,
     dir: Vec3,
     max_dist: f32,
+) -> RaycastHit {
+    let empty = HashSet::new();
+    raycast_world_sdf_excluding(world, origin, dir, max_dist, &empty)
+}
+
+/// Analytic raycast against SDF solids, `TerrainComp`, and `DestructibleVoxelComp`,
+/// skipping any entity listed in `excluded` (useful for snapping/dropping a selected entity onto other surfaces).
+pub fn raycast_world_sdf_excluding(
+    world: &GameWorld,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+    excluded: &HashSet<EntityId>,
 ) -> RaycastHit {
     if !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist <= 0.0 {
         return RaycastHit {
@@ -808,7 +869,7 @@ pub fn raycast_world_sdf(
 
     let mut best_hit: Option<RaycastHit> = None;
 
-    // 1. Sphere-trace SDF solids
+    // 1. Sphere-trace SDF solids (skipping excluded entity ids)
     let solids = if world
         .ecs
         .query::<&engine_splat::ProceduralSdfComp>()
@@ -816,7 +877,11 @@ pub fn raycast_world_sdf(
         .next()
         .is_some()
     {
-        collect_world_solids(world)
+        let mut s = collect_world_solids(world);
+        if !excluded.is_empty() {
+            s.retain(|(id, _, _)| !excluded.contains(id));
+        }
+        s
     } else {
         Vec::new()
     };
@@ -854,7 +919,9 @@ pub fn raycast_world_sdf(
         .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &TerrainComp, Option<&Name>)>();
     let mut terrains: Vec<(EntityId, Mat4, &TerrainComp, Option<&Name>)> = terrain_q
         .iter()
-        .filter_map(|(_, (&id, &eff, &gt, tc, nm))| eff.0.then_some((id, gt.0, tc, nm)))
+        .filter_map(|(_, (&id, &eff, &gt, tc, nm))| {
+            (eff.0 && !excluded.contains(&id)).then_some((id, gt.0, tc, nm))
+        })
         .collect();
     terrains.sort_unstable_by_key(|(id, _, _, _)| id.0);
     for (id, global, tc, nm) in terrains {
@@ -890,7 +957,9 @@ pub fn raycast_world_sdf(
     )>();
     let mut voxels: Vec<(EntityId, Mat4, &DestructibleVoxelComp, Option<&Name>)> = voxel_q
         .iter()
-        .filter_map(|(_, (&id, &eff, &gt, dv, nm))| eff.0.then_some((id, gt.0, dv, nm)))
+        .filter_map(|(_, (&id, &eff, &gt, dv, nm))| {
+            (eff.0 && !excluded.contains(&id)).then_some((id, gt.0, dv, nm))
+        })
         .collect();
     voxels.sort_unstable_by_key(|(id, _, _, _)| id.0);
     for (id, global, dv, nm) in voxels {
@@ -982,7 +1051,21 @@ pub fn raycast_world_with_assets(
     dir: Vec3,
     max_dist: f32,
 ) -> RaycastHit {
-    let mut best = raycast_world_sdf(world, origin, dir, max_dist);
+    let empty = HashSet::new();
+    raycast_world_with_assets_excluding(world, assets, origin, dir, max_dist, &empty)
+}
+
+/// Full spatial raycast skipping all entity IDs in `excluded` (used by Studio `Ctrl+W` ray placement
+/// and `End` ground snapping so the moved entity does not intersect itself).
+pub fn raycast_world_with_assets_excluding(
+    world: &GameWorld,
+    assets: &mut AssetServer,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+    excluded: &HashSet<EntityId>,
+) -> RaycastHit {
+    let mut best = raycast_world_sdf_excluding(world, origin, dir, max_dist, excluded);
     if !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist <= 0.0 {
         return best;
     }
@@ -994,7 +1077,7 @@ pub fn raycast_world_with_assets(
     let default_res = world.meta.default_res.clamp(0.035, 0.45);
 
     for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
+        if excluded.contains(&id) || !world.is_effective_active(id) {
             continue;
         }
         let Some(e) = world.hecs_entity(id) else {
@@ -1368,5 +1451,69 @@ mod tests {
             "Finite terrain must NOT hijack SDF queries outside its XZ footprint, got {ev:?}"
         );
         assert!((ev.distance - 1.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn raycast_excluding_skips_selected_entity_and_hits_floor_below() {
+        use engine_ecs::components::Transform;
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_splat::sdf::SdfShape;
+
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+        let floor_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "FloorBox".into(),
+                transform: Transform {
+                    pos: [0.0, -0.5, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [5.0, 0.5, 5.0],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        let crate_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "FloatingCrate".into(),
+                transform: Transform {
+                    pos: [0.0, 2.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [0.5, 0.5, 0.5],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        // Without exclusion, downward ray hits the floating crate at Y = 2.5
+        let hit_all = raycast_world_sdf(&world, Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 20.0);
+        assert!(hit_all.hit);
+        assert_eq!(hit_all.entity_id, Some(crate_id));
+        assert!((hit_all.position[1] - 2.5).abs() < 0.03);
+
+        // Excluding the floating crate skips it and hits the floor top at Y = 0.0
+        let mut excl = HashSet::new();
+        excl.insert(crate_id);
+        let hit_floor =
+            raycast_world_sdf_excluding(&world, Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 20.0, &excl);
+        assert!(hit_floor.hit);
+        assert_eq!(hit_floor.entity_id, Some(floor_id));
+        assert!((hit_floor.position[1] - 0.0).abs() < 0.03);
     }
 }

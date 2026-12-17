@@ -93,7 +93,8 @@ use engine_scene::scene_doc::{
     world_from_external_splat_file,
 };
 use engine_scene::spatial::{
-    RaycastHit, query_splats_aabb_instanced, raycast_world_with_assets,
+    RaycastHit, collect_entity_subtree_ids, compute_entity_subtree_world_aabb,
+    query_splats_aabb_instanced, raycast_world_with_assets, raycast_world_with_assets_excluding,
 };
 use crate::script_shim::{LuauRuntime, ScriptLogLevel, ScriptStepOutput};
 use engine_splat::paint::{
@@ -995,6 +996,35 @@ impl EngineHost {
             dir,
             max_dist,
         )
+    }
+
+    /// Full Edit-mode spatial raycast skipping `excluded_root` and all of its descendants.
+    pub fn raycast_edit_world_excluding(
+        &mut self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        excluded_root: Option<EntityId>,
+    ) -> RaycastHit {
+        if let Some(root) = excluded_root {
+            let excluded = collect_entity_subtree_ids(&self.state.world, root);
+            raycast_world_with_assets_excluding(
+                &self.state.world,
+                &mut self.state.assets,
+                origin,
+                dir,
+                max_dist,
+                &excluded,
+            )
+        } else {
+            self.raycast_edit_world(origin, dir, max_dist)
+        }
+    }
+
+    /// World-space union AABB `(min, max)` across `root` and all active descendants in Edit world.
+    pub fn entity_subtree_world_aabb(&mut self, root: EntityId) -> Option<(Vec3, Vec3)> {
+        let default_res = self.state.world.meta.default_res.clamp(0.035, 0.45);
+        compute_entity_subtree_world_aabb(&self.state.world, &mut self.state.assets, root, default_res)
     }
 
     /// Sample the nearest splat's `(rgb, ramp_id, footprint, material_slot)` on `entity` at `world_pos`
@@ -3599,7 +3629,7 @@ impl EngineHost {
         } else {
             AssetFormat::from_path(path).ok_or_else(|| {
                 format!(
-                    "Unsupported 3D asset extension for '{}'. Supported: .glb, .gltf, .obj, .stl, .vox, .spz, .compressed.ply, .ply, .splat, .bin, .spxg2, .fbx",
+                    "Unsupported 3D asset extension for '{}'. Supported: .glb, .gltf, .obj, .stl, .skp, .vox, .spz, .compressed.ply, .ply, .splat, .bin, .spxg2, .fbx",
                     path.display()
                 )
             })?
@@ -3694,6 +3724,7 @@ impl EngineHost {
                 | AssetFormat::Gltf
                 | AssetFormat::Obj
                 | AssetFormat::Stl
+                | AssetFormat::Skp
                 | AssetFormat::Vox
         ) && import_opts.stylize_pixel;
 
@@ -8352,6 +8383,19 @@ impl EngineHost {
         let step_dt = if ticks > 0 { tick_dt } else { 0.0 };
         let mut collected_notifies: Vec<(EntityId, engine_anim::AnimNotifyEvent)> = Vec::new();
 
+        // Scripted transforms are already at their final pose for this frame.
+        // Sample once, even when several fixed simulation ticks were batched.
+        for (_, (id, ea, global, sk, player)) in pw
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &mut SkeletonComp, Option<&AnimPlayerComp>)>()
+            .iter()
+        {
+            if ea.0 && sk.pose_from_children && player.is_none() {
+                sk.ensure_runtime_init(global.0);
+                read_joint_transforms(&pw, *id, sk);
+            }
+        }
+
         // Evaluate all active SkeletonComp + optional AnimPlayerComp strictly IN-PLACE via `query_mut`
         // (ZERO cloning of SkeletonComp / AnimPlayerComp and ZERO `ecs.insert_one` churn!).
         for _ in 0..eval_steps {
@@ -11690,6 +11734,33 @@ fn expand_dirty_with_descendants(
         }
     }
     out
+}
+
+/// Resolve each joint under its own parent, so two copies of the same rig
+/// cannot drive one another. A missing joint falls back to its bind pose.
+fn read_joint_transforms(world: &GameWorld, root: EntityId, sk: &mut SkeletonComp) {
+    use engine_ecs::components::Children;
+    let mut joints = vec![None; sk.rig.bones.len()];
+    for &i in &sk.cached_topo_order {
+        let bone = &sk.rig.bones[i];
+        let parent = match bone.parent {
+            None => world.hecs_entity(root),
+            Some(j) => joints.get(j).copied().flatten(),
+        };
+        sk.local_poses[i] = bone.rest_pose();
+        let Some(parent) = parent else { continue };
+        let Ok(children) = world.ecs.get::<&Children>(parent) else { continue };
+        for &id in &children.0 {
+            let Some(child) = world.hecs_entity(id) else { continue };
+            if world.ecs.get::<&Name>(child).is_ok_and(|name| name.0 == bone.name) {
+                joints[i] = Some(child);
+                if let Ok(tr) = world.ecs.get::<&Transform>(child) {
+                    sk.local_poses[i] = engine_anim::BonePose::from_trs_deg(tr.pos, tr.rot_deg, tr.scale);
+                }
+                break;
+            }
+        }
+    }
 }
 
 /// Synchronize all articulated puppet limbs (`BoneDef.bound_entity_name`) and `BoneSocketComp`

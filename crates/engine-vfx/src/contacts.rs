@@ -397,6 +397,23 @@ impl ContactMatrixAsset {
                     rumble: Some([0.45, 0.35, 0.14]),
                     gameplay_cue: None,
                 },
+                // Loose snow has its own powder burst. Avoid a second, dirt-coloured
+                // impact and persistent dark crater under a character's feet.
+                ContactRule {
+                    surface_a: "*".into(),
+                    surface_b: "powder_snow".into(),
+                    kind: ContactKind::Land,
+                    min_impulse: 1.5,
+                    max_impulse: 12.0,
+                    cooldown_sec: 0.1,
+                    intensity_curve: ramp.clone(),
+                    vfx_recipe: None,
+                    contact_mark: None,
+                    audio_event: Some("Play_Land".into()),
+                    surface_switch_group: "Surface".into(),
+                    rumble: Some([0.2, 0.16, 0.08]),
+                    gameplay_cue: None,
+                },
                 // 5. Fracture / Explosion -> Scorch Mark + Embers + Heavy Rumble
                 ContactRule {
                     surface_a: "*".into(),

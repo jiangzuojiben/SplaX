@@ -560,10 +560,14 @@ impl SkeletonRig {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SkeletonComp {
     pub rig: SkeletonRig,
-    /// When `true`, this entity's splats deform continuously via `skin_splats.wgsl` using `rig.weight_zones`.
+    /// When `true`, skin_splats.wgsl uses per-splat weights from the asset or falls back to rig weight zones.
     /// When `false`, child entities mapped via `BoneDef.bound_entity_name` / `BoneSocketComp` drive 96B `GpuInstance`s.
     #[serde(default)]
     pub skinned: bool,
+    /// In play mode, use the local TRS of same-named descendants that mirror
+    /// the bone hierarchy as the pose source when no AnimPlayer is attached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pose_from_children: bool,
     /// Whether to draw 3D bone, socket & IK gizmos for this skeleton in Studio Viewport.
     #[serde(default = "default_true")]
     pub show_gizmos: bool,
@@ -614,6 +618,7 @@ impl Default for SkeletonComp {
         Self {
             rig: SkeletonRig::default(),
             skinned: false,
+            pose_from_children: false,
             show_gizmos: true,
             ik_targets: Vec::new(),
             aim_constraints: Vec::new(),
