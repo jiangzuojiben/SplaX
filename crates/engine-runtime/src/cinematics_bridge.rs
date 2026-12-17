@@ -522,7 +522,18 @@ impl EngineHost {
         let _ = settings_changed;
 
         // 3. Step Cinemachine CameraBrainRuntime against WorldSpatialCache (SpringArm anti-clipping!)
-        self.step_camera_brain_for_world(&pw, dt);
+        // Reconcile any subframe high-FPS render camera stepping so total elapsed damping time stays exact.
+        let sub_dt = std::mem::take(&mut self.camera_brain_subframe_dt);
+        let cam_dt = if dt > 0.0 {
+            if sub_dt > 0.0 {
+                (dt - sub_dt).max(0.0005)
+            } else {
+                dt
+            }
+        } else {
+            0.0
+        };
+        self.step_camera_brain_for_world(&pw, cam_dt);
 
         self.play_world = Some(pw);
     }
@@ -992,20 +1003,14 @@ impl EngineHost {
                                 ignore_ent: Option<u64>|
          -> Option<f32> {
             let cache = spatial_cache.get_or_init(|| WorldSpatialCache::build(world));
-            let ignore_set = ignore_ent
-                .map(|id| collect_entity_subtree(world, EntityId(id)))
-                .unwrap_or_default();
-            let mut best = cache.raycast_solids_with_radius_ignoring(
+            let ignore_set = collect_spring_arm_ignore_set(world, ignore_ent.map(EntityId));
+            cache.probe_spring_arm_surface_ignoring(
                 origin,
                 dir,
                 max_dist,
                 probe_radius,
                 &ignore_set,
-            );
-            if let Some(thit) = cache.raycast_terrains(origin, dir, max_dist) {
-                best = Some(best.map(|b| b.min(thit)).unwrap_or(thit));
-            }
-            best
+            )
         };
 
         let input = CameraWorldInput {
@@ -1017,17 +1022,123 @@ impl EngineHost {
         self.camera_brain.step(dt, &brain_cfg, &input)
     }
 
-    /// Apply live Play-mode mouse orbit (`mouse_delta`), scroll zoom (`mouse_wheel`), and optional
-    /// *A Short Hike* gentle movement auto-align to active `ThirdPersonOrbit` virtual cameras.
-    pub(crate) fn apply_third_person_camera_input(&self, world: &mut GameWorld, dt: f32) {
+    /// Returns `true` when Play mode expects Genshin-style free mouse-look camera control
+    /// (either `ctx.input.set_cursor_locked(true)` or an active `ThirdPersonOrbit` with `orbit_requires_rmb == false`).
+    pub fn wants_free_mouse_look(&self) -> bool {
+        if self.input.cursor_locked {
+            return true;
+        }
+        let world = self.active_world();
+        let mut best_prio = i32::MIN;
+        let mut best_free = false;
+        for (_, (&eff, vc)) in world
+            .ecs
+            .query::<(&EffectiveActive, &VirtualCameraComp)>()
+            .iter()
+        {
+            if !eff.0 || !vc.enabled {
+                continue;
+            }
+            if vc.priority >= best_prio {
+                best_prio = vc.priority;
+                best_free = matches!(
+                    vc.body,
+                    CameraBodyMode::ThirdPersonOrbit {
+                        orbit_requires_rmb: false,
+                        ..
+                    }
+                );
+            }
+        }
+        best_free
+    }
+
+    /// Instant horizontal `(fwd_xz, right_xz)` basis derived from the highest-priority active
+    /// `ThirdPersonOrbit` camera so WASD movement steers with zero 1-frame latency after mouse rotation.
+    pub(crate) fn live_third_person_horizontal_basis(
+        &self,
+        world: &GameWorld,
+    ) -> Option<([f32; 2], [f32; 2])> {
+        let mut best: Option<(i32, f32)> = None;
+        for (_, (&eff, vc)) in world
+            .ecs
+            .query::<(&EffectiveActive, &VirtualCameraComp)>()
+            .iter()
+        {
+            if !eff.0 || !vc.enabled {
+                continue;
+            }
+            if let CameraBodyMode::ThirdPersonOrbit { yaw_deg, .. } = vc.body {
+                if best.map(|(p, _)| vc.priority >= p).unwrap_or(true) {
+                    best = Some((vc.priority, yaw_deg));
+                }
+            }
+        }
+        let (_, yaw_deg) = best?;
+        let yaw = yaw_deg.to_radians();
+        let fx = yaw.sin();
+        let fz = yaw.cos();
+        Some(([fx, fz], [-fz, fx]))
+    }
+
+    /// Apply ONLY live manual mouse delta / scroll wheel immediately on intermediate high-FPS render
+    /// frames (`fixed_ticks == 0`) so 144Hz/240Hz/300Hz free mouse turning stays glass-smooth!
+    pub(crate) fn apply_third_person_camera_input_manual_only(
+        &mut self,
+        world: &mut GameWorld,
+    ) -> bool {
+        let dx = self.input.mouse_delta[0];
+        let dy = self.input.mouse_delta[1];
+        let wheel = self.input.mouse_wheel;
+        if dx.abs() <= 1e-4 && dy.abs() <= 1e-4 && wheel.abs() <= 1e-4 {
+            return false;
+        }
+        let rmb = self.input.mouse_pressed[1];
+        let locked = self.input.cursor_locked;
+        let alt_held = self.input.is_pressed("alt") || self.input.is_pressed("altright");
+        let mut any_changed = false;
+        let mut orbited = false;
+        for (_, (eff, vc)) in world
+            .ecs
+            .query_mut::<(&EffectiveActive, &mut VirtualCameraComp)>()
+        {
+            if !eff.0 || !vc.enabled {
+                continue;
+            }
+            if let CameraBodyMode::ThirdPersonOrbit {
+                orbit_requires_rmb, ..
+            } = vc.body
+            {
+                let allow_orbit = locked || (!orbit_requires_rmb && !alt_held) || rmb;
+                let odx = if allow_orbit { dx } else { 0.0 };
+                let ody = if allow_orbit { dy } else { 0.0 };
+                if vc.body.apply_third_person_input(odx, ody, wheel) {
+                    any_changed = true;
+                    if allow_orbit && (dx.abs() > 1e-4 || dy.abs() > 1e-4) {
+                        orbited = true;
+                    }
+                }
+            }
+        }
+        if orbited {
+            self.camera_brain.tp_mouse_idle_sec = 0.0;
+        }
+        any_changed
+    }
+
+    /// Apply live Play-mode mouse orbit (`mouse_delta`), scroll zoom (`mouse_wheel`), and Genshin-style
+    /// non-fighting gentle lateral auto-follow + horizon leveling to active `ThirdPersonOrbit` cameras.
+    pub(crate) fn apply_third_person_camera_input(&mut self, world: &mut GameWorld, dt: f32) {
         let dx = self.input.mouse_delta[0];
         let dy = self.input.mouse_delta[1];
         let wheel = self.input.mouse_wheel;
         let rmb = self.input.mouse_pressed[1];
         let locked = self.input.cursor_locked;
-        let has_manual = dx.abs() > 1e-4 || dy.abs() > 1e-4 || wheel.abs() > 1e-4;
+        let alt_held = self.input.is_pressed("alt") || self.input.is_pressed("altright");
+        let has_mouse_move = dx.abs() > 1e-4 || dy.abs() > 1e-4;
+        let has_manual = has_mouse_move || wheel.abs() > 1e-4;
 
-        // Pre-query character horizontal velocity for optional gentle auto-align behind motion
+        // Pre-query character horizontal velocity for gentle Genshin lateral auto-align
         let mut char_velocities: HashMap<u64, [f32; 3]> = HashMap::new();
         for (_, (&id, kcc)) in world
             .ecs
@@ -1036,6 +1147,9 @@ impl EngineHost {
         {
             char_velocities.insert(id.0, kcc.runtime.velocity);
         }
+
+        let mut any_manual_orbit = false;
+        let idle_before = self.camera_brain.tp_mouse_idle_sec;
 
         for (_, (eff, vc)) in world
             .ecs
@@ -1048,34 +1162,92 @@ impl EngineHost {
                 target_entity,
                 orbit_requires_rmb,
                 auto_align_strength,
+                min_pitch_deg,
+                max_pitch_deg,
                 ..
             } = vc.body
             {
-                let allow_orbit = locked || !orbit_requires_rmb || rmb;
+                let allow_orbit = locked || (!orbit_requires_rmb && !alt_held) || rmb;
                 if has_manual {
                     let odx = if allow_orbit { dx } else { 0.0 };
                     let ody = if allow_orbit { dy } else { 0.0 };
                     vc.body.apply_third_person_input(odx, ody, wheel);
+                    if allow_orbit && has_mouse_move {
+                        any_manual_orbit = true;
+                    }
                 }
-                // Gentle auto-align behind lateral character motion when user is not orbiting with RMB
-                if !rmb && auto_align_strength > 1e-4 && dt > 0.0 {
+                // Genshin-style smooth lateral auto-follow:
+                // 1) Never fights manual mouse input (requires >= 0.85s mouse-idle grace period)
+                // 2) Uses sin(angle) lateral curve: peaks when strafing A/D, smoothly 0 when running
+                //    straight forward OR straight toward the camera (`S` never fights!)
+                if !rmb
+                    && !alt_held
+                    && !any_manual_orbit
+                    && auto_align_strength > 1e-4
+                    && dt > 0.0
+                    && idle_before > 0.85
+                {
                     if let Some(vel) = char_velocities.get(&target_entity) {
                         let spd = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
-                        if spd > 1.2 {
+                        if spd > 0.85 {
                             let move_yaw = vel[0].atan2(vel[2]).to_degrees().rem_euclid(360.0);
-                            if let CameraBodyMode::ThirdPersonOrbit { ref mut yaw_deg, .. } = vc.body {
-                                let mut diff = (move_yaw - *yaw_deg + 540.0).rem_euclid(360.0) - 180.0;
-                                // Avoid fighting backward-walking toward camera (`|diff| > 135°`)
-                                if diff.abs() < 135.0 {
-                                    let rate = 1.0 - (-auto_align_strength * dt).exp();
-                                    diff *= rate;
-                                    *yaw_deg = (*yaw_deg + diff).rem_euclid(360.0);
+                            if let CameraBodyMode::ThirdPersonOrbit {
+                                ref mut yaw_deg,
+                                ref mut pitch_deg,
+                                ..
+                            } = vc.body
+                            {
+                                let diff = (move_yaw - *yaw_deg + 540.0).rem_euclid(360.0) - 180.0;
+                                let abs_diff = diff.abs();
+                                // Smoothstep ramp after 0.85s mouse idle (over 0.45s)
+                                let u_idle = ((idle_before - 0.85) / 0.45).clamp(0.0, 1.0);
+                                let idle_w = u_idle * u_idle * (3.0 - 2.0 * u_idle);
+                                // Smooth attenuation to zero when walking diagonally/straight toward camera
+                                let back_fade = if abs_diff <= 115.0 {
+                                    1.0
+                                } else if abs_diff >= 150.0 {
+                                    0.0
+                                } else {
+                                    let u = (150.0 - abs_diff) / 35.0;
+                                    u * u * (3.0 - 2.0 * u)
+                                };
+                                let speed_w = ((spd - 0.85) / 3.5).clamp(0.25, 1.0);
+                                let lateral_sin = diff.to_radians().sin();
+                                let mut yaw_step = lateral_sin
+                                    * auto_align_strength
+                                    * 52.0
+                                    * idle_w
+                                    * back_fade
+                                    * speed_w
+                                    * dt;
+                                // Never overshoot target movement direction
+                                if diff >= 0.0 {
+                                    yaw_step = yaw_step.clamp(0.0, diff);
+                                } else {
+                                    yaw_step = yaw_step.clamp(diff, 0.0);
+                                }
+                                *yaw_deg = (*yaw_deg + yaw_step).rem_euclid(360.0);
+
+                                // Subtle Genshin horizon pitch self-leveling when running forward after 1.6s idle
+                                if idle_before > 1.6 && abs_diff < 65.0 && spd > 2.0 {
+                                    let comfort_pitch = 15.0f32.clamp(min_pitch_deg, max_pitch_deg);
+                                    if *pitch_deg < 4.0 || *pitch_deg > 42.0 {
+                                        let p_alpha = 1.0 - (-0.35 * idle_w * dt).exp();
+                                        *pitch_deg += (comfort_pitch - *pitch_deg) * p_alpha;
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+
+        if any_manual_orbit || rmb {
+            self.camera_brain.tp_mouse_idle_sec = 0.0;
+        } else if dt > 0.0 {
+            self.camera_brain.tp_mouse_idle_sec =
+                (self.camera_brain.tp_mouse_idle_sec + dt).min(10.0);
         }
     }
 
@@ -1190,20 +1362,14 @@ impl EngineHost {
                                 ignore_ent: Option<u64>|
          -> Option<f32> {
             let cache = spatial_cache.get_or_init(|| WorldSpatialCache::build(world));
-            let ignore_set = ignore_ent
-                .map(|id| collect_entity_subtree(world, EntityId(id)))
-                .unwrap_or_default();
-            let mut best = cache.raycast_solids_with_radius_ignoring(
+            let ignore_set = collect_spring_arm_ignore_set(world, ignore_ent.map(EntityId));
+            cache.probe_spring_arm_surface_ignoring(
                 origin,
                 dir,
                 max_dist,
                 probe_radius,
                 &ignore_set,
-            );
-            if let Some(thit) = cache.raycast_terrains(origin, dir, max_dist) {
-                best = Some(best.map(|b| b.min(thit)).unwrap_or(thit));
-            }
-            best
+            )
         };
         let input = CameraWorldInput {
             entity_transforms: &entity_transforms,
@@ -1552,4 +1718,63 @@ fn collect_entity_subtree(world: &GameWorld, root: EntityId) -> HashSet<EntityId
         }
     }
     visited
+}
+
+/// Collect all entities that should NEVER obstruct a third-person SpringArm camera (Genshin rule):
+/// - The target character + entire child subtree (head, limbs, tail, held brush/weapon)
+/// - Transient projectiles, VFX, steam clouds, patches, triggers, and explicitly non-solid / `camera_ignore` objects
+/// - Non-solidified `Light` elemental clutter (grass tufts, flames, leaves, small blossoms)
+fn collect_spring_arm_ignore_set(world: &GameWorld, root: Option<EntityId>) -> HashSet<EntityId> {
+    let mut ignore = root
+        .map(|id| collect_entity_subtree(world, id))
+        .unwrap_or_default();
+
+    for (_, (&id, &eff, tags_opt, elem_opt)) in world
+        .ecs
+        .query::<(
+            &EntityId,
+            &EffectiveActive,
+            Option<&Tags>,
+            Option<&engine_element::ElementalComp>,
+        )>()
+        .iter()
+    {
+        if !eff.0 || ignore.contains(&id) {
+            continue;
+        }
+        let tag_ignored = tags_opt.is_some_and(|tags| {
+            tags.0.iter().any(|t| {
+                matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "transient"
+                        | "element_projectile"
+                        | "element_steam"
+                        | "element_patch"
+                        | "camera_ignore"
+                        | "non_solid"
+                        | "vfx"
+                        | "cue_vfx"
+                        | "trigger"
+                        | "player_visual"
+                        | "npc_visual"
+                        | "brush"
+                        | "floating"
+                        | "foliage"
+                        | "grass_tuft"
+                )
+            })
+        });
+        if tag_ignored {
+            ignore.insert(id);
+            continue;
+        }
+        // Unsolidified Light elemental objects (flames, wild grass, sparks, wisps) never slam the camera!
+        if let Some(elem) = elem_opt {
+            if !elem.solidified && elem.weight == engine_element::WeightClass::Light {
+                ignore.insert(id);
+            }
+        }
+    }
+
+    ignore
 }

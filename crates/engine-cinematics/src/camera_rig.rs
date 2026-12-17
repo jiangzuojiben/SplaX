@@ -298,6 +298,40 @@ impl CameraBodyMode {
         }
     }
 
+    /// Construct a *Genshin Impact*-inspired free mouse-follow action-adventure `ThirdPersonOrbit` rig:
+    /// free mouse orbit (`orbit_requires_rmb: false`), tight horizontal tracking with soft vertical jump
+    /// cushioning, smooth scroll zoom, subtle sprint breathing, and gentle non-fighting lateral auto-follow.
+    pub fn third_person_genshin(target_entity: u64) -> Self {
+        Self::ThirdPersonOrbit {
+            target_entity,
+            pivot_offset: [0.0, 1.18, 0.0],
+            yaw_deg: 0.0,
+            pitch_deg: 15.0,
+            distance: 5.8,
+            min_distance: 2.2,
+            max_distance: 11.5,
+            min_pitch_deg: -18.0,
+            max_pitch_deg: 74.0,
+            mouse_sensitivity: 0.18,
+            zoom_speed: 0.65,
+            follow_damping: 10.0,
+            shoulder_offset: 0.0,
+            orbit_requires_rmb: false,
+            damping_xyz: [16.0, 5.5, 16.0],
+            dead_zone_size: [0.04, 0.16, 0.04],
+            soft_zone_size: [0.45, 0.72, 0.45],
+            lookahead_time: 0.08,
+            lookahead_smoothing: 6.5,
+            lookahead_ignore_y: true,
+            rig_top_scale: 1.16,
+            rig_bottom_scale: 0.80,
+            speed_zoom_out: 0.65,
+            speed_fov_boost: 4.0,
+            elevation_pull_back: 0.06,
+            auto_align_strength: 1.35,
+        }
+    }
+
     /// Evaluate the 3-rig Cinemachine FreeLook pitch-to-distance multiplier (`Bottom -> Mid -> Top`).
     pub fn eval_rig_distance_scale(
         pitch_deg: f32,
@@ -867,9 +901,15 @@ struct PerCamDampState {
     last_raw_pivot: Option<Vec3>,
     smooth_velocity: Vec3,
     lookahead: Vec3,
+    smooth_yaw_deg: Option<f32>,
+    smooth_pitch_deg: Option<f32>,
+    smooth_distance: Option<f32>,
     dynamic_zoom: f32,
     dynamic_fov: f32,
     spring_dist: Option<f32>,
+    spring_hold_timer: f32,
+    spring_return_vel: f32,
+    spring_obstructed_active: bool,
     dolly_t: Option<f32>,
 }
 
@@ -899,6 +939,9 @@ pub struct CameraBrainRuntime {
     pub trauma: f32,
     pub shake_time: f32,
     pub noise_profile: CameraNoiseProfile,
+    /// Seconds elapsed since the user last moved the mouse to orbit the third-person camera
+    /// (drives Genshin-style non-fighting auto-align grace delay).
+    pub tp_mouse_idle_sec: f32,
 }
 
 impl CameraBrainRuntime {
@@ -912,6 +955,7 @@ impl CameraBrainRuntime {
         self.per_cam.clear();
         self.trauma = 0.0;
         self.shake_time = 0.0;
+        self.tp_mouse_idle_sec = 0.0;
     }
 
     pub fn add_trauma(&mut self, amount: f32) {
@@ -1098,6 +1142,7 @@ impl CameraBrainRuntime {
         let mut extra_bank_deg = 0.0f32;
         let mut extra_fov_deg = 0.0f32;
         let mut third_person_aim_pivot: Option<Vec3> = None;
+        let mut third_person_raw_anchor: Option<Vec3> = None;
         let mut telemetry = CameraDebugTelemetry {
             active_vcam_id: cam_id,
             active_vcam_name: cam_name.to_string(),
@@ -1255,8 +1300,34 @@ impl CameraBrainRuntime {
                     st.lookahead = Vec3::ZERO;
                 }
 
-                let yaw = yaw_deg.to_radians();
-                let pitch = pitch_deg.clamp(-80.0, 85.0).to_radians();
+                // Smooth mouse orbit yaw/pitch micro-damping & silky scroll-wheel zoom (Genshin feel).
+                // Snaps instantaneously when `dt == 0` or `follow_damping <= 0` (Edit preview / rigid tests).
+                let target_yaw_deg = yaw_deg.rem_euclid(360.0);
+                let target_pitch_deg = pitch_deg.clamp(-80.0, 85.0);
+                let target_dist = *distance;
+                let (eff_yaw_deg, eff_pitch_deg, eff_base_dist) = if dt > 0.0 && *follow_damping > 0.0 {
+                    let sy = match st.smooth_yaw_deg {
+                        Some(prev) => damp_angle_deg(prev, target_yaw_deg, 28.0, dt),
+                        None => target_yaw_deg,
+                    };
+                    let sp = match st.smooth_pitch_deg {
+                        Some(prev) => damp_scalar(prev, target_pitch_deg, 28.0, dt),
+                        None => target_pitch_deg,
+                    };
+                    let sd = match st.smooth_distance {
+                        Some(prev) => damp_scalar(prev, target_dist, 11.0, dt),
+                        None => target_dist,
+                    };
+                    (sy, sp, sd)
+                } else {
+                    (target_yaw_deg, target_pitch_deg, target_dist)
+                };
+                st.smooth_yaw_deg = Some(eff_yaw_deg);
+                st.smooth_pitch_deg = Some(eff_pitch_deg);
+                st.smooth_distance = Some(eff_base_dist);
+
+                let yaw = eff_yaw_deg.to_radians();
+                let pitch = eff_pitch_deg.clamp(-80.0, 85.0).to_radians();
                 let fwd_xz = Vec3::new(yaw.sin(), 0.0, yaw.cos());
                 let cam_right = fwd_xz.cross(Vec3::Y).normalize_or_zero();
 
@@ -1300,9 +1371,9 @@ impl CameraBrainRuntime {
                 };
                 st.pivot = Some(pivot);
 
-                // 3. Cinemachine FreeLook 3-Rig Trajectory + A Short Hike Dynamic Speed & Elevation Breathing
+                // 3. Cinemachine FreeLook 3-Rig Trajectory + Genshin Dynamic Speed & Low-Angle Pitch Lift
                 let rig_scale = CameraBodyMode::eval_rig_distance_scale(
-                    *pitch_deg,
+                    eff_pitch_deg,
                     *min_pitch_deg,
                     *max_pitch_deg,
                     *rig_bottom_scale,
@@ -1322,11 +1393,19 @@ impl CameraBrainRuntime {
                     st.dynamic_fov = 0.0;
                 }
                 extra_fov_deg = st.dynamic_fov;
-                let eff_dist = (*distance * rig_scale + st.dynamic_zoom)
+                let eff_dist = (eff_base_dist * rig_scale + st.dynamic_zoom)
                     .clamp((*min_distance * 0.7).max(0.5), (*max_distance * 1.4).max(1.0));
 
-                let aim_pivot = pivot + cam_right * *shoulder_offset;
+                // Genshin low-angle ground-clearance lift: when pitching below horizon (< 0°) to look upward,
+                // gently raise look pivot a few centimeters toward head so camera glides smoothly over ground.
+                let low_pitch_lift = if *follow_damping > 0.0 && eff_pitch_deg < 0.0 {
+                    (-eff_pitch_deg / 20.0).clamp(0.0, 1.0) * 0.24
+                } else {
+                    0.0
+                };
+                let aim_pivot = pivot + cam_right * *shoulder_offset + Vec3::Y * low_pitch_lift;
                 third_person_aim_pivot = Some(aim_pivot);
+                third_person_raw_anchor = Some(raw_pivot + Vec3::Y * low_pitch_lift);
                 let arm_dir = Vec3::new(
                     -yaw.sin() * pitch.cos(),
                     pitch.sin(),
@@ -1340,11 +1419,11 @@ impl CameraBrainRuntime {
                 telemetry.lookahead_offset = st.lookahead.to_array();
                 telemetry.aim_pivot = aim_pivot.to_array();
                 telemetry.desired_eye = eye.to_array();
-                telemetry.yaw_deg = *yaw_deg;
-                telemetry.pitch_deg = *pitch_deg;
+                telemetry.yaw_deg = eff_yaw_deg;
+                telemetry.pitch_deg = eff_pitch_deg;
                 telemetry.min_pitch_deg = *min_pitch_deg;
                 telemetry.max_pitch_deg = *max_pitch_deg;
-                telemetry.base_distance = *distance;
+                telemetry.base_distance = eff_base_dist;
                 telemetry.effective_distance = eff_dist;
                 telemetry.rig_scale = rig_scale;
                 telemetry.rig_top_scale = *rig_top_scale;
@@ -1410,7 +1489,7 @@ impl CameraBrainRuntime {
         };
         st.target = Some(desired_target);
 
-        // C. SpringArm anti-clipping (probe from target/pivot towards desired_eye, ignoring target actor itself)
+        // C. Genshin-Grade Anti-Jitter SpringArm (pivot clearance + hysteresis hold + smooth velocity-ramped recovery)
         let ignore_ent = match &vcam.aim {
             CameraAimMode::LookAtTarget { target_entity, .. } => Some(*target_entity),
             CameraAimMode::SameAsTransform => match &vcam.body {
@@ -1419,26 +1498,111 @@ impl CameraBrainRuntime {
                 _ => None,
             },
         };
+        let mut final_target = desired_target;
         let mut final_eye = desired_eye;
         let mut spring_clipped = false;
-        let mut final_dist = (desired_eye - desired_target).length().max(0.1);
+        let mut final_dist = (desired_eye - final_target).length().max(0.1);
         if let Some(ref sa) = vcam.spring_arm {
             if sa.enabled && final_dist > sa.min_dist {
-                let arm_dir = (desired_eye - desired_target) / final_dist;
+                // 1. Pivot safety check: ensure shoulder_offset / lookahead never pushes SpringArm origin into a wall!
+                if let Some(safe_anchor) = third_person_raw_anchor {
+                    let offset_vec = final_target - safe_anchor;
+                    let offset_len = offset_vec.length();
+                    if offset_len > 0.08 {
+                        let off_dir = offset_vec / offset_len;
+                        if let Some(piv_hit) = (world.spring_arm_probe)(
+                            safe_anchor,
+                            off_dir,
+                            offset_len,
+                            (sa.probe_radius * 0.75).max(0.08),
+                            ignore_ent,
+                        ) {
+                            let safe_off = (piv_hit - sa.probe_radius * 0.85).clamp(0.0, offset_len);
+                            final_target = safe_anchor + off_dir * safe_off;
+                        }
+                    }
+                }
+
+                let arm_vec = desired_eye - final_target;
+                let desired_arm_dist = arm_vec.length().max(0.1);
+                let arm_dir = arm_vec / desired_arm_dist;
                 let probe_hit = (world.spring_arm_probe)(
-                    desired_target,
+                    final_target,
                     arm_dir,
-                    final_dist,
+                    desired_arm_dist,
                     sa.probe_radius,
                     ignore_ent,
                 );
                 let target_dist = if let Some(hit_d) = probe_hit {
                     spring_clipped = true;
-                    (hit_d - sa.probe_radius).clamp(sa.min_dist, final_dist)
+                    (hit_d - sa.probe_radius).clamp(sa.min_dist, desired_arm_dist)
                 } else {
-                    final_dist
+                    desired_arm_dist
                 };
+
+                let instant_mode = dt <= 0.0 || sa.return_speed >= 50.0;
                 let cur_dist = match st.spring_dist {
+                    Some(prev_d) if !instant_mode => {
+                        let prev_clamped = prev_d.clamp(sa.min_dist, desired_arm_dist);
+                        if spring_clipped && target_dist < prev_clamped {
+                            let delta_in = prev_clamped - target_dist;
+                            st.spring_obstructed_active = true;
+                            st.spring_hold_timer = 0.24;
+                            st.spring_return_vel = 0.0;
+                            if delta_in < 0.045 {
+                                // Micro-deadband absorbs tiny curved-surface / slope ripples cleanly
+                                damp_scalar(prev_clamped, target_dist, 6.0, dt)
+                            } else {
+                                // Smooth fast pull-in with anti-clip ceiling so fast whips never enter walls
+                                let pulled = damp_scalar(
+                                    prev_clamped,
+                                    target_dist,
+                                    sa.pull_in_speed.clamp(10.0, 26.0),
+                                    dt,
+                                );
+                                let max_clip_slack = (sa.probe_radius * 0.72).max(0.12);
+                                pulled.min(target_dist + max_clip_slack)
+                            }
+                        } else if !st.spring_obstructed_active && !spring_clipped {
+                            // Unobstructed scroll-wheel zoom or sprint breathing: track desired distance directly
+                            st.spring_hold_timer = 0.0;
+                            st.spring_return_vel = 0.0;
+                            desired_arm_dist
+                        } else {
+                            // Currently recovering from obstruction (or wall moved slightly further):
+                            // hold briefly to prevent grazing-corner hit/miss pumping, then smoothly ramp back out!
+                            if spring_clipped {
+                                // Still obstructed (wall slightly further away) -> refresh shorter hold & ease smoothly
+                                st.spring_hold_timer = st.spring_hold_timer.max(0.10);
+                            }
+                            if st.spring_hold_timer > 0.0 {
+                                st.spring_hold_timer = (st.spring_hold_timer - dt).max(0.0);
+                                st.spring_return_vel = 0.0;
+                                prev_clamped
+                            } else {
+                                let gap = (target_dist - prev_clamped).max(0.0);
+                                if gap <= 0.015 {
+                                    if !spring_clipped {
+                                        st.spring_obstructed_active = false;
+                                    }
+                                    st.spring_return_vel = 0.0;
+                                    target_dist
+                                } else {
+                                    let max_vel = (sa.return_speed * 0.90).clamp(2.2, 5.8);
+                                    let desired_v =
+                                        (gap * sa.return_speed.clamp(1.8, 6.0)).min(max_vel);
+                                    st.spring_return_vel =
+                                        damp_scalar(st.spring_return_vel, desired_v, 7.5, dt);
+                                    let next_d =
+                                        (prev_clamped + st.spring_return_vel * dt).min(target_dist);
+                                    if !spring_clipped && (desired_arm_dist - next_d) <= 0.02 {
+                                        st.spring_obstructed_active = false;
+                                    }
+                                    next_d
+                                }
+                            }
+                        }
+                    }
                     Some(prev_d) if dt > 0.0 => {
                         let speed = if target_dist < prev_d {
                             sa.pull_in_speed
@@ -1447,11 +1611,16 @@ impl CameraBrainRuntime {
                         };
                         damp_scalar(prev_d, target_dist, speed, dt)
                     }
-                    _ => target_dist,
+                    _ => {
+                        st.spring_obstructed_active = spring_clipped;
+                        st.spring_hold_timer = if spring_clipped { 0.24 } else { 0.0 };
+                        st.spring_return_vel = 0.0;
+                        target_dist
+                    }
                 };
                 st.spring_dist = Some(cur_dist);
-                final_dist = cur_dist.clamp(sa.min_dist, final_dist);
-                final_eye = desired_target + arm_dir * final_dist;
+                final_dist = cur_dist.clamp(sa.min_dist, desired_arm_dist);
+                final_eye = final_target + arm_dir * final_dist;
             }
         }
 
@@ -1460,17 +1629,17 @@ impl CameraBrainRuntime {
         telemetry.final_eye = final_eye.to_array();
         if !telemetry.is_third_person {
             telemetry.desired_eye = desired_eye.to_array();
-            telemetry.aim_pivot = desired_target.to_array();
-            telemetry.damped_pivot = desired_target.to_array();
-            telemetry.raw_pivot = desired_target.to_array();
+            telemetry.aim_pivot = final_target.to_array();
+            telemetry.damped_pivot = final_target.to_array();
+            telemetry.raw_pivot = final_target.to_array();
             telemetry.effective_distance = final_dist;
-            telemetry.base_distance = (desired_eye - desired_target).length().max(0.1);
+            telemetry.base_distance = (desired_eye - final_target).length().max(0.1);
         }
 
         (
             ResolvedCameraPose {
                 eye: final_eye.to_array(),
-                target: desired_target.to_array(),
+                target: final_target.to_array(),
                 fov_y_deg: (vcam.lens.fov_y_deg + extra_fov_deg).clamp(10.0, 140.0),
                 ortho_half_height: vcam.lens.ortho_half_height,
                 near: vcam.lens.near,
@@ -1492,6 +1661,15 @@ fn damp_scalar(current: f32, target: f32, speed: f32, dt: f32) -> f32 {
     }
     let alpha = 1.0 - (-speed * dt).exp();
     current + (target - current) * alpha
+}
+
+fn damp_angle_deg(current_deg: f32, target_deg: f32, speed: f32, dt: f32) -> f32 {
+    if speed <= 0.0 || dt <= 0.0 {
+        return target_deg.rem_euclid(360.0);
+    }
+    let diff = (target_deg - current_deg + 540.0).rem_euclid(360.0) - 180.0;
+    let alpha = 1.0 - (-speed * dt).exp();
+    (current_deg + diff * alpha).rem_euclid(360.0)
 }
 
 fn soft_dead_zone_factor(abs_norm: f32, dead: f32, soft: f32) -> f32 {
@@ -1744,6 +1922,206 @@ mod third_person_tests {
         assert!(
             !brain.recent_eye_trail.is_empty(),
             "CameraBrainRuntime must record live eye trajectory trail"
+        );
+    }
+
+    #[test]
+    fn genshin_spring_arm_eliminates_grazing_oscillation_and_recovers_smoothly() {
+        let vcam = VirtualCameraComp {
+            enabled: true,
+            priority: 20,
+            body: CameraBodyMode::third_person_genshin(10),
+            aim: CameraAimMode::SameAsTransform,
+            spring_arm: Some(SpringArmConfig {
+                enabled: true,
+                probe_radius: 0.25,
+                min_dist: 1.2,
+                pull_in_speed: 18.0,
+                return_speed: 4.5,
+            }),
+            ..Default::default()
+        };
+        let mut brain = CameraBrainRuntime::default();
+        let brain_cfg = CameraBrainComp::default();
+        let mut transforms = HashMap::new();
+        transforms.insert(10u64, Mat4::IDENTITY);
+        transforms.insert(99u64, Mat4::IDENTITY);
+        let splines = HashMap::new();
+        let vcams = vec![(99u64, "GenshinCam".to_string(), vcam)];
+        let dt = 1.0 / 60.0;
+
+        // 1. Settle unobstructed at full distance (~5.8m)
+        let clear_probe = |_: Vec3, _: Vec3, _: f32, _: f32, _: Option<u64>| None;
+        let p_open = brain
+            .step(
+                dt,
+                &brain_cfg,
+                &CameraWorldInput {
+                    entity_transforms: &transforms,
+                    splines: &splines,
+                    virtual_cameras: &vcams,
+                    spring_arm_probe: &clear_probe,
+                },
+            )
+            .unwrap();
+        let full_dist = p_open.spring_arm_distance;
+        assert!(full_dist > 4.5, "Expected open Genshin boom > 4.5m, got {full_dist}");
+
+        // 2. Simulate severe grazing edge flicker (alternating Hit(2.25m) and None every frame for 30 frames!)
+        let mut dists = Vec::new();
+        for f in 0..30 {
+            let hit = if f % 2 == 0 { Some(2.25f32) } else { None };
+            let probe = |_: Vec3, _: Vec3, _: f32, _: f32, _: Option<u64>| hit;
+            let p = brain
+                .step(
+                    dt,
+                    &brain_cfg,
+                    &CameraWorldInput {
+                        entity_transforms: &transforms,
+                        splines: &splines,
+                        virtual_cameras: &vcams,
+                        spring_arm_probe: &probe,
+                    },
+                )
+                .unwrap();
+            dists.push(p.spring_arm_distance);
+        }
+        // After the initial pull-in frames, flickering frames must NEVER pump back out!
+        for w in dists[12..].windows(2) {
+            let jump = (w[1] - w[0]).abs();
+            assert!(
+                jump < 0.02,
+                "Grazing flicker must NOT oscillate camera distance (prev={}, next={}, jump={})",
+                w[0],
+                w[1],
+                jump
+            );
+            assert!(
+                w[1] <= 2.10,
+                "SpringArm must stay safely inside obstacle clearance (~2.0m), got {}",
+                w[1]
+            );
+        }
+
+        // 3. Clear the obstacle completely -> verify brief hold period (~0.24s) then smooth velocity-capped pull-out!
+        let d_start = *dists.last().unwrap();
+        let mut max_step_out = 0.0f32;
+        let mut prev_d = d_start;
+        for f in 0..120 {
+            let p = brain
+                .step(
+                    dt,
+                    &brain_cfg,
+                    &CameraWorldInput {
+                        entity_transforms: &transforms,
+                        splines: &splines,
+                        virtual_cameras: &vcams,
+                        spring_arm_probe: &clear_probe,
+                    },
+                )
+                .unwrap();
+            if f < 10 {
+                // Inside the 0.24s hold window (~14 frames): zero sudden snap-out!
+                assert!(
+                    (p.spring_arm_distance - d_start).abs() < 0.01,
+                    "Expected rock-steady hold during early clear frame {f}, got {} vs {}",
+                    p.spring_arm_distance,
+                    d_start
+                );
+            }
+            let step_out = (p.spring_arm_distance - prev_d).max(0.0);
+            max_step_out = max_step_out.max(step_out);
+            prev_d = p.spring_arm_distance;
+        }
+        // Velocity capped smoothly (~4.05 m/s -> <= 0.09m per 60Hz tick) and cleanly reaches full_dist!
+        assert!(
+            max_step_out <= 0.11,
+            "Recovery pull-out must be smoothly velocity-capped (max step {max_step_out}m/frame)"
+        );
+        assert!(
+            (prev_d - full_dist).abs() < 0.08,
+            "SpringArm must smoothly recover to full distance ({full_dist}), ended at {prev_d}"
+        );
+    }
+
+    #[test]
+    fn genshin_camera_smooth_yaw_wrap_and_scroll_zoom() {
+        let mut body = CameraBodyMode::third_person_genshin(10);
+        if let CameraBodyMode::ThirdPersonOrbit {
+            orbit_requires_rmb,
+            ref mut yaw_deg,
+            ..
+        } = body
+        {
+            assert!(
+                !orbit_requires_rmb,
+                "Genshin preset must enable free mouse-follow camera without holding RMB"
+            );
+            *yaw_deg = 355.0;
+        }
+        let mut vcam = VirtualCameraComp {
+            enabled: true,
+            priority: 20,
+            body,
+            aim: CameraAimMode::SameAsTransform,
+            spring_arm: None,
+            ..Default::default()
+        };
+        let mut brain = CameraBrainRuntime::default();
+        let brain_cfg = CameraBrainComp::default();
+        let mut transforms = HashMap::new();
+        transforms.insert(10u64, Mat4::IDENTITY);
+        transforms.insert(99u64, Mat4::IDENTITY);
+        let splines = HashMap::new();
+        let clear_probe = |_: Vec3, _: Vec3, _: f32, _: f32, _: Option<u64>| None;
+        let dt = 1.0 / 60.0;
+
+        // First frame initializes at 355°
+        let vcams0 = vec![(99u64, "GenshinCam".to_string(), vcam.clone())];
+        let _ = brain.step(
+            dt,
+            &brain_cfg,
+            &CameraWorldInput {
+                entity_transforms: &transforms,
+                splines: &splines,
+                virtual_cameras: &vcams0,
+                spring_arm_probe: &clear_probe,
+            },
+        );
+
+        // Rotate across 0° boundary to 5° and scroll wheel zoom in
+        if let CameraBodyMode::ThirdPersonOrbit {
+            ref mut yaw_deg,
+            ref mut distance,
+            ..
+        } = vcam.body
+        {
+            *yaw_deg = 5.0;
+            *distance = 3.2;
+        }
+        let vcams1 = vec![(99u64, "GenshinCam".to_string(), vcam)];
+        let _ = brain.step(
+            dt,
+            &brain_cfg,
+            &CameraWorldInput {
+                entity_transforms: &transforms,
+                splines: &splines,
+                virtual_cameras: &vcams1,
+                spring_arm_probe: &clear_probe,
+            },
+        );
+        let t1 = brain.last_telemetry.as_ref().unwrap();
+        // Shortest-angle wrap moves 355° -> ~358.7° (NEVER backward toward 180°!)
+        assert!(
+            t1.yaw_deg > 354.5 || t1.yaw_deg < 6.0,
+            "Smooth yaw must take shortest path across 0° boundary, got {}",
+            t1.yaw_deg
+        );
+        // Smooth scroll zoom moves partway from 5.8 -> 3.2 on first tick (not instant jump!)
+        assert!(
+            t1.base_distance < 5.7 && t1.base_distance > 3.5,
+            "Scroll zoom must glide smoothly rather than snapping (got {})",
+            t1.base_distance
         );
     }
 }

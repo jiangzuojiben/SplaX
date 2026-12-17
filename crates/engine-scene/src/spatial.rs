@@ -719,6 +719,32 @@ impl WorldSpatialCache {
         self.raycast_solids_with_radius_ignoring(origin, dir, max_dist, probe_radius, &ignore_set)
     }
 
+    #[inline]
+    fn eval_solids_ignoring(
+        &self,
+        p: Vec3,
+        ignore_entities: &std::collections::HashSet<EntityId>,
+    ) -> f32 {
+        let mut best_d = f32::INFINITY;
+        for ((eid, _, node), cs) in self.solids.iter().zip(self.solid_spatial.iter()) {
+            if ignore_entities.contains(eid) {
+                continue;
+            }
+            if matches!(node.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. }) {
+                continue;
+            }
+            if best_d.is_finite() {
+                let world_margin = best_d.max(0.0) * cs.scale_ratio;
+                if aabb_distance_sq(p, cs.aabb_min, cs.aabb_max) > world_margin * world_margin {
+                    continue;
+                }
+            }
+            let d = cs.eval_node(node, p);
+            best_d = best_d.min(d);
+        }
+        best_d
+    }
+
     /// Sphere-swept SDF raycast ignoring an entire entity subtree (e.g. player character + all child limbs/props).
     pub fn raycast_solids_with_radius_ignoring(
         &self,
@@ -742,28 +768,12 @@ impl WorldSpatialCache {
         }
         let r = probe_radius.clamp(0.0, 2.0);
         let mut t = 0.08f32;
-        for _ in 0..128 {
+        for _ in 0..220 {
             if t > max_dist {
                 break;
             }
             let p = origin + dir * t;
-            let mut best_d = f32::INFINITY;
-            for ((eid, _, node), cs) in self.solids.iter().zip(self.solid_spatial.iter()) {
-                if ignore_entities.contains(eid) {
-                    continue;
-                }
-                if matches!(node.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. }) {
-                    continue;
-                }
-                if best_d.is_finite() {
-                    let world_margin = best_d.max(0.0) * cs.scale_ratio;
-                    if aabb_distance_sq(p, cs.aabb_min, cs.aabb_max) > world_margin * world_margin {
-                        continue;
-                    }
-                }
-                let d = cs.eval_node(node, p);
-                best_d = best_d.min(d);
-            }
+            let best_d = self.eval_solids_ignoring(p, ignore_entities);
             if !best_d.is_finite() {
                 return None;
             }
@@ -771,9 +781,128 @@ impl WorldSpatialCache {
             if cleared < 0.004 {
                 return Some(t);
             }
-            t += cleared.max(0.02);
+            // Adaptive minimum step prevents grazing-wall ray exhaustion & frame-to-frame pop flicker.
+            t += cleared.max(0.014 + t * 0.003);
         }
         None
+    }
+
+    /// Multi-ray Genshin-style SpringArm surface probe against SDF solids and heightfield terrains.
+    ///
+    /// Casts a center sphere-sweep plus 4 subtle camera-frustum corner whiskers so grazing thin edges,
+    /// walls, or ground slopes never flicker hit/miss between frames, and returns the **surface contact
+    /// distance** (so the caller subtracting `probe_radius` gets exact single-margin clearance without
+    /// double-subtraction). Also avoids false `t=0` slams when standing beside a wall while looking away.
+    pub fn probe_spring_arm_surface_ignoring(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        probe_radius: f32,
+        ignore_entities: &std::collections::HashSet<EntityId>,
+    ) -> Option<f32> {
+        if !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist <= 0.05 {
+            return None;
+        }
+        let dir = dir.normalize_or_zero();
+        if dir.length_squared() < 0.5 {
+            return None;
+        }
+        let r = probe_radius.clamp(0.04, 1.5);
+
+        // Build orthonormal camera-arm frame for 4 frustum-corner whisker offsets
+        let up_ref = if dir.y.abs() > 0.94 { Vec3::X } else { Vec3::Y };
+        let right = dir.cross(up_ref).normalize_or_zero();
+        let up = right.cross(dir).normalize_or_zero();
+
+        let march_sdf_surface = |ray_origin: Vec3, ray_dir: Vec3, ray_max: f32, sweep_r: f32| -> Option<f32> {
+            if self.solids.is_empty() || ray_max <= 0.05 {
+                return None;
+            }
+            let start_t = (sweep_r * 0.55).clamp(0.10, 0.24);
+            let mut t = start_t;
+            for iter in 0..220 {
+                if t > ray_max {
+                    break;
+                }
+                let p = ray_origin + ray_dir * t;
+                let best_d = self.eval_solids_ignoring(p, ignore_entities);
+                if !best_d.is_finite() {
+                    return None;
+                }
+                let cleared = best_d - sweep_r;
+                if cleared < 0.004 {
+                    // Ignore glancing side-wall proximity right at the pivot if ray is actively moving AWAY from surface
+                    if iter == 0 && best_d > -0.02 {
+                        let next_d = self.eval_solids_ignoring(p + ray_dir * 0.06, ignore_entities);
+                        if next_d > best_d + 0.015 {
+                            t += 0.06;
+                            continue;
+                        }
+                    }
+                    // Equivalent surface distance so caller subtracting `probe_radius` lands cleanly at `t`
+                    return Some((t + sweep_r).min(ray_max));
+                }
+                t += cleared.max(0.014 + t * 0.003);
+            }
+            None
+        };
+
+        let mut best: Option<f32> = None;
+        let center_sweep_r = (r * 0.72).clamp(0.04, 1.0);
+        if let Some(hit) = march_sdf_surface(origin, dir, max_dist, center_sweep_r) {
+            best = Some(hit);
+        }
+        if let Some(thit) = self.raycast_terrains(origin, dir, best.unwrap_or(max_dist)) {
+            best = Some(best.map(|b| b.min(thit)).unwrap_or(thit));
+        }
+
+        // 4 subtle frustum-corner whiskers converging gently from pivot toward eye near-plane corners
+        let whisker_w = r * 0.62;
+        let whisker_h = r * 0.46;
+        let whisker_sweep_r = (r * 0.42).clamp(0.03, 0.75);
+        let whisker_offsets = [
+            right * whisker_w + up * whisker_h,
+            -right * whisker_w + up * whisker_h,
+            right * whisker_w - up * whisker_h,
+            -right * whisker_w - up * whisker_h,
+        ];
+        for off in whisker_offsets {
+            let cur_lim = best.unwrap_or(max_dist);
+            if cur_lim <= 0.2 {
+                break;
+            }
+            // Start near pivot (small offset) and fan smoothly toward near-plane corner at `cur_lim`
+            let w_origin = origin + off * 0.28;
+            let w_end = origin + dir * cur_lim + off;
+            let w_vec = w_end - w_origin;
+            let w_len = w_vec.length();
+            if w_len <= 0.1 {
+                continue;
+            }
+            let w_dir = w_vec / w_len;
+            if let Some(wh) = march_sdf_surface(w_origin, w_dir, w_len, whisker_sweep_r) {
+                // Project whisker hit back along main arm axis for consistent distance comparison
+                let proj_d = (w_origin + w_dir * wh - origin).dot(dir).max(0.08);
+                best = Some(best.map(|b| b.min(proj_d)).unwrap_or(proj_d));
+            }
+        }
+        // Extra lower terrain whisker so low-angle ground grazing detects hills cleanly before eye clips
+        if !self.terrains.is_empty() {
+            let cur_lim = best.unwrap_or(max_dist);
+            let low_end = origin + dir * cur_lim - up * (r * 0.55);
+            let low_vec = low_end - origin;
+            let low_len = low_vec.length();
+            if low_len > 0.1 {
+                let low_dir = low_vec / low_len;
+                if let Some(th) = self.raycast_terrains(origin, low_dir, low_len) {
+                    let proj_d = (low_dir * th).dot(dir).max(0.08);
+                    best = Some(best.map(|b| b.min(proj_d)).unwrap_or(proj_d));
+                }
+            }
+        }
+
+        best
     }
 }
 

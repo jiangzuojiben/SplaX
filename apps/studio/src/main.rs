@@ -18,9 +18,12 @@ use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::{Window, WindowId};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 #[derive(Debug)]
 enum AppEvent {
@@ -44,6 +47,7 @@ struct StudioState {
     runtime_viewport: EditorViewport,
     last_scene_visible: bool,
     last_runtime_visible: bool,
+    cursor_locked: bool,
 
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
@@ -121,11 +125,7 @@ impl StudioState {
         editor.load_project_layout(host.project.vfs.project_root());
         editor.init_active_scene_from_host(&host, initial_scene);
         let last_language = init_language_from_disk(host.project.vfs.project_root());
-        let initial_title = format!(
-            "{} — {}",
-            studio_window_title(),
-            host.state.world.meta.name
-        );
+        let initial_title = studio_window_title().to_string();
         window.set_title(&initial_title);
 
         let last_ipc_scene_name = host.state.world.meta.name.clone();
@@ -145,6 +145,7 @@ impl StudioState {
             runtime_viewport,
             last_scene_visible: true,
             last_runtime_visible: false,
+            cursor_locked: false,
             egui_ctx,
             egui_state,
             last_frame: Instant::now(),
@@ -160,17 +161,79 @@ impl StudioState {
         self.surface.configure(&self.gpu.device, &self.surface_config);
     }
 
+    fn sync_cursor_lock(&mut self, want_locked: bool) {
+        if want_locked == self.cursor_locked {
+            return;
+        }
+        self.cursor_locked = want_locked;
+        self.window.set_cursor_visible(!want_locked);
+        if want_locked {
+            let _ = self
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined));
+        } else {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+        }
+    }
+
     fn handle_event(&mut self, event: &WindowEvent) -> bool {
+        // When Play-mode free-look cursor lock is active, route mouse buttons & scroll wheel directly
+        // to `host.input` and suppress pointer events to egui so in-game clicks never hit Studio chrome!
+        if self.cursor_locked {
+            match event {
+                WindowEvent::MouseInput { state, button, .. } => {
+                    let pressed = *state == ElementState::Pressed;
+                    match button {
+                        MouseButton::Left => self.host.input.set_mouse_button(0, pressed),
+                        MouseButton::Right => self.host.input.set_mouse_button(1, pressed),
+                        MouseButton::Middle => self.host.input.set_mouse_button(2, pressed),
+                        _ => {}
+                    }
+                    return false;
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let s = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => *y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.02,
+                    };
+                    self.host.input.add_mouse_wheel(s);
+                    return false;
+                }
+                WindowEvent::CursorMoved { .. } => {
+                    return false;
+                }
+                WindowEvent::KeyboardInput {
+                    event:
+                        KeyEvent {
+                            physical_key: PhysicalKey::Code(KeyCode::Escape),
+                            state: ElementState::Pressed,
+                            ..
+                        },
+                    ..
+                } => {
+                    self.sync_cursor_lock(false);
+                    self.editor.runtime_ui.cursor_captured = false;
+                }
+                _ => {}
+            }
+        }
+
         let _ = self.egui_state.on_window_event(&self.window, event);
         match event {
             WindowEvent::CloseRequested => {
+                self.sync_cursor_lock(false);
                 let _ = self
                     .editor
                     .save_project_layout(self.host.project.vfs.project_root());
                 return true;
             }
             WindowEvent::Resized(s) => self.resize(*s),
-            WindowEvent::Focused(false) => self.host.input.clear_all(),
+            WindowEvent::Focused(false) => {
+                self.sync_cursor_lock(false);
+                self.editor.runtime_ui.cursor_captured = false;
+                self.host.input.clear_all();
+            }
             WindowEvent::DroppedFile(path) => {
                 let ext = path
                     .extension()
@@ -270,6 +333,7 @@ impl StudioState {
         self.last_runtime_visible = runtime_vis;
 
         let is_playing = self.host.mode.is_playing();
+        self.sync_cursor_lock(is_playing && editor_out.want_runtime_cursor_lock);
         let primary_is_runtime = (is_playing && runtime_vis) || (!scene_vis && runtime_vis);
         let (primary_w, primary_h) = if primary_is_runtime {
             (self.runtime_viewport.width, self.runtime_viewport.height)
@@ -284,6 +348,10 @@ impl StudioState {
             primary_w,
             primary_h,
         );
+        // Flush pending simulation/KCC/CameraBrain steps BEFORE sampling `game_cam` so the rendered
+        // camera pose is 100% frame-synchronous with this tick's character transform (zero 1-frame jitter!).
+        self.host
+            .flush_pending_gpu_state(&self.gpu.device, &self.gpu.queue);
 
         let dual_visible = scene_vis && runtime_vis;
         let scene_cam = self.host.scene_camera();
@@ -428,21 +496,7 @@ impl StudioState {
         if cur_lang != self.last_language {
             self.last_language = cur_lang;
         }
-        let desired_title = if self.editor.scene_closed {
-            studio_window_title().to_string()
-        } else if self.editor.has_unsaved_changes(&self.host) {
-            format!(
-                "{} — {} *",
-                studio_window_title(),
-                self.host.state.world.meta.name
-            )
-        } else {
-            format!(
-                "{} — {}",
-                studio_window_title(),
-                self.host.state.world.meta.name
-            )
-        };
+        let desired_title = studio_window_title().to_string();
         if desired_title != self.last_window_title {
             self.last_window_title = desired_title;
             self.window.set_title(&self.last_window_title);
@@ -796,6 +850,21 @@ impl ApplicationHandler<AppEvent> for StudioApp {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            if let StartupPhase::Running(state) = &mut self.phase {
+                if state.cursor_locked && state.host.mode.is_playing() {
+                    state.host.input.add_mouse_delta(dx as f32, dy as f32);
+                }
+            }
+        }
+    }
+
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         match &self.phase {
             StartupPhase::Uninitialized => {}
@@ -810,7 +879,7 @@ impl ApplicationHandler<AppEvent> for StudioApp {
 }
 
 fn studio_window_title() -> &'static str {
-    t("studio.splax_studio_agent_native_pixel") /* SplaX Studio — Agent-Native Pixel Gaussian Splat Engine */
+    t("studio.splax_studio_agent_native_pixel") /* SplaX Studio */
 }
 
 fn spawn_external_harness_window(pid: &str, project_root: &std::path::Path) -> Result<String, String> {

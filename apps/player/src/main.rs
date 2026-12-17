@@ -83,6 +83,8 @@ struct PlayerState {
     last_ipc_scene_name: String,
     free_orbit_camera: bool,
     cursor_locked: bool,
+    cursor_released_by_esc: bool,
+    window_focused: bool,
 
     lmb: bool,
     rmb: bool,
@@ -150,6 +152,8 @@ impl PlayerState {
             last_ipc_scene_name,
             free_orbit_camera,
             cursor_locked: false,
+            cursor_released_by_esc: false,
+            window_focused: true,
             lmb: false,
             rmb: false,
             last_cursor: None,
@@ -181,8 +185,22 @@ impl PlayerState {
             self.surface_config.height,
         );
 
-        // Honor Luau `ctx.input.set_cursor_locked(bool)` on the native winit window
-        let want_locked = self.host.input.cursor_locked;
+        // Honor Luau `ctx.input.set_cursor_locked(bool)` OR active Genshin free-look camera (`orbit_requires_rmb: false`),
+        // with Genshin `Alt` hold to temporarily show cursor and `Esc` to release until next click!
+        let alt_held =
+            self.host.input.is_pressed("alt") || self.host.input.is_pressed("altright");
+        let want_locked = !self.free_orbit_camera
+            && self.window_focused
+            && !self.cursor_released_by_esc
+            && !alt_held
+            && self.host.wants_free_mouse_look();
+        self.host.input.cursor_locked = want_locked;
+        if want_locked {
+            self.host.input.mouse_pos = [
+                self.surface_config.width as f32 * 0.5,
+                self.surface_config.height as f32 * 0.5,
+            ];
+        }
         if want_locked != self.cursor_locked {
             self.cursor_locked = want_locked;
             self.window.set_cursor_visible(!want_locked);
@@ -289,6 +307,9 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let p = state == ElementState::Pressed;
+                if p && !st.cursor_locked && st.cursor_released_by_esc && st.host.wants_free_mouse_look() {
+                    st.cursor_released_by_esc = false;
+                }
                 match button {
                     MouseButton::Left => {
                         st.lmb = p;
@@ -323,9 +344,13 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                st.host
-                    .input
-                    .set_mouse_pos(position.x as f32, position.y as f32);
+                // Only add cursor-position deltas when unlocked; locked mode reads raw DeviceEvent::MouseMotion
+                // so mouse deltas are NEVER double-counted!
+                if !st.cursor_locked {
+                    st.host
+                        .input
+                        .set_mouse_pos(position.x as f32, position.y as f32);
+                }
                 if st.free_orbit_camera {
                     if let Some((lx, ly)) = st.last_cursor {
                         let dx = (position.x - lx) as f32;
@@ -353,10 +378,16 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
                     st.host.state.camera.zoom(s);
                 }
             }
-            WindowEvent::Focused(false) => {
-                st.lmb = false;
-                st.rmb = false;
-                st.host.input.clear_all();
+            WindowEvent::Focused(focused) => {
+                st.window_focused = focused;
+                if !focused {
+                    st.lmb = false;
+                    st.rmb = false;
+                    st.cursor_locked = false;
+                    let _ = st.window.set_cursor_grab(CursorGrabMode::None);
+                    st.window.set_cursor_visible(true);
+                    st.host.input.clear_all();
+                }
             }
             WindowEvent::KeyboardInput {
                 event:
@@ -369,6 +400,9 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
                 ..
             } => {
                 if let Some(k) = physical_key_name(physical_key) {
+                    if k == "escape" && state == ElementState::Pressed && !repeat && st.cursor_locked {
+                        st.cursor_released_by_esc = true;
+                    }
                     match state {
                         ElementState::Pressed if !repeat => st.host.input.press_key(k),
                         ElementState::Released => st.host.input.release_key(k),

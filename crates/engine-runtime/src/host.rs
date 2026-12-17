@@ -260,8 +260,12 @@ pub struct EngineHost {
     pub vfx_stats: crate::vfx_bridge::VfxDispatchStats,
     /// Live Destruction & Elemental Chemistry transient lights, Smolder smoke/steam volumes, and ground impacts.
     pub living_fx: crate::living_fx_bridge::LivingFxRuntime,
+    /// Play-mode Elemental Reaction & Elemental Brush simulation state (cleanly cleared on Stop).
+    pub element_runtime: engine_element::ElementalRuntimeState,
     /// Cinemachine-style Virtual Camera Stack Brain runtime.
     pub camera_brain: engine_cinematics::CameraBrainRuntime,
+    /// Subframe dt already stepped by CameraBrain on high-FPS intermediate frames (`fixed_ticks == 0`).
+    pub(crate) camera_brain_subframe_dt: f32,
     /// Recorded Level Sequencer impulse events (for manifest & inspection).
     pub cinematics_events: Vec<crate::cinematics_bridge::CinematicsEventRecord>,
     /// Transient Edit-mode Sequencer scrub preview camera & render settings (never mutates Edit world/Undo).
@@ -766,7 +770,9 @@ impl EngineHost {
             vfx: engine_vfx::VfxSimulator::default(),
             vfx_stats: crate::vfx_bridge::VfxDispatchStats::default(),
             living_fx: crate::living_fx_bridge::LivingFxRuntime::default(),
+            element_runtime: engine_element::ElementalRuntimeState::new(),
             camera_brain: engine_cinematics::CameraBrainRuntime::default(),
+            camera_brain_subframe_dt: 0.0,
             cinematics_events: Vec::new(),
             edit_seq_preview_camera: None,
             edit_seq_preview_settings: None,
@@ -3232,6 +3238,7 @@ impl EngineHost {
         self.script_playing_id_map.clear();
         self.audio.reset_play_session();
         sync_audio_bank_for_play(&mut pw, &mut self.audio);
+        engine_element::init_elemental_world_for_play(&mut pw, &mut self.element_runtime);
         self.enhanced_input.reset_play_state();
         self.sync_player_input_components_for_play(&pw);
         sync_play_baked_materials_baseline_fields(
@@ -3293,6 +3300,84 @@ impl EngineHost {
                 .to_string();
     }
 
+    /// Studio Element Debugger helper: directly apply an element onto a Play-mode entity
+    /// and reconcile GPU visuals/topology immediately.
+    pub fn debug_apply_element(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_id: EntityId,
+        applied: engine_element::ElementType,
+        hit_pos: Option<Vec3>,
+        wind_dir: Option<Vec3>,
+    ) -> engine_element::ReactionKind {
+        let Some(mut pw) = self.play_world.take() else {
+            return engine_element::ReactionKind::None;
+        };
+        let mut elem_out = engine_element::ElementalStepOutput::default();
+        let reaction = engine_element::apply_element_to_entity(
+            &mut pw,
+            &mut self.element_runtime,
+            target_id,
+            applied,
+            hit_pos,
+            None,
+            wind_dir,
+            &mut elem_out,
+        );
+        self.play_world = Some(pw);
+        let mut script_out = ScriptStepOutput::default();
+        crate::element_bridge::merge_elemental_output_into_script_output(elem_out, &mut script_out);
+        self.apply_play_world_script_output(device, queue, &script_out);
+        reaction
+    }
+
+    /// Studio Viewport Element Test Sprayer helper: launch elemental Gaussian splat projectiles
+    /// into the running Play world from a camera/mouse ray!
+    pub fn debug_spray_element(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        element: engine_element::ElementType,
+        origin: Vec3,
+        dir: Vec3,
+    ) -> u32 {
+        let Some(mut pw) = self.play_world.take() else {
+            return 0;
+        };
+        let mut elem_out = engine_element::ElementalStepOutput::default();
+        let fwd = if dir.length_squared() > 1e-6 {
+            dir.normalize()
+        } else {
+            Vec3::NEG_Z
+        };
+        let spawned = engine_element::spawn_element_projectile_burst(
+            &mut pw,
+            &mut self.element_runtime,
+            None,
+            element,
+            origin,
+            fwd,
+            16.5,
+            8.5,
+            0.26,
+            5,
+            5.5,
+            if element == engine_element::ElementType::Wind {
+                Some(fwd)
+            } else {
+                None
+            },
+            false,
+            &mut elem_out,
+        );
+        self.play_world = Some(pw);
+        let mut script_out = ScriptStepOutput::default();
+        crate::element_bridge::merge_elemental_output_into_script_output(elem_out, &mut script_out);
+        self.apply_play_world_script_output(device, queue, &script_out);
+        spawned
+    }
+
     pub fn pause_play(&mut self) {
         match self.mode {
             EngineMode::Play { paused } => {
@@ -3318,6 +3403,7 @@ impl EngineHost {
         self.script_playing_id_map.clear();
         self.scripts.reset_for_play();
         self.living_fx.reset();
+        self.element_runtime.clear();
         self.input.clear_all();
         self.enhanced_input.raw.clear_all();
         self.enhanced_input.reset_play_state();
@@ -3329,6 +3415,7 @@ impl EngineHost {
         self.camera_shake = None;
         self.living_fx.reset();
         self.camera_brain.reset();
+        self.camera_brain_subframe_dt = 0.0;
         self.cinematics_events.clear();
         self.edit_seq_preview_camera = None;
         self.edit_seq_preview_settings = None;
@@ -4237,6 +4324,30 @@ impl EngineHost {
                     self.apply_play_world_script_output(device, queue, &frame_out);
                 }
             }
+            // Native-refresh-rate (144Hz/240Hz/300Hz) free mouse camera responsiveness between 60Hz ticks!
+            // Consumes ONLY mouse_delta & mouse_wheel (preserving keyboard just_pressed for fixed ticks)
+            // and tracks `camera_brain_subframe_dt` so the next fixed tick never double-steps damping.
+            if fixed_ticks == 0 {
+                let time_scale = self.debug_cvars.get_f32("time.scale", 1.0).clamp(0.05, 4.0);
+                let frame_dt = (dt * time_scale).clamp(1e-4, 0.05);
+                if let Some(mut pw) = self.play_world.take() {
+                    let has_vcam = pw
+                        .ecs
+                        .query::<&engine_cinematics::VirtualCameraComp>()
+                        .iter()
+                        .next()
+                        .is_some();
+                    if has_vcam {
+                        let _ = self.apply_third_person_camera_input_manual_only(&mut pw);
+                        self.input.mouse_delta = [0.0, 0.0];
+                        self.input.mouse_wheel = 0.0;
+                        let _ = self.step_camera_brain_for_world(&pw, frame_dt);
+                        self.camera_brain_subframe_dt =
+                            (self.camera_brain_subframe_dt + frame_dt).min(tick_dt);
+                    }
+                    self.play_world = Some(pw);
+                }
+            }
         }
         fixed_ticks
     }
@@ -4279,7 +4390,7 @@ impl EngineHost {
         let start_t = (self.clock.sim_time - (ticks as f32) * tick_dt).max(0.0);
 
         let mut merged_out = ScriptStepOutput::default();
-        let eff_cam = self.effective_camera();
+        let eff_cam = self.game_camera();
         if let Some(mut pw) = self.play_world.take() {
             let has_script_or_gas = pw
                 .ecs
@@ -4342,6 +4453,29 @@ impl EngineHost {
                     let vacts = std::mem::take(&mut merged_out.vfx_actions);
                     self.apply_script_vfx_actions(&vacts);
                 }
+                if !merged_out.element_actions.is_empty() {
+                    let eacts = std::mem::take(&mut merged_out.element_actions);
+                    crate::element_bridge::apply_script_element_actions(
+                        &mut pw,
+                        &mut self.state.assets,
+                        &mut self.element_runtime,
+                        &eacts,
+                        &mut merged_out,
+                    );
+                }
+                crate::element_bridge::step_play_element_system(
+                    &mut pw,
+                    &mut self.state.assets,
+                    &mut self.element_runtime,
+                    &self.wind_state,
+                    tick_dt,
+                    &mut merged_out,
+                );
+
+                // Apply third-person mouse orbit / scroll zoom / Genshin lateral auto-align BEFORE KCC
+                // so WASD steering immediately matches the freshly turned camera with zero 1-frame lag!
+                self.apply_third_person_camera_input(&mut pw, tick_dt);
+                let live_cam_basis = self.live_third_person_horizontal_basis(&pw);
 
                 // Standard Gameplay Tick (2.5D NavGrid + NavAgent RVO + 3-source KCC + Anim sync + Luau TriggerVolumes)
                 let t_gp = engine_core::time::Instant::now();
@@ -4354,6 +4488,7 @@ impl EngineHost {
                     &self.project.manifest.input_actions,
                     &self.project.manifest.conventions,
                     &eff_cam,
+                    live_cam_basis,
                     &mut self.char_move_holds,
                     tick_dt,
                     step_time,
@@ -4897,6 +5032,7 @@ impl EngineHost {
                 viewport_size: [vw.max(64), vh.max(64)],
                 clicked_ui_nodes: clicked,
                 current_scene_uri: self.current_scene_uri.clone(),
+                recent_element_reactions: self.element_runtime.recent_reactions(24),
             });
     }
 
@@ -9088,6 +9224,8 @@ impl EngineHost {
                                 }
                             }
                         }
+                        self.apply_third_person_camera_input(&mut pw, tick_dt);
+                        let live_cam_basis = self.live_third_person_horizontal_basis(&pw);
                         let t_gp = engine_core::time::Instant::now();
                         let mut landing_contacts = Vec::new();
                         step_play_gameplay_tick(
@@ -9098,6 +9236,7 @@ impl EngineHost {
                             &self.project.manifest.input_actions,
                             &self.project.manifest.conventions,
                             &eff_cam,
+                            live_cam_basis,
                             &mut self.char_move_holds,
                             tick_dt,
                             step_time,
@@ -9107,6 +9246,24 @@ impl EngineHost {
                         self.profiler
                             .record_scope_us("Gameplay", "gameplay", t_gp.elapsed().as_micros() as u64);
                         self.step_play_water_ecosystem(&mut pw, &eff_cam, tick_dt, step_time);
+                        if !out.element_actions.is_empty() {
+                            let eacts = std::mem::take(&mut out.element_actions);
+                            crate::element_bridge::apply_script_element_actions(
+                                &mut pw,
+                                &mut self.state.assets,
+                                &mut self.element_runtime,
+                                &eacts,
+                                &mut out,
+                            );
+                        }
+                        crate::element_bridge::step_play_element_system(
+                            &mut pw,
+                            &mut self.state.assets,
+                            &mut self.element_runtime,
+                            &self.wind_state,
+                            tick_dt,
+                            &mut out,
+                        );
                         engine_ecs::plugin::NativeExtensionHost::tick_all(
                             &mut self.native_plugins,
                             tick_dt,
@@ -9140,7 +9297,6 @@ impl EngineHost {
                             out.cues.clear();
                         }
                         step_play_audio_tick(&mut pw, &mut self.audio, &eff_cam, tick_dt);
-                        self.apply_third_person_camera_input(&mut pw, tick_dt);
                         self.input.clear_edge_triggers();
                         self.enhanced_input.clear_edge_triggers();
                         self.play_world = Some(pw);
