@@ -18,6 +18,9 @@ pub struct ConfirmedAssetImport {
     pub options: AssetImportOptions,
     pub as_destructible: bool,
     pub also_pack_spxg2: bool,
+    pub as_whitebox_ref: bool,
+    pub copy_to_whitebox_dir: bool,
+    pub auto_frame_camera: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -28,21 +31,62 @@ pub struct ImportDialogState {
     pub options: AssetImportOptions,
     pub as_destructible: bool,
     pub also_pack_spxg2: bool,
+    pub as_whitebox_ref: bool,
+    pub copy_to_whitebox_dir: bool,
+    pub auto_frame_camera: bool,
+    pub skp_version: Option<String>,
     pub preview_diag: Option<Result<ImportDiagnostics, String>>,
 }
 
 impl ImportDialogState {
     pub fn open_for_path(&mut self, path: PathBuf) {
+        self.open_for_path_with_whitebox(path, false);
+    }
+
+    pub fn open_for_path_with_whitebox(&mut self, path: PathBuf, force_whitebox: bool) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_skp = ext == "skp";
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("ImportedAsset")
             .to_string();
+        let skp_version = if is_skp {
+            std::fs::read(&path)
+                .ok()
+                .and_then(|b| engine_assets::codecs::skp_codec::inspect_skp_version(&b))
+        } else {
+            None
+        };
+        let whitebox = force_whitebox || is_skp;
+        let mut options = AssetImportOptions::default();
+        if whitebox {
+            // Level whiteboxes benefit from generous splat budget, crisp double-sided faces,
+            // and BottomCenter pivot so SketchUp models far from origin land cleanly at (0, 0, 0).
+            options.max_splats = 150_000;
+            options.bake_double_sided = true;
+            options.anisotropic_fit = true;
+            options.pivot_mode = PivotMode::BottomCenter;
+        }
+        let already_in_whiteboxes = path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .contains("/assets/whiteboxes/");
+
         self.path = Some(path);
         self.entity_name = stem;
-        self.options = AssetImportOptions::default();
+        self.options = options;
         self.as_destructible = false;
         self.also_pack_spxg2 = false;
+        self.as_whitebox_ref = whitebox;
+        self.copy_to_whitebox_dir = whitebox && !already_in_whiteboxes;
+        self.auto_frame_camera = whitebox;
+        self.skp_version = skp_version;
         self.preview_diag = None;
         self.open = true;
     }
@@ -95,6 +139,12 @@ impl ImportDialogState {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new(fmt_label).strong());
+                if let Some(ref ver) = self.skp_version {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(125, 200, 255),
+                        tf("import.skp_version_badge", &[("ver", ver)]) /* SketchUp {ver} Native Parser (Inches->Meters, Z-Up->Y-Up) */,
+                    );
+                }
                 ui.small(path.display().to_string());
                 ui.separator();
 
@@ -104,6 +154,26 @@ impl ImportDialogState {
                     .show(ui, |ui| {
                         ui.label(t("import.entity_name") /* Entity Name: */);
                         ui.text_edit_singleline(&mut self.entity_name);
+                        ui.end_row();
+
+                        ui.label(t("import.whitebox_reference_mode") /* Whitebox Reference: */);
+                        ui.vertical(|ui| {
+                            ui.checkbox(
+                                &mut self.as_whitebox_ref,
+                                t("import.import_as_whitebox_ref") /* Import as Whitebox Reference (tag 'whitebox' + crisp normals) */,
+                            );
+                            if self.as_whitebox_ref {
+                                ui.checkbox(
+                                    &mut self.copy_to_whitebox_dir,
+                                    t("import.copy_to_whitebox_folder") /* Copy into project whitebox folder (assets/whiteboxes/) */,
+                                );
+                                ui.checkbox(
+                                    &mut self.auto_frame_camera,
+                                    t("import.auto_frame_camera_after_import") /* Auto-frame camera onto imported whitebox */,
+                                );
+                                ui.small(t("import.whitebox_dir_hint") /* Recommended whitebox folder: res://assets/whiteboxes/ (auto-indexed in Place Actors -> Whitebox) */);
+                            }
+                        });
                         ui.end_row();
 
                         if is_vox {
@@ -375,6 +445,9 @@ impl ImportDialogState {
                                 options: self.options.sanitized(),
                                 as_destructible: self.as_destructible && is_vox,
                                 also_pack_spxg2: self.also_pack_spxg2,
+                                as_whitebox_ref: self.as_whitebox_ref,
+                                copy_to_whitebox_dir: self.copy_to_whitebox_dir,
+                                auto_frame_camera: self.auto_frame_camera,
                             });
                             close_now = true;
                         }

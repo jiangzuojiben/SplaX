@@ -30,7 +30,15 @@ use crate::menubar::{
     spawn_background_splax_build,
 };
 use crate::outliner::{
-    OutlinerUiState, draw_place_actors_panel, draw_world_outliner, make_attach_script_patch,
+    OutlinerActions, OutlinerUiState, WHITEBOX_DIR_REL, build_create_empty_parent_batch,
+    build_delete_subtrees_batch, build_reparent_batch, build_spawn_subtrees_batch,
+    build_unpack_parent_batch, capture_clipboard_subtrees, compute_entity_focus_target,
+    draw_place_actors_panel, draw_world_outliner, make_attach_script_patch,
+};
+use crate::scene_list::{
+    GROUP_ID_DEFAULT, NewSceneTemplate, OpenSceneSlot, OpenSceneSummary, PendingSceneTransition,
+    SceneIndexEntry, SceneListActions, SceneListUiState, build_new_scene_world,
+    draw_scene_lifecycle_modals, draw_scene_list_panel,
 };
 use crate::paint_tool::{
     SplatPaintInteractionOut, SplatPaintSubTool, SplatPaintToolState, draw_splat_paint_toolbar,
@@ -53,10 +61,14 @@ use crate::terrain_tools::{
 use crate::theme;
 use crate::timeline::{TimelineUiState, draw_timeline_panel};
 use crate::viewport::EditorViewport;
+use crate::viewport_tools::{
+    FlyCameraState, LevelToolsState, draw_and_interact_level_tools, find_actor_template,
+    interact_and_draw_fly_camera, screen_ray_hit_surface, spawn_actor_template_smart,
+};
 use crate::world_settings_panel::draw_world_settings_panel;
 use egui_dock::{DockArea, DockState, TabViewer};
 use engine_assets::codecs::{
-    AssetExportOptions, AssetFormat, AssetImportOptions, GltfExportMode,
+    AssetExportOptions, AssetFormat, AssetImportOptions, GltfExportMode, PivotMode,
 };
 use engine_chemistry::{EnvironmentFieldComp, render_heatmap_rgba8};
 use engine_command::command::{
@@ -65,9 +77,9 @@ use engine_command::command::{
 use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::FootprintShape;
 use engine_ecs::components::{
-    EntityId, GlobalTransform, MpmBodyComp, MpmMaterialKind, Transform,
+    Active, EntityId, GlobalTransform, MpmBodyComp, MpmMaterialKind, Tags, Transform,
 };
-use engine_ecs::world::{EntityBlueprint, GameWorld};
+use engine_ecs::world::{EntityBlueprint, EntityPatch, GameWorld, SceneMeta};
 use engine_runtime::host::EngineHost;
 use engine_scene::scene_doc::{SceneDoc, resolve_picked_entity};
 use engine_script::{
@@ -78,6 +90,7 @@ use engine_splat::paint::{PaintDab, PaintStrokeStyle};
 use engine_splat::sdf::{CsgOp, SdfShape};
 use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_terrain::TerrainComp;
+use engine_vfs::PROJECT_MANIFEST_FILENAME;
 use engine_vfs::export::{EXPORT_PRESETS_FILENAME, ExportPresetsFile};
 use glam::Mat4;
 use std::collections::{HashMap, HashSet};
@@ -183,16 +196,21 @@ pub struct EditorFrameOutput {
     pub commands: Vec<(EngineCommand, Option<String>)>,
     pub open_file: Option<PathBuf>,
     pub import_3d_asset: Option<PathBuf>,
+    pub import_whitebox_asset: Option<PathBuf>,
+    pub quick_place_whitebox: Option<(PathBuf, [f32; 3], bool)>,
+    pub toggle_all_whiteboxes_visibility: bool,
     pub confirmed_import: Option<crate::import_dialog::ConfirmedAssetImport>,
     pub export_3d_asset: Option<(PathBuf, Option<EntityId>, Option<AssetFormat>, GltfExportMode)>,
     pub status_message_override: Option<String>,
     pub save_ron: Option<PathBuf>,
     pub save_json: Option<PathBuf>,
     pub quick_save_scene: bool,
+    pub scene_list_actions: SceneListActions,
     pub save_prefab: Option<(EntityId, PathBuf)>,
     pub spawn_prefab_at: Option<(String, [f32; 3])>,
     pub create_csg_group: Option<(Vec<EntityId>, CsgOp)>,
     pub freeze_to_spxg2: Option<EntityId>,
+    pub outliner_actions: OutlinerActions,
     pub init_export_presets: bool,
     pub run_build_target: Option<String>,
     pub reload_scripts: bool,
@@ -222,6 +240,14 @@ pub struct EditorShell {
     pub destruct_tool: DestructToolState,
     pub inspector_ui: InspectorUiState,
     pub outliner_ui: OutlinerUiState,
+    pub scene_list: SceneListUiState,
+    pub active_scene_path: Option<PathBuf>,
+    pub scene_closed: bool,
+    saved_revision: (usize, u64),
+    active_scene_base_dirty: bool,
+    pub open_scenes: Vec<OpenSceneSlot>,
+    pub active_scene_idx: Option<usize>,
+    next_open_scene_id: u64,
     pub content_browser: ContentBrowserState,
     pub asset_preview: AssetPreviewCache,
     pub editor_scripts: EditorScriptHost,
@@ -249,6 +275,8 @@ pub struct EditorShell {
     pub saved_gizmo_visibility: Option<GizmoVisibility>,
     pub import_dialog: crate::import_dialog::ImportDialogState,
     pub runtime_ui: RuntimeViewState,
+    pub level_tools: LevelToolsState,
+    pub fly_cam: FlyCameraState,
 }
 
 impl EditorShell {
@@ -265,6 +293,14 @@ impl EditorShell {
             destruct_tool: DestructToolState::default(),
             inspector_ui: InspectorUiState::default(),
             outliner_ui: OutlinerUiState::default(),
+            scene_list: SceneListUiState::default(),
+            active_scene_path: None,
+            scene_closed: false,
+            saved_revision: (0, 0),
+            active_scene_base_dirty: false,
+            open_scenes: Vec::new(),
+            active_scene_idx: None,
+            next_open_scene_id: 1,
             content_browser: ContentBrowserState::default(),
             asset_preview: AssetPreviewCache::default(),
             editor_scripts: EditorScriptHost::new(),
@@ -292,12 +328,531 @@ impl EditorShell {
             saved_gizmo_visibility: None,
             import_dialog: crate::import_dialog::ImportDialogState::default(),
             runtime_ui: RuntimeViewState::default(),
+            level_tools: LevelToolsState::default(),
+            fly_cam: FlyCameraState::default(),
         }
     }
 
     /// Open the interactive Studio 3D/3DGS Import modal for `path` without wiping the active scene.
     pub fn open_import_dialog(&mut self, path: PathBuf) {
         self.import_dialog.open_for_path(path);
+    }
+
+    /// Open the interactive Import modal pre-configured in Whitebox Reference mode (`.skp`, `.glb`, etc.).
+    pub fn open_whitebox_import_dialog(&mut self, path: PathBuf) {
+        self.import_dialog.open_for_path_with_whitebox(path, true);
+    }
+
+    /// True when the active open scene has unsaved edits relative to the last load/save checkpoint.
+    pub fn has_unsaved_changes(&self, host: &EngineHost) -> bool {
+        !self.scene_closed
+            && (self.active_scene_base_dirty || host.bus.document_revision() != self.saved_revision)
+    }
+
+    fn alloc_open_scene_id(&mut self) -> u64 {
+        let id = self.next_open_scene_id.max(1);
+        self.next_open_scene_id = id + 1;
+        id
+    }
+
+    fn resolved_scene_display_name(&self, host: &EngineHost, uri: &str) -> String {
+        if !uri.is_empty() {
+            if let Some(ov) = self.scene_list.display_name_override_for_uri(uri) {
+                return ov.to_string();
+            }
+        }
+        host.state.world.meta.name.clone()
+    }
+
+    /// Keep the active `OpenSceneSlot` synchronized with live `EngineHost` world metadata.
+    fn sync_active_slot_metadata(&mut self, host: &EngineHost) {
+        if self.scene_closed {
+            self.active_scene_idx = None;
+            return;
+        }
+        let dirty = self.has_unsaved_changes(host);
+        let entity_count = host.state.world.entity_count();
+        let uri = host.current_scene_uri.clone();
+        let path = self.active_scene_path.clone();
+        let name = self.resolved_scene_display_name(host, &uri);
+        if let Some(idx) = self.active_scene_idx.filter(|&i| i < self.open_scenes.len()) {
+            let slot = &mut self.open_scenes[idx];
+            slot.name = name;
+            slot.path = path;
+            slot.uri = uri;
+            slot.dirty = dirty;
+            slot.entity_count = entity_count;
+        } else if self.open_scenes.is_empty() {
+            let id = self.alloc_open_scene_id();
+            let preset_id = uri.strip_prefix("preset://").map(|s| s.to_string());
+            self.open_scenes.push(OpenSceneSlot {
+                id,
+                name,
+                path,
+                uri,
+                preset_id,
+                dirty,
+                entity_count,
+                snapshot: None,
+            });
+            self.active_scene_idx = Some(0);
+        } else {
+            self.active_scene_idx = Some(0);
+        }
+    }
+
+    /// Build lightweight read-only open-scene summaries shared with Outliner & Scene List.
+    fn build_open_scene_summaries(&self, host: &EngineHost) -> Vec<OpenSceneSummary> {
+        if self.scene_closed || self.open_scenes.is_empty() {
+            return Vec::new();
+        }
+        let active_dirty = self.has_unsaved_changes(host);
+        let active_count = host.state.world.entity_count();
+        self.open_scenes
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                let is_active = self.active_scene_idx == Some(idx);
+                OpenSceneSummary {
+                    id: slot.id,
+                    name: slot.name.clone(),
+                    path: slot.path.clone(),
+                    uri: slot.uri.clone(),
+                    preset_id: slot.preset_id.clone(),
+                    is_active,
+                    dirty: if is_active { active_dirty } else { slot.dirty },
+                    entity_count: if is_active {
+                        active_count
+                    } else {
+                        slot.entity_count
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Snapshot the currently active editable scene (world + render settings + editor camera)
+    /// into its `OpenSceneSlot` before switching to or multi-opening another scene.
+    fn snapshot_active_scene_into_slot(&mut self, host: &EngineHost) {
+        if self.scene_closed {
+            return;
+        }
+        self.sync_active_slot_metadata(host);
+        let Some(idx) = self.active_scene_idx.filter(|&i| i < self.open_scenes.len()) else {
+            return;
+        };
+        let doc = SceneDoc::from_world_with_settings(
+            &host.state.world,
+            Some(host.state.settings.clone()),
+            Some(host.state.camera.clone()),
+        );
+        let dirty = self.has_unsaved_changes(host);
+        let slot = &mut self.open_scenes[idx];
+        slot.dirty = dirty;
+        slot.entity_count = host.state.world.entity_count();
+        slot.path = self.active_scene_path.clone();
+        slot.uri = host.current_scene_uri.clone();
+        slot.snapshot = Some(doc);
+    }
+
+    fn find_open_scene_by_path(&self, path: &Path) -> Option<usize> {
+        let target = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        self.open_scenes.iter().position(|s| {
+            s.path.as_deref().map_or(false, |p| {
+                p.to_string_lossy().replace('\\', "/").to_ascii_lowercase() == target
+            })
+        })
+    }
+
+    fn find_open_scene_by_uri(&self, uri: &str) -> Option<usize> {
+        let target = uri.replace('\\', "/").to_ascii_lowercase();
+        if target.is_empty() {
+            return None;
+        }
+        self.open_scenes
+            .iter()
+            .position(|s| s.uri.replace('\\', "/").to_ascii_lowercase() == target)
+    }
+
+    fn find_open_scene_by_preset(&self, preset_id: &str) -> Option<usize> {
+        let target_uri = format!("preset://{}", preset_id.to_ascii_lowercase());
+        self.open_scenes.iter().position(|s| {
+            s.preset_id
+                .as_deref()
+                .map_or(false, |p| p.eq_ignore_ascii_case(preset_id))
+                || s.uri.to_ascii_lowercase() == target_uri
+        })
+    }
+
+    /// Register a newly loaded/created scene into `open_scenes` (either appending for multi-open
+    /// or replacing the active slot in place).
+    fn register_newly_loaded_scene(
+        &mut self,
+        host: &EngineHost,
+        path: Option<PathBuf>,
+        preset_id: Option<String>,
+        replace_current: bool,
+    ) {
+        let uri = host.current_scene_uri.clone();
+        let name = self.resolved_scene_display_name(host, &uri);
+        let entity_count = host.state.world.entity_count();
+        if let Some(ref p) = path {
+            self.scene_list.record_recent(p);
+        }
+        self.active_scene_path = path.clone();
+        self.scene_closed = false;
+        self.saved_revision = host.bus.document_revision();
+        self.active_scene_base_dirty = false;
+        self.outliner_ui.active_scene_collapsed = false;
+        self.outliner_ui.force_rebuild = true;
+
+        if replace_current {
+            if let Some(idx) = self.active_scene_idx.filter(|&i| i < self.open_scenes.len()) {
+                let slot = &mut self.open_scenes[idx];
+                slot.name = name;
+                slot.path = path;
+                slot.uri = uri;
+                slot.preset_id = preset_id;
+                slot.dirty = false;
+                slot.entity_count = entity_count;
+                slot.snapshot = None;
+                return;
+            }
+        }
+        let id = self.alloc_open_scene_id();
+        self.open_scenes.push(OpenSceneSlot {
+            id,
+            name,
+            path,
+            uri,
+            preset_id,
+            dirty: false,
+            entity_count,
+            snapshot: None,
+        });
+        self.active_scene_idx = Some(self.open_scenes.len() - 1);
+    }
+
+    /// Switch the active viewport & Outliner to an already-open scene slot at `idx`,
+    /// preserving full unsaved edits, render settings, and camera in both scenes.
+    fn activate_open_scene_index(
+        &mut self,
+        idx: usize,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        host: &mut EngineHost,
+    ) {
+        if idx >= self.open_scenes.len() {
+            return;
+        }
+        if !self.scene_closed && self.active_scene_idx == Some(idx) {
+            return;
+        }
+        if host.mode.is_playing() {
+            host.stop_play();
+        }
+        self.snapshot_active_scene_into_slot(host);
+
+        let target_doc = self.open_scenes[idx].snapshot.clone();
+        let target_path = self.open_scenes[idx].path.clone();
+        let target_uri = self.open_scenes[idx].uri.clone();
+        let target_dirty = self.open_scenes[idx].dirty;
+        let target_name = self.open_scenes[idx].name.clone();
+
+        let load_res = if let Some(doc) = target_doc {
+            host.execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::LoadSceneDoc {
+                    doc,
+                    reframe: false,
+                },
+                None,
+            )
+            .map(|_| ())
+        } else if let Some(ref p) = target_path {
+            host.load_file(device, queue, p)
+        } else {
+            Ok(())
+        };
+
+        match load_res {
+            Ok(()) => {
+                self.reset_scene_state();
+                self.active_scene_idx = Some(idx);
+                self.scene_closed = false;
+                self.active_scene_path = target_path;
+                host.current_scene_uri = target_uri;
+                self.saved_revision = host.bus.document_revision();
+                self.active_scene_base_dirty = target_dirty;
+                self.outliner_ui.active_scene_collapsed = false;
+                self.outliner_ui.force_rebuild = true;
+                host.status_message = tf(
+                    "shell.switched_open_scene_name",
+                    &[("name", &target_name)],
+                ) /* Switched to open scene '{name}' */;
+            }
+            Err(e) => host.status_message = e,
+        }
+    }
+
+    fn save_open_scene_by_id(&mut self, slot_id: u64, host: &mut EngineHost) {
+        let Some(pos) = self.open_scenes.iter().position(|s| s.id == slot_id) else {
+            return;
+        };
+        if !self.scene_closed && self.active_scene_idx == Some(pos) {
+            self.quick_save_active_scene(host);
+            return;
+        }
+        let Some(doc) = self.open_scenes[pos].snapshot.clone() else {
+            return;
+        };
+        let target_path = if let Some(p) = self.open_scenes[pos].path.clone() {
+            Some(p)
+        } else {
+            let safe = crate::scene_list::sanitize_scene_file_stem(&self.open_scenes[pos].name);
+            let mut dlg = rfd::FileDialog::new()
+                .set_file_name(format!("{safe}.ron"))
+                .add_filter(t("shell.ron_scene") /* RON Scene */, &["ron"]);
+            if let Some(root) = host.project.vfs.project_root() {
+                let sdir = root.join(&host.project.manifest.paths.scenes);
+                let _ = std::fs::create_dir_all(&sdir);
+                dlg = dlg.set_directory(sdir);
+            }
+            dlg.save_file()
+        };
+        if let Some(path) = target_path {
+            let is_json = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("json"))
+                .unwrap_or(false);
+            let res = if is_json {
+                doc.save_json(&path)
+            } else {
+                doc.save_ron(&path)
+            };
+            match res {
+                Ok(()) => {
+                    self.open_scenes[pos].dirty = false;
+                    self.open_scenes[pos].path = Some(path.clone());
+                    if let Some(root) = host.project.vfs.project_root() {
+                        if let Ok(rel) = path.strip_prefix(root) {
+                            self.open_scenes[pos].uri =
+                                format!("res://{}", rel.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                    self.scene_list.dirty_rescan = true;
+                    host.status_message = tf(
+                        "shell.saved_watching_path",
+                        &[("path", &path.display())],
+                    ) /* Saved & watching {path} */;
+                }
+                Err(e) => host.status_message = e,
+            }
+        }
+    }
+
+    fn close_open_scene_by_id(
+        &mut self,
+        slot_id: u64,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        host: &mut EngineHost,
+    ) {
+        let Some(pos) = self.open_scenes.iter().position(|s| s.id == slot_id) else {
+            return;
+        };
+        let was_active = !self.scene_closed && self.active_scene_idx == Some(pos);
+        let closed_name = self.open_scenes[pos].name.clone();
+        self.open_scenes.remove(pos);
+
+        if !was_active {
+            if let Some(cur) = self.active_scene_idx {
+                if pos < cur {
+                    self.active_scene_idx = Some(cur - 1);
+                }
+            }
+            host.status_message = tf(
+                "shell.closed_open_scene_name",
+                &[("name", &closed_name)],
+            ) /* Closed scene '{name}' */;
+            return;
+        }
+
+        if host.mode.is_playing() {
+            host.stop_play();
+        }
+        if !self.open_scenes.is_empty() {
+            let next_idx = pos.min(self.open_scenes.len() - 1);
+            // Force-activate next remaining open scene without snapshotting the removed one
+            self.active_scene_idx = None;
+            self.scene_closed = true;
+            self.activate_open_scene_index(next_idx, device, queue, host);
+            host.status_message = tf(
+                "shell.closed_open_scene_name",
+                &[("name", &closed_name)],
+            ) /* Closed scene '{name}' */;
+        } else {
+            let blank = GameWorld::new(SceneMeta {
+                name: "NoScene".to_string(),
+                default_res: 0.11,
+                default_palette: None,
+                background: [0.09, 0.10, 0.13],
+            });
+            let doc = SceneDoc::from_world(&blank);
+            let _ = host.execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::LoadSceneDoc {
+                    doc,
+                    reframe: false,
+                },
+                None,
+            );
+            self.reset_scene_state();
+            self.active_scene_idx = None;
+            self.scene_closed = true;
+            self.active_scene_path = None;
+            self.active_scene_base_dirty = false;
+            host.current_scene_uri.clear();
+            self.saved_revision = host.bus.document_revision();
+            host.status_message = t("shell.scene_closed_status") /* Scene closed — create or open a scene from Scene List or File menu */
+                .to_string();
+        }
+    }
+
+    fn apply_scene_rename_entry(
+        &mut self,
+        host: &mut EngineHost,
+        entry: &SceneIndexEntry,
+        new_name: &str,
+    ) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let target_uri = entry.res_uri.replace('\\', "/").to_ascii_lowercase();
+        let target_path = entry
+            .abs_path
+            .as_deref()
+            .map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase());
+
+        // 1. Update any matching open scene slot (and live host world if active)
+        for (idx, slot) in self.open_scenes.iter_mut().enumerate() {
+            let matched = (!target_uri.is_empty()
+                && slot.uri.replace('\\', "/").to_ascii_lowercase() == target_uri)
+                || target_path.as_deref().map_or(false, |tp| {
+                    slot.path.as_deref().map_or(false, |sp| {
+                        sp.to_string_lossy().replace('\\', "/").to_ascii_lowercase() == tp
+                    })
+                });
+            if matched {
+                slot.name = trimmed.to_string();
+                if let Some(ref mut doc) = slot.snapshot {
+                    doc.meta.name = trimmed.to_string();
+                }
+                if self.active_scene_idx == Some(idx) && !self.scene_closed {
+                    host.state.world.meta.name = trimmed.to_string();
+                }
+            }
+        }
+
+        // 2. For writable custom (non-builtin) scene files on disk, also sync `meta.name` in file
+        if !entry.is_builtin {
+            if let Some(ref p) = entry.abs_path {
+                let is_json = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("json"))
+                    .unwrap_or(false);
+                if let Ok(mut doc) = SceneDoc::load_from_path(p) {
+                    doc.meta.name = trimmed.to_string();
+                    let _ = if is_json {
+                        doc.save_json(p)
+                    } else {
+                        doc.save_ron(p)
+                    };
+                }
+            }
+        }
+    }
+
+    fn quick_save_active_scene(&mut self, host: &mut EngineHost) {
+        if self.scene_closed {
+            return;
+        }
+        if let Some(existing_path) = self.active_scene_path.clone() {
+            let is_json = existing_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("json"))
+                .unwrap_or(false);
+            self.save_scene_to_path(host, &existing_path, is_json);
+        } else {
+            let safe_name = crate::scene_list::sanitize_scene_file_stem(&host.state.world.meta.name);
+            if let Some(root) = host.project.vfs.project_root() {
+                let scenes_dir = root.join(&host.project.manifest.paths.scenes);
+                let _ = std::fs::create_dir_all(&scenes_dir);
+                if let Some(save_path) = rfd::FileDialog::new()
+                    .set_directory(&scenes_dir)
+                    .set_file_name(format!("{safe_name}.ron"))
+                    .add_filter(t("shell.ron_scene") /* RON Scene */, &["ron"])
+                    .save_file()
+                {
+                    self.save_scene_to_path(host, &save_path, false);
+                }
+            } else if let Some(p) = rfd::FileDialog::new()
+                .set_file_name(format!("{safe_name}.ron"))
+                .add_filter(t("shell.ron_scene") /* RON Scene */, &["ron"])
+                .save_file()
+            {
+                self.save_scene_to_path(host, &p, false);
+            }
+        }
+    }
+
+    /// Synchronize initial `active_scene_path`, open-scene slot, & clean saved revision after Studio startup.
+    pub fn init_active_scene_from_host(&mut self, host: &EngineHost, initial_path: Option<&Path>) {
+        self.scene_list.ensure_scanned(host);
+        let mut resolved = initial_path.map(Path::to_path_buf);
+        if resolved.is_none() {
+            if let Some(rel) = host.current_scene_uri.strip_prefix("res://") {
+                if let Some(root) = host.project.vfs.project_root() {
+                    let p = root.join(rel);
+                    if p.is_file() {
+                        resolved = Some(p);
+                    }
+                }
+            }
+        }
+        self.open_scenes.clear();
+        self.active_scene_idx = None;
+        let preset_id = host
+            .current_scene_uri
+            .strip_prefix("preset://")
+            .map(|s| s.to_string());
+        self.register_newly_loaded_scene(host, resolved, preset_id, false);
+    }
+
+    /// Mark the active scene as clean after a load or save operation.
+    pub fn mark_scene_clean(&mut self, host: &EngineHost, path: Option<PathBuf>) {
+        self.saved_revision = host.bus.document_revision();
+        self.active_scene_base_dirty = false;
+        self.scene_closed = false;
+        if let Some(p) = path {
+            self.scene_list.record_recent(&p);
+            self.active_scene_path = Some(p.clone());
+            if let Some(idx) = self.active_scene_idx.filter(|&i| i < self.open_scenes.len()) {
+                self.open_scenes[idx].path = Some(p);
+                self.open_scenes[idx].uri = host.current_scene_uri.clone();
+                self.open_scenes[idx].dirty = false;
+            }
+        } else if let Some(idx) = self.active_scene_idx.filter(|&i| i < self.open_scenes.len()) {
+            self.open_scenes[idx].dirty = false;
+        }
     }
 
     pub fn open_asset_in_viewer(&mut self, rel_path: String) {
@@ -471,23 +1026,21 @@ impl EditorShell {
         }
     }
 
-    fn duplicate_selected_entity(&self, host: &EngineHost, out: &mut EditorFrameOutput) {
-        let Some(sel_id) = self.selected_entity else {
-            return;
-        };
-        let Some(bp) = host.state.world.export_blueprint(sel_id) else {
-            return;
-        };
-        let mut dup = bp.clone();
-        dup.id = None;
-        dup.name = format!("{}_Copy", bp.name);
-        dup.transform.pos[0] += 0.35;
-        if let Some(mut m) = dup.get_comp::<PixelMaterialComp>("material") {
-            m.outline_group_id = (host.state.world.entity_count() as u16 + 15).min(60000);
-            dup.set_comp("material", &m);
+    fn active_selection_targets(&self) -> Vec<EntityId> {
+        if !self.outliner_ui.multi_selected.is_empty() {
+            self.outliner_ui.multi_selected.clone()
+        } else if let Some(sel_id) = self.selected_entity {
+            vec![sel_id]
+        } else {
+            Vec::new()
         }
-        out.commands
-            .push((EngineCommand::SpawnEntity { blueprint: dup }, None));
+    }
+
+    fn duplicate_selected_entity(&self, _host: &EngineHost, out: &mut EditorFrameOutput) {
+        let targets = self.active_selection_targets();
+        if !targets.is_empty() {
+            out.outliner_actions.duplicate_entities = Some(targets);
+        }
     }
 
     fn toggle_game_view(&mut self) {
@@ -512,9 +1065,15 @@ impl EditorShell {
         let (
             ctrl_space,
             ctrl_p,
+            ctrl_n,
+            ctrl_o,
             ctrl_s,
+            ctrl_shift_s,
+            ctrl_f4,
             ctrl_z,
             ctrl_y,
+            ctrl_c,
+            ctrl_v,
             ctrl_d,
             key_f,
             key_f2,
@@ -528,14 +1087,20 @@ impl EditorShell {
             key_f5,
         ) = ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
-            let no_mod = !ctrl && !i.modifiers.alt;
+            let no_mod = !ctrl && !i.modifiers.alt && !i.modifiers.shift && !i.pointer.secondary_down();
             (
                 ctrl && i.key_pressed(egui::Key::Space),
                 ctrl && i.key_pressed(egui::Key::P),
-                ctrl && i.key_pressed(egui::Key::S),
+                ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::N),
+                ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::O),
+                ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::S),
+                ctrl && i.modifiers.shift && i.key_pressed(egui::Key::S),
+                ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::F4),
                 ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
                 (ctrl && i.key_pressed(egui::Key::Y))
                     || (ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Z)),
+                ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::C),
+                ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::V),
                 ctrl && i.key_pressed(egui::Key::D),
                 no_mod && i.key_pressed(egui::Key::F),
                 i.key_pressed(egui::Key::F2),
@@ -551,7 +1116,9 @@ impl EditorShell {
         });
 
         if key_esc && !wants_kb {
-            if self.command_palette_open {
+            if self.level_tools.is_modal_active() {
+                self.level_tools.cancel_mode();
+            } else if self.command_palette_open {
                 self.command_palette_open = false;
                 self.command_palette_query.clear();
             } else if self.content_drawer_open {
@@ -575,10 +1142,10 @@ impl EditorShell {
             self.command_palette_open = !self.command_palette_open;
             self.command_palette_query.clear();
         }
-        if ctrl_s {
+        if ctrl_s && !self.scene_closed {
             out.quick_save_scene = true;
         }
-        if key_f5 {
+        if key_f5 && (is_playing || !self.scene_closed) {
             out.commands.push((
                 EngineCommand::SetSimControl {
                     control: if is_playing {
@@ -590,19 +1157,81 @@ impl EditorShell {
                 None,
             ));
         }
+        if ctrl_shift_s && !is_playing && !self.scene_closed {
+            let mut dlg = rfd::FileDialog::new()
+                .set_file_name("scene.ron")
+                .add_filter(t("menu.ron_scene") /* RON Scene */, &["ron"]);
+            if let Some(root) = host.project.vfs.project_root() {
+                let sdir = root.join(&host.project.manifest.paths.scenes);
+                if sdir.is_dir() {
+                    dlg = dlg.set_directory(sdir);
+                }
+            }
+            if let Some(p) = dlg.save_file() {
+                out.save_ron = Some(p);
+            }
+        }
 
         if !is_playing {
+            let dirty = self.has_unsaved_changes(host);
+            if ctrl_n {
+                self.scene_list.open_new_scene_dialog();
+            }
+            if ctrl_o {
+                let mut dlg = rfd::FileDialog::new()
+                    .add_filter(t("menu.ron_scene") /* RON Scene */, &["ron", "json"]);
+                if let Some(root) = host.project.vfs.project_root() {
+                    let sdir = root.join(&host.project.manifest.paths.scenes);
+                    if sdir.is_dir() {
+                        dlg = dlg.set_directory(sdir);
+                    }
+                }
+                if let Some(p) = dlg.pick_file() {
+                    out.open_file = Some(p);
+                }
+            }
+            if ctrl_f4 && !self.scene_closed {
+                if dirty {
+                    self.scene_list.pending_confirm = Some(PendingSceneTransition::CloseScene);
+                } else {
+                    out.scene_list_actions.close_current_scene = true;
+                }
+            }
             if ctrl_z && host.bus.can_undo() {
                 out.commands.push((EngineCommand::Undo { steps: 1 }, None));
             }
             if ctrl_y && host.bus.can_redo() {
                 out.commands.push((EngineCommand::Redo { steps: 1 }, None));
             }
+            if ctrl_c {
+                let targets = self.active_selection_targets();
+                if !targets.is_empty() {
+                    let copied = capture_clipboard_subtrees(&host.state.world, &targets);
+                    let count = copied.len();
+                    self.outliner_ui.clipboard = copied;
+                    if count > 0 {
+                        out.outliner_actions.status_message = Some(tf(
+                            "shell.copied_entities_status",
+                            &[("count", &count)],
+                        ) /* Copied {count} object(s) to clipboard */);
+                    }
+                }
+            }
+            if ctrl_v && !self.outliner_ui.clipboard.is_empty() {
+                let target_parent = self
+                    .selected_entity
+                    .and_then(|sel| host.state.world.parent_of(sel));
+                out.outliner_actions.paste_clipboard = Some(target_parent);
+            }
             if ctrl_d {
                 self.duplicate_selected_entity(host, out);
             }
             if key_f {
-                out.commands.push((EngineCommand::FrameCamera, None));
+                if let Some(sel_id) = self.selected_entity {
+                    out.outliner_actions.focus_entity = Some(sel_id);
+                } else {
+                    out.commands.push((EngineCommand::FrameCamera, None));
+                }
             }
             if key_f2 {
                 if let Some(sel_id) = self.selected_entity {
@@ -614,28 +1243,40 @@ impl EditorShell {
                             .get::<&engine_ecs::components::Name>(e)
                             .map(|n| n.0.clone())
                             .unwrap_or_else(|_| format!("Entity_{}", sel_id.0));
-                        self.outliner_ui.renaming = Some((sel_id, name));
+                        self.outliner_ui.begin_rename(sel_id, name);
                         out.focus_tab = Some(EditorTab::Hierarchy);
                     }
                 }
             }
             if key_del {
-                if let Some(sel_id) = self.selected_entity.take() {
-                    out.commands
-                        .push((EngineCommand::DeleteEntity { id: sel_id }, None));
+                let targets = self.active_selection_targets();
+                if !targets.is_empty() {
+                    out.outliner_actions.delete_entities = Some(targets);
                 }
             }
             if key_g {
                 self.toggle_game_view();
             }
             if key_w {
+                self.level_tools.cancel_mode();
                 self.gizmos.mode = GizmoMode::Translate;
+                if self.gizmos.visibility == GizmoVisibility::Off {
+                    self.gizmos.visibility = GizmoVisibility::Selected;
+                }
             }
             if key_e {
+                self.level_tools.cancel_mode();
                 self.gizmos.mode = GizmoMode::Rotate;
+                if self.gizmos.visibility == GizmoVisibility::Off {
+                    self.gizmos.visibility = GizmoVisibility::Selected;
+                }
             }
             if key_r {
+                self.level_tools.cancel_mode();
                 self.gizmos.mode = GizmoMode::Scale;
+                if self.gizmos.visibility == GizmoVisibility::Off {
+                    self.gizmos.visibility = GizmoVisibility::Selected;
+                }
             }
             if key_x {
                 self.gizmos.space = self.gizmos.space.toggle();
@@ -697,6 +1338,11 @@ impl EditorShell {
         }
 
         // ── 1. UE5 Top Menu Bar ──
+        self.scene_list.ensure_scanned(host);
+        self.sync_active_slot_metadata(host);
+        let open_scene_summaries = self.build_open_scene_summaries(host);
+        let has_unsaved_changes = self.has_unsaved_changes(host);
+        let has_active_scene_path = self.active_scene_path.is_some();
         let mut menu_actions = MenuBarActions::default();
         egui::TopBottomPanel::top("ue5_menu_bar")
             .frame(
@@ -714,6 +1360,10 @@ impl EditorShell {
                     &mut self.project_ui,
                     &mut self.export_gltf_mode,
                     &self.ipc_endpoint,
+                    &self.scene_list.recent_scenes,
+                    self.scene_closed,
+                    has_unsaved_changes,
+                    has_active_scene_path,
                     &mut menu_actions,
                 );
             });
@@ -735,6 +1385,8 @@ impl EditorShell {
                     self.selected_entity,
                     &mut self.outliner_ui.quick_add_search,
                     &mut self.project_ui,
+                    self.scene_closed,
+                    has_unsaved_changes,
                     &mut menu_actions,
                 );
             });
@@ -802,11 +1454,30 @@ impl EditorShell {
 
                     ui.separator();
 
-                    ui.label(
-                        egui::RichText::new(tf("shell.scene_name", &[("name", &host.state.world.meta.name)]) /* Scene: {name} */)
+                    if self.scene_closed {
+                        ui.label(
+                            egui::RichText::new(
+                                t("scene_list.no_scene_open") /* No Scene Open */,
+                            )
                             .size(11.0)
-                            .color(theme::TEXT_SECONDARY),
-                    );
+                            .color(theme::PAUSE_AMBER),
+                        );
+                    } else {
+                        let scene_display = if has_unsaved_changes {
+                            format!("{} *", host.state.world.meta.name)
+                        } else {
+                            host.state.world.meta.name.clone()
+                        };
+                        ui.label(
+                            egui::RichText::new(tf("shell.scene_name", &[("name", &scene_display)]) /* Scene: {name} */)
+                                .size(11.0)
+                                .color(if has_unsaved_changes {
+                                    theme::PAUSE_AMBER
+                                } else {
+                                    theme::TEXT_SECONDARY
+                                }),
+                        );
+                    }
                     for link in &status_related_links {
                         let target_kind = crate::content_browser::classify_asset_path(&link.path);
                         let (icon, color) = match link.action {
@@ -863,6 +1534,9 @@ impl EditorShell {
             destruct_tool: &mut self.destruct_tool,
             inspector_ui: &mut self.inspector_ui,
             outliner_ui: &mut self.outliner_ui,
+            scene_list: &mut self.scene_list,
+            open_scenes: &open_scene_summaries,
+            scene_closed: self.scene_closed,
             content_browser: &mut self.content_browser,
             asset_preview: &mut self.asset_preview,
             related_for_content_selected: &content_selected_related,
@@ -878,6 +1552,8 @@ impl EditorShell {
             post_panel_ui: &mut self.post_panel_ui,
             project_ui: &mut self.project_ui,
             runtime_ui: &mut self.runtime_ui,
+            level_tools: &mut self.level_tools,
+            fly_cam: &mut self.fly_cam,
             collapsed_nodes: &mut self.collapsed_nodes,
             checkpoint_name: &mut self.checkpoint_name,
             out: &mut out,
@@ -1043,20 +1719,37 @@ impl EditorShell {
         );
         draw_shortcuts_modal(ctx, &mut self.show_shortcuts_modal);
         draw_project_settings_modal(ctx, host, &mut self.project_ui);
+        draw_scene_lifecycle_modals(ctx, host, &mut self.scene_list, &mut out.scene_list_actions);
 
         // ── 8. Apply MenuBar / Toolbar / Command Palette Actions ──
         handle_view_mode_shortcuts(ctx, &host.state.settings, &mut out.commands);
         out.commands.extend(menu_actions.commands);
-        if menu_actions.quick_save_scene {
+        if menu_actions.quick_save_scene && !self.scene_closed {
             out.quick_save_scene = true;
         }
+        if menu_actions.open_new_scene_dialog {
+            self.scene_list.open_new_scene_dialog();
+        }
+        if menu_actions.close_scene && !self.scene_closed {
+            if has_unsaved_changes {
+                self.scene_list.pending_confirm = Some(PendingSceneTransition::CloseScene);
+            } else {
+                out.scene_list_actions.close_current_scene = true;
+            }
+        }
+        if menu_actions.revert_scene && !self.scene_closed && self.active_scene_path.is_some() {
+            if has_unsaved_changes {
+                self.scene_list.pending_confirm = Some(PendingSceneTransition::RevertScene);
+            } else {
+                out.scene_list_actions.revert_current_scene = true;
+            }
+        }
         if menu_actions.new_empty_scene {
-            out.commands.push((
-                EngineCommand::LoadSceneDoc {
-                    doc: SceneDoc::from_world(&GameWorld::new(engine_ecs::world::SceneMeta::default())),
-                    reframe: true,
-                },
+            out.scene_list_actions.create_new_scene = Some((
+                "UntitledScene".to_string(),
+                NewSceneTemplate::Empty,
                 None,
+                GROUP_ID_DEFAULT.to_string(),
             ));
         }
         if let Some(p) = menu_actions.open_file {
@@ -1064,6 +1757,9 @@ impl EditorShell {
         }
         if let Some(p) = menu_actions.import_3d_asset {
             out.import_3d_asset = Some(p);
+        }
+        if let Some(p) = menu_actions.import_whitebox_asset {
+            out.import_whitebox_asset = Some(p);
         }
         if let Some(e) = menu_actions.export_3d_asset {
             out.export_3d_asset = Some(e);
@@ -1136,9 +1832,9 @@ impl EditorShell {
             self.duplicate_selected_entity(host, &mut out);
         }
         if menu_actions.delete_selected {
-            if let Some(sel_id) = self.selected_entity.take() {
-                out.commands
-                    .push((EngineCommand::DeleteEntity { id: sel_id }, None));
+            let targets = self.active_selection_targets();
+            if !targets.is_empty() {
+                out.outliner_actions.delete_entities = Some(targets);
             }
         }
         if menu_actions.rename_selected {
@@ -1151,13 +1847,17 @@ impl EditorShell {
                         .get::<&engine_ecs::components::Name>(e)
                         .map(|n| n.0.clone())
                         .unwrap_or_else(|_| format!("Entity_{}", sel_id.0));
-                    self.outliner_ui.renaming = Some((sel_id, name));
+                    self.outliner_ui.begin_rename(sel_id, name);
                     focus_or_open_tab(&mut self.dock_state, EditorTab::Hierarchy);
                 }
             }
         }
         if menu_actions.frame_selected {
-            out.commands.push((EngineCommand::FrameCamera, None));
+            if let Some(sel_id) = self.selected_entity {
+                out.outliner_actions.focus_entity = Some(sel_id);
+            } else {
+                out.commands.push((EngineCommand::FrameCamera, None));
+            }
         }
         if menu_actions.init_export_presets {
             out.init_export_presets = true;
@@ -1213,6 +1913,9 @@ impl EditorShell {
             focus_or_open_tab(&mut self.dock_state, tab);
         }
 
+        if let Some(path) = out.import_whitebox_asset.take() {
+            self.import_dialog.open_for_path_with_whitebox(path, true);
+        }
         if let Some(path) = out.import_3d_asset.take() {
             self.import_dialog.open_for_path(path);
         }
@@ -1220,11 +1923,16 @@ impl EditorShell {
             out.confirmed_import = Some(confirmed);
         }
 
-        // Clear Content Browser drag payload at end of frame once pointer is released
+        // Clear Content Browser & Place Actors drag payloads at end of frame once pointer is released
         if self.content_browser.dragged_asset_uri.is_some()
             && !ctx.input(|i| i.pointer.any_down())
         {
             self.content_browser.dragged_asset_uri = None;
+        }
+        if self.level_tools.dragging_actor_template_id.is_some()
+            && !ctx.input(|i| i.pointer.any_down())
+        {
+            self.level_tools.dragging_actor_template_id = None;
         }
 
         out
@@ -1240,6 +1948,124 @@ impl EditorShell {
         self.terrain_brush = TerrainBrushUiState::default();
         self.chem_brush = ChemBrushState::default();
         self.destruct_tool = DestructToolState::default();
+        self.level_tools.cancel_mode();
+        self.fly_cam.reset_motion();
+    }
+
+    /// Save the active world (with render settings & editor camera) to `path` and clear the dirty flag.
+    fn save_scene_to_path(&mut self, host: &mut EngineHost, path: &Path, as_json: bool) {
+        let doc = SceneDoc::from_world_with_settings(
+            &host.state.world,
+            Some(host.state.settings.clone()),
+            Some(host.state.camera.clone()),
+        );
+        let res = if as_json {
+            doc.save_json(path)
+        } else {
+            doc.save_ron(path)
+        };
+        match res {
+            Ok(()) => {
+                host.reloader.watch(path.to_path_buf());
+                if let Some(root) = host.project.vfs.project_root() {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        host.current_scene_uri =
+                            format!("res://{}", rel.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+                self.mark_scene_clean(host, Some(path.to_path_buf()));
+                self.scene_list.dirty_rescan = true;
+                self.content_browser.dirty_rescan = true;
+                host.status_message = tf(
+                    "shell.saved_watching_path",
+                    &[("path", &path.display())],
+                ) /* Saved & watching {path} */;
+            }
+            Err(e) => host.status_message = e,
+        }
+    }
+
+    /// Ensure an editable scene is open before placing a whitebox/asset when the workspace has no open scene.
+    fn ensure_scene_open_for_whitebox(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        host: &mut EngineHost,
+        hint_name: &str,
+    ) {
+        if !self.scene_closed {
+            return;
+        }
+        let scene_name = if hint_name.trim().is_empty() {
+            "WhiteboxLevel".to_string()
+        } else {
+            format!("{}_Level", hint_name.trim())
+        };
+        let world = build_new_scene_world(&scene_name, NewSceneTemplate::WhiteboxLevel);
+        let doc = SceneDoc::from_world(&world);
+        if host
+            .execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::LoadSceneDoc { doc, reframe: true },
+                None,
+            )
+            .is_ok()
+        {
+            self.reset_scene_state();
+            host.current_scene_uri.clear();
+            self.register_newly_loaded_scene(host, None, None, false);
+        }
+    }
+
+    /// Tag a newly imported entity as a whitebox reference and optionally frame the editor camera on it.
+    fn finalize_whitebox_entity(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        host: &mut EngineHost,
+        eid: EntityId,
+        source_path: &Path,
+        auto_frame: bool,
+    ) {
+        let mut tags: Vec<String> = host
+            .state
+            .world
+            .hecs_entity(eid)
+            .and_then(|he| host.state.world.ecs.get::<&Tags>(he).ok().map(|t| t.0.clone()))
+            .unwrap_or_default();
+        for extra in ["whitebox", "reference"] {
+            if !tags.iter().any(|t| t.eq_ignore_ascii_case(extra)) {
+                tags.push(extra.to_string());
+            }
+        }
+        if let Some(ext) = source_path.extension().and_then(|s| s.to_str()) {
+            let low = ext.to_ascii_lowercase();
+            if !low.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(&low)) {
+                tags.push(low);
+            }
+        }
+        let patch = EntityPatch {
+            tags: Some(tags),
+            ..Default::default()
+        };
+        let _ = host.execute_command(
+            device,
+            queue,
+            CommandSource::Ui,
+            EngineCommand::PatchEntity { id: eid, patch },
+            None,
+        );
+        if auto_frame {
+            let _ = host.execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::FrameCamera,
+                None,
+            );
+        }
     }
 
     pub fn apply_output(
@@ -1252,6 +2078,11 @@ impl EditorShell {
         let mut had_paint_commit = false;
         for (cmd, coalesce) in out.commands {
             let auto_select = matches!(cmd, EngineCommand::SpawnEntity { .. });
+            let preset_name_opt = match &cmd {
+                EngineCommand::LoadPreset { name } => Some(name.clone()),
+                _ => None,
+            };
+            let is_load_preset = preset_name_opt.is_some();
             let resets_scene = matches!(
                 cmd,
                 EngineCommand::LoadPreset { .. }
@@ -1261,6 +2092,15 @@ impl EditorShell {
                         ..
                     }
             );
+            if let Some(ref preset_name) = preset_name_opt {
+                if let Some(existing_idx) = self.find_open_scene_by_preset(preset_name) {
+                    self.activate_open_scene_index(existing_idx, device, queue, host);
+                    continue;
+                }
+                if !self.scene_closed {
+                    self.snapshot_active_scene_into_slot(host);
+                }
+            }
             let was_playing_before_cmd = host.mode.is_playing();
             let entering_play = matches!(
                 cmd,
@@ -1308,6 +2148,19 @@ impl EditorShell {
                 Ok(receipt) => {
                     if resets_scene {
                         self.reset_scene_state();
+                        if let Some(preset_name) = preset_name_opt {
+                            if host.current_scene_uri.is_empty() {
+                                host.current_scene_uri = format!("preset://{preset_name}");
+                            }
+                            self.register_newly_loaded_scene(host, None, Some(preset_name), false);
+                        } else {
+                            self.scene_closed = false;
+                            if is_load_preset {
+                                self.active_scene_path = None;
+                            }
+                            self.saved_revision = host.bus.document_revision();
+                            self.active_scene_base_dirty = false;
+                        }
                     } else if entering_play {
                         self.splat_paint.end_stroke();
                         self.terrain_brush.mode = TerrainBrushMode::Off;
@@ -1343,6 +2196,254 @@ impl EditorShell {
             }
         }
 
+        // ── Scene List & Lifecycle Actions (Multi-Open / Switch / New / Open / Save / Revert / Close / Rename / Startup) ──
+        let mut quick_save_requested = out.quick_save_scene;
+        let mut save_ron_path = out.save_ron;
+        let mut open_file_path = out.open_file;
+        let sla = out.scene_list_actions;
+        let mut replace_current_on_open = sla.open_scene_replace;
+        if let Some(p) = sla.save_scene_as_ron {
+            save_ron_path = Some(p);
+        }
+        // IMPORTANT: When the user clicks "Save & Continue" in the Unsaved Changes guard,
+        // flush the save FIRST before replacing or closing the target scene!
+        if let Some(slot_id) = sla.save_open_scene {
+            self.save_open_scene_by_id(slot_id, host);
+        }
+        if sla.save_current_scene {
+            quick_save_requested = true;
+        }
+        if quick_save_requested && !self.scene_closed {
+            self.quick_save_active_scene(host);
+        }
+        if let Some((entry, new_name)) = sla.rename_scene_entry {
+            self.apply_scene_rename_entry(host, &entry, &new_name);
+        }
+        if let Some(slot_id) = sla.switch_open_scene {
+            if let Some(pos) = self.open_scenes.iter().position(|s| s.id == slot_id) {
+                self.activate_open_scene_index(pos, device, queue, host);
+            }
+        }
+        if let Some(keep_id) = sla.close_other_open_scenes {
+            // Close all clean other scenes immediately; if any other scene is dirty, prompt for it
+            let other_ids: Vec<(u64, bool, String)> = self
+                .open_scenes
+                .iter()
+                .filter(|s| s.id != keep_id)
+                .map(|s| (s.id, s.dirty, s.name.clone()))
+                .collect();
+            let mut first_dirty: Option<(u64, String)> = None;
+            for (oid, dirty, name) in other_ids {
+                if dirty {
+                    if first_dirty.is_none() {
+                        first_dirty = Some((oid, name));
+                    }
+                } else {
+                    self.close_open_scene_by_id(oid, device, queue, host);
+                }
+            }
+            if let Some((dirty_id, dirty_name)) = first_dirty {
+                self.scene_list.pending_confirm = Some(PendingSceneTransition::CloseOpenScene {
+                    id: dirty_id,
+                    name: dirty_name,
+                });
+            }
+        }
+        if let Some((scene_name, template, save_now_path, target_group_id)) = sla.create_new_scene {
+            if host.mode.is_playing() {
+                host.stop_play();
+            }
+            if !self.scene_closed {
+                self.snapshot_active_scene_into_slot(host);
+            }
+            let world = build_new_scene_world(&scene_name, template);
+            let doc = SceneDoc::from_world(&world);
+            match host.execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::LoadSceneDoc { doc, reframe: true },
+                None,
+            ) {
+                Ok(_) => {
+                    self.reset_scene_state();
+                    self.scene_closed = false;
+                    self.active_scene_path = None;
+                    host.current_scene_uri.clear();
+                    self.register_newly_loaded_scene(host, None, None, false);
+                    if let Some(save_path) = save_now_path {
+                        self.save_scene_to_path(host, &save_path, false);
+                        if !host.current_scene_uri.is_empty() && !target_group_id.is_empty() {
+                            let key = host
+                                .current_scene_uri
+                                .replace('\\', "/")
+                                .to_ascii_lowercase();
+                            self.scene_list
+                                .groups
+                                .assign_scene_to_group(&key, &target_group_id);
+                            self.scene_list
+                                .save_groups(host.project.vfs.project_root());
+                        }
+                    } else {
+                        self.mark_scene_clean(host, None);
+                        host.status_message = tf(
+                            "shell.created_new_scene_name",
+                            &[("name", &scene_name)],
+                        ) /* Created new scene '{name}' */;
+                    }
+                    self.scene_list.dirty_rescan = true;
+                    self.content_browser.dirty_rescan = true;
+                }
+                Err(err) => host.status_message = err,
+            }
+        }
+        if let Some(p) = sla.open_scene_path {
+            open_file_path = Some(p);
+        }
+        if let Some(uri) = sla.open_scene_uri {
+            if !replace_current_on_open {
+                if let Some(existing) = self.find_open_scene_by_uri(&uri) {
+                    self.activate_open_scene_index(existing, device, queue, host);
+                } else {
+                    self.project_ui.pending_load_scene_uri = Some(uri);
+                }
+            } else {
+                self.project_ui.pending_load_scene_uri = Some(uri);
+            }
+        }
+        if let Some(preset) = sla.load_preset {
+            if !replace_current_on_open {
+                if let Some(existing) = self.find_open_scene_by_preset(&preset) {
+                    self.activate_open_scene_index(existing, device, queue, host);
+                } else {
+                    if host.mode.is_playing() {
+                        host.stop_play();
+                    }
+                    if !self.scene_closed {
+                        self.snapshot_active_scene_into_slot(host);
+                    }
+                    match host.execute_command(
+                        device,
+                        queue,
+                        CommandSource::Ui,
+                        EngineCommand::LoadPreset {
+                            name: preset.clone(),
+                        },
+                        None,
+                    ) {
+                        Ok(_) => {
+                            self.reset_scene_state();
+                            if host.current_scene_uri.is_empty() {
+                                host.current_scene_uri = format!("preset://{preset}");
+                            }
+                            self.register_newly_loaded_scene(host, None, Some(preset), false);
+                        }
+                        Err(err) => host.status_message = err,
+                    }
+                }
+            } else {
+                if host.mode.is_playing() {
+                    host.stop_play();
+                }
+                match host.execute_command(
+                    device,
+                    queue,
+                    CommandSource::Ui,
+                    EngineCommand::LoadPreset {
+                        name: preset.clone(),
+                    },
+                    None,
+                ) {
+                    Ok(_) => {
+                        self.reset_scene_state();
+                        if host.current_scene_uri.is_empty() {
+                            host.current_scene_uri = format!("preset://{preset}");
+                        }
+                        self.register_newly_loaded_scene(host, None, Some(preset), true);
+                    }
+                    Err(err) => host.status_message = err,
+                }
+            }
+        }
+        if sla.revert_current_scene {
+            replace_current_on_open = true;
+            if let Some(p) = self.active_scene_path.clone() {
+                open_file_path = Some(p);
+            } else if host.current_scene_uri.starts_with("res://") {
+                self.project_ui.pending_load_scene_uri = Some(host.current_scene_uri.clone());
+            }
+        }
+        if let Some(slot_id) = sla.close_open_scene {
+            self.close_open_scene_by_id(slot_id, device, queue, host);
+        } else if sla.close_current_scene {
+            if let Some(active_id) = self
+                .active_scene_idx
+                .and_then(|i| self.open_scenes.get(i))
+                .map(|s| s.id)
+            {
+                self.close_open_scene_by_id(active_id, device, queue, host);
+            } else {
+                if host.mode.is_playing() {
+                    host.stop_play();
+                }
+                let blank = GameWorld::new(SceneMeta {
+                    name: "NoScene".to_string(),
+                    default_res: 0.11,
+                    default_palette: None,
+                    background: [0.09, 0.10, 0.13],
+                });
+                let doc = SceneDoc::from_world(&blank);
+                let _ = host.execute_command(
+                    device,
+                    queue,
+                    CommandSource::Ui,
+                    EngineCommand::LoadSceneDoc {
+                        doc,
+                        reframe: false,
+                    },
+                    None,
+                );
+                self.reset_scene_state();
+                self.scene_closed = true;
+                self.active_scene_path = None;
+                self.active_scene_base_dirty = false;
+                host.current_scene_uri.clear();
+                self.saved_revision = host.bus.document_revision();
+                host.status_message = t("shell.scene_closed_status") /* Scene closed — create or open a scene from Scene List or File menu */
+                    .to_string();
+            }
+        }
+        if let Some(rel) = sla.open_doc_rel {
+            self.open_asset_in_viewer(rel);
+        }
+        if let Some(uri) = sla.set_startup_scene_uri {
+            host.project.manifest.startup_scene = uri.clone();
+            if let Some(root) = host.project.vfs.project_root() {
+                let manifest_path = root.join(PROJECT_MANIFEST_FILENAME);
+                match host.project.manifest.save_ron(&manifest_path) {
+                    Ok(()) => {
+                        host.status_message = tf(
+                            "shell.set_startup_scene_uri",
+                            &[("uri", &uri)],
+                        ) /* Startup scene set to {uri} */;
+                    }
+                    Err(e) => {
+                        host.status_message = tf(
+                            "project.save_manifest_error_e",
+                            &[("e", &e)],
+                        ) /* Save manifest error: {e} */;
+                    }
+                }
+            } else {
+                host.status_message =
+                    t("project.read_only_splaxpak_project_cannot") /* Read-only .splaxpak project cannot save manifest */
+                        .to_string();
+            }
+        }
+        if let Some(msg) = sla.status_message {
+            host.status_message = msg;
+        }
+
         if out.cancel_paint_preview {
             host.cancel_paint_preview(device, queue);
         } else if !had_paint_commit && !host.mode.is_playing() {
@@ -1367,15 +2468,78 @@ impl EditorShell {
             }
         }
 
-        if let Some(path) = out.open_file {
-            if let Err(err) = host.load_file(device, queue, &path) {
-                host.status_message = err;
+        if let Some(path) = open_file_path {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "skp" {
+                self.open_whitebox_import_dialog(path);
+            } else if !replace_current_on_open
+                && self.find_open_scene_by_path(&path).is_some()
+            {
+                if let Some(existing) = self.find_open_scene_by_path(&path) {
+                    self.activate_open_scene_index(existing, device, queue, host);
+                }
             } else {
-                self.reset_scene_state();
+                if host.mode.is_playing() {
+                    host.stop_play();
+                }
+                if !replace_current_on_open && !self.scene_closed {
+                    self.snapshot_active_scene_into_slot(host);
+                }
+                if let Err(err) = host.load_file(device, queue, &path) {
+                    host.status_message = err;
+                } else {
+                    self.reset_scene_state();
+                    if let Some(root) = host.project.vfs.project_root() {
+                        if let Ok(rel) = path.strip_prefix(root) {
+                            host.current_scene_uri =
+                                format!("res://{}", rel.to_string_lossy().replace('\\', "/"));
+                        } else {
+                            host.current_scene_uri.clear();
+                        }
+                    }
+                    self.register_newly_loaded_scene(
+                        host,
+                        Some(path),
+                        None,
+                        replace_current_on_open,
+                    );
+                    self.scene_list.dirty_rescan = true;
+                }
             }
         }
         if let Some(confirmed) = out.confirmed_import {
+            if confirmed.as_whitebox_ref {
+                self.ensure_scene_open_for_whitebox(device, queue, host, &confirmed.entity_name);
+            }
             let mut import_path = confirmed.path.clone();
+            if confirmed.copy_to_whitebox_dir {
+                if let Some(root) = host.project.vfs.project_root() {
+                    let wb_dir = root.join(WHITEBOX_DIR_REL);
+                    if std::fs::create_dir_all(&wb_dir).is_ok() {
+                        if let Some(fname) = import_path.file_name() {
+                            let dest = wb_dir.join(fname);
+                            let same_file = std::fs::canonicalize(&import_path)
+                                .ok()
+                                .zip(std::fs::canonicalize(&dest).ok())
+                                .map(|(a, b)| a == b)
+                                .unwrap_or(false);
+                            if !same_file {
+                                if std::fs::copy(&import_path, &dest).is_ok() {
+                                    import_path = dest;
+                                }
+                            } else {
+                                import_path = dest;
+                            }
+                            self.outliner_ui.whitebox_dirty = true;
+                            self.content_browser.dirty_rescan = true;
+                        }
+                    }
+                }
+            }
             if confirmed.also_pack_spxg2 && !confirmed.as_destructible {
                 let packed_path = import_path.with_extension("spxg2");
                 if let Ok((wb, _)) =
@@ -1404,11 +2568,119 @@ impl EditorShell {
             ) {
                 Ok((eid, name, count, fmt)) => {
                     self.selected_entity = Some(eid);
+                    if confirmed.as_whitebox_ref {
+                        self.finalize_whitebox_entity(
+                            device,
+                            queue,
+                            host,
+                            eid,
+                            &import_path,
+                            confirmed.auto_frame_camera,
+                        );
+                    } else if confirmed.auto_frame_camera {
+                        let _ = host.execute_command(
+                            device,
+                            queue,
+                            CommandSource::Ui,
+                            EngineCommand::FrameCamera,
+                            None,
+                        );
+                    }
                     host.status_message = tf("shell.imported_label_name_count_splats", &[("label", &fmt.label()), ("name", &name), ("count", &count), ("eid", &eid.0)]) /* Imported {label} '{name}' ({count} splats, Entity #{eid}) */;
                 }
                 Err(err) => {
                     host.status_message = err;
                 }
+            }
+        }
+        if let Some((wb_path, drop_pos, auto_frame)) = out.quick_place_whitebox {
+            let stem = wb_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Whitebox")
+                .to_string();
+            self.ensure_scene_open_for_whitebox(device, queue, host, &stem);
+            let wb_opts = AssetImportOptions {
+                max_splats: 150_000,
+                bake_double_sided: true,
+                anisotropic_fit: true,
+                pivot_mode: PivotMode::BottomCenter,
+                ..AssetImportOptions::default()
+            };
+            match host.import_asset_into_scene(
+                device,
+                queue,
+                CommandSource::Ui,
+                &wb_path,
+                Some(format!("WB_{stem}")),
+                false,
+                &wb_opts,
+                Transform {
+                    pos: drop_pos,
+                    ..Default::default()
+                },
+            ) {
+                Ok((eid, name, count, _fmt)) => {
+                    self.selected_entity = Some(eid);
+                    self.finalize_whitebox_entity(device, queue, host, eid, &wb_path, auto_frame);
+                    host.status_message = tf(
+                        "shell.placed_whitebox_name_count",
+                        &[("name", &name), ("count", &count), ("eid", &eid.0)],
+                    ) /* Placed whitebox '{name}' ({count} splats, Entity #{eid}) */;
+                }
+                Err(err) => host.status_message = err,
+            }
+        }
+        if out.toggle_all_whiteboxes_visibility {
+            let wb_ids: Vec<(EntityId, bool)> = host
+                .state
+                .world
+                .entity_ids()
+                .iter()
+                .filter_map(|&eid| {
+                    let he = host.state.world.hecs_entity(eid)?;
+                    let tags = host.state.world.ecs.get::<&Tags>(he).ok()?;
+                    if !tags.0.iter().any(|t| t.eq_ignore_ascii_case("whitebox")) {
+                        return None;
+                    }
+                    let active = host
+                        .state
+                        .world
+                        .ecs
+                        .get::<&Active>(he)
+                        .map(|a| a.0)
+                        .unwrap_or(true);
+                    Some((eid, active))
+                })
+                .collect();
+            if wb_ids.is_empty() {
+                host.status_message =
+                    t("shell.no_whitebox_entities_in_scene") /* No whitebox entities in current scene */
+                        .to_string();
+            } else {
+                let any_visible = wb_ids.iter().any(|&(_, a)| a);
+                let target_active = !any_visible;
+                let count = wb_ids.len();
+                for (eid, _) in wb_ids {
+                    let _ = host.execute_command(
+                        device,
+                        queue,
+                        CommandSource::Ui,
+                        EngineCommand::PatchEntity {
+                            id: eid,
+                            patch: EntityPatch {
+                                active: Some(target_active),
+                                ..Default::default()
+                            },
+                        },
+                        None,
+                    );
+                }
+                host.status_message = if target_active {
+                    tf("shell.shown_whiteboxes_count", &[("count", &count)]) /* Shown {count} whitebox entities */
+                } else {
+                    tf("shell.hidden_whiteboxes_count", &[("count", &count)]) /* Hidden {count} whitebox entities */
+                };
             }
         }
         if let Some(uri) = self.inspector_ui.pending_reimport_uri.take() {
@@ -1453,25 +2725,11 @@ impl EditorShell {
         if let Some(msg) = out.status_message_override {
             host.status_message = msg;
         }
-        if let Some(path) = out.save_ron {
-            let doc = SceneDoc::from_world(&host.state.world);
-            match doc.save_ron(&path) {
-                Ok(()) => {
-                    host.reloader.watch(path.clone());
-                    host.status_message = tf("shell.saved_watching_path", &[("path", &path.display())]) /* Saved & watching {path} */;
-                }
-                Err(e) => host.status_message = e,
-            }
+        if let Some(path) = save_ron_path {
+            self.save_scene_to_path(host, &path, false);
         }
         if let Some(path) = out.save_json {
-            let doc = SceneDoc::from_world(&host.state.world);
-            match doc.save_json(&path) {
-                Ok(()) => {
-                    host.reloader.watch(path.clone());
-                    host.status_message = tf("shell.saved_watching_path", &[("path", &path.display())]) /* Saved & watching {path} */;
-                }
-                Err(e) => host.status_message = e,
-            }
+            self.save_scene_to_path(host, &path, true);
         }
         if let Some(path) = out.export_png_native {
             match host.renderer.export_png(device, queue, &path, 1) {
@@ -1544,48 +2802,7 @@ impl EditorShell {
                 Err(e) => host.status_message = e,
             }
         }
-        if out.quick_save_scene {
-            let scene_name = host
-                .state
-                .world
-                .meta
-                .name
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-                .collect::<String>();
-            let safe_name = if scene_name.is_empty() {
-                "scene".to_string()
-            } else {
-                scene_name.to_ascii_lowercase()
-            };
-            if let Some(root) = host.project.vfs.project_root() {
-                let scenes_dir = root.join(&host.project.manifest.paths.scenes);
-                let _ = std::fs::create_dir_all(&scenes_dir);
-                let save_path = scenes_dir.join(format!("{safe_name}.ron"));
-                let doc = SceneDoc::from_world(&host.state.world);
-                match doc.save_ron(&save_path) {
-                    Ok(()) => {
-                        host.reloader.watch(save_path.clone());
-                        self.content_browser.dirty_rescan = true;
-                        host.status_message = tf("shell.saved_scene_save_path", &[("save_path", &save_path.display())]) /* Saved scene -> {save_path} */;
-                    }
-                    Err(e) => host.status_message = e,
-                }
-            } else if let Some(p) = rfd::FileDialog::new()
-                .set_file_name(format!("{safe_name}.ron"))
-                .add_filter(t("shell.ron_scene") /* RON Scene */, &["ron"])
-                .save_file()
-            {
-                let doc = SceneDoc::from_world(&host.state.world);
-                match doc.save_ron(&p) {
-                    Ok(()) => {
-                        host.reloader.watch(p.clone());
-                        host.status_message = tf("shell.saved_watching_p", &[("p", &p.display())]) /* Saved & watching {p} */;
-                    }
-                    Err(e) => host.status_message = e,
-                }
-            }
-        }
+        let _ = quick_save_requested;
         if let Some((eid, out_path)) = out.save_prefab {
             if let Some(bp) = host.state.world.export_blueprint(eid) {
                 match save_entity_as_prefab(&bp, &out_path) {
@@ -1595,6 +2812,239 @@ impl EditorShell {
                     }
                     Err(e) => host.status_message = e,
                 }
+            }
+        }
+        // ── Atomic Unity-Style Object List (Outliner) Hierarchy Actions ──
+        let oa = out.outliner_actions;
+        if let Some(msg) = oa.status_message {
+            host.status_message = msg;
+        }
+        if let Some(eid) = oa.focus_entity {
+            if let Some((center, dist)) = compute_entity_focus_target(host.active_world(), eid) {
+                let _ = host.execute_command(
+                    device,
+                    queue,
+                    CommandSource::Ui,
+                    EngineCommand::SetCamera {
+                        patch: engine_command::command::CameraPatch {
+                            target: Some(center.to_array()),
+                            distance: Some(dist),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                );
+            } else {
+                let _ = host.execute_command(
+                    device,
+                    queue,
+                    CommandSource::Ui,
+                    EngineCommand::FrameCamera,
+                    None,
+                );
+            }
+        }
+        if let Some(targets) = oa.create_empty_parent {
+            if let Some((new_pid, parent_name, common_parent, cmds)) =
+                build_create_empty_parent_batch(&host.state.world, &targets)
+            {
+                let child_count = cmds.len().saturating_sub(1);
+                if host
+                    .execute_batch(device, queue, CommandSource::Ui, "Create Empty Parent", cmds)
+                    .is_ok()
+                {
+                    if let Some(cp) = common_parent {
+                        self.collapsed_nodes.remove(&cp);
+                    }
+                    self.collapsed_nodes.remove(&new_pid);
+                    self.selected_entity = Some(new_pid);
+                    self.outliner_ui.multi_selected = vec![new_pid];
+                    self.outliner_ui.begin_rename(new_pid, parent_name.clone());
+                    self.outliner_ui.force_rebuild = true;
+                    host.status_message = tf(
+                        "shell.created_empty_parent_status",
+                        &[("count", &child_count), ("name", &parent_name)],
+                    ) /* Created empty parent '{name}' for {count} object(s) */;
+                }
+            }
+        }
+        if let Some((parent, name)) = oa.create_empty {
+            let bp = EntityBlueprint {
+                name: name.clone(),
+                parent,
+                ..Default::default()
+            };
+            if let Ok(rec) = host.execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity { blueprint: bp },
+                None,
+            ) {
+                if let Some(eid) = rec.affected_entity {
+                    if let Some(pid) = parent {
+                        self.collapsed_nodes.remove(&pid);
+                    }
+                    self.selected_entity = Some(eid);
+                    self.outliner_ui.multi_selected = vec![eid];
+                    self.outliner_ui.begin_rename(eid, name);
+                    self.outliner_ui.force_rebuild = true;
+                }
+            }
+        }
+        if let Some((bp, parent)) = oa.spawn_actor_blueprint {
+            if let Ok(rec) = host.execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity { blueprint: bp },
+                None,
+            ) {
+                if let Some(eid) = rec.affected_entity {
+                    if let Some(pid) = parent {
+                        self.collapsed_nodes.remove(&pid);
+                    }
+                    self.selected_entity = Some(eid);
+                    self.outliner_ui.multi_selected = vec![eid];
+                    self.outliner_ui.force_rebuild = true;
+                }
+            }
+        }
+        if let Some((targets, new_parent)) = oa.reparent_entities {
+            let cmds = build_reparent_batch(&host.state.world, &targets, new_parent);
+            if !cmds.is_empty()
+                && host
+                    .execute_batch(device, queue, CommandSource::Ui, "Reparent Entities", cmds)
+                    .is_ok()
+            {
+                if let Some(pid) = new_parent {
+                    self.collapsed_nodes.remove(&pid);
+                }
+                self.outliner_ui.force_rebuild = true;
+            }
+        }
+        if let Some(targets) = oa.duplicate_entities {
+            let subtrees = capture_clipboard_subtrees(&host.state.world, &targets);
+            let (spawned_roots, cmds) =
+                build_spawn_subtrees_batch(&host.state.world, &subtrees, None, true);
+            if !cmds.is_empty()
+                && host
+                    .execute_batch(device, queue, CommandSource::Ui, "Duplicate Entities", cmds)
+                    .is_ok()
+            {
+                self.selected_entity = spawned_roots.first().copied();
+                self.outliner_ui.multi_selected = spawned_roots;
+                self.outliner_ui.force_rebuild = true;
+            }
+        }
+        if let Some(target_parent) = oa.paste_clipboard {
+            let (spawned_roots, cmds) = build_spawn_subtrees_batch(
+                &host.state.world,
+                &self.outliner_ui.clipboard,
+                Some(target_parent),
+                false,
+            );
+            let count = spawned_roots.len();
+            if !cmds.is_empty()
+                && host
+                    .execute_batch(device, queue, CommandSource::Ui, "Paste Entities", cmds)
+                    .is_ok()
+            {
+                if let Some(pid) = target_parent {
+                    self.collapsed_nodes.remove(&pid);
+                }
+                self.selected_entity = spawned_roots.first().copied();
+                self.outliner_ui.multi_selected = spawned_roots;
+                self.outliner_ui.force_rebuild = true;
+                host.status_message = tf(
+                    "shell.pasted_entities_status",
+                    &[("count", &count)],
+                ) /* Pasted {count} object(s) */;
+            }
+        }
+        if let Some(targets) = oa.delete_entities {
+            let cmds = build_delete_subtrees_batch(&host.state.world, &targets);
+            if !cmds.is_empty()
+                && host
+                    .execute_batch(device, queue, CommandSource::Ui, "Delete Entities", cmds)
+                    .is_ok()
+            {
+                self.outliner_ui
+                    .multi_selected
+                    .retain(|&id| host.state.world.hecs_entity(id).is_some());
+                if self
+                    .selected_entity
+                    .map(|id| host.state.world.hecs_entity(id).is_none())
+                    .unwrap_or(false)
+                {
+                    self.selected_entity = self.outliner_ui.multi_selected.first().copied();
+                }
+                self.outliner_ui.renaming = None;
+                self.outliner_ui.force_rebuild = true;
+            }
+        }
+        if let Some(parent_id) = oa.unpack_parent {
+            if let Some((pname, child_count, cmds)) =
+                build_unpack_parent_batch(&host.state.world, parent_id)
+            {
+                if host
+                    .execute_batch(device, queue, CommandSource::Ui, "Unpack Parent", cmds)
+                    .is_ok()
+                {
+                    if self.selected_entity == Some(parent_id) {
+                        self.selected_entity = None;
+                    }
+                    self.outliner_ui.multi_selected.retain(|&id| id != parent_id);
+                    self.outliner_ui.force_rebuild = true;
+                    host.status_message = tf(
+                        "shell.unpacked_parent_status",
+                        &[("name", &pname), ("count", &child_count)],
+                    ) /* Unpacked parent '{name}', kept {count} child object(s) */;
+                }
+            }
+        }
+        if let Some(targets) = oa.reset_transforms {
+            let cmds: Vec<EngineCommand> = targets
+                .into_iter()
+                .filter(|&id| host.state.world.hecs_entity(id).is_some())
+                .map(|id| EngineCommand::PatchEntity {
+                    id,
+                    patch: engine_ecs::world::EntityPatch {
+                        transform: Some(Transform::default()),
+                        ..Default::default()
+                    },
+                })
+                .collect();
+            if !cmds.is_empty() {
+                let _ = host.execute_batch(
+                    device,
+                    queue,
+                    CommandSource::Ui,
+                    "Reset Transform",
+                    cmds,
+                );
+            }
+        }
+        if let Some((targets, active)) = oa.set_active {
+            let cmds: Vec<EngineCommand> = targets
+                .into_iter()
+                .filter(|&id| host.state.world.hecs_entity(id).is_some())
+                .map(|id| EngineCommand::PatchEntity {
+                    id,
+                    patch: engine_ecs::world::EntityPatch {
+                        active: Some(active),
+                        ..Default::default()
+                    },
+                })
+                .collect();
+            if !cmds.is_empty() {
+                let _ = host.execute_batch(
+                    device,
+                    queue,
+                    CommandSource::Ui,
+                    "Toggle Visibility",
+                    cmds,
+                );
             }
         }
         if let Some((ids, op)) = out.create_csg_group {
@@ -2096,8 +3546,45 @@ impl EditorShell {
             host.status_message = msg;
         }
 
-        if apply_project_actions(device, queue, host, &mut self.project_ui) {
+        let mut switched_pending_uri = false;
+        let pending_uri_will_load = if let Some(uri) = self.project_ui.pending_load_scene_uri.clone() {
+            if !replace_current_on_open {
+                if let Some(existing) = self.find_open_scene_by_uri(&uri) {
+                    self.project_ui.pending_load_scene_uri = None;
+                    self.activate_open_scene_index(existing, device, queue, host);
+                    switched_pending_uri = true;
+                    false
+                } else {
+                    if !self.scene_closed {
+                        self.snapshot_active_scene_into_slot(host);
+                    }
+                    true
+                }
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if !switched_pending_uri && apply_project_actions(device, queue, host, &mut self.project_ui)
+        {
             self.reset_scene_state();
+            let resolved_path = host
+                .current_scene_uri
+                .strip_prefix("res://")
+                .and_then(|rel| host.project.vfs.project_root().map(|r| r.join(rel)))
+                .filter(|p| p.is_file());
+            let should_replace = if pending_uri_will_load {
+                replace_current_on_open
+            } else {
+                // Switching entire project resets the open-scene workspace
+                self.open_scenes.clear();
+                self.active_scene_idx = None;
+                false
+            };
+            self.register_newly_loaded_scene(host, resolved_path, None, should_replace);
+            self.scene_list.dirty_rescan = true;
+            self.outliner_ui.whitebox_dirty = true;
             self.content_browser.dirty_rescan = true;
             self.asset_preview.invalidate_all();
         }
@@ -2176,6 +3663,9 @@ struct StudioTabViewer<'a> {
     destruct_tool: &'a mut DestructToolState,
     inspector_ui: &'a mut InspectorUiState,
     outliner_ui: &'a mut OutlinerUiState,
+    scene_list: &'a mut SceneListUiState,
+    open_scenes: &'a [OpenSceneSummary],
+    scene_closed: bool,
     content_browser: &'a mut ContentBrowserState,
     asset_preview: &'a mut AssetPreviewCache,
     related_for_content_selected: &'a [RelatedAssetLink],
@@ -2191,6 +3681,8 @@ struct StudioTabViewer<'a> {
     post_panel_ui: &'a mut PostProcessPanelState,
     project_ui: &'a mut ProjectUiState,
     runtime_ui: &'a mut RuntimeViewState,
+    level_tools: &'a mut LevelToolsState,
+    fly_cam: &'a mut FlyCameraState,
     collapsed_nodes: &'a mut HashSet<EntityId>,
     checkpoint_name: &'a mut String,
     out: &'a mut EditorFrameOutput,
@@ -2209,6 +3701,7 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::Runtime => self.ui_runtime(ui),
             EditorTab::AssetViewer => self.ui_asset_viewer(ui),
             EditorTab::Hierarchy => self.ui_hierarchy(ui),
+            EditorTab::SceneList => self.ui_scene_list(ui),
             EditorTab::PlaceActors => self.ui_place_actors(ui),
             EditorTab::Inspector => self.ui_inspector(ui),
             EditorTab::StyleAndPalette => {
@@ -2934,7 +4427,7 @@ impl StudioTabViewer<'_> {
                             let mut hh = cam.ortho_half_height;
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut hh, 0.3..=40.0)
+                                    egui::Slider::new(&mut hh, 0.3..=600.0)
                                         .logarithmic(true)
                                         .text(t("shell.ortho_half_h") /* Ortho Half-H */),
                                 )
@@ -3239,6 +4732,68 @@ impl StudioTabViewer<'_> {
         let resp = ui.add(img);
         self.out.viewport_hovered = resp.hovered();
 
+        if self.scene_closed {
+            let rect = resp.rect;
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_rgba_unmultiplied(18, 21, 28, 215));
+            let card_size = egui::vec2(380.0_f32.min(rect.width() - 24.0).max(220.0), 156.0);
+            let card_rect = egui::Rect::from_center_size(rect.center(), card_size);
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(t("scene_list.no_scene_open") /* No Scene Open */)
+                                    .strong()
+                                    .size(16.0)
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    t("shell.no_scene_open_hint") /* Create a new scene, open an existing scene, or drag a SketchUp (.skp) whitebox here. */,
+                                )
+                                .size(11.5)
+                                .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(t("scene_list.new_scene") /* + New Scene */)
+                                    .clicked()
+                                {
+                                    self.scene_list.open_new_scene_dialog();
+                                }
+                                if ui
+                                    .button(t("shell.open_scene_btn") /* Open Scene... */)
+                                    .clicked()
+                                {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .add_filter(
+                                            "SplaX Scene / Whitebox",
+                                            &["ron", "json", "skp"],
+                                        )
+                                        .pick_file()
+                                    {
+                                        self.out.open_file = Some(p);
+                                    }
+                                }
+                                if ui
+                                    .button(t("shell.open_scene_list_btn") /* Open Scene List */)
+                                    .clicked()
+                                {
+                                    self.out.focus_tab = Some(EditorTab::SceneList);
+                                }
+                            });
+                        });
+                    });
+            });
+        }
+
         // 3D Viewport Component Gizmo overlays + interactive XYZ Translate handles (Edit mode only)
         let splat_paint_active =
             *self.viewport_tool_tab == ViewportToolTab::SplatPaint && !is_playing;
@@ -3253,6 +4808,7 @@ impl StudioTabViewer<'_> {
         let destruct_tool_active = *self.viewport_tool_tab == ViewportToolTab::DestructTool
             && self.destruct_tool.is_active();
         let allow_translate_drag = !is_playing
+            && !self.level_tools.is_modal_active()
             && !splat_paint_active
             && !terrain_brush_active
             && !chem_brush_active
@@ -3322,6 +4878,43 @@ impl StudioTabViewer<'_> {
         );
         if open_render_debugger {
             self.out.focus_tab = Some(EditorTab::RenderDebugger);
+        }
+
+        let level_tools_res = if !self.scene_closed && !previewing_game_cam {
+            draw_and_interact_level_tools(
+                ui,
+                resp.rect,
+                &resp,
+                &eff_cam,
+                self.host.renderer.virtual_size(),
+                self.host,
+                *self.selected_entity,
+                self.gizmos,
+                self.level_tools,
+                &mut self.out.commands,
+            )
+        } else {
+            Default::default()
+        };
+        if let Some(msg) = level_tools_res.status_message {
+            self.out.status_message_override = Some(msg);
+        }
+        if level_tools_res.request_duplicate {
+            if let Some(sel_id) = *self.selected_entity {
+                if let Some(mut dup) = self.host.state.world.export_blueprint(sel_id) {
+                    dup.id = None;
+                    dup.name = format!("{}_Copy", dup.name);
+                    dup.transform.pos[0] += 0.35;
+                    if let Some(mut m) = dup.get_comp::<PixelMaterialComp>("material") {
+                        m.outline_group_id =
+                            (self.host.state.world.entity_count() as u16 + 15).min(60000);
+                        dup.set_comp("material", &m);
+                    }
+                    self.out
+                        .commands
+                        .push((EngineCommand::SpawnEntity { blueprint: dup }, None));
+                }
+            }
         }
 
         let splat_paint_res = if splat_paint_active {
@@ -3402,9 +4995,20 @@ impl StudioTabViewer<'_> {
             DestructInteractionOut::default()
         };
 
+        // Unity-style Free-Fly Preview (`Shift + WASD/QE`, `Shift + Scroll` speed, `Shift + RMB` / `RMB + WASD` FPS look)
+        let fly_res = interact_and_draw_fly_camera(
+            ui,
+            resp.rect,
+            &resp,
+            &mut self.host.state.camera,
+            self.fly_cam,
+            !is_playing && !previewing_game_cam && !self.scene_closed,
+        );
+
         // Drag consumption suppresses LMB orbit only for active drag-sculpt/paint tools & gizmos.
         // DestructTool & Decal/Eyedropper act on click only so LMB drag continues orbiting smoothly!
         let drag_consumed = debug_overlay_consumed
+            || level_tools_res.consumed_pointer
             || gizmo_res.consumed_pointer
             || splat_paint_res.consumed_drag
             || (splat_paint_active && self.splat_paint.sub_tool == SplatPaintSubTool::Brush)
@@ -3413,6 +5017,9 @@ impl StudioTabViewer<'_> {
             || chem_consumed
             || chem_brush_active;
         let click_consumed = drag_consumed
+            || fly_res.active_fly
+            || level_tools_res.consumed_click
+            || self.level_tools.is_modal_active()
             || splat_paint_res.consumed_click
             || splat_paint_active
             || destruct_res.consumed_click;
@@ -3424,14 +5031,14 @@ impl StudioTabViewer<'_> {
             let d = resp.drag_delta();
             self.host.state.camera.orbit(d.x, d.y);
         } else if !previewing_game_cam
-            && (resp.dragged_by(egui::PointerButton::Secondary)
+            && ((!fly_res.consumed_rmb_look && resp.dragged_by(egui::PointerButton::Secondary))
                 || resp.dragged_by(egui::PointerButton::Middle))
         {
             let d = resp.drag_delta();
             self.host.state.camera.pan(d.x, d.y, avail.y.max(1.0));
         }
 
-        if !previewing_game_cam && resp.hovered() {
+        if !previewing_game_cam && !fly_res.consumed_scroll && resp.hovered() {
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
             if scroll.abs() > 0.01 {
                 self.host.state.camera.zoom(scroll * 0.03);
@@ -3554,8 +5161,13 @@ transform: Transform {
                         egui::Stroke::new(2.0, kind.color()),
                         egui::StrokeKind::Inside,
                     );
+                    let drag_low = drag_uri.to_ascii_lowercase();
+                    let is_whitebox_drag = kind == crate::content_browser::AssetKind::Mesh3D
+                        && (drag_low.ends_with(".skp")
+                            || drag_low.contains("assets/whiteboxes/"));
                     let drop_hint = match kind {
                         crate::content_browser::AssetKind::Prefab => tf("shell.drop_spawn_prefab_drag_uri", &[("drag_uri", &drag_uri)]) /* Drop to Spawn Prefab: {drag_uri} */,
+                        crate::content_browser::AssetKind::Mesh3D if is_whitebox_drag => tf("shell.drop_spawn_whitebox_drag_uri", &[("drag_uri", &drag_uri)]) /* Drop to Place Whitebox Reference: {drag_uri} */,
                         crate::content_browser::AssetKind::Mesh3D => tf("shell.drop_import_3d_asset_drag", &[("drag_uri", &drag_uri)]) /* Drop to Import 3D Asset: {drag_uri} */,
                         crate::content_browser::AssetKind::Scene => tf("shell.drop_open_scene_drag_uri", &[("drag_uri", &drag_uri)]) /* Drop to Open Scene: {drag_uri} */,
                         _ => String::new(),
@@ -3572,16 +5184,21 @@ transform: Transform {
                     if ui.input(|i| i.pointer.any_released()) {
                         match kind {
                             crate::content_browser::AssetKind::Prefab => {
-                                let mut drop_pos = [0.0f32, 0.5, 0.0];
+                                let mut drop_pos = [0.0f32, 0.0, 0.0];
                                 if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                                    let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-                                    let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
-                                    let aspect = rect.width() / rect.height().max(1.0);
-                                    let (ro, rd) = self.host.state.camera.screen_uv_ray(u, v, aspect);
-                                    if rd.y.abs() > 1e-4 {
-                                        let t = (-ro.y / rd.y).clamp(0.5, 25.0);
-                                        let hit = ro + rd * t;
-                                        drop_pos = [hit.x, hit.y.max(0.0), hit.z];
+                                    if let Some(hit) = screen_ray_hit_surface(
+                                        self.host,
+                                        &eff_cam,
+                                        rect,
+                                        pos,
+                                        None,
+                                        0.0,
+                                    ) {
+                                        drop_pos = [
+                                            hit.pos.x,
+                                            hit.pos.y + self.level_tools.surface_offset,
+                                            hit.pos.z,
+                                        ];
                                     }
                                 }
                                 self.out.spawn_prefab_at = Some((drag_uri, drop_pos));
@@ -3589,7 +5206,34 @@ transform: Transform {
                             crate::content_browser::AssetKind::Mesh3D => {
                                 if let Some(root) = self.host.project.vfs.project_root() {
                                     let rel = drag_uri.strip_prefix("res://").unwrap_or(&drag_uri);
-                                    self.out.import_3d_asset = Some(root.join(rel));
+                                    let abs = root.join(rel);
+                                    if is_whitebox_drag {
+                                        let drop_pos = if drag_low.ends_with(".skp") {
+                                            [0.0, 0.0, 0.0]
+                                        } else {
+                                            let mut pos_out = [0.0f32, 0.0, 0.0];
+                                            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                                if let Some(hit) = screen_ray_hit_surface(
+                                                    self.host,
+                                                    &eff_cam,
+                                                    rect,
+                                                    pos,
+                                                    None,
+                                                    0.0,
+                                                ) {
+                                                    pos_out = [
+                                                        hit.pos.x,
+                                                        hit.pos.y + self.level_tools.surface_offset,
+                                                        hit.pos.z,
+                                                    ];
+                                                }
+                                            }
+                                            pos_out
+                                        };
+                                        self.out.quick_place_whitebox = Some((abs, drop_pos, true));
+                                    } else {
+                                        self.out.import_3d_asset = Some(abs);
+                                    }
                                 }
                             }
                             crate::content_browser::AssetKind::Scene => {
@@ -3611,10 +5255,15 @@ transform: Transform {
             self.selected_entity,
             self.collapsed_nodes,
             self.outliner_ui,
+            self.open_scenes,
+            self.scene_list,
+            &mut self.out.scene_list_actions,
             dragged,
             &mut self.out.commands,
         );
-        if actions.focus_selected {
+        if let Some(eid) = actions.focus_entity {
+            self.out.outliner_actions.focus_entity = Some(eid);
+        } else if actions.focus_selected {
             self.out.commands.push((EngineCommand::FrameCamera, None));
         }
         if let Some((eid, uri)) = actions.attach_script_uri {
@@ -3632,6 +5281,39 @@ transform: Transform {
         }
         if let Some(eid) = actions.freeze_to_spxg2 {
             self.out.freeze_to_spxg2 = Some(eid);
+        }
+        if actions.create_empty_parent.is_some() {
+            self.out.outliner_actions.create_empty_parent = actions.create_empty_parent;
+        }
+        if actions.create_empty.is_some() {
+            self.out.outliner_actions.create_empty = actions.create_empty;
+        }
+        if actions.spawn_actor_blueprint.is_some() {
+            self.out.outliner_actions.spawn_actor_blueprint = actions.spawn_actor_blueprint;
+        }
+        if actions.reparent_entities.is_some() {
+            self.out.outliner_actions.reparent_entities = actions.reparent_entities;
+        }
+        if actions.duplicate_entities.is_some() {
+            self.out.outliner_actions.duplicate_entities = actions.duplicate_entities;
+        }
+        if actions.paste_clipboard.is_some() {
+            self.out.outliner_actions.paste_clipboard = actions.paste_clipboard;
+        }
+        if actions.delete_entities.is_some() {
+            self.out.outliner_actions.delete_entities = actions.delete_entities;
+        }
+        if actions.unpack_parent.is_some() {
+            self.out.outliner_actions.unpack_parent = actions.unpack_parent;
+        }
+        if actions.reset_transforms.is_some() {
+            self.out.outliner_actions.reset_transforms = actions.reset_transforms;
+        }
+        if actions.set_active.is_some() {
+            self.out.outliner_actions.set_active = actions.set_active;
+        }
+        if actions.status_message.is_some() {
+            self.out.outliner_actions.status_message = actions.status_message;
         }
         if let Some(eid) = actions.save_prefab_entity {
             if let Some(e) = self.host.state.world.hecs_entity(eid) {
@@ -3658,14 +5340,63 @@ transform: Transform {
         }
     }
 
+    fn ui_scene_list(&mut self, ui: &mut egui::Ui) {
+        draw_scene_list_panel(
+            ui,
+            self.host,
+            self.scene_list,
+            self.open_scenes,
+            &mut self.out.scene_list_actions,
+        );
+    }
+
     fn ui_place_actors(&mut self, ui: &mut egui::Ui) {
-        draw_place_actors_panel(
+        let actions = draw_place_actors_panel(
             ui,
             self.host,
             *self.selected_entity,
             self.outliner_ui,
+            self.level_tools.active_place_template_id,
             &mut self.out.commands,
         );
+        if let Some((path, auto_frame)) = actions.quick_place_whitebox {
+            self.out.quick_place_whitebox = Some((path, [0.0, 0.0, 0.0], auto_frame));
+        }
+        if let Some(path) = actions.open_whitebox_import_dialog {
+            self.out.import_whitebox_asset = Some(path);
+        }
+        if let Some(uri) = actions.start_drag_asset_uri {
+            self.content_browser.dragged_asset_uri = Some(uri);
+        }
+        if actions.toggle_all_whiteboxes_visibility {
+            self.out.toggle_all_whiteboxes_visibility = true;
+        }
+        if let Some(tmpl_id) = actions.smart_spawn_template {
+            if let Some(tmpl) = find_actor_template(tmpl_id) {
+                let msg = spawn_actor_template_smart(
+                    self.host,
+                    tmpl,
+                    *self.selected_entity,
+                    self.level_tools,
+                    self.gizmos,
+                    &mut self.out.commands,
+                );
+                self.out.status_message_override = Some(msg);
+            }
+        }
+        if let Some(tmpl_id) = actions.start_drag_template {
+            self.level_tools.dragging_actor_template_id = Some(tmpl_id);
+        }
+        if let Some(tmpl_id) = actions.select_stamp_template {
+            self.level_tools.set_stamp_template(tmpl_id);
+            if let Some(tmpl) = find_actor_template(tmpl_id) {
+                let name = tmpl.display_label();
+                self.out.status_message_override = Some(tf(
+                    "level_tools.status_brush_selected",
+                    &[("name", &name)],
+                ) /* Ray Stamp Brush set to '{name}' — click in Viewport to place (RMB / Esc to exit) */);
+            }
+        }
     }
 
     fn ui_content_browser(&mut self, ui: &mut egui::Ui) {

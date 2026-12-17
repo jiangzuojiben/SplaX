@@ -174,12 +174,15 @@ pub fn classify_asset_path(rel_path: &str) -> AssetKind {
     } else if lower.ends_with(".glb")
         || lower.ends_with(".gltf")
         || lower.ends_with(".obj")
+        || lower.ends_with(".stl")
+        || lower.ends_with(".skp")
         || lower.ends_with(".vox")
         || lower.ends_with(".spz")
         || lower.ends_with(".gsz")
         || lower.ends_with(".ply")
         || lower.ends_with(".splat")
         || lower.ends_with(".bin")
+        || lower.ends_with(".spxg2")
         || lower.ends_with(".cvol")
     {
         AssetKind::Mesh3D
@@ -422,6 +425,7 @@ impl Default for ContentBrowserState {
         let mut favs = BTreeSet::new();
         favs.insert("Contents".to_string());
         favs.insert("scenes".to_string());
+        favs.insert("assets/whiteboxes".to_string());
         favs.insert("scripts".to_string());
         Self {
             current_dir: String::new(),

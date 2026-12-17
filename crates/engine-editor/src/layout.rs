@@ -17,6 +17,7 @@ pub enum EditorTab {
     Hierarchy,
     #[serde(alias = "Details")]
     Inspector,
+    SceneList,
     PlaceActors,
     StyleAndPalette,
     GraphicsSettings,
@@ -43,6 +44,7 @@ impl EditorTab {
         EditorTab::Runtime,
         EditorTab::AssetViewer,
         EditorTab::Hierarchy,
+        EditorTab::SceneList,
         EditorTab::Inspector,
         EditorTab::PlaceActors,
         EditorTab::ContentBrowser,
@@ -75,6 +77,7 @@ impl EditorTab {
             EditorTab::Runtime => t("layout.tab.runtime") /* RunTime */,
             EditorTab::AssetViewer => t("layout.tab.asset_viewer") /* Asset Viewer */,
             EditorTab::Hierarchy => t("layout.tab.outliner") /* Outliner */,
+            EditorTab::SceneList => t("layout.tab.scene_list") /* Scene List */,
             EditorTab::Inspector => t("layout.tab.details") /* Details */,
             EditorTab::PlaceActors => t("layout.tab.place_actors") /* Place Actors */,
             EditorTab::StyleAndPalette => t("layout.tab.style_palette") /* Style & Palette */,
@@ -101,6 +104,7 @@ impl EditorTab {
             EditorTab::Runtime => t_lang(UiLanguage::EnUs, "layout.tab.runtime") /* RunTime */,
             EditorTab::AssetViewer => t_lang(UiLanguage::EnUs, "layout.tab.asset_viewer") /* Asset Viewer */,
             EditorTab::Hierarchy => t_lang(UiLanguage::EnUs, "layout.tab.outliner") /* Outliner */,
+            EditorTab::SceneList => t_lang(UiLanguage::EnUs, "layout.tab.scene_list") /* Scene List */,
             EditorTab::Inspector => t_lang(UiLanguage::EnUs, "layout.tab.details") /* Details */,
             EditorTab::PlaceActors => t_lang(UiLanguage::EnUs, "layout.tab.place_actors") /* Place Actors */,
             EditorTab::StyleAndPalette => t_lang(UiLanguage::EnUs, "layout.tab.style_palette") /* Style & Palette */,
@@ -142,6 +146,7 @@ impl EditorTab {
             | EditorTab::Runtime
             | EditorTab::AssetViewer
             | EditorTab::Hierarchy
+            | EditorTab::SceneList
             | EditorTab::Inspector
             | EditorTab::PlaceActors
             | EditorTab::ContentBrowser => "Core Level Editor",
@@ -230,8 +235,16 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
     let s = dock.main_surface_mut();
     match preset {
         WorkspacePreset::DefaultUe5 => {
-            // Pure UE5 1A+2A: 73% Viewport, Right column split 38% Outliner / 62% Details+World+Style
-            let [_vp, right] = s.split_right(NodeIndex::root(), 0.73, vec![EditorTab::Hierarchy]);
+            // Pure UE5 1A+2A: 73% Viewport, Right column split 38% Outliner/SceneList/PlaceActors / 62% Details+World+Style
+            let [_vp, right] = s.split_right(
+                NodeIndex::root(),
+                0.73,
+                vec![
+                    EditorTab::Hierarchy,
+                    EditorTab::SceneList,
+                    EditorTab::PlaceActors,
+                ],
+            );
             let [_, _details] = s.split_below(
                 right,
                 0.38,
@@ -258,8 +271,15 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
                     EditorTab::GraphicsSettings,
                 ],
             );
-            let [center_left, _left] =
-                s.split_left(NodeIndex::root(), 0.21, vec![EditorTab::Hierarchy]);
+            let [center_left, _left] = s.split_left(
+                NodeIndex::root(),
+                0.21,
+                vec![
+                    EditorTab::Hierarchy,
+                    EditorTab::SceneList,
+                    EditorTab::PlaceActors,
+                ],
+            );
             let [_, _bottom] = s.split_below(
                 center_left,
                 0.74,
@@ -364,8 +384,9 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
             EditorTab::RenderDebugger,
             EditorTab::AgentPipeline,
         ],
-        EditorTab::Hierarchy => &[EditorTab::PlaceActors],
-        EditorTab::PlaceActors => &[EditorTab::Hierarchy],
+        EditorTab::Hierarchy => &[EditorTab::SceneList, EditorTab::PlaceActors],
+        EditorTab::SceneList => &[EditorTab::Hierarchy, EditorTab::PlaceActors],
+        EditorTab::PlaceActors => &[EditorTab::Hierarchy, EditorTab::SceneList],
         EditorTab::ContentBrowser
         | EditorTab::ConsoleAndHistory
         | EditorTab::Profiler
@@ -405,6 +426,7 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
             surface.split_left(anchor, 0.22, vec![tab]);
         }
         EditorTab::Hierarchy
+        | EditorTab::SceneList
         | EditorTab::Inspector
         | EditorTab::WorldSettings
         | EditorTab::EnvironmentLighting
@@ -483,6 +505,14 @@ pub fn load_layout_ron(path: &Path) -> Option<DockState<EditorTab>> {
             parsed.dock_state.set_focused_node_and_surface((surf, node));
             parsed.dock_state.push_to_focused_leaf(EditorTab::Runtime);
             parsed.dock_state.set_active_tab((surf, node, vp_idx));
+        }
+    }
+    // Auto-inject `SceneList` tab beside `Hierarchy` when loading older saved layouts.
+    if parsed.dock_state.find_tab(&EditorTab::SceneList).is_none() {
+        if let Some((surf, node, h_idx)) = parsed.dock_state.find_tab(&EditorTab::Hierarchy) {
+            parsed.dock_state.set_focused_node_and_surface((surf, node));
+            parsed.dock_state.push_to_focused_leaf(EditorTab::SceneList);
+            parsed.dock_state.set_active_tab((surf, node, h_idx));
         }
     }
     Some(parsed.dock_state)

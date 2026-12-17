@@ -37,6 +37,7 @@ use engine_wind::{WindFieldComp, WindMotorComp};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ActorCategory {
     Basic,
+    Whitebox,
     ProceduralWorld,
     Lights,
     Volumes,
@@ -49,6 +50,7 @@ pub enum ActorCategory {
 impl ActorCategory {
     pub const ALL: &'static [ActorCategory] = &[
         ActorCategory::Basic,
+        ActorCategory::Whitebox,
         ActorCategory::ProceduralWorld,
         ActorCategory::Lights,
         ActorCategory::Volumes,
@@ -61,6 +63,7 @@ impl ActorCategory {
     pub fn label(self) -> &'static str {
         match self {
             Self::Basic => t("actor.cat.basic_shapes") /* Basic & Shapes */,
+            Self::Whitebox => t("actor.cat.whitebox") /* Whitebox */,
             Self::ProceduralWorld => t("actor.cat.nature_arch_cables") /* Nature, Arch & Cables */,
             Self::Lights => t("actor.cat.lights_sky") /* Lights & Sky */,
             Self::Volumes => t("actor.cat.volumes_weather") /* Volumes & Weather */,
@@ -75,6 +78,7 @@ impl ActorCategory {
     pub fn label_en(self) -> &'static str {
         match self {
             Self::Basic => t_lang(UiLanguage::EnUs, "actor.cat.basic_shapes") /* Basic & Shapes */,
+            Self::Whitebox => t_lang(UiLanguage::EnUs, "actor.cat.whitebox") /* Whitebox */,
             Self::ProceduralWorld => t_lang(UiLanguage::EnUs, "actor.cat.nature_arch_cables") /* Nature, Arch & Cables */,
             Self::Lights => t_lang(UiLanguage::EnUs, "actor.cat.lights_sky") /* Lights & Sky */,
             Self::Volumes => t_lang(UiLanguage::EnUs, "actor.cat.volumes_weather") /* Volumes & Weather */,
@@ -88,6 +92,7 @@ impl ActorCategory {
     pub fn icon(self) -> IconKind {
         match self {
             Self::Basic => IconKind::Cube,
+            Self::Whitebox => IconKind::Grid,
             Self::ProceduralWorld => IconKind::Terrain,
             Self::Lights => IconKind::Light,
             Self::Volumes => IconKind::Volume,
@@ -101,6 +106,7 @@ impl ActorCategory {
     pub fn color(self) -> Color32 {
         match self {
             Self::Basic => theme::CAT_MESH,
+            Self::Whitebox => Color32::from_rgb(205, 212, 224),
             Self::ProceduralWorld => theme::CAT_TERRAIN,
             Self::Lights => theme::CAT_LIGHT,
             Self::Volumes => theme::CAT_TERRAIN,
@@ -136,6 +142,18 @@ impl ActorTemplate {
             "empty" => t("actor.empty.label") /* Empty Actor */,
             "terrain" => t("actor.terrain.label") /* Terrain Heightfield */,
             "sprite_2d" => t("actor.sprite_2d.label") /* Pixel Sprite 2D */,
+            // Whitebox / Level Blockout Primitives
+            "wb_floor" => t("actor.wb_floor.label") /* Whitebox Floor (10x10m) */,
+            "wb_wall" => t("actor.wb_wall.label") /* Whitebox Wall (6x3m) */,
+            "wb_block" => t("actor.wb_block.label") /* Whitebox Block (2x2x2m) */,
+            "wb_platform" => t("actor.wb_platform.label") /* Whitebox Platform (4x4m) */,
+            "wb_ramp" => t("actor.wb_ramp.label") /* Whitebox Ramp (Slope) */,
+            "wb_stairs" => t("actor.wb_stairs.label") /* Whitebox Stairs */,
+            "wb_arch" => t("actor.wb_arch.label") /* Whitebox Doorway / Arch */,
+            "wb_pillar" => t("actor.wb_pillar.label") /* Whitebox Pillar (4m) */,
+            "wb_cover" => t("actor.wb_cover.label") /* Whitebox Cover (Waist-High) */,
+            "wb_bridge" => t("actor.wb_bridge.label") /* Whitebox Bridge (8m) */,
+            "wb_human_ref" => t("actor.wb_human_ref.label") /* Scale Reference Dummy (1.8m) */,
             // Nature, Arch, Water & Cables
             "proc_tree_billow" => t("actor.proc_tree_billow.label") /* Stylized Tree (Billow) */,
             "proc_tree_conifer" => t("actor.proc_tree_conifer.label") /* Conifer Pine Tree */,
@@ -218,6 +236,18 @@ impl ActorTemplate {
             "empty" => t("actor.empty.desc") /* Empty transform node (child of currently selected entity if any) */,
             "terrain" => t("actor.terrain.desc") /* Chunked 2.5D sculptable heightfield terrain */,
             "sprite_2d" => t("actor.sprite_2d.desc") /* 2D Pixel Art Sprite Extrusion (Inflated 16x16 Sword) */,
+            // Whitebox / Level Blockout Primitives
+            "wb_floor" => t("actor.wb_floor.desc") /* 10m x 10m neutral greybox floor slab for level blockout */,
+            "wb_wall" => t("actor.wb_wall.desc") /* 6m wide x 3m tall greybox wall segment */,
+            "wb_block" => t("actor.wb_block.desc") /* 2m x 2m x 2m greybox massing cube */,
+            "wb_platform" => t("actor.wb_platform.desc") /* 4m x 4m elevated greybox platform */,
+            "wb_ramp" => t("actor.wb_ramp.desc") /* Tilted 20-degree greybox ramp slab for traversal testing */,
+            "wb_stairs" => t("actor.wb_stairs.desc") /* Neutral greybox parametric staircase for elevation metrics */,
+            "wb_arch" => t("actor.wb_arch.desc") /* Neutral greybox archway / doorway framing block */,
+            "wb_pillar" => t("actor.wb_pillar.desc") /* 0.6m x 4m cylindrical greybox support column */,
+            "wb_cover" => t("actor.wb_cover.desc") /* 2.2m x 1.2m waist-high greybox combat cover block */,
+            "wb_bridge" => t("actor.wb_bridge.desc") /* 8m x 2.5m greybox walkway bridge spanning gaps */,
+            "wb_human_ref" => t("actor.wb_human_ref.desc") /* High-contrast 1.8m human scale reference capsule */,
             // Nature, Arch, Water & Cables
             "proc_tree_billow" => t("actor.proc_tree_billow.desc") /* Procedural L-system tree with fluffy billow canopy & wind sway */,
             "proc_tree_conifer" => t("actor.proc_tree_conifer.desc") /* Tiered conifer pine tree with drooping boughs */,
@@ -454,6 +484,312 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
                     ..Default::default()
                 })
                 .with_comp("material", &PixelMaterialComp { color: [118, 178, 245], ..Default::default() })
+            },
+        },
+        // ── Whitebox / Level Blockout Primitives (Neutral Greybox + Scale References) ──
+        ActorTemplate {
+            id: "wb_floor",
+            label: "Whitebox Floor (10x10m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Grid,
+            tooltip: "10m x 10m neutral greybox floor slab for level blockout",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Floor_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "ground".into()],
+                    transform: Transform { pos: [0.0, -0.2, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [5.0, 0.2, 5.0], radius: 0.02 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.20),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [176, 181, 190],
+                    roughness: 0.88,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_wall",
+            label: "Whitebox Wall (6x3m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "6m wide x 3m tall greybox wall segment",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Wall_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "wall".into()],
+                    transform: Transform { pos: [0.0, 1.5, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [3.0, 1.5, 0.2], radius: 0.02 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.14),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [194, 198, 206],
+                    roughness: 0.85,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_block",
+            label: "Whitebox Block (2x2x2m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "2m x 2m x 2m greybox massing cube",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Block_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "block".into()],
+                    transform: Transform { pos: [0.0, 1.0, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [1.0, 1.0, 1.0], radius: 0.03 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.12),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [204, 208, 214],
+                    roughness: 0.82,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_platform",
+            label: "Whitebox Platform (4x4m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Grid,
+            tooltip: "4m x 4m elevated greybox platform",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Platform_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "platform".into()],
+                    transform: Transform { pos: [0.0, 1.75, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [2.0, 0.25, 2.0], radius: 0.02 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.14),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [164, 178, 198],
+                    roughness: 0.84,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_ramp",
+            label: "Whitebox Ramp (Slope)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "Tilted 20-degree greybox ramp slab for traversal testing",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Ramp_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "ramp".into()],
+                    transform: Transform {
+                        pos: [0.0, 0.8, 0.0],
+                        rot_deg: [20.0, 0.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [1.25, 0.16, 2.4], radius: 0.02 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.12),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [152, 188, 176],
+                    roughness: 0.82,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_stairs",
+            label: "Whitebox Stairs",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Grid,
+            tooltip: "Neutral greybox parametric staircase for elevation metrics",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Stairs_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "stairs".into()],
+                    ..Default::default()
+                }
+                .with_comp("arch_build", &ArchBuildComp {
+                    kind: ArchKind::Stairs,
+                    width: 2.2,
+                    height: 2.4,
+                    depth: 3.2,
+                    segments: 10,
+                    primary_color: [186, 192, 200],
+                    trim_color: [148, 156, 168],
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_arch",
+            label: "Whitebox Doorway / Arch",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "Neutral greybox archway / doorway framing block",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Arch_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "doorway".into()],
+                    ..Default::default()
+                }
+                .with_comp("arch_build", &ArchBuildComp {
+                    kind: ArchKind::Arch,
+                    width: 3.2,
+                    height: 3.4,
+                    depth: 0.65,
+                    primary_color: [192, 196, 204],
+                    trim_color: [158, 164, 176],
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_pillar",
+            label: "Whitebox Pillar (4m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "0.6m x 4m cylindrical greybox support column",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Pillar_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "pillar".into()],
+                    transform: Transform { pos: [0.0, 2.0, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::Cylinder { radius: 0.35, half_height: 2.0 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.10),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [188, 192, 200],
+                    roughness: 0.84,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_cover",
+            label: "Whitebox Cover (Waist-High)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "2.2m x 1.2m waist-high greybox combat cover block",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Cover_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "cover".into()],
+                    transform: Transform { pos: [0.0, 0.6, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [1.1, 0.6, 0.3], radius: 0.04 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.09),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [212, 184, 132],
+                    roughness: 0.82,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_bridge",
+            label: "Whitebox Bridge (8m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Grid,
+            tooltip: "8m x 2.5m greybox walkway bridge spanning gaps",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Bridge_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "bridge".into()],
+                    transform: Transform { pos: [0.0, 1.5, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [4.0, 0.18, 1.25], radius: 0.02 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.16),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [172, 182, 194],
+                    roughness: 0.85,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_human_ref",
+            label: "Scale Reference Dummy (1.8m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Character,
+            tooltip: "High-contrast 1.8m human scale reference capsule",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_ScaleRef_1.8m_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "reference".into(), "scale_ref".into()],
+                    transform: Transform { pos: [0.0, 0.9, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::Capsule { radius: 0.24, half_height: 0.66 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.08),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [236, 134, 52],
+                    roughness: 0.65,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
             },
         },
         // ── Nature, Arch & Cables (Phase 3 Procedural Generators) ──

@@ -111,6 +111,10 @@ pub const MODULE_LAB_GROUPS: &[(&str, &[(&str, LabTarget)])] = &[
             ("Curve & Spline Lab", LabTarget::Preset("curve_spline_lab")),
             ("VFX & Contact Lab", LabTarget::Preset("vfx_contact_lab")),
             (
+                "Diorama Micro-Motion & Niagara Lab",
+                LabTarget::SceneUri("res://scenes/diorama_micro_motion_lab.ron"),
+            ),
+            (
                 "Cinematics Studio Lab",
                 LabTarget::Preset("cinematics_studio_lab"),
             ),
@@ -149,7 +153,7 @@ pub fn lab_group_label(group: &'static str) -> &'static str {
 }
 
 /// Localized display label for a built-in Lab / Showcase entry.
-pub fn lab_entry_label(en: &'static str) -> &'static str {
+pub fn lab_entry_label<'a>(en: &'a str) -> &'a str {
     match en {
         "Floating Island" => t("lab.entry.floating_island") /* Floating Island */,
         "Retro Monolith" => t("lab.entry.retro_monolith") /* Retro Monolith */,
@@ -175,6 +179,7 @@ pub fn lab_entry_label(en: &'static str) -> &'static str {
         "Anim Showcase" => t("lab.entry.anim_showcase") /* Anim Showcase */,
         "Curve & Spline Lab" => t("lab.entry.curve_spline_lab") /* Curve & Spline Lab */,
         "VFX & Contact Lab" => t("lab.entry.vfx_contact_lab") /* VFX & Contact Lab */,
+        "Diorama Micro-Motion & Niagara Lab" => t("lab.entry.diorama_micro_motion_lab") /* Diorama Micro-Motion & Niagara Lab */,
         "Cinematics Studio Lab" => t("lab.entry.cinematics_studio_lab") /* Cinematics Studio Lab */,
         "Snow Stoat Painter (3rd-Person)" => t("lab.entry.snow_stoat_painter") /* Snow Stoat Painter (3rd-Person) */,
         "GAS Arena" => t("lab.entry.gas_arena") /* GAS Arena */,
@@ -191,9 +196,13 @@ pub fn lab_entry_label(en: &'static str) -> &'static str {
 pub struct MenuBarActions {
     pub commands: Vec<(EngineCommand, Option<String>)>,
     pub quick_save_scene: bool,
+    pub open_new_scene_dialog: bool,
+    pub close_scene: bool,
+    pub revert_scene: bool,
     pub new_empty_scene: bool,
     pub open_file: Option<PathBuf>,
     pub import_3d_asset: Option<PathBuf>,
+    pub import_whitebox_asset: Option<PathBuf>,
     pub export_3d_asset: Option<(PathBuf, Option<EntityId>, Option<AssetFormat>, GltfExportMode)>,
     pub save_ron: Option<PathBuf>,
     pub save_json: Option<PathBuf>,
@@ -235,6 +244,10 @@ pub fn draw_menu_bar(
     project_ui: &mut ProjectUiState,
     export_gltf_mode: &mut GltfExportMode,
     ipc_endpoint: &str,
+    recent_scenes: &[PathBuf],
+    scene_closed: bool,
+    has_unsaved_changes: bool,
+    has_active_scene_path: bool,
     out: &mut MenuBarActions,
 ) {
     let is_playing = host.mode.is_playing();
@@ -255,7 +268,17 @@ pub fn draw_menu_bar(
 
         // ── FILE ──
         ui.menu_button(t("menu.file") /* File */, |ui| {
-            ui.set_min_width(230.0);
+            ui.set_min_width(250.0);
+            if ui
+                .add_enabled(
+                    !is_playing,
+                    egui::Button::new(t("menu.new_scene_ctrl_n") /* New Scene...   (Ctrl+N) */),
+                )
+                .clicked()
+            {
+                out.open_new_scene_dialog = true;
+                ui.close_menu();
+            }
             if ui
                 .add_enabled(
                     !is_playing,
@@ -264,6 +287,54 @@ pub fn draw_menu_bar(
                 .clicked()
             {
                 out.new_empty_scene = true;
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    !is_playing,
+                    egui::Button::new(t("menu.open_scene_ctrl_o") /* Open Scene...   (Ctrl+O) */),
+                )
+                .clicked()
+            {
+                ui.close_menu();
+                let mut dlg = rfd::FileDialog::new()
+                    .add_filter(t("menu.ron_scene") /* RON Scene */, &["ron", "json"]);
+                if let Some(ref root) = project_root {
+                    let sdir = root.join(&host.project.manifest.paths.scenes);
+                    if sdir.is_dir() {
+                        dlg = dlg.set_directory(sdir);
+                    }
+                }
+                if let Some(p) = dlg.pick_file() {
+                    out.open_file = Some(p);
+                }
+            }
+            ui.menu_button(t("menu.recent_scenes") /* Recent Scenes */, |ui| {
+                ui.set_min_width(240.0);
+                if recent_scenes.is_empty() {
+                    ui.weak(t("menu.no_recent_scenes") /* No recent scenes */);
+                } else {
+                    for p in recent_scenes {
+                        let lbl = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("scene.ron");
+                        if ui
+                            .add_enabled(!is_playing, egui::Button::new(lbl))
+                            .on_hover_text(p.display().to_string())
+                            .clicked()
+                        {
+                            out.open_file = Some(p.clone());
+                            ui.close_menu();
+                        }
+                    }
+                }
+            });
+            if ui
+                .button(t("menu.open_scene_list_panel") /* Open Scene List Panel */)
+                .clicked()
+            {
+                out.focus_tab = Some(EditorTab::SceneList);
                 ui.close_menu();
             }
             if ui
@@ -287,8 +358,8 @@ pub fn draw_menu_bar(
                     .add_filter(
                         t("menu.scenes_3d_3dgs_assets") /* Scenes, 3D & 3DGS Assets */,
                         &[
-                            "ron", "json", "glb", "gltf", "obj", "vox", "spz", "gsz", "ply",
-                            "splat", "bin",
+                            "ron", "json", "skp", "glb", "gltf", "obj", "stl", "vox", "spz",
+                            "gsz", "ply", "splat", "bin", "spxg2",
                         ],
                     )
                     .pick_file()
@@ -299,28 +370,45 @@ pub fn draw_menu_bar(
 
             ui.separator();
 
+            let save_lbl = if has_unsaved_changes && !scene_closed {
+                format!("{} *", t("menu.save_scene_ctrl_s") /* Save Scene   (Ctrl+S) */)
+            } else {
+                t("menu.save_scene_ctrl_s") /* Save Scene   (Ctrl+S) */
+                    .to_string()
+            };
             if ui
-                .button(t("menu.save_scene_ctrl_s") /* Save Scene   (Ctrl+S) */)
+                .add_enabled(!is_playing && !scene_closed, egui::Button::new(save_lbl))
                 .clicked()
             {
                 out.quick_save_scene = true;
                 ui.close_menu();
             }
             if ui
-                .button(t("menu.save_scene_as_ron") /* Save Scene As .ron... */)
+                .add_enabled(
+                    !is_playing && !scene_closed,
+                    egui::Button::new(t("menu.save_scene_as_ron") /* Save Scene As .ron... */),
+                )
                 .clicked()
             {
                 ui.close_menu();
-                if let Some(p) = rfd::FileDialog::new()
+                let mut dlg = rfd::FileDialog::new()
                     .set_file_name("scene.ron")
-                    .add_filter(t("menu.ron_scene") /* RON Scene */, &["ron"])
-                    .save_file()
-                {
+                    .add_filter(t("menu.ron_scene") /* RON Scene */, &["ron"]);
+                if let Some(ref root) = project_root {
+                    let sdir = root.join(&host.project.manifest.paths.scenes);
+                    if sdir.is_dir() {
+                        dlg = dlg.set_directory(sdir);
+                    }
+                }
+                if let Some(p) = dlg.save_file() {
                     out.save_ron = Some(p);
                 }
             }
             if ui
-                .button(t("menu.save_scene_as_json") /* Save Scene As .json... */)
+                .add_enabled(
+                    !is_playing && !scene_closed,
+                    egui::Button::new(t("menu.save_scene_as_json") /* Save Scene As .json... */),
+                )
                 .clicked()
             {
                 ui.close_menu();
@@ -332,9 +420,47 @@ pub fn draw_menu_bar(
                     out.save_json = Some(p);
                 }
             }
+            if ui
+                .add_enabled(
+                    !is_playing && !scene_closed && has_active_scene_path,
+                    egui::Button::new(t("menu.revert_scene_from_disk") /* Revert Scene from Disk */),
+                )
+                .clicked()
+            {
+                out.revert_scene = true;
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    !is_playing && !scene_closed,
+                    egui::Button::new(t("menu.close_scene_ctrl_w") /* Close Scene   (Ctrl+F4) */),
+                )
+                .clicked()
+            {
+                out.close_scene = true;
+                ui.close_menu();
+            }
 
             ui.separator();
 
+            if ui
+                .add_enabled(
+                    !is_playing,
+                    egui::Button::new(t("menu.import_whitebox_skp") /* Import Whitebox Reference (.skp / .glb / .obj)... */),
+                )
+                .clicked()
+            {
+                ui.close_menu();
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter(
+                        "Whitebox & SketchUp (.skp, .glb, .gltf, .obj, .stl, .vox)",
+                        &["skp", "glb", "gltf", "obj", "stl", "vox", "spxg2"],
+                    )
+                    .pick_file()
+                {
+                    out.import_whitebox_asset = Some(p);
+                }
+            }
             if ui
                 .add_enabled(
                     !is_playing,
@@ -347,8 +473,8 @@ pub fn draw_menu_bar(
                     .add_filter(
                         t("menu.n_3d_3dgs_assets") /* 3D & 3DGS Assets */,
                         &[
-                            "glb", "gltf", "obj", "stl", "vox", "spz", "gsz", "ply", "splat",
-                            "bin", "spxg2", "fbx",
+                            "skp", "glb", "gltf", "obj", "stl", "vox", "spz", "gsz", "ply",
+                            "splat", "bin", "spxg2", "fbx",
                         ],
                     )
                     .pick_file()
@@ -639,6 +765,13 @@ pub fn draw_menu_bar(
             }
             ui.separator();
             if ui
+                .button(t("menu.open_scene_list_panel") /* Open Scene List Panel */)
+                .clicked()
+            {
+                out.focus_tab = Some(EditorTab::SceneList);
+                ui.close_menu();
+            }
+            if ui
                 .button(t("menu.open_place_actors_panel") /* Open Place Actors Panel */)
                 .clicked()
             {
@@ -703,38 +836,6 @@ pub fn draw_menu_bar(
             }
         });
 
-        // ── LABS ──
-        let lab_count: usize = MODULE_LAB_GROUPS.iter().map(|(_, items)| items.len()).sum();
-        ui.menu_button(
-            tf("menu.labs_lab_count", &[("lab_count", &lab_count)]) /* Labs ({lab_count}) */,
-            |ui| {
-                ui.set_min_width(250.0);
-                for (group_name, items) in MODULE_LAB_GROUPS {
-                    ui.menu_button(lab_group_label(group_name), |ui| {
-                        ui.set_min_width(260.0);
-                        for &(label, target) in *items {
-                            if ui.button(lab_entry_label(label)).clicked() {
-                                match target {
-                                    LabTarget::Preset(id) => {
-                                        out.commands.push((
-                                            EngineCommand::LoadPreset {
-                                                name: id.to_string(),
-                                            },
-                                            None,
-                                        ));
-                                    }
-                                    LabTarget::SceneUri(uri) => {
-                                        out.open_scene_uri = Some(uri.to_string());
-                                    }
-                                }
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                }
-            },
-        );
-
         // ── HELP ──
         ui.menu_button(t("menu.help") /* Help */, |ui| {
             if ui
@@ -779,6 +880,8 @@ pub fn draw_main_toolbar(
     selected_entity: Option<EntityId>,
     quick_add_search: &mut String,
     project_ui: &mut ProjectUiState,
+    scene_closed: bool,
+    has_unsaved_changes: bool,
     out: &mut MenuBarActions,
 ) {
     let mode = host.mode;
@@ -803,18 +906,90 @@ pub fn draw_main_toolbar(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
 
-        // ── Left Group: Save | Editor Mode ▾ | + Add ▾ | Undo / Redo ──
+        // ── Left Group: Active Scene Lifecycle | Save | Editor Mode ▾ | + Add ▾ | Undo / Redo ──
+        let project_root = host.project.vfs.project_root().map(std::path::Path::to_path_buf);
+        ui.add_enabled_ui(!is_playing, |ui| {
+            if icons::icon_label_button(
+                ui,
+                IconKind::Plus,
+                theme::ACCENT_BLUE,
+                t("toolbar.new_scene") /* New */,
+                false,
+            )
+            .on_hover_text(t("toolbar.new_scene_tooltip") /* New Scene (Ctrl+N) */)
+            .clicked()
+            {
+                out.open_new_scene_dialog = true;
+            }
+            if icons::icon_label_button(
+                ui,
+                IconKind::FolderOpen,
+                theme::TEXT_SECONDARY,
+                t("toolbar.open_scene") /* Open */,
+                false,
+            )
+            .on_hover_text(t("toolbar.open_scene_tooltip") /* Open Scene File (Ctrl+O) */)
+            .clicked()
+            {
+                let mut dlg = rfd::FileDialog::new()
+                    .add_filter(t("menu.ron_scene") /* RON Scene */, &["ron", "json"]);
+                if let Some(ref root) = project_root {
+                    let sdir = root.join(&host.project.manifest.paths.scenes);
+                    if sdir.is_dir() {
+                        dlg = dlg.set_directory(sdir);
+                    }
+                }
+                if let Some(p) = dlg.pick_file() {
+                    out.open_file = Some(p);
+                }
+            }
+        });
+        ui.add_enabled_ui(!is_playing && !scene_closed, |ui| {
+            let save_col = if has_unsaved_changes {
+                theme::PAUSE_AMBER
+            } else {
+                theme::TEXT_PRIMARY
+            };
+            let save_lbl = if has_unsaved_changes {
+                format!("{}*", t("common.save") /* Save */)
+            } else {
+                t("common.save") /* Save */
+                    .to_string()
+            };
+            if icons::icon_label_button(ui, IconKind::Save, save_col, &save_lbl, false)
+                .on_hover_text(if has_unsaved_changes {
+                    t("toolbar.unsaved_badge_tooltip") /* Scene has unsaved changes (Ctrl+S to save) */
+                } else {
+                    t("toolbar.save_current_scene_ctrl_s") /* Save Current Scene (Ctrl+S) */
+                })
+                .clicked()
+            {
+                out.quick_save_scene = true;
+            }
+            if icons::icon_label_button(
+                ui,
+                IconKind::Trash,
+                theme::TEXT_MUTED,
+                t("toolbar.close_scene") /* Close */,
+                false,
+            )
+            .on_hover_text(t("toolbar.close_scene_tooltip") /* Close Current Scene (Ctrl+F4) */)
+            .clicked()
+            {
+                out.close_scene = true;
+            }
+        });
         if icons::icon_label_button(
             ui,
-            IconKind::Save,
-            theme::TEXT_PRIMARY,
-            t("common.save") /* Save */,
+            IconKind::List,
+            theme::ACCENT_BLUE,
+            t("toolbar.scene_list") /* Scenes */,
             false,
         )
-        .on_hover_text(t("toolbar.save_current_scene_ctrl_s") /* Save Current Scene (Ctrl+S) */)
+        .on_hover_text(t("toolbar.scene_list_tooltip") /* Open / Focus Scene List Panel */)
         .clicked()
         {
-            out.quick_save_scene = true;
+            out.focus_tab = Some(EditorTab::SceneList);
         }
 
         ui.separator();
@@ -1100,6 +1275,12 @@ pub fn spawn_background_splax_build(project_root: Option<PathBuf>, target: Strin
     std::thread::spawn(move || {
         let splax_exe = locate_splax_cli_binary();
         let mut cmd = std::process::Command::new(&splax_exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd.arg("build").arg("--target").arg(&target).arg("--json");
         if let Some(ref root) = project_root {
             cmd.arg("--project").arg(root);
@@ -1453,6 +1634,15 @@ pub fn draw_shortcuts_modal(ctx: &egui::Context, open: &mut bool) {
                         ("Ctrl + S", t("shortcuts.quick_save_scene") /* Quick Save Scene */),
                         ("Ctrl + Z / Ctrl + Y", t("shortcuts.undo_redo") /* Undo / Redo */),
                         ("Ctrl + D", t("shortcuts.duplicate_selected_entity") /* Duplicate Selected Entity */),
+                        ("Ctrl + W", t("shortcuts.ray_snap_to_cursor") /* Raycast Snap Selected Entity to Mouse Cursor */),
+                        ("Ctrl + Shift + W", t("shortcuts.ray_clone_to_cursor") /* Clone & Raycast Place Selected Entity to Cursor */),
+                        ("End", t("shortcuts.snap_to_floor") /* Snap Selected Entity Flush to Floor / Surface */),
+                        ("[ / ]", t("shortcuts.quick_yaw_step") /* Quick Rotate Selected Entity Yaw (-/+ Step) */),
+                        ("Ctrl + - / =", t("shortcuts.quick_scale_step") /* Quick Scale Selected Entity Down / Up (Bottom Grounded) */),
+                        ("Shift + WASD / Q E", t("shortcuts.fly_move") /* Hold Shift + WASD / Q E: Unity-style Free-Fly Preview */),
+                        ("Shift + Scroll", t("shortcuts.fly_speed") /* Hold Shift + Mouse Wheel: Adjust Fly Preview Speed */),
+                        ("Shift + RMB Drag", t("shortcuts.fly_look") /* Hold Shift + RMB Drag: First-Person Free-Look */),
+                        ("Ctrl + F4", t("shortcuts.close_current_scene") /* Close Current Scene */),
                         ("F", t("shortcuts.frame_focus_selected_entity") /* Frame / Focus Selected Entity */),
                         ("F2", t("shortcuts.rename_selected_entity_in_outliner") /* Rename Selected Entity in Outliner */),
                         ("Delete", t("shortcuts.delete_selected_entity") /* Delete Selected Entity */),
