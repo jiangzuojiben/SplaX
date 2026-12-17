@@ -1,6 +1,6 @@
-# SplaX Engine v0.7.4 接口参考文档 (API Reference)
+# SplaX Engine v0.7.5 接口参考文档 (API Reference)
 
-> **适用版本**：SplaX Engine `v0.7.4`（涵盖 `v0.4.0`–`v0.7.4` 全部公开接口演进）  
+> **适用版本**：SplaX Engine `v0.7.5`（涵盖 `v0.4.0`–`v0.7.5` 全部公开接口演进）  
 > **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。  
 > **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md) · [I18N_GUIDE.md](./I18N_GUIDE.md) · [THIRD_PERSON_RUNTIME_GUIDE.md](./THIRD_PERSON_RUNTIME_GUIDE.md)
 
@@ -36,7 +36,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 | **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
 
 > [!NOTE]
-> **v0.4.0 → v0.7.4 主要接口演进速览**：
+> **v0.4.0 → v0.7.5 主要接口演进速览**：
 > - **全局光照与阴影**：以 **World-Space 3D Radiance Cascades + 4 级 Surfel Clipmap 全场景远景 GI** 替代旧版 2.5D SSRC / SSGI（`GiTier::WorldRcVctSsr`、`DebugView::WorldRc`、`RenderShowFlags.world_rc`）；以确定性 **Voxel Cone AO (VCAO)** 与 **Soft Vogel PCF / PCSS + 方向光 Cookie** 替代 Contact Shadow & Bitmask GTAO，并支持阴影动静分离缓存。
 > - **GPU-Driven 3DGS 与超分/景深**：新增 O(W×H) 5×5 屏幕空间联合双边法线滤波（v0.7.2 移除旧版 `ObjectEwa` 成为唯一默认法线滤波）、`EdgeSupersampleMode`（边缘 2×2 超采样）、`UpscalerMode`（TAA / FSR 1.0 / FSR 2）、`DepthOfFieldSettings`（物理薄透镜 + 移轴）、`VolumetricFogSettings.start_distance`、`sh_max_degree`/`sh_strength`（SH 1-3 阶球谐）以及 254 色 `32³` Oklab Shortlist LUT 调色板。
 > - **多材质、程序化建模与流式容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）、4 个程序化建模组件（`VegetationComp` / `GeoFormComp` / `ArchBuildComp` / `CableAndClothComp`）；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1 / v2**（分层粗到细流式块）容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
@@ -69,6 +69,15 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 >   - **桌面/WebGPU/移动端全平台部署与无真机 CI 闭环**：补全 `engine-vfs` 跨平台 `user://` 路径与 macOS `.app/Contents/Resources/game.splaxpak` 发现、`engine-gpu` 适配器限额安全钳位与软件回退、`engine-audio` Android `oboe-shared-stdcxx`、`apps/player-mobile` Android `android_main` (`SplaXGameActivity` + NDK `AssetManager` + `libc++_shared.so`) 与 iOS `AVAudioSession` + XcodeGen (`project.yml.tmpl`)；新增 `cargo xtask` `--rust-target` / `--android-abis` / `--include-ios-sim`（双架构 `XCFramework`）与纯 Rust `build-luau-wasm`，配套 Windows 本地 Android 辅助脚本及 `.github/workflows/multiplatform-build-verify.yml`（`workflow_dispatch` + `v*` Tag 触发，覆盖 6 平台与模拟器/Playwright 验证）。
 >   - **小红书 Builder Hub 小工具与 B站小游戏/互动 H5 发布 + 编译期 Luau → 静态 JS AOT 转译**：新增 `--target xhs-minitool`、`--target bilibili-minigame`、`--target bilibili-h5` 与 Studio 一键导出入口；实现编译期 Luau → 严格模式静态 JS AOT 转译器（`engine-script::aot_js`，零 `eval` / 零 `new Function`）、20 B/splat `SPXL` v1 离线烘焙器（`scene_data.js`）、零依赖纯 JS WebGL2/Canvas2D 渲染壳（`splax_lite_webgl.js`，同时作为 WebGPU 缺失时的自动降级）、小红书离线合规审计与 ZIP 打包器（≤10 MiB / 零内联脚本 / 零网络请求）以及无头沙箱回归脚本 `tools/ci/verify_platforms_web.mjs`。
 >   - **L1–L3 资源打包剔除（Tree-Shaking）、平台烘焙与多包 Chunking**：`splax build` 默认启用可达依赖图裁剪（`PackMode::ReachableFromRoots`，支持 `--pack-mode all` 回退），自动剔除未引用资产、编辑器脚本与跨平台原生插件，并在小红书/B站 AOT 转译前裁剪不可达 Luau 模块；`SPLXPAK2` 新增 SHA-256 零格式破坏去重、预压缩格式 Zlib 绕过、内容哈希增量烘焙缓存（`.splax/cook_cache/`）、Web/移动端纹理尺寸上限降采（默认 `1024`）及 `--auto-bake-splats` 内存 SDF 烘焙；新增 `--chunk-by-scene` 多包分片（`game.splaxpak` 共享底座 + `chunks/chunk_<scene>.splaxpak` + `chunks.manifest.json`）与 `SplaxPakVfs` 运行时多包挂载，配套 `splax pack analyze`、`splax build --dry-run` 与 `--report`。
+> - **v0.7.5 补丁更新（Option 2B Splat-Native 大尺度 GI + Painterly 4.0 + 双语 UI i18n + RunTime 窗口与第三人称相机）**：
+>   - **Option 2B Splat-Native 大尺度 GI 管线（彻底退役 `25.71 MiB` `surfel_vol`）**：
+>     - *Phase 0 大世界止血*：新增 `INSTANCE_FLAG_NO_GI` 与天穹/远景装饰物包围盒隔离（根治天穹自转导致的每帧 GI 重置）、平滑前景相机锚点与全管线 ~25 个 Shader 清理 `900.0 / 1000.0` 深度哨兵（支持 `far = 1600 m+`）。
+>     - *Phase 1 KD-Split + `BucketSurfel8B`*：`chunk_lod.rs` 新烘焙与旧 `.spxg2` 加载流式均支持最长轴中位 **KD-Split (`C2_KdSplit_256`)**（平均叶重叠降 `~3×`，`rt_dir_shadow` 提速 `~1.7–1.9×`）；`shadow_bvh_build.wgsl` 升级 2D 派发与各向同性 Morton 并在 `10.75 KB ≤ 16 KB` WebGPU LDS 内预烘焙 8B **`BucketSurfel8B`** 卡片（完整支持 `PER_SPLAT_MAT` 多材质自发光），同时解耦 `NO_SHADOW` 与 `NO_GI`。
+>     - *Phase 2 Tier 0 确定性 2DGS SSILVB*：新增 `ssilvb_contact.wgsl`（置于 `deferred_pbr_pass` 之后复用 `direct_hdr`），提供像素级接触遮挡与 `< 1.2 m` 近场色溢，严格通过 White Furnace 能量守恒、`0.15 m` 薄墙隔绝与风格化零闪烁验证（`final_temporal_mae_255 < 0.1`）。
+>     - *Phase 3 & 4 Tier 1/2 4 级稀疏滚动 Clipmap World RC + 下游迁移*：65,536 持久探针池 + 2 级 LRU 环形滚动 + Chebyshev 深度矩 + 零 `raw_splats` `BucketSurfel8B` 探针离散光追（`C0–C1 surf8` + `C2–C3/Far Field mac64`）与 `wrc_clipmap_sh` 3D 图集；`vol_splat_shade` 将 14 槽 `vol_shadow_slots` 迁入 Uniform 释放 SB 给 `bvh_nodes`，`volfog_inject`、`volume_raymarch`、`rt_glossy_trace` 全量迁移至 `wrc_clipmap_sh` / `sub_surfel_cards`，彻底删除 `surfel_gi.wgsl`、`common/surfel_clipmap.wgsl`、`hybrid_ao.wgsl`，`gi_ssr_composite` 纹理槽降至 **`14/16 Tex`**。
+>   - **Painterly 4.0 多媒介 3DGS 笔触引擎**：新增零资产程序化 `brush_atlas`（`128×128×32`, 5 mips）与周期 `paper_atlas`（`256×256×4`, 5 mips），将 `painterly_{bg,splat,resolve}` 拆分为 4 条 WebGPU-Core 媒介专用管线（`Oil`/`Impasto`/`Watercolor`/`AnimeCel`），`PainterlyUniform` 扩至 `384 B` 并前置到 FullRes FFT Bloom 之前。
+>   - **表格驱动双语 UI 本地化 (`engine-core::i18n`)**：默认简体中文（`UiLanguage::ZhCn`）与英文（`en_us`）实时热切换，5 组编译期嵌入 JSON 词表（`assets/i18n/`, 3,425+ 词条）与自动化完整度门禁（详见 [docs/I18N_GUIDE.md](./I18N_GUIDE.md)）。
+>   - **Studio 零黑帧 `RunTime` 窗口、Cinemachine 第三人称相机与新演示场景**：新增 `Scene` / `RunTime` 双视口与 `CameraBodyMode::ThirdPersonOrbit`（含 `SpringArm`、3 环 FreeLook 曲线、2D/3D 实时调参工具，详见 [docs/THIRD_PERSON_RUNTIME_GUIDE.md](./THIRD_PERSON_RUNTIME_GUIDE.md)）、`snow_stoat_painter` 演示场景，以及 `chemistry_destruct_lab` 交互式 Luau 行为与 `out.wind_actions` 接入。
 
 ---
 
@@ -496,13 +505,13 @@ export type WindSample = {
 
 - **`StylizationPipelineMode`**：
   - `stylized_hdr_to_pixel` (`0`, 默认)：HDR 光照场景 → 色阶/Ordered Dither/描边像素化
-  - `painterly_impasto` (`1`, alias `painterly`)：3DGS 原生 **Painterly 3.0** 管线（ETF 结构张量 + 可分离张量滤波 + 3 层 3D 锚定可见表面笔触播种 + 媒介分化底涂/笔触/浮雕与水彩结算 + 纸纹/墨线/画框）
+  - `painterly_impasto` (`1`, alias `painterly`)：3DGS 原生 **Painterly 4.0** 管线（程序化 `brush_atlas`/`paper_atlas` + ETF 结构张量 + 3 层 3D 锚定可见表面笔触播种 + 4 条媒介专用渲染管线 `Oil`/`Impasto`/`Watercolor`/`AnimeCel` + Bloom 前置结算）
   - `glyph_ascii` (`2`, alias `glyph` / `ascii`, v0.3.0 新增)：3DGS 原生屏幕空间字符网格渲染（读取 `scene_hdr` + G-Buffer 深度/法线 + 可选自定义图集）
   - `none` (`3`, alias `none_pbr` / `raw_hdr`, v0.6.1 新增)：原始 HDR PBR 直通模式，跳过像素量化、轮廓描边与边缘超采样（`effective_pixel_scale() == 1`）
 - **`GlyphAsciiSettings`** (`GlyphCharsetMode` & `GlyphColorMode`)：
   - `cell_size_px` (`4..=24`, 默认 `8`), `charset_mode`: `ascii_density` | `block_shade` | `botanical_glyph` | `custom_atlas`, `color_mode`: `quantized_splat_color` | `monochrome_tinted` | `terminal_duotone`, `fg_tint` *(sRGB `[0..1]^3`)*, `bg_color` *(sRGB `[0..1]^3`, 默认 `[0.03, 0.03, 0.035]`)*, `fg_boost` (`1.25`), `bg_mix` (`0.55`), `depth_edge_weight`, `jitter_stability`, `custom_atlas_slot`, `atlas_cols`, `atlas_rows`
 - **`PainterlySettings`**（含 Painterly 2.0 / **3.0** 能力，`PainterlyUniform` 368 字节）：
-  - **Painterly 3.0 媒介与物理参数** *(v0.6.1 新增，v0.7.3 扩展 `AnimeCel`)*：`medium: PainterlyMedium`（`oil` [雕塑感油画] | `impasto` [厚涂高浮雕] | `watercolor` [冷压水彩晕染] | `anime_cel` [日漫赛璐璐与尖头手绘笔触，别名 `anime`/`manga`/`cel`]）、`edge_overhang_px`（`0.0..=10.0`，受 Early-Z 深度保护约束的轮廓自然外溢像素上限）、`watercolor_edge_darkening`（`0.0..=1.0`，水彩干边颜料聚集）、`watercolor_granulation`（`0.0..=1.0`，冷压纸谷矿物颜料沉淀）、`watercolor_paper_reserve`（`0.0..=1.0`，高光留白呼吸感）
+  - **Painterly 4.0 媒介与物理参数** *(v0.6.1 新增，v0.7.3 扩展 `AnimeCel`，v0.7.5 升级 4.0 专用管线)*：`medium: PainterlyMedium`（`oil` [雕塑感油画] | `impasto` [厚涂高浮雕] | `watercolor` [冷压水彩晕染] | `anime_cel` [日漫赛璐璐与尖头手绘笔触，别名 `anime`/`manga`/`cel`]）、`edge_overhang_px`（`0.0..=10.0`，受 Early-Z 深度保护约束的轮廓自然外溢像素上限）、`watercolor_edge_darkening`（`0.0..=1.0`，水彩干边颜料聚集）、`watercolor_granulation`（`0.0..=1.0`，冷压纸谷矿物颜料沉淀）、`watercolor_paper_reserve`（`0.0..=1.0`，高光留白呼吸感）
   - **日漫赛璐璐手绘笔触参数** *(v0.7.3 新增，对应一键 Preset `painterly_anime_cel` / `anime_cel` / `anime` / `manga`)*：`anime_cel_steps`（`2..=5`，默认 `3`，感知对数赛璐璐明暗色阶数）、`anime_cel_softness`（`0.02..=0.50`，默认 `0.14`，色阶交界柔和度）、`anime_rim_strength`（`0.0..=1.5`，默认 `0.55`，硬边逆光轮廓光带强度）、`anime_shadow_hatch`（`0.0..=1.0`，默认 `0.25`，暗部 45° 轻斜线排线强度）、`anime_shadow_tint_srgb`（默认 `[0.56, 0.62, 0.88]`，日系通透冷紫蓝暗部偏移）；配合非对称尖头马克笔 SDF 笔触与光影感知压感融色 G 笔勾线（色トレス）
   - 笔刷几何 (`brush_size`, `brush_length`, `brush_thinness`, `brush_roundness`, `brush_bend`, `brush_softness`)、刷毛与颜料 (`bristle_density`, `grain_strength`, `streak_length`, `edge_paint_load`, `paint_opacity`, `hue_variation`, `value_variation`, `saturation_boost`)、流向与景深自适应 (`flow_align_strength`, `depth_adaptive_enabled`, `depth_influence`, `detail_influence`, `min_size_mult`, `max_size_mult`)、浮雕光照与纸纹 (`relief_strength`, `impasto_specular`, `paper_strength`, `paper_scale`, `light_offset_xy`, `light_height`, `relief_light_mode`: `scene_sun` | `point2_d`, `relief_point_uv`)、手绘墨线与画廊纸边 (`ink_outline_*`, `frame_*`)、**Painterly 2.0**：`history_enabled`、`history_retention`、`motion_repaint_threshold`、`camera_reproject`、`mixbox_blend`（Kubelka-Munk 颜料混合）、`brush_zones: [PainterlyBrushZone; 4]`（4 分区 HSV 笔刷乘数）
 - **逐材质像素规则 (`PixelMaterialComp`)**：
@@ -664,7 +673,7 @@ export type WindSample = {
 
 ### 5.2 全量 105 个 OpenRPC 方法目录
 
-按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.4`）：
+按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.5`）：
 
 | 子系统 | 方法名 (`method`) |
 | --- | --- |

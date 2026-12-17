@@ -72,7 +72,7 @@ All 42 `DebugView` modes are accessible via:
 | :--- | :--- | :--- |
 | **Composite & Output** | `Final(0)`, `RawSplats(1)`, `PreTonemapHdr(38)`, `Bloom(39)` | Full chain / Bloom-only chain |
 | **Direct Lighting** | `DirectLighting(18)`, `DirectDiffuse(19)`, `DirectSpecular(20)`, `Shadows(7)`, `ShadowCascades(21)`, `LightComplexity(22)` | Culls Hi-Z, Hybrid AO, GI/SSR |
-| **Indirect & GI** | `IndirectLighting(23)`, `IndirectGi(9)`, `Reflections(10)`, `SkyIbl(24)`, `SurfelVct(25)`, `WorldRc(42)` *(aliases `ssrc`/`ssgi`)*, `Ssr(27)`, `Ao(8)`, `BentNormals(28)` | `Ao`/`BentNormals` cull Froxel, Direct PBR, GI/SSR |
+| **Indirect & GI** | `IndirectLighting(23)`, `IndirectGi(9)`, `Reflections(10)`, `SkyIbl(24)`, `SurfelVct(25)` *(v0.7.5: `NEAR GI (SSIL)`)*, `WorldRc(42)` *(4-level sparse Clipmap World RC, aliases `ssrc`/`ssgi`)*, `Ssr(27)`, `Ao(8)` *(2DGS SSILVB)*, `BentNormals(28)` | `Ao`/`BentNormals` cull Froxel, Direct PBR, GI/SSR |
 | **Lookdev** | `Clay(17)`, `LightingOnly(29)`, `DetailLighting(30)` | Neutral lighting & normal-detail verification |
 | **G-Buffer & Material** | `BaseColor(31)`, `Normals(2)`, `Roughness(32)`, `Metallic(33)`, `MaterialAo(34)`, `Emissive(35)`, `ShadingModel(36)`, `PbrValidator(37)`, `Depth(3)`, `KindId(4)` | **Auto-culls all 5 lighting/AO/GI passes** (except `Emissive`) |
 | **Diagnostics & Volume** | `FalseColorExposure(40)`, `NanInfDetector(41)`, `MpmVelocity(5)`, `MpmStress(6)`, `VolumeSegments(11)`..`VolSplatOverdraw(16)` | 6-stop EV meter (`ev_bias`), NaN/Inf magenta alert, MPM & volumetric overlays |
@@ -81,7 +81,7 @@ All 42 `DebugView` modes are accessible via:
 
 ## 3. Studio `Render Debugger` Features
 
-- **10 Real-Time Lighting Show Flags**: Independently toggle `Direct Sun`, `Local Lights`, `Sky IBL`, `Surfel VCT`, `World RC`, `SSR`, `Hybrid AO`, `Emissive`, `Bloom`, and `Volumetrics` — plus 1-click **`All On`**, **`Direct Only`**, and **`Indirect Only`** isolation presets.
+- **10 Real-Time Lighting Show Flags**: Independently toggle `Direct Sun`, `Local Lights`, `Sky IBL`, `Near GI (SSIL)` (`Surfel VCT` flag), `World RC`, `SSR`, `SSILVB AO` (`Hybrid AO` flag), `Emissive`, `Bloom`, and `Volumetrics` — plus 1-click **`All On`**, **`Direct Only`**, and **`Indirect Only`** isolation presets.
 - **Material & Exposure Overrides**: Neutral 18% mid-grey albedo override, forced roughness (`0.04..1.0`), forced metallic (`0.0..1.0`), and False Color EV Bias (`-4..+4 EV`, gated to `FalseColorExposure` mode).
 - **Dedicated `Graphics Settings` & Mode-Gated Studio Panels** *(v0.6.1–v0.7.0)*: `Graphics Settings` (`Window → Scene & Lookdev → Graphics Settings`) centralizes 1-click platform/style profiles (`Desktop Realistic (PBR + RT)` with `rt_glossy_reflections = true` / `max_roughness = 0.38`, `Stylized Pixel`, `Painterly Oil`, `WebGPU / Mobile Balanced` with `rt_glossy_reflections = false`), Cluster-BVH Glossy RT Reflections, MegaLights ReSTIR DI, 2DGS Visibility Buffer, Stochastic Alpha, experimental 32B Compact Static Splats, and PBR/GI/Upscaler controls; `Style`, `Environment`, `Post-Process`, and `World Settings` dynamically gate controls to the active `StylizationPipelineMode`, paired with a quick Viewport `Cam ▾` camera/preset menu.
 - **Single-Frame GPU Compare Modes**:
