@@ -20,10 +20,10 @@ pub use aot_js::{AotJsBundle, transpile_luau_module_to_js, transpile_project_scr
 pub use authoring_ptc::{AuthoringPtcHost, PtcLimits, PtcRunOutput, run_authoring_ptc};
 pub use commands::{
     DynamicSplatPointDto, ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptCommand,
-    ScriptDebugAction, ScriptInputAction, ScriptLogEntry, ScriptLogLevel, ScriptPaintAction,
-    ScriptRenderExtCmd, ScriptSceneAction, ScriptSequenceAction, ScriptSplatActiveCountCmd,
-    ScriptSplatPatchCmd, ScriptStepOutput, ScriptTextureCmd, ScriptVfxAction, ScriptWaterAction,
-    ScriptWindAction,
+    ScriptDebugAction, ScriptElementAction, ScriptInputAction, ScriptLogEntry, ScriptLogLevel,
+    ScriptPaintAction, ScriptRenderExtCmd, ScriptSceneAction, ScriptSequenceAction,
+    ScriptSplatActiveCountCmd, ScriptSplatPatchCmd, ScriptStepOutput, ScriptTextureCmd,
+    ScriptVfxAction, ScriptWaterAction, ScriptWindAction,
 };
 pub use editor_hooks::{
     EditorScriptAction, EditorScriptHost, EditorViewerSnapshot, RelatedAssetAction,

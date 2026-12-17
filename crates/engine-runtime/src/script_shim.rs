@@ -73,6 +73,7 @@ mod null_backend {
         pub viewport_size: [u32; 2],
         pub clicked_ui_nodes: Vec<String>,
         pub current_scene_uri: String,
+        pub recent_element_reactions: Vec<engine_element::ReactionEventRecord>,
     }
 
     #[derive(Clone, Debug)]
@@ -128,6 +129,28 @@ mod null_backend {
     #[derive(Clone, Debug)]
     pub enum ScriptWaterAction {
         InjectWave { x: f32, z: f32, radius: f32, amplitude: f32, dir_xz: Option<[f32; 2]> },
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum ScriptElementAction {
+        SetPrimary { entity: EntityId, element: engine_element::ElementType, reset_defaults: bool },
+        SetSecondary { entity: EntityId, element: Option<engine_element::ElementType>, duration_sec: Option<f32> },
+        SetTraits {
+            entity: EntityId,
+            weight: Option<engine_element::WeightClass>,
+            solidified: Option<bool>,
+            combustible: Option<bool>,
+            conductive: Option<bool>,
+            wind_dir: Option<[f32; 3]>,
+            wind_strength: Option<f32>,
+            wind_radius: Option<f32>,
+        },
+        Apply { target: EntityId, applied: engine_element::ElementType, hit_pos: Option<[f32; 3]>, source: Option<EntityId>, wind_dir: Option<[f32; 3]> },
+        DipEntity { caster: EntityId, target: EntityId, hit_pos: Option<[f32; 3]> },
+        DipRay { caster: EntityId, origin: [f32; 3], dir: [f32; 3], max_range: Option<f32> },
+        Cast { caster: EntityId, origin: [f32; 3], dir: [f32; 3] },
+        ClearBrush { caster: EntityId },
+        Spray { element: engine_element::ElementType, origin: [f32; 3], dir: [f32; 3], count: u8, speed: f32, caster: Option<EntityId> },
     }
 
     #[derive(Clone, Debug)]
@@ -242,6 +265,7 @@ mod null_backend {
         pub vfx_actions: Vec<ScriptVfxAction>,
         pub wind_actions: Vec<ScriptWindAction>,
         pub water_actions: Vec<ScriptWaterAction>,
+        pub element_actions: Vec<ScriptElementAction>,
         pub camera_actions: Vec<ScriptCameraAction>,
         pub sequence_actions: Vec<ScriptSequenceAction>,
         pub scene_actions: Vec<ScriptSceneAction>,
@@ -274,6 +298,7 @@ mod null_backend {
             self.vfx_actions.extend(other.vfx_actions);
             self.wind_actions.extend(other.wind_actions);
             self.water_actions.extend(other.water_actions);
+            self.element_actions.extend(other.element_actions);
             self.camera_actions.extend(other.camera_actions);
             self.sequence_actions.extend(other.sequence_actions);
             self.scene_actions.extend(other.scene_actions);

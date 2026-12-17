@@ -18,6 +18,7 @@ engine-terrain.workspace = true
 engine-water.workspace = true
 engine-pcg.workspace = true
 engine-chemistry.workspace = true
+engine-element.workspace = true
 engine-destruct.workspace = true
 engine-gameplay.workspace = true
 engine-audio.workspace = true

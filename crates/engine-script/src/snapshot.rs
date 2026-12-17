@@ -94,6 +94,8 @@ pub struct ScriptRuntimeSnapshot {
     pub viewport_size: [u32; 2],
     pub clicked_ui_nodes: Vec<String>,
     pub current_scene_uri: String,
+    #[serde(default)]
+    pub recent_element_reactions: Vec<engine_element::ReactionEventRecord>,
 }
 
 impl Default for ScriptRuntimeSnapshot {
@@ -115,6 +117,7 @@ impl Default for ScriptRuntimeSnapshot {
             viewport_size: [640, 360],
             clicked_ui_nodes: Vec::new(),
             current_scene_uri: String::new(),
+            recent_element_reactions: Vec::new(),
         }
     }
 }

@@ -52,6 +52,7 @@ pub const BRIDGE_FEAT_INPUT: u32 = 1 << 15;
 pub const BRIDGE_FEAT_AUDIO: u32 = 1 << 16;
 pub const BRIDGE_FEAT_DEBUG: u32 = 1 << 17;
 pub const BRIDGE_FEAT_SCENE: u32 = 1 << 18;
+pub const BRIDGE_FEAT_ELEMENT: u32 = 1 << 19;
 pub const BRIDGE_FEAT_ALL: u32 = u32::MAX;
 
 /// Conservatively scan Luau module source ONCE at load time to detect which `FrameBridge`
@@ -118,6 +119,9 @@ pub fn scan_source_bridge_features(source: &str) -> u32 {
     if source.contains("scene") {
         f |= BRIDGE_FEAT_SCENE;
     }
+    if source.contains("element") {
+        f |= BRIDGE_FEAT_ELEMENT | BRIDGE_FEAT_WORLD;
+    }
     f
 }
 
@@ -144,6 +148,9 @@ pub struct FrameBridge {
     pub skeletons: HashMap<EntityId, SkeletonComp>,
     pub terrains: Vec<(EntityId, Mat4, TerrainComp)>,
     pub chem_fields: Vec<(EntityId, EnvironmentFieldComp)>,
+    pub elementals: HashMap<EntityId, engine_element::ElementalComp>,
+    pub element_brushes: HashMap<EntityId, engine_element::ElementBrushComp>,
+    pub recent_element_reactions: Vec<engine_element::ReactionEventRecord>,
     pub destruct_snapshots: HashMap<EntityId, (f32, usize)>,
     pub destruct_volumes: HashMap<EntityId, (Mat4, DestructibleVoxelComp)>,
     pub char_snapshots: HashMap<EntityId, CharacterInspectSnapshot>,
@@ -251,6 +258,8 @@ impl FrameBridge {
         let mut skeletons = HashMap::new();
         let mut terrains = Vec::new();
         let mut chem_fields = Vec::new();
+        let mut elementals = HashMap::new();
+        let mut element_brushes = HashMap::new();
         let mut destruct_snapshots = HashMap::new();
         let mut destruct_volumes = HashMap::new();
         let mut char_snapshots = HashMap::new();
@@ -411,6 +420,23 @@ impl FrameBridge {
             chem_fields.sort_unstable_by_key(|(id, _)| id.0);
         }
 
+        if (features & BRIDGE_FEAT_ELEMENT) != 0 {
+            for (_, (&id, el)) in world
+                .ecs
+                .query::<(&EntityId, &engine_element::ElementalComp)>()
+                .iter()
+            {
+                elementals.insert(id, el.clone());
+            }
+            for (_, (&id, br)) in world
+                .ecs
+                .query::<(&EntityId, &engine_element::ElementBrushComp)>()
+                .iter()
+            {
+                element_brushes.insert(id, br.clone());
+            }
+        }
+
         if (features & BRIDGE_FEAT_DESTRUCT) != 0 {
             for (_, (&id, ea, gtr, dv)) in world
                 .ecs
@@ -567,6 +593,9 @@ impl FrameBridge {
             skeletons,
             terrains,
             chem_fields,
+            elementals,
+            element_brushes,
+            recent_element_reactions: Vec::new(),
             destruct_snapshots,
             destruct_volumes,
             char_snapshots,

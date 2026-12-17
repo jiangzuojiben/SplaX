@@ -1,6 +1,7 @@
 use engine_anim::{AnimPlayerComp, BoneSocketComp, SkeletonComp};
 use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
 use engine_chemistry::EnvironmentFieldComp;
+use engine_element::{ElementBrushComp, ElementalComp};
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
     CustomRenderPassComp, DynamicSplatComp, VideoSourceComp,
@@ -535,6 +536,30 @@ impl EnginePlugin for WaterPlugin {
     }
 }
 
+pub struct ElementPlugin;
+impl EnginePlugin for ElementPlugin {
+    fn name(&self) -> &'static str {
+        "element"
+    }
+    fn register_components(&self, reg: &mut ComponentRegistry) {
+        reg.register(
+            TypedComponent::<ElementalComp>::new("elemental", "Elemental", "Gameplay", "⚗")
+                .with_sanitize(ElementalComp::sanitize)
+                .with_reset_runtime(ElementalComp::reset_runtime),
+        );
+        reg.register(
+            TypedComponent::<ElementBrushComp>::new(
+                "element_brush",
+                "ElementBrush",
+                "Gameplay",
+                "🖌",
+            )
+            .with_sanitize(ElementBrushComp::sanitize)
+            .with_reset_runtime(ElementBrushComp::reset_runtime),
+        );
+    }
+}
+
 /// Build the default `PluginRegistry` containing all standard SplaX engine domain plugins.
 pub fn standard_plugin_registry() -> PluginRegistry {
     let mut reg = PluginRegistry::new();
@@ -548,6 +573,7 @@ pub fn standard_plugin_registry() -> PluginRegistry {
     reg.add_plugin(WaterPlugin);
     reg.add_plugin(PcgPlugin);
     reg.add_plugin(ChemistryPlugin);
+    reg.add_plugin(ElementPlugin);
     reg.add_plugin(WindPlugin);
     reg.add_plugin(DestructPlugin);
     reg.add_plugin(GameplayPlugin);

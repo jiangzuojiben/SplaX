@@ -1316,6 +1316,7 @@ dependencies = [
  "engine-debug",
  "engine-destruct",
  "engine-ecs",
+ "engine-element",
  "engine-gameplay",
  "engine-gas",
  "engine-gpu",
@@ -1344,6 +1345,20 @@ dependencies = [
  "serde",
  "serde_json",
  "wgpu",
+]
+
+[[package]]
+name = "engine-element"
+version = "0.7.5"
+dependencies = [
+ "engine-core",
+ "engine-ecs",
+ "engine-gas",
+ "engine-splat",
+ "glam 0.29.3",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1482,6 +1497,7 @@ dependencies = [
  "engine-debug",
  "engine-destruct",
  "engine-ecs",
+ "engine-element",
  "engine-gameplay",
  "engine-gas",
  "engine-gpu",
@@ -1558,6 +1574,7 @@ dependencies = [
  "engine-curve",
  "engine-destruct",
  "engine-ecs",
+ "engine-element",
  "engine-gameplay",
  "engine-gas",
  "engine-input",
@@ -1590,6 +1607,7 @@ dependencies = [
  "engine-debug",
  "engine-destruct",
  "engine-ecs",
+ "engine-element",
  "engine-gameplay",
  "engine-gas",
  "engine-input",

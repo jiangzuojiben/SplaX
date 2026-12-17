@@ -1,0 +1,14 @@
+[package]
+name = "engine-element"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-ecs.workspace = true
+engine-gas.workspace = true
+engine-splat.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
