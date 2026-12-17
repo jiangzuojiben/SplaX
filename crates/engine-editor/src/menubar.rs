@@ -85,7 +85,7 @@ pub const MODULE_LAB_GROUPS: &[(&str, &[(&str, LabTarget)])] = &[
             ("Living World (Integrated)", LabTarget::Preset("living_world")),
             (
                 "Chemistry & Destruct Lab",
-                LabTarget::Preset("chemistry_destruct_lab"),
+                LabTarget::SceneUri("res://scenes/chemistry_destruct_lab.ron"),
             ),
             ("PCG Biomes Lab", LabTarget::Preset("pcg_biomes_lab")),
             ("Wind Field Lab", LabTarget::Preset("wind_field_lab")),

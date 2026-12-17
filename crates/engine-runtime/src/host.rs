@@ -4294,6 +4294,9 @@ impl EngineHost {
             self.apply_script_camera_actions(&out.camera_actions);
             self.apply_script_cinematics_actions(&out.camera_actions, &out.sequence_actions);
         }
+        if !out.wind_actions.is_empty() {
+            self.apply_script_wind_actions(&out.wind_actions);
+        }
         if !out.paint_actions.is_empty() {
             for act in &out.paint_actions {
                 if let Some(mut pw) = self.play_world.take() {

@@ -39,7 +39,10 @@ pub use water_presets::{
     preset_water_night_canal, preset_water_ocean_coast, preset_water_river_waterfall,
     water_showcase_editor_camera, water_showcase_render_settings,
 };
-pub use world_sim_presets::{preset_chemistry_destruct_lab, preset_pcg_biomes_lab};
+pub use world_sim_presets::{
+    chemistry_destruct_lab_editor_camera, chemistry_destruct_lab_render_settings,
+    preset_chemistry_destruct_lab, preset_pcg_biomes_lab,
+};
 
 use engine_ecs::world::GameWorld;
 use engine_scene::ink_studio::import_scene_script;

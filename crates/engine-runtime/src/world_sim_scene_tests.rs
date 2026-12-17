@@ -1,8 +1,9 @@
 use crate::host::EngineHost;
-use engine_chemistry::ElementKind;
+use engine_chemistry::{ElementKind, TAG_STATE_BURNING, TAG_STATE_ELECTRIFIED};
 use engine_command::command::{CommandSource, EngineCommand, EngineQuery};
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{EntityId, GlobalTransform};
+use engine_gas::{AbilitySystemComp, GameplayTag};
 use engine_gpu::context::GpuContext;
 use engine_pcg::{PcgNode, PcgWorldComp, PcgWorldRecipe, ZoneCoord, compile_world_recipe};
 use engine_scene::scene_doc::SceneDoc;
@@ -30,6 +31,7 @@ fn new_headless_host(gpu: &GpuContext) -> EngineHost {
         None,
     );
     host.install_test_samples();
+    host.scripts.set_scripts_root(workspace_root().join("scripts"));
     host
 }
 
@@ -130,6 +132,268 @@ fn render_and_assert_non_black(host: &mut EngineHost, gpu: &GpuContext, label: &
 }
 
 #[test]
+fn chemistry_destruct_lab_luau_controller_passes_syntax_check() {
+    let scripts_root = workspace_root().join("scripts");
+    let rt = engine_script::LuauRuntime::new(&scripts_root).expect("create LuauRuntime");
+    let rel = "behaviors/chemistry_destruct_lab.luau";
+    let path = scripts_root.join(rel);
+    let src = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()));
+    rt.check_syntax(&src, rel)
+        .unwrap_or_else(|e| panic!("Luau syntax error in {rel}: {e}"));
+}
+
+#[test]
+fn chemistry_destruct_lab_hotkeys_1_to_7_wind_camera_and_space_work_in_play() {
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let mut host = new_headless_host(&gpu);
+    load_scene_into_host(&mut host, &gpu, "scenes/chemistry_destruct_lab.ron");
+
+    let bridge_id = find_entity_by_name(&host, "CantileverBridge");
+    let glass_id = find_entity_by_name(&host, "GlassScreen");
+    let metal_id = find_entity_by_name(&host, "MetalConductorPillar");
+    let bridge_before = query_voxel_solids(&mut host, &gpu, bridge_id);
+    let glass_before = query_voxel_solids(&mut host, &gpu, glass_id);
+    let metal_before = query_voxel_solids(&mut host, &gpu, metal_id);
+
+    let dummy_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("chem_hotkey_rt"),
+        size: wgpu::Extent3d {
+            width: 320,
+            height: 200,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let dummy_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let step_studio_frame = |host: &mut EngineHost, key: Option<&str>| {
+        if let Some(k) = key {
+            host.input.press_key(k);
+        }
+        host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 320, 200);
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("chem_hotkey_step"),
+            });
+        host.encode_render_to_view(&gpu.device, &gpu.queue, &mut enc, &dummy_view);
+        gpu.queue.submit(Some(enc.finish()));
+        if let Some(k) = key {
+            host.input.release_key(k);
+        }
+    };
+
+    host.enter_play();
+    step_studio_frame(&mut host, None);
+    step_studio_frame(&mut host, None);
+
+    // Key '1': Bay 1 Pyro-Oil ignition
+    step_studio_frame(&mut host, Some("1"));
+    for _ in 0..8 {
+        step_studio_frame(&mut host, None);
+    }
+    let s1 = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: -3.1,
+            z: -0.9,
+        },
+    );
+    assert!(
+        s1["cell"]["burn"].as_f64().unwrap_or(0.0) > 0.25,
+        "Key '1' must ignite Bay 1 Oil Trench: {s1}"
+    );
+
+    // Key '2': Bay 2 Wildfire ignition
+    step_studio_frame(&mut host, Some("2"));
+    for _ in 0..6 {
+        step_studio_frame(&mut host, None);
+    }
+    let s2 = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: -4.0,
+            z: 1.8,
+        },
+    );
+    assert!(
+        s2["cell"]["burn"].as_f64().unwrap_or(0.0) > 0.25,
+        "Key '2' must ignite Bay 2 DryGrassMeadow: {s2}"
+    );
+
+    // Key '3': Bay 2 Water quench
+    step_studio_frame(&mut host, Some("3"));
+    for _ in 0..4 {
+        step_studio_frame(&mut host, None);
+    }
+    let s3 = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: -3.4,
+            z: 1.8,
+        },
+    );
+    assert!(
+        s3["cell"]["moisture"].as_f64().unwrap_or(0.0) > 0.5,
+        "Key '3' must douse Bay 2 meadow with Water: {s3}"
+    );
+
+    // Key '4': Bay 3 Cryo-Thermal toggle (fire melt -> frost freeze)
+    step_studio_frame(&mut host, Some("4"));
+    step_studio_frame(&mut host, None);
+    let s4_hot = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: -0.35,
+            z: 1.65,
+        },
+    );
+    assert!(
+        s4_hot["cell"]["temperature"].as_f64().unwrap_or(0.0) > 100.0,
+        "1st press of Key '4' must heat/melt Bay 3 IceBlock: {s4_hot}"
+    );
+    step_studio_frame(&mut host, Some("4"));
+    for _ in 0..10 {
+        step_studio_frame(&mut host, None);
+    }
+    let s4_cold = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: 1.45,
+            z: 1.70,
+        },
+    );
+    assert!(
+        s4_cold["cell"]["frost"].as_f64().unwrap_or(0.0) > 0.15,
+        "2nd press of Key '4' must freeze WaterPoolA edge: {s4_cold}"
+    );
+
+    // Key '5': Bay 4 Electro-Hydro zap (conducts to ChemDummy_Conductor, blocked at Dry Gap)
+    step_studio_frame(&mut host, Some("5"));
+    for _ in 0..4 {
+        step_studio_frame(&mut host, None);
+    }
+    let s5_cond = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: 2.95,
+            z: 1.70,
+        },
+    );
+    let s5_insul = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: 4.75,
+            z: 1.70,
+        },
+    );
+    assert!(
+        s5_cond["cell"]["charge"].as_f64().unwrap_or(0.0) > 0.12,
+        "Key '5' must electrify ChemDummy_Conductor: {s5_cond}"
+    );
+    assert!(
+        s5_insul["cell"]["charge"].as_f64().unwrap_or(1.0) < 1e-4,
+        "Key '5' must remain blocked by Dry Insulator Gap: {s5_insul}"
+    );
+
+    // Key '6': Bay 4 Water Bridge over Dry Insulator Gap + Re-Zap -> reaches WaterPoolB!
+    step_studio_frame(&mut host, Some("6"));
+    for _ in 0..8 {
+        step_studio_frame(&mut host, None);
+    }
+    let s6_pool_b = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: 4.55,
+            z: 1.70,
+        },
+    );
+    assert!(
+        s6_pool_b["cell"]["charge"].as_f64().unwrap_or(0.0) > 0.08,
+        "Key '6' must bridge dry gap with water and conduct charge into WaterPoolB: {s6_pool_b}"
+    );
+
+    // Key '7': Bay 5 Destructibles demo (severs CantileverBridge, shatters GlassScreen, Metal stays intact)
+    step_studio_frame(&mut host, Some("7"));
+    for _ in 0..4 {
+        step_studio_frame(&mut host, None);
+    }
+    let bridge_after = query_voxel_solids(&mut host, &gpu, bridge_id);
+    let glass_after = query_voxel_solids(&mut host, &gpu, glass_id);
+    let metal_after = query_voxel_solids(&mut host, &gpu, metal_id);
+    assert!(
+        bridge_after < bridge_before,
+        "Key '7' must sever CantileverBridge: before={bridge_before}, after={bridge_after}"
+    );
+    assert!(
+        glass_after < glass_before,
+        "Key '7' must shatter GlassScreen: before={glass_before}, after={glass_after}"
+    );
+    assert_eq!(
+        metal_after, metal_before,
+        "Key '7' power 1.4 blast must leave MetalConductorPillar intact"
+    );
+
+    // Key 'W': Wind mode switch (2.2 -> 5.5 m/s)
+    step_studio_frame(&mut host, Some("w"));
+    step_studio_frame(&mut host, None);
+    assert!(
+        (host.wind_state.config.global_speed - 5.5).abs() < 0.1,
+        "Key 'W' must switch wind speed from 2.2 to 5.5 m/s, got {}",
+        host.wind_state.config.global_speed
+    );
+
+    // Key 'C': Cycle camera -> Cam_PyroOil (Perspective)
+    step_studio_frame(&mut host, Some("c"));
+    step_studio_frame(&mut host, None);
+    assert_eq!(
+        host.effective_camera().projection,
+        engine_core::camera::ProjectionMode::Perspective,
+        "Key 'C' must switch from orthographic MainCamera to perspective Cam_PyroOil"
+    );
+
+    // Ensure ZERO Luau script errors occurred across all hotkey invocations!
+    let err_logs: Vec<_> = host
+        .scripts
+        .logs
+        .iter()
+        .filter(|e| e.level == engine_script::ScriptLogLevel::Error)
+        .collect();
+    assert!(
+        err_logs.is_empty(),
+        "Hotkeys 1-7 / W / C must execute with ZERO Luau errors, got: {err_logs:?}"
+    );
+
+    host.stop_play();
+}
+
+#[test]
 fn chemistry_destruct_lab_scene_reactions_ice_melt_chain_blast_and_rollback() {
     let gpu = match GpuContext::new_headless() {
         Ok(g) => g,
@@ -140,16 +404,32 @@ fn chemistry_destruct_lab_scene_reactions_ice_melt_chain_blast_and_rollback() {
     load_scene_into_host(&mut host, &gpu, "scenes/chemistry_destruct_lab.ron");
 
     let edit_entity_count = host.state.world.entity_count();
+    let floor_id = find_entity_by_name(&host, "LabArenaFloor");
     let barrel_a_id = find_entity_by_name(&host, "OilBarrelA");
     let barrel_b_id = find_entity_by_name(&host, "OilBarrelB");
     let ice_id = find_entity_by_name(&host, "IceBlock");
     let metal_id = find_entity_by_name(&host, "MetalConductorPillar");
+    let _conduit_id = find_entity_by_name(&host, "MetalConduitBar");
     let glass_id = find_entity_by_name(&host, "GlassScreen");
     let bridge_id = find_entity_by_name(&host, "CantileverBridge");
     let _stone_id = find_entity_by_name(&host, "StoneArchWall");
     let _crate_id = find_entity_by_name(&host, "CrateStack");
     let _statue_id = find_entity_by_name(&host, "DestructibleStatue");
     let _chem_id = find_entity_by_name(&host, "LabChemistryField");
+    let _wind_id = find_entity_by_name(&host, "LabWindField");
+    let _ctrl_id = find_entity_by_name(&host, "LabController");
+    let dummy_fire_id = find_entity_by_name(&host, "ChemDummy_Fire");
+    let dummy_cond_id = find_entity_by_name(&host, "ChemDummy_Conductor");
+    let dummy_insul_id = find_entity_by_name(&host, "ChemDummy_Insulated");
+
+    // Verify LabArenaFloor uses TerrainComp so chemistry_surface.wgsl paints live ground effects
+    {
+        let floor_e = host.state.world.hecs_entity(floor_id).expect("floor hecs");
+        assert!(
+            host.state.world.ecs.get::<&TerrainComp>(floor_e).is_ok(),
+            "LabArenaFloor must have TerrainComp for GPU chemistry surface tinting"
+        );
+    }
 
     let barrel_a_edit = query_voxel_solids(&mut host, &gpu, barrel_a_id);
     let barrel_b_edit = query_voxel_solids(&mut host, &gpu, barrel_b_id);
@@ -173,6 +453,9 @@ fn chemistry_destruct_lab_scene_reactions_ice_melt_chain_blast_and_rollback() {
     let metal_pos = entity_world_pos(&host, metal_id);
     let glass_pos = entity_world_pos(&host, glass_id);
     let bridge_pos = entity_world_pos(&host, bridge_id);
+    let dummy_fire_pos = entity_world_pos(&host, dummy_fire_id);
+    let dummy_cond_pos = entity_world_pos(&host, dummy_cond_id);
+    let dummy_insul_pos = entity_world_pos(&host, dummy_insul_id);
 
     // 1. Enter Play mode -> verify chemistry field pre-seeding & GPU chemistry surface activation
     host.enter_play();
@@ -187,6 +470,11 @@ fn chemistry_destruct_lab_scene_reactions_ice_melt_chain_blast_and_rollback() {
         host.chemistry_surface.dispatch_count() > 0,
         "chemistry_surface.wgsl must dispatch in Play mode"
     );
+    assert!(
+        host.chemistry_surface.total_meta() > 3000,
+        "GpuChemistrySurface must bind TerrainComp LabArenaFloor + voxels (got {} meta entries)",
+        host.chemistry_surface.total_meta()
+    );
 
     let chem_initial = query_json(&mut host, &gpu, EngineQuery::ChemistryInspect { entity: None });
     assert!(
@@ -195,18 +483,18 @@ fn chemistry_destruct_lab_scene_reactions_ice_melt_chain_blast_and_rollback() {
     );
     assert!(
         chem_initial["wet_cells"].as_u64().unwrap_or(0) > 0,
-        "Lab must pre-seed standing water puddle: {chem_initial}"
+        "Lab must pre-seed standing water pools: {chem_initial}"
     );
     assert!(
         chem_initial["frozen_cells"].as_u64().unwrap_or(0) > 0,
-        "Lab must pre-seed frost patch under IceBlock: {chem_initial}"
+        "Lab must pre-seed frost basin under IceBlock: {chem_initial}"
     );
     assert!(
         chem_initial["conductive_cells"].as_u64().unwrap_or(0) > 0,
-        "MetalConductorPillar must seed conductive cells: {chem_initial}"
+        "MetalConductorPillar & MetalConduitBar must seed conductive cells: {chem_initial}"
     );
 
-    // 2. Inject Fire near OilBarrelA & IceBlock -> verify oil ignition, chain detonation & Ice melting!
+    // 2. Bay 1 & Bay 3: Inject Fire near OilBarrelA & IceBlock -> verify oil ignition, chain blast & Ice melting!
     host.execute_command(
         &gpu.device,
         &gpu.queue,
@@ -273,48 +561,100 @@ fn chemistry_destruct_lab_scene_reactions_ice_melt_chain_blast_and_rollback() {
         "Igniting OilBarrelA must burn/detonate its voxels: before={barrel_a_edit}, after={barrel_a_after_fire}"
     );
 
-    // 3. Dry grass fire -> Water extinguish + steam quench, plus wet puddle chain lightning conductivity!
+    // Bay 3 reverse phase transition: Frost freezes wet corner of WaterPoolA (`Frozen`)
     host.execute_command(
         &gpu.device,
         &gpu.queue,
         CommandSource::Cli,
         EngineCommand::ChemistryInject {
             entity: None,
-            pos_xz: [-3.0, 0.0],
-            radius: 0.9,
-            element: ElementKind::Fire,
-            strength: 1.3,
+            pos_xz: [1.25, 0.95],
+            radius: 0.65,
+            element: ElementKind::Frost,
+            strength: 1.5,
             edit_persistent: false,
         },
         None,
     )
-    .expect("ignite dry fuel patch");
+    .expect("inject frost on WaterPoolA corner");
     host.execute_command(
         &gpu.device,
         &gpu.queue,
         CommandSource::Cli,
         EngineCommand::ChemistryStep {
-            steps: 6,
+            steps: 14,
+            dt: Some(1.0 / 25.0),
+            edit_persistent: false,
+        },
+        None,
+    )
+    .expect("step water freezing");
+    let frozen_pool = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: 1.25,
+            z: 0.95,
+        },
+    );
+    assert!(
+        frozen_pool["cell"]["frost"].as_f64().unwrap_or(0.0) > 0.35,
+        "Frost on wet WaterPoolA must freeze into ice crust: {frozen_pool}"
+    );
+
+    // 3. Bay 2: Downwind grass wildfire + GAS State.Burning + Water steam extinguish + K.ecology regrowth
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::ChemistryInject {
+            entity: None,
+            pos_xz: [dummy_fire_pos.x - 0.8, dummy_fire_pos.z],
+            radius: 0.95,
+            element: ElementKind::Fire,
+            strength: 1.4,
+            edit_persistent: false,
+        },
+        None,
+    )
+    .expect("ignite dry grass meadow upwind of ChemDummy_Fire");
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::ChemistryStep {
+            steps: 22,
             dt: Some(1.0 / 20.0),
             edit_persistent: false,
         },
         None,
     )
-    .expect("step dry fuel fire");
+    .expect("step downwind wildfire");
+    host.step_sim(4, Some(1.0 / 60.0));
 
     let burning_sample = query_json(
         &mut host,
         &gpu,
         EngineQuery::ChemistrySample {
             entity: None,
-            x: -3.0,
-            z: 0.0,
+            x: dummy_fire_pos.x,
+            z: dummy_fire_pos.z,
         },
     );
     assert!(
         burning_sample["cell"]["burn"].as_f64().unwrap_or(0.0) > 0.2,
-        "Dry fuel patch should be actively burning before water douse: {burning_sample}"
+        "Downwind wildfire must reach ChemDummy_Fire before water douse: {burning_sample}"
     );
+    {
+        let pw = host.play_world.as_ref().expect("play_world");
+        let e = pw.hecs_entity(dummy_fire_id).expect("ChemDummy_Fire hecs");
+        let asc = pw.ecs.get::<&AbilitySystemComp>(e).expect("ChemDummy_Fire ASC");
+        assert!(
+            asc.has_tag(&GameplayTag::new(TAG_STATE_BURNING)),
+            "ChemDummy_Fire must automatically acquire State.Burning GAS tag during wildfire"
+        );
+    }
 
     // Douse with Water -> quenches flames cleanly & drops temperature below ignition
     host.execute_command(
@@ -323,21 +663,21 @@ fn chemistry_destruct_lab_scene_reactions_ice_melt_chain_blast_and_rollback() {
         CommandSource::Cli,
         EngineCommand::ChemistryInject {
             entity: None,
-            pos_xz: [-3.0, 0.0],
-            radius: 1.6,
+            pos_xz: [dummy_fire_pos.x - 0.4, dummy_fire_pos.z],
+            radius: 2.0,
             element: ElementKind::Water,
             strength: 1.6,
             edit_persistent: false,
         },
         None,
     )
-    .expect("douse burning fuel with Water");
+    .expect("douse burning meadow with Water");
     host.execute_command(
         &gpu.device,
         &gpu.queue,
         CommandSource::Cli,
         EngineCommand::ChemistryStep {
-            steps: 14,
+            steps: 18,
             dt: Some(1.0 / 20.0),
             edit_persistent: false,
         },
@@ -350,8 +690,8 @@ fn chemistry_destruct_lab_scene_reactions_ice_melt_chain_blast_and_rollback() {
         &gpu,
         EngineQuery::ChemistrySample {
             entity: None,
-            x: -3.0,
-            z: 0.0,
+            x: dummy_fire_pos.x - 0.6,
+            z: dummy_fire_pos.z,
         },
     );
     assert!(
@@ -363,34 +703,81 @@ fn chemistry_destruct_lab_scene_reactions_ice_melt_chain_blast_and_rollback() {
         "Water + steam vaporization must cool cell below ignition: {quenched_sample}"
     );
 
-    // Inject Electricity at west edge of the water puddle -> conducts to MetalConductorPillar!
+    // Damp quiet scorched cell -> verify K.ecology char fade & fuel regrowth
+    let char_before = quenched_sample["cell"]["char_ash"].as_f64().unwrap_or(0.0);
+    let fuel_before = quenched_sample["cell"]["fuel"].as_f64().unwrap_or(1.0);
     host.execute_command(
         &gpu.device,
         &gpu.queue,
         CommandSource::Cli,
         EngineCommand::ChemistryInject {
             entity: None,
-            pos_xz: [1.0, metal_pos.z],
-            radius: 0.55,
-            element: ElementKind::Electricity,
-            strength: 1.2,
+            pos_xz: [dummy_fire_pos.x - 0.6, dummy_fire_pos.z],
+            radius: 1.4,
+            element: ElementKind::Water,
+            strength: 0.8,
             edit_persistent: false,
         },
         None,
     )
-    .expect("inject electricity into water puddle");
+    .expect("keep scorched meadow damp for K.ecology regrowth");
     host.execute_command(
         &gpu.device,
         &gpu.queue,
         CommandSource::Cli,
         EngineCommand::ChemistryStep {
-            steps: 2,
+            steps: 35,
+            dt: Some(0.10),
+            edit_persistent: false,
+        },
+        None,
+    )
+    .expect("step K.ecology regrowth");
+    let regrown_sample = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: dummy_fire_pos.x - 0.6,
+            z: dummy_fire_pos.z,
+        },
+    );
+    let char_after = regrown_sample["cell"]["char_ash"].as_f64().unwrap_or(1.0);
+    let fuel_after = regrown_sample["cell"]["fuel"].as_f64().unwrap_or(0.0);
+    assert!(
+        char_after < char_before || fuel_after > fuel_before,
+        "Damp quiet meadow must exhibit K.ecology regrowth: before=(char={char_before:.3},fuel={fuel_before:.3}) after=(char={char_after:.3},fuel={fuel_after:.3})"
+    );
+
+    // 4. Bay 4: Wet+Metal conduction bridge vs Dry Insulator Stone Gap + Water bridging!
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::ChemistryInject {
+            entity: None,
+            pos_xz: [1.15, metal_pos.z],
+            radius: 0.65,
+            element: ElementKind::Electricity,
+            strength: 1.5,
+            edit_persistent: false,
+        },
+        None,
+    )
+    .expect("inject electricity into WaterPoolA");
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::ChemistryStep {
+            steps: 3,
             dt: Some(1.0 / 30.0),
             edit_persistent: false,
         },
         None,
     )
     .expect("step chain lightning conduction");
+    host.step_sim(2, Some(1.0 / 60.0));
 
     let metal_elec_sample = query_json(
         &mut host,
@@ -407,10 +794,111 @@ fn chemistry_destruct_lab_scene_reactions_ice_melt_chain_blast_and_rollback() {
     );
     assert!(
         metal_elec_sample["cell"]["charge"].as_f64().unwrap_or(0.0) > 0.12,
-        "Electricity must conduct across wet puddle to MetalConductorPillar: {metal_elec_sample}"
+        "Electricity must conduct across WaterPoolA to MetalConductorPillar: {metal_elec_sample}"
     );
 
-    // 4. DestructBlast on ExplicitCoords CantileverBridge, OilBarrel pair & hardness-gated Glass vs Metal
+    let cond_dummy_sample = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: dummy_cond_pos.x,
+            z: dummy_cond_pos.z,
+        },
+    );
+    assert!(
+        cond_dummy_sample["cell"]["charge"].as_f64().unwrap_or(0.0) > 0.12,
+        "Electricity must conduct across MetalConduitBar to ChemDummy_Conductor: {cond_dummy_sample}"
+    );
+
+    let insul_dummy_sample = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: dummy_insul_pos.x,
+            z: dummy_insul_pos.z,
+        },
+    );
+    assert!(
+        insul_dummy_sample["cell"]["charge"].as_f64().unwrap_or(1.0) < 1e-4,
+        "Dry InsulatorStoneRock barrier must completely insulate WaterPoolB & ChemDummy_Insulated: {insul_dummy_sample}"
+    );
+
+    {
+        let pw = host.play_world.as_ref().expect("play_world");
+        let cond_e = pw.hecs_entity(dummy_cond_id).expect("ChemDummy_Conductor hecs");
+        let cond_asc = pw.ecs.get::<&AbilitySystemComp>(cond_e).expect("cond ASC");
+        assert!(
+            cond_asc.has_tag(&GameplayTag::new(TAG_STATE_ELECTRIFIED)),
+            "ChemDummy_Conductor must acquire State.Electrified GAS tag"
+        );
+        let insul_e = pw.hecs_entity(dummy_insul_id).expect("ChemDummy_Insulated hecs");
+        let insul_asc = pw.ecs.get::<&AbilitySystemComp>(insul_e).expect("insul ASC");
+        assert!(
+            !insul_asc.has_tag(&GameplayTag::new(TAG_STATE_ELECTRIFIED)),
+            "ChemDummy_Insulated behind dry barrier must NOT be electrified"
+        );
+    }
+
+    // Pour Water across InsulatorStoneRock gap and re-zap -> charge now crosses into WaterPoolB!
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::ChemistryInject {
+            entity: None,
+            pos_xz: [3.75, metal_pos.z],
+            radius: 0.95,
+            element: ElementKind::Water,
+            strength: 1.6,
+            edit_persistent: false,
+        },
+        None,
+    )
+    .expect("bridge dry insulator gap with Water");
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::ChemistryInject {
+            entity: None,
+            pos_xz: [1.15, metal_pos.z],
+            radius: 0.65,
+            element: ElementKind::Electricity,
+            strength: 1.6,
+            edit_persistent: false,
+        },
+        None,
+    )
+    .expect("re-inject electricity after water bridging");
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::ChemistryStep {
+            steps: 5,
+            dt: Some(1.0 / 30.0),
+            edit_persistent: false,
+        },
+        None,
+    )
+    .expect("step bridged conduction");
+    let bridged_pool_b = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: 4.55,
+            z: metal_pos.z,
+        },
+    );
+    assert!(
+        bridged_pool_b["cell"]["charge"].as_f64().unwrap_or(0.0) > 0.08,
+        "Pouring Water over InsulatorStoneRock must bridge electricity into WaterPoolB: {bridged_pool_b}"
+    );
+
+    // 5. Bay 5: DestructBlast on ExplicitCoords CantileverBridge, OilBarrel pair & hardness-gated Glass vs Metal
     let entities_before_bridge_blast = host.play_world.as_ref().unwrap().entity_count();
     host.execute_command(
         &gpu.device,
@@ -508,10 +996,10 @@ fn chemistry_destruct_lab_scene_reactions_ice_melt_chain_blast_and_rollback() {
         "Power 1.4 blast must leave MetalConductorPillar (hardness 4.5) 100% intact"
     );
 
-    // 5. Render non-black RGBA8 frame of the live Play arena
+    // 6. Render non-black RGBA8 frame of the live Play arena
     render_and_assert_non_black(&mut host, &gpu, "chemistry_destruct_lab_play");
 
-    // 6. SceneDoc sparse overrides RON roundtrip on damaged Play world
+    // 7. SceneDoc sparse overrides RON roundtrip on damaged Play world
     let bridge_before_ron = query_voxel_solids(&mut host, &gpu, bridge_id);
     assert!(bridge_before_ron < bridge_edit);
     let damaged_doc = SceneDoc::from_world(host.play_world.as_ref().expect("play_world"));
@@ -549,7 +1037,7 @@ fn chemistry_destruct_lab_scene_reactions_ice_melt_chain_blast_and_rollback() {
         "SceneDoc RON roundtrip must preserve exact carved voxel count"
     );
 
-    // 7. Stop Play -> verify 100% lossless rollback of all voxel counts & entity count!
+    // 8. Stop Play -> verify 100% lossless rollback of all voxel counts & entity count!
     host.stop_play();
     host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
 

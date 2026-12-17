@@ -37,7 +37,7 @@
 | MPM Stress Lab | [mpm_stress_lab.ron](res://scenes/mpm_stress_lab.ron) | [mpm_stress_lab.md](res://Contents/scenes/mpm_stress_lab.md) | 全材质高压舱、可撕裂布料、4 类力场（旋涡/爆炸/重力区/强风） |
 | Terrain Valley | [terrain_valley.ron](res://scenes/terrain_valley.ron) | [terrain_valley.md](res://Contents/scenes/terrain_valley.md) | 高度场地形笔刷雕刻、CSG 拱门、地形流体河道、角色与 MPM 交互 |
 | Living World (Integrated) | [living_world.ron](res://scenes/living_world.ron) | [living_world.md](res://Contents/scenes/living_world.md) | 全系统集成：PCG 地形 + 化学反应场 + 可破坏体素建筑 + 元素技能 |
-| Chemistry & Destruct Lab | [chemistry_destruct_lab.ron](res://scenes/chemistry_destruct_lab.ron) | [chemistry_destruct_lab.md](res://Contents/scenes/chemistry_destruct_lab.md) | 元素化学场（火/水/冰/电/油）、冰块融化、悬臂桥锚点坍塌与连锁爆破 |
+| Chemistry & Destruct Lab | [chemistry_destruct_lab.ron](res://scenes/chemistry_destruct_lab.ron) | [chemistry_destruct_lab.md](res://Contents/scenes/chemistry_destruct_lab.md) | 5 舱模块化 `TerrainComp` 元素化学台面（火/油/水/冰/电/风/焦土再生、绝缘断口架桥、GAS 状态假人）与体素破坏硬度/悬臂锚点坍塌 |
 | PCG Biomes Lab | [pcg_biomes_lab.ron](res://scenes/pcg_biomes_lab.ron) | [pcg_biomes_lab.md](res://Contents/scenes/pcg_biomes_lab.md) | 多生态区 PCG 世界图编译、地形生成与程序化物件散布 |
 | Wind Field Lab | [wind_field_lab.ron](res://scenes/wind_field_lab.ron) | [wind_field_lab.md](res://Contents/scenes/wind_field_lab.md) | 战神式 3D 欧拉风场、6 类 Wind Motors、植被弹簧阻尼圆弧弯曲、MPM 战旗/雪、VFX 飘叶与风丝、化学热上升气流 |
 | Water Showcase 1: Ocean Coast | [water_ocean_coast.ron](res://scenes/water_ocean_coast.ron) | [water_ocean_coast.md](res://Contents/scenes/water_ocean_coast.md) | 512×512 `GpuClipmapSplats` 海岸地形、3-Cascade JONSWAP FFT 海浪、Yuksel Wave Particles、巡航浮力艇 Kelvin 尾迹与海风耦合 |

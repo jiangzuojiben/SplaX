@@ -397,6 +397,7 @@ fn infra_splaxpak_cooked_bundle_and_user_save_roundtrip() {
         target_label: Some("windows".into()),
         app_version: Some("1.0.0".into()),
         format_version: 2,
+        ..Default::default()
     };
     let pak_path = tmp_dir.join("infra_lab.splaxpak");
     let report = pack_directory_with_options(&proj_dir, &pak_path, &cook_opts)
