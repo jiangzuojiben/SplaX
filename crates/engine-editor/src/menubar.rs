@@ -2,11 +2,10 @@
 
 use crate::actor_catalog::actor_catalog;
 use crate::content_browser::ContentBrowserState;
-use crate::i18n::{UiLanguage, draw_compact_language_toggle, draw_language_menu_items, set_and_save_language, t, tf};
+use crate::i18n::{UiLanguage, draw_language_menu_items, set_and_save_language, t, tf};
 use crate::icons::{self, IconKind};
-use crate::layout::{EditorTab, WorkspacePreset, is_tab_open};
+use crate::layout::{EditorTab, LayoutMenuState, WorkspacePreset, is_tab_open, named_layouts_dir};
 use crate::living_world_tools::ViewportToolTab;
-use crate::outliner::draw_quick_add_actor_menu_contents;
 use crate::project_panel::ProjectUiState;
 use crate::shell::PlayTool;
 use crate::theme;
@@ -213,6 +212,11 @@ pub struct MenuBarActions {
     pub focus_tab: Option<EditorTab>,
     pub save_layout: bool,
     pub reset_layout: bool,
+    pub save_named_layout: Option<String>,
+    pub load_named_layout: Option<String>,
+    pub delete_named_layout: Option<String>,
+    pub load_layout_file: Option<PathBuf>,
+    pub export_layout_file: Option<PathBuf>,
     pub toggle_content_drawer: bool,
     pub toggle_log_drawer: bool,
     pub open_command_palette: bool,
@@ -242,6 +246,7 @@ pub fn draw_menu_bar(
     dock_state: &DockState<EditorTab>,
     selected_entity: Option<EntityId>,
     project_ui: &mut ProjectUiState,
+    layout_ui: &mut LayoutMenuState,
     export_gltf_mode: &mut GltfExportMode,
     ipc_endpoint: &str,
     recent_scenes: &[PathBuf],
@@ -847,11 +852,178 @@ pub fn draw_menu_bar(
             }
         });
 
-        // Right-aligned Language toggle + Project name & IPC endpoint pill
+        // Right-aligned Window Layout Save/Load Menu + IPC endpoint + Project name
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(new_lang) = draw_compact_language_toggle(ui, project_root.as_deref()) {
-                out.status_message = Some(tf("menu.interface_language_switched_native_label", &[("native_label", &new_lang.native_label())]) /* Interface language switched to: {native_label} */);
-            }
+            layout_ui.ensure_scanned(project_root.as_deref());
+            let layout_btn_text = if let Some(ref active) = layout_ui.active_layout_name {
+                tf(
+                    "menu.layout.button_named",
+                    &[("name", active)],
+                ) /* Layout: {name} */
+            } else {
+                t("menu.layout.button") /* Layout */.to_string()
+            };
+            ui.menu_button(
+                egui::RichText::new(format!("{layout_btn_text} ▾"))
+                    .size(11.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+                |ui| {
+                    ui.set_min_width(250.0);
+
+                    if ui
+                        .button(t("menu.layout.save_current") /* Save Current Layout */)
+                        .clicked()
+                    {
+                        out.save_layout = true;
+                        ui.close_menu();
+                    }
+
+                    // Inline Save Named Layout row
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut layout_ui.save_name_draft)
+                                .hint_text(t("menu.layout.name_hint") /* New layout name... */)
+                                .desired_width(155.0),
+                        );
+                        let enter_pressed = resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let can_save = !layout_ui.save_name_draft.trim().is_empty();
+                        if ui
+                            .add_enabled(
+                                can_save,
+                                egui::Button::new(t("menu.layout.save_as_btn") /* Save As */),
+                            )
+                            .clicked()
+                            || (enter_pressed && can_save)
+                        {
+                            let name = layout_ui.save_name_draft.trim().to_string();
+                            layout_ui.save_name_draft.clear();
+                            out.save_named_layout = Some(name);
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(t("menu.layout.saved_heading") /* Saved Layouts */)
+                            .size(10.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    if layout_ui.saved_layouts_cache.is_empty() {
+                        ui.label(
+                            egui::RichText::new(t("menu.layout.none_saved") /* No saved layouts yet */)
+                                .size(11.0)
+                                .italics()
+                                .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        let names = layout_ui.saved_layouts_cache.clone();
+                        for name in names {
+                            let is_active =
+                                layout_ui.active_layout_name.as_deref() == Some(name.as_str());
+                            ui.horizontal(|ui| {
+                                let label = if is_active {
+                                    format!("✓ {name}")
+                                } else {
+                                    format!("   {name}")
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(label).color(if is_active {
+                                                theme::ACCENT_BLUE
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            }),
+                                        )
+                                        .min_size(egui::vec2(196.0, 20.0))
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    out.load_named_layout = Some(name.clone());
+                                    ui.close_menu();
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("×")
+                                            .on_hover_text(
+                                                t("menu.layout.delete_tip") /* Delete this saved layout */,
+                                            )
+                                            .clicked()
+                                        {
+                                            out.delete_named_layout = Some(name.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    }
+
+                    ui.separator();
+                    if ui
+                        .button(t("menu.layout.load_from_file") /* Load Layout from File... */)
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        let mut dlg = rfd::FileDialog::new()
+                            .add_filter(t("menu.layout.file_filter") /* SplaX Layout (.ron) */, &["ron"]);
+                        if let Some(dir) = named_layouts_dir(project_root.as_deref()) {
+                            if dir.is_dir() {
+                                dlg = dlg.set_directory(dir);
+                            }
+                        }
+                        if let Some(p) = dlg.pick_file() {
+                            out.load_layout_file = Some(p);
+                        }
+                    }
+                    if ui
+                        .button(t("menu.layout.export_to_file") /* Export Layout to File... */)
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        let mut dlg = rfd::FileDialog::new()
+                            .set_file_name("studio_layout.ron")
+                            .add_filter(t("menu.layout.file_filter") /* SplaX Layout (.ron) */, &["ron"]);
+                        if let Some(dir) = named_layouts_dir(project_root.as_deref()) {
+                            if dir.is_dir() {
+                                dlg = dlg.set_directory(dir);
+                            }
+                        }
+                        if let Some(p) = dlg.save_file() {
+                            out.export_layout_file = Some(p);
+                        }
+                    }
+
+                    ui.separator();
+                    ui.menu_button(
+                        t("menu.layout.builtin_presets") /* Built-in Presets */,
+                        |ui| {
+                            ui.set_min_width(210.0);
+                            for &preset in WorkspacePreset::ALL {
+                                if ui
+                                    .button(preset.label())
+                                    .on_hover_text(preset.description())
+                                    .clicked()
+                                {
+                                    out.switch_preset = Some(preset);
+                                    ui.close_menu();
+                                }
+                            }
+                        },
+                    );
+                    if ui
+                        .button(t("menu.layout.reset_default") /* Reset to Default Layout */)
+                        .clicked()
+                    {
+                        out.reset_layout = true;
+                        ui.close_menu();
+                    }
+                },
+            );
             ui.separator();
             if !ipc_endpoint.is_empty() {
                 ui.label(
@@ -871,17 +1043,11 @@ pub fn draw_menu_bar(
 }
 
 /// Draw the UE5-style Main Toolbar directly below the menu bar.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_main_toolbar(
     ui: &mut egui::Ui,
     host: &EngineHost,
-    viewport_tool_tab: ViewportToolTab,
     play_tool: PlayTool,
-    selected_entity: Option<EntityId>,
-    quick_add_search: &mut String,
     project_ui: &mut ProjectUiState,
-    scene_closed: bool,
-    has_unsaved_changes: bool,
     out: &mut MenuBarActions,
 ) {
     let mode = host.mode;
@@ -906,138 +1072,7 @@ pub fn draw_main_toolbar(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
 
-        // ── Left Group: Active Scene Lifecycle | Save | Editor Mode ▾ | + Add ▾ | Undo / Redo ──
-        let project_root = host.project.vfs.project_root().map(std::path::Path::to_path_buf);
-        ui.add_enabled_ui(!is_playing, |ui| {
-            if icons::icon_label_button(
-                ui,
-                IconKind::Plus,
-                theme::ACCENT_BLUE,
-                t("toolbar.new_scene") /* New */,
-                false,
-            )
-            .on_hover_text(t("toolbar.new_scene_tooltip") /* New Scene (Ctrl+N) */)
-            .clicked()
-            {
-                out.open_new_scene_dialog = true;
-            }
-            if icons::icon_label_button(
-                ui,
-                IconKind::FolderOpen,
-                theme::TEXT_SECONDARY,
-                t("toolbar.open_scene") /* Open */,
-                false,
-            )
-            .on_hover_text(t("toolbar.open_scene_tooltip") /* Open Scene File (Ctrl+O) */)
-            .clicked()
-            {
-                let mut dlg = rfd::FileDialog::new()
-                    .add_filter(t("menu.ron_scene") /* RON Scene */, &["ron", "json"]);
-                if let Some(ref root) = project_root {
-                    let sdir = root.join(&host.project.manifest.paths.scenes);
-                    if sdir.is_dir() {
-                        dlg = dlg.set_directory(sdir);
-                    }
-                }
-                if let Some(p) = dlg.pick_file() {
-                    out.open_file = Some(p);
-                }
-            }
-        });
-        ui.add_enabled_ui(!is_playing && !scene_closed, |ui| {
-            let save_col = if has_unsaved_changes {
-                theme::PAUSE_AMBER
-            } else {
-                theme::TEXT_PRIMARY
-            };
-            let save_lbl = if has_unsaved_changes {
-                format!("{}*", t("common.save") /* Save */)
-            } else {
-                t("common.save") /* Save */
-                    .to_string()
-            };
-            if icons::icon_label_button(ui, IconKind::Save, save_col, &save_lbl, false)
-                .on_hover_text(if has_unsaved_changes {
-                    t("toolbar.unsaved_badge_tooltip") /* Scene has unsaved changes (Ctrl+S to save) */
-                } else {
-                    t("toolbar.save_current_scene_ctrl_s") /* Save Current Scene (Ctrl+S) */
-                })
-                .clicked()
-            {
-                out.quick_save_scene = true;
-            }
-            if icons::icon_label_button(
-                ui,
-                IconKind::Trash,
-                theme::TEXT_MUTED,
-                t("toolbar.close_scene") /* Close */,
-                false,
-            )
-            .on_hover_text(t("toolbar.close_scene_tooltip") /* Close Current Scene (Ctrl+F4) */)
-            .clicked()
-            {
-                out.close_scene = true;
-            }
-        });
-        if icons::icon_label_button(
-            ui,
-            IconKind::List,
-            theme::ACCENT_BLUE,
-            t("toolbar.scene_list") /* Scenes */,
-            false,
-        )
-        .on_hover_text(t("toolbar.scene_list_tooltip") /* Open / Focus Scene List Panel */)
-        .clicked()
-        {
-            out.focus_tab = Some(EditorTab::SceneList);
-        }
-
-        ui.separator();
-
-        // Editor Mode selector (UE5 Select / Paint / Terrain / Chem / Destruct)
-        let mode_icon = viewport_mode_icon(viewport_tool_tab);
-        icons::draw_inline_icon(ui, 13.0, mode_icon, theme::ACCENT_BLUE);
-        let mut selected_mode = viewport_tool_tab;
-        egui::ComboBox::from_id_salt("ue5_editor_mode_combo")
-            .width(108.0)
-            .selected_text(viewport_tool_tab.label())
-            .show_ui(ui, |ui| {
-                for tab in [
-                    ViewportToolTab::SelectGizmo,
-                    ViewportToolTab::SplatPaint,
-                    ViewportToolTab::TerrainSculpt,
-                    ViewportToolTab::ChemBrush,
-                    ViewportToolTab::DestructTool,
-                ] {
-                    ui.selectable_value(&mut selected_mode, tab, tab.label());
-                }
-            });
-        if selected_mode != viewport_tool_tab {
-            out.set_viewport_tool_tab = Some(selected_mode);
-        }
-
-        // Quick `+ Add` Actor picker (UE5 toolbar quick-create)
-        ui.add_enabled_ui(!is_playing, |ui| {
-            ui.menu_button(
-                egui::RichText::new(t("common.add") /* + Add */)
-                    .strong()
-                    .color(theme::PLAY_GREEN),
-                |ui| {
-                    let count = host.state.world.entity_count();
-                    draw_quick_add_actor_menu_contents(
-                        ui,
-                        count,
-                        selected_entity,
-                        quick_add_search,
-                        &mut out.commands,
-                    );
-                },
-            );
-        });
-
-        ui.separator();
-
-        // Undo / Redo vector icon buttons
+        // ── Left Group: Undo / Redo ──
         ui.add_enabled_ui(host.bus.can_undo(), |ui| {
             if icons::small_icon_button(ui, IconKind::Undo, theme::TEXT_PRIMARY, 22.0)
                 .on_hover_text(t("toolbar.undo_ctrl_z") /* Undo (Ctrl+Z) */)
@@ -1055,6 +1090,10 @@ pub fn draw_main_toolbar(
             }
         });
 
+        // Keep Play / Pause / Step / Stop anchored near their original horizontal slot (~260px from left)
+        // instead of collapsing to the far left after relocating Mode and removing + Add.
+        let keep_slot_space = (ui.available_width() - 540.0).clamp(12.0, 200.0);
+        ui.add_space(keep_slot_space);
         ui.separator();
 
         // ── Center Group: Play / Pause / Step / Stop (+ Play Tools) ──
@@ -1240,16 +1279,6 @@ pub fn draw_main_toolbar(
             );
         });
     });
-}
-
-fn viewport_mode_icon(tab: ViewportToolTab) -> IconKind {
-    match tab {
-        ViewportToolTab::SelectGizmo => IconKind::Select,
-        ViewportToolTab::SplatPaint => IconKind::Paint,
-        ViewportToolTab::TerrainSculpt => IconKind::Terrain,
-        ViewportToolTab::ChemBrush => IconKind::Chem,
-        ViewportToolTab::DestructTool => IconKind::Destruct,
-    }
 }
 
 /// Spawn `splax build --target <target> --json` on a background thread and stream output to `LogHub`.

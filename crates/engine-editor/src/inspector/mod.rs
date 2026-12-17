@@ -314,7 +314,9 @@ pub fn component_category(type_id: &str) -> ComponentCategory {
         | "character_controller"
         | "trigger_volume"
         | "nav_grid"
-        | "nav_agent" => ComponentCategory::GameplayAi,
+        | "nav_agent"
+        | "elemental"
+        | "element_brush" => ComponentCategory::GameplayAi,
 
         "audio_listener" | "audio_source" | "audio_room" | "audio_bank" => {
             ComponentCategory::Audio
@@ -1209,7 +1211,7 @@ mod tests {
     #[test]
     fn all_50_registered_inspectors_map_to_explicit_categories() {
         let list = components_ui::registered_component_inspectors();
-        assert_eq!(list.len(), 65);
+        assert_eq!(list.len(), 67);
         let mut counts: HashMap<ComponentCategory, usize> = HashMap::new();
         for insp in list {
             let cat = component_category(insp.type_id());
@@ -1223,6 +1225,6 @@ mod tests {
                 cat
             );
         }
-        assert_eq!(counts.values().sum::<usize>(), 65);
+        assert_eq!(counts.values().sum::<usize>(), 67);
     }
 }

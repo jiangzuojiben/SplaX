@@ -4,6 +4,7 @@ pub mod audio_panel;
 pub mod content_browser;
 pub mod curve_ui;
 pub mod debug_panel;
+pub mod element_debug_panel;
 pub mod environment_panel;
 pub mod fonts;
 pub mod gizmos;

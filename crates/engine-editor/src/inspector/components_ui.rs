@@ -8,6 +8,7 @@ use engine_audio::{
     FilterMode, SynthPreset,
 };
 use engine_chemistry::{ElementKind, EnvironmentFieldComp};
+use engine_element::{ElementBrushComp, ElementType, ElementalComp, SplatElementZone, WeightClass};
 use engine_command::command::EngineCommand;
 use engine_core::camera::ProjectionMode;
 use engine_core::render_ext::VideoSourceKind;
@@ -121,6 +122,8 @@ pub fn registered_component_inspectors() -> &'static [Box<dyn ComponentInspector
             Box::new(GeoFormInspector),
             Box::new(ArchBuildInspector),
             Box::new(CableAndClothInspector),
+            Box::new(ElementalInspector),
+            Box::new(ElementBrushInspector),
         ]
     })
 }
@@ -11868,6 +11871,504 @@ impl ComponentInspector for BuoyancyInspector {
     }
 }
 
+struct ElementalInspector;
+
+impl ComponentInspector for ElementalInspector {
+    fn type_id(&self) -> &'static str {
+        "elemental"
+    }
+    fn title(&self) -> &'static str {
+        "Elemental Properties"
+    }
+    fn icon(&self) -> &'static str {
+        "EL"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("elemental")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("elemental", &ElementalComp::preset(ElementType::Default))
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("elemental")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        _id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut el) = bp.get_comp::<ElementalComp>("elemental") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        let mut sync_mat_color: Option<[u8; 3]> = None;
+
+        // 1. Primary Element Palette (8 elements with quick preset apply)
+        ui.label(
+            egui::RichText::new(t("inspector.elemental.primary") /* Primary Element */)
+                .size(11.0)
+                .strong(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::new(4.0, 4.0);
+            for &elem in &ElementType::ALL {
+                let active = el.primary == elem;
+                let col = crate::element_debug_panel::elem_color32(elem);
+                let btn = egui::Button::new(
+                    egui::RichText::new(crate::element_debug_panel::elem_short_label(elem))
+                        .size(11.0)
+                        .strong()
+                        .color(if active {
+                            egui::Color32::from_rgb(16, 18, 22)
+                        } else {
+                            col
+                        }),
+                )
+                .fill(if active { col } else { crate::theme::BG_CARD })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    col.linear_multiply(if active { 1.0 } else { 0.45 }),
+                ));
+                if ui.add(btn).clicked() && el.primary != elem {
+                    el.set_primary_with_defaults(elem);
+                    if el.sync_material_visuals && elem != ElementType::Default {
+                        sync_mat_color = Some(elem.color_rgb());
+                    }
+                    changed = true;
+                }
+            }
+        });
+
+        // 2. Dual-Element Secondary Slot
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(t("inspector.elemental.secondary") /* Secondary Element: */);
+            let cur_sec = el.secondary.unwrap_or(ElementType::Default);
+            egui::ComboBox::from_id_salt("insp_elem_secondary")
+                .selected_text(crate::element_debug_panel::elem_short_label(cur_sec))
+                .width(86.0)
+                .show_ui(ui, |ui| {
+                    for &elem in &ElementType::ALL {
+                        let mut sel = cur_sec;
+                        if ui
+                            .selectable_value(
+                                &mut sel,
+                                elem,
+                                crate::element_debug_panel::elem_short_label(elem),
+                            )
+                            .clicked()
+                        {
+                            el.secondary = if elem == ElementType::Default {
+                                None
+                            } else {
+                                Some(elem)
+                            };
+                            if el.secondary.is_none() {
+                                el.secondary_remaining_sec = None;
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+            if el.secondary.is_some() {
+                let mut timed = el.secondary_remaining_sec.is_some();
+                if ui
+                    .checkbox(&mut timed, t("inspector.elemental.timed") /* Timed */)
+                    .changed()
+                {
+                    el.secondary_remaining_sec = if timed { Some(6.0) } else { None };
+                    changed = true;
+                }
+                if let Some(ref mut rem) = el.secondary_remaining_sec {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(rem)
+                                .range(0.5..=120.0)
+                                .speed(0.2)
+                                .suffix("s"),
+                        )
+                        .changed();
+                }
+            }
+        });
+
+        // 3. Core Physical & Structural Trait Pairs (Light/Heavy + Solidified/Consumable + Combustible/Conductive)
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(t("inspector.elemental.weight") /* Weight: */);
+            if ui
+                .selectable_label(
+                    el.weight == WeightClass::Light,
+                    t("inspector.elemental.weight_light") /* Light (Wind Sway) */,
+                )
+                .clicked()
+            {
+                el.weight = WeightClass::Light;
+                changed = true;
+            }
+            if ui
+                .selectable_label(
+                    el.weight == WeightClass::Heavy,
+                    t("inspector.elemental.weight_heavy") /* Heavy */,
+                )
+                .clicked()
+            {
+                el.weight = WeightClass::Heavy;
+                changed = true;
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .checkbox(
+                    &mut el.solidified,
+                    t("inspector.elemental.solidified") /* Solidified (Indestructible) */,
+                )
+                .on_hover_text(
+                    t("inspector.elemental.solidified_tip") /* Solidified objects are never consumed or destroyed by reactions (burnout, extinguish, explosion). */,
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut el.combustible,
+                    t("inspector.elemental.combustible") /* Combustible */,
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut el.conductive,
+                    t("inspector.elemental.conductive") /* Conductive */,
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut el.sync_material_visuals,
+                    t("inspector.elemental.sync_visuals") /* Sync Splat Color */,
+                )
+                .changed();
+        });
+
+        // 4. Wind Direction Section (highlighted for Wind entities)
+        if el.is_wind_source() {
+            ui.add_space(4.0);
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgba_unmultiplied(124, 238, 198, 18))
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgba_unmultiplied(124, 238, 198, 90),
+                ))
+                .corner_radius(3.0)
+                .inner_margin(egui::Margin::symmetric(6, 5))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(t("inspector.elemental.wind_section") /* Wind Direction & Gust Field */)
+                            .size(11.0)
+                            .strong()
+                            .color(crate::element_debug_panel::elem_color32(ElementType::Wind)),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("X:");
+                        changed |= ui.add(egui::DragValue::new(&mut el.wind_dir[0]).speed(0.05).range(-1.0..=1.0)).changed();
+                        ui.label("Y:");
+                        changed |= ui.add(egui::DragValue::new(&mut el.wind_dir[1]).speed(0.05).range(-1.0..=1.0)).changed();
+                        ui.label("Z:");
+                        changed |= ui.add(egui::DragValue::new(&mut el.wind_dir[2]).speed(0.05).range(-1.0..=1.0)).changed();
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("+X").clicked() {
+                            el.wind_dir = [1.0, 0.0, 0.0];
+                            changed = true;
+                        }
+                        if ui.small_button("-X").clicked() {
+                            el.wind_dir = [-1.0, 0.0, 0.0];
+                            changed = true;
+                        }
+                        if ui.small_button("+Z").clicked() {
+                            el.wind_dir = [0.0, 0.0, 1.0];
+                            changed = true;
+                        }
+                        if ui.small_button("-Z").clicked() {
+                            el.wind_dir = [0.0, 0.0, -1.0];
+                            changed = true;
+                        }
+                    });
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut el.wind_strength, 0.1..=8.0)
+                                .text(t("inspector.elemental.wind_strength") /* Wind Strength */),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut el.wind_radius, 0.5..=25.0)
+                                .text(t("inspector.elemental.wind_radius") /* Wind Radius */),
+                        )
+                        .changed();
+                });
+        }
+
+        // 5. Burn Parameters
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(t("inspector.elemental.burn_tuning") /* Burn & Reaction Tuning */)
+            .id_salt("insp_elem_tuning")
+            .default_open(el.primary == ElementType::Fire || el.combustible)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(t("inspector.elemental.burn_level") /* Burn Lv: */);
+                    for lvl in 0u8..=2u8 {
+                        if ui.selectable_label(el.burn_level == lvl, format!("Lv.{lvl}")).clicked() {
+                            el.burn_level = lvl;
+                            changed = true;
+                        }
+                    }
+                    changed |= ui
+                        .checkbox(
+                            &mut el.fire_self_consumes,
+                            t("inspector.elemental.fire_self_consume") /* Self-Consume */,
+                        )
+                        .changed();
+                });
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut el.burn_duration_sec, 0.5..=30.0)
+                            .text(t("inspector.elemental.burn_duration") /* Burn Duration (s) */),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut el.fire_spread_radius, 0.5..=10.0)
+                            .text(t("inspector.elemental.spread_radius") /* Spread Radius (m) */),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut el.conduct_radius, 0.5..=10.0)
+                            .text(t("inspector.elemental.conduct_radius") /* Conduct Radius (m) */),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut el.explosion_radius, 1.0..=12.0)
+                            .text(t("inspector.elemental.explosion_radius") /* Explosion Radius (m) */),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut el.dip_grant_amount, 0.0..=200.0)
+                            .text(t("inspector.elemental.dip_grant") /* Brush Dip Charge */),
+                    )
+                    .changed();
+                if el.primary == ElementType::Earth {
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut el.max_sown_sprouts, 1..=32)
+                                .text(t("inspector.elemental.max_sown") /* Max Sown Sprouts */),
+                        )
+                        .changed();
+                }
+            });
+
+        // 6. Per-Splat Local Element Zones (for multi-element single Gaussian clouds)
+        egui::CollapsingHeader::new(tf(
+            "inspector.elemental.splat_zones",
+            &[("count", &el.splat_zones.len())],
+        ) /* Per-Splat Element Zones ({count}) */)
+        .id_salt("insp_elem_splat_zones")
+        .default_open(!el.splat_zones.is_empty())
+        .show(ui, |ui| {
+            let mut remove_idx = None;
+            for (idx, z) in el.splat_zones.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .add(egui::TextEdit::singleline(&mut z.name).desired_width(68.0))
+                        .changed();
+                    egui::ComboBox::from_id_salt(("insp_elem_zone", idx))
+                        .selected_text(crate::element_debug_panel::elem_short_label(z.element))
+                        .width(64.0)
+                        .show_ui(ui, |ui| {
+                            for &e in &ElementType::ALL {
+                                changed |= ui
+                                    .selectable_value(
+                                        &mut z.element,
+                                        e,
+                                        crate::element_debug_panel::elem_short_label(e),
+                                    )
+                                    .changed();
+                            }
+                        });
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut z.radius).range(0.05..=10.0).speed(0.05).prefix("r:"))
+                        .changed();
+                    if ui.small_button("×").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.weak("Local:");
+                    changed |= ui.add(egui::DragValue::new(&mut z.local_center[0]).speed(0.05)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut z.local_center[1]).speed(0.05)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut z.local_center[2]).speed(0.05)).changed();
+                });
+            }
+            if let Some(i) = remove_idx {
+                el.splat_zones.remove(i);
+                changed = true;
+            }
+            if ui
+                .small_button(t("inspector.elemental.add_zone") /* + Add Splat Zone */)
+                .clicked()
+            {
+                let n = el.splat_zones.len() + 1;
+                el.splat_zones.push(SplatElementZone {
+                    name: format!("Zone{n}"),
+                    local_center: [0.0, 0.3, 0.0],
+                    radius: 0.45,
+                    element: ElementType::Fire,
+                });
+                changed = true;
+            }
+        });
+
+        if changed {
+            el.sanitize();
+            let mut patch = EntityPatch::default().with_set("elemental", &el);
+            if let Some(rgb) = sync_mat_color {
+                if let Some(mut mat) = bp.get_comp::<PixelMaterialComp>("material") {
+                    mat.color = rgb;
+                    mat.tint_override = true;
+                    mat.emissive_color = el.primary.color_f32();
+                    mat.emissive_intensity = el.primary.default_emissive_intensity();
+                    patch.set_comp("material", &mat);
+                }
+            }
+            ComponentEditOut {
+                patch: Some(patch),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+struct ElementBrushInspector;
+
+impl ComponentInspector for ElementBrushInspector {
+    fn type_id(&self) -> &'static str {
+        "element_brush"
+    }
+    fn title(&self) -> &'static str {
+        "Elemental Brush"
+    }
+    fn icon(&self) -> &'static str {
+        "BR"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("element_brush")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("element_brush", &ElementBrushComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("element_brush")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        _id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut br) = bp.get_comp::<ElementBrushComp>("element_brush") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            ui.label(t("inspector.brush.dipped_element") /* Dipped Element: */);
+            egui::ComboBox::from_id_salt("insp_brush_dipped")
+                .selected_text(crate::element_debug_panel::elem_short_label(br.dipped_element))
+                .width(88.0)
+                .show_ui(ui, |ui| {
+                    for &e in &ElementType::ALL {
+                        changed |= ui
+                            .selectable_value(
+                                &mut br.dipped_element,
+                                e,
+                                crate::element_debug_panel::elem_short_label(e),
+                            )
+                            .changed();
+                    }
+                });
+        });
+
+        let bar_col = crate::element_debug_panel::elem_color32(br.dipped_element);
+        ui.add(
+            egui::ProgressBar::new(br.charge_ratio())
+                .fill(bar_col)
+                .text(format!("{:.0} / {:.0}", br.charge, br.max_charge)),
+        );
+
+        changed |= ui
+            .add(egui::Slider::new(&mut br.charge, 0.0..=br.max_charge.max(1.0)).text(t("inspector.brush.charge") /* Charge */))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut br.max_charge, 10.0..=500.0).text(t("inspector.brush.max_charge") /* Max Charge */))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut br.cast_cost, 1.0..=100.0).text(t("inspector.brush.cast_cost") /* Cast Cost */))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut br.dip_range, 1.0..=20.0).text(t("inspector.brush.dip_range") /* Dip Range (m) */))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut br.cast_speed, 4.0..=40.0).text(t("inspector.brush.cast_speed") /* Cast Speed */))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut br.projectile_count, 1..=12).text(t("inspector.brush.droplets") /* Splat Droplets */))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut br.cast_cooldown_sec, 0.05..=2.0).text(t("inspector.brush.cooldown") /* Cooldown (s) */))
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut br.allow_dip_default,
+                t("inspector.brush.allow_dip_default") /* Allow Dipping Default */,
+            )
+            .changed();
+
+        let mut tip_buf = br.tip_entity_name.clone().unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(t("inspector.brush.tip_entity") /* Brush Tip Entity: */);
+            if ui
+                .add(egui::TextEdit::singleline(&mut tip_buf).desired_width(120.0))
+                .changed()
+            {
+                br.tip_entity_name = if tip_buf.trim().is_empty() {
+                    None
+                } else {
+                    Some(tip_buf.trim().to_string())
+                };
+                changed = true;
+            }
+        });
+
+        if changed {
+            br.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("element_brush", &br)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11876,9 +12377,11 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 65);
+        assert_eq!(list.len(), 67);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 65, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 67, "all inspector type_ids must be unique");
+        assert!(ids.contains("elemental"));
+        assert!(ids.contains("element_brush"));
         assert!(ids.contains("water_body"));
         assert!(ids.contains("buoyancy"));
         assert!(ids.contains("custom_normal_map"));

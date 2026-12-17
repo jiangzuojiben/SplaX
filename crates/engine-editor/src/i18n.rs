@@ -606,6 +606,9 @@ pub fn component_display_title(type_id: &str, fallback_en: &'static str) -> &'st
         "trigger_volume" => t("component.trigger_volume") /* Trigger Volume (Luau Sensor) */,
         "nav_grid" => t("component.nav_grid") /* NavGrid (2.5D Layered) */,
         "nav_agent" => t("component.nav_agent") /* NavAgent (AI Pathing + RVO) */,
+        // ElementPlugin (2)
+        "elemental" => t("component.elemental") /* Elemental Properties */,
+        "element_brush" => t("component.element_brush") /* Elemental Brush */,
         // AudioPlugin (4)
         "audio_listener" => t("component.audio_listener") /* Audio Listener (3D) */,
         "audio_source" => t("component.audio_source") /* Audio Source (Godot / Wwise) */,

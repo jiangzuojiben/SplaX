@@ -235,6 +235,7 @@ pub struct OutlinerUiState {
     /// True on the first frame inline rename activates so the input can request focus & select all.
     renaming_just_started: bool,
     pub place_category: Option<ActorCategory>,
+    pub place_collapsed_categories: HashSet<ActorCategory>,
     pub place_search: String,
     pub quick_add_search: String,
     /// Cached whitebox files indexed under `<project>/assets/whiteboxes/`.
@@ -264,6 +265,7 @@ impl Default for OutlinerUiState {
             renaming: None,
             renaming_just_started: false,
             place_category: None,
+            place_collapsed_categories: HashSet::new(),
             place_search: String::new(),
             quick_add_search: String::new(),
             whitebox_assets: Vec::new(),
@@ -3480,7 +3482,7 @@ fn draw_actor_menu_row(
     resp.on_hover_text(tooltip).clicked()
 }
 
-/// Draw the dockable UE5 `Place Actors` panel (category tabs + Whitebox library + searchable actor list).
+/// Draw the dockable UE5 `Place Actors` panel (collapsible categorized actor list + nested Whitebox library).
 pub fn draw_place_actors_panel(
     ui: &mut Ui,
     host: &EngineHost,
@@ -3493,351 +3495,471 @@ pub fn draw_place_actors_panel(
     let is_playing = host.mode.is_playing();
     let project_root = host.project.vfs.project_root();
     state.ensure_whiteboxes_scanned(project_root);
+    ui.style_mut().interaction.selectable_labels = false;
 
+    // ── Compact Search Bar + Collapse/Expand All Toggle ──
+    let all_collapsed = ActorCategory::ALL
+        .iter()
+        .all(|c| state.place_collapsed_categories.contains(c));
     ui.horizontal(|ui| {
         draw_inline_icon(ui, 13.0, IconKind::Search, theme::TEXT_MUTED);
+        let search_w = (ui.available_width() - 28.0).max(80.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.place_search)
-                .desired_width(ui.available_width() - 24.0)
+                .desired_width(search_w)
                 .hint_text(t("outliner.search_place_actors") /* Search Place Actors... */),
+        )
+        .on_hover_text(
+            t("outliner.place_drag_hint") /* Click: place grounded · Drag to viewport: ray-snap · Right-click: stamp brush */,
         );
+        let toggle_icon = if all_collapsed {
+            IconKind::ExpandAll
+        } else {
+            IconKind::CollapseAll
+        };
+        let toggle_tip = if all_collapsed {
+            t("outliner.expand_all") /* Expand All */
+        } else {
+            t("outliner.collapse_all") /* Collapse All */
+        };
+        if small_icon_button(ui, toggle_icon, theme::TEXT_SECONDARY, 20.0)
+            .on_hover_text(toggle_tip)
+            .clicked()
+        {
+            if all_collapsed {
+                state.place_collapsed_categories.clear();
+            } else {
+                for &cat in ActorCategory::ALL {
+                    state.place_collapsed_categories.insert(cat);
+                }
+            }
+        }
     });
-    ui.label(
-        egui::RichText::new(t("outliner.place_drag_hint") /* Click: place grounded · Drag to viewport: ray-snap · Right-click: stamp brush */)
-            .size(9.5)
-            .color(theme::TEXT_MUTED),
-    );
+    ui.add_space(2.0);
     ui.separator();
 
     ui.add_enabled_ui(!is_playing, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(state.place_category.is_none(), t("common.all") /* All */)
-                .clicked()
-            {
-                state.place_category = None;
-            }
-            for &cat in ActorCategory::ALL {
-                if ui
-                    .selectable_label(state.place_category == Some(cat), cat.label())
-                    .clicked()
-                {
-                    state.place_category = Some(cat);
-                }
-            }
-        });
-        ui.separator();
-
         let needle = state.place_search.trim().to_ascii_lowercase();
-        let show_whitebox_lib = state.place_category == Some(ActorCategory::Whitebox)
-            || (state.place_category.is_none() && !needle.is_empty());
+        let catalog = actor_catalog();
+        let scrollbar_gutter = 14.0;
 
         egui::ScrollArea::vertical()
             .id_salt("place_actors_scroll")
             .show(ui, |ui| {
                 let mut shown = 0usize;
 
-                // ── Project Whitebox Reference Assets (`assets/whiteboxes/`) ──
-                if show_whitebox_lib {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(31, 35, 44))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(7, 6))
-                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                draw_inline_icon(
-                                    ui,
-                                    13.0,
-                                    IconKind::Mesh3D,
-                                    Color32::from_rgb(135, 195, 255),
-                                );
-                                ui.label(
-                                    egui::RichText::new(
-                                        t("outliner.whitebox_library_header") /* Project Whitebox Library (assets/whiteboxes/) */,
-                                    )
-                                    .strong()
-                                    .size(11.5),
-                                );
-                            });
-                            ui.add_space(3.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if ui
-                                    .small_button(
-                                        t("outliner.import_whitebox_btn") /* + Import Whitebox */,
-                                    )
-                                    .on_hover_text(
-                                        t("outliner.import_whitebox_tooltip") /* Pick a SketchUp (.skp) or 3D model from disk to import as a whitebox reference into assets/whiteboxes/ */,
-                                    )
-                                    .clicked()
-                                {
-                                    if let Some(p) = rfd::FileDialog::new()
-                                        .add_filter(
-                                            "Whitebox 3D (.skp, .glb, .gltf, .obj, .stl, .vox)",
-                                            &["skp", "glb", "gltf", "obj", "stl", "vox", "spxg2"],
-                                        )
-                                        .pick_file()
-                                    {
-                                        actions.open_whitebox_import_dialog = Some(p);
-                                    }
-                                }
-                                if ui
-                                    .small_button(
-                                        t("outliner.toggle_whitebox_vis_btn") /* Toggle Whitebox */,
-                                    )
-                                    .on_hover_text(
-                                        t("outliner.toggle_whitebox_vis_tooltip") /* Toggle visibility of all whitebox reference entities in the active scene */,
-                                    )
-                                    .clicked()
-                                {
-                                    actions.toggle_all_whiteboxes_visibility = true;
-                                }
-                                if small_icon_button(ui, IconKind::Reset, theme::TEXT_SECONDARY, 18.0)
-                                    .on_hover_text(
-                                        t("outliner.refresh_whitebox_tooltip") /* Rescan assets/whiteboxes/ directory */,
-                                    )
-                                    .clicked()
-                                {
-                                    state.whitebox_dirty = true;
-                                }
-                            });
-                            ui.add_space(4.0);
-
-                            let matching_wbs: Vec<WhiteboxAssetEntry> = state
-                                .whitebox_assets
-                                .iter()
-                                .filter(|wb| {
-                                    needle.is_empty()
-                                        || wb.name.to_ascii_lowercase().contains(&needle)
-                                        || wb.rel_path.to_ascii_lowercase().contains(&needle)
-                                        || wb.ext_badge.to_ascii_lowercase().contains(&needle)
-                                        || "whitebox 白盒 skp sketchup".contains(&needle)
-                                })
-                                .cloned()
-                                .collect();
-
-                            if matching_wbs.is_empty() {
-                                if state.place_category == Some(ActorCategory::Whitebox) {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            t("outliner.no_whitebox_assets_hint") /* No whitebox files in assets/whiteboxes/ yet; drag & drop a .skp/.glb/.obj or click '+ Import Whitebox' */,
-                                        )
-                                        .size(10.5)
-                                        .color(theme::TEXT_MUTED),
-                                    );
-                                }
-                            } else {
-                                for wb in &matching_wbs {
-                                    shown += 1;
-                                    let avail_w = ui.available_width().max(160.0);
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        vec2(avail_w, 24.0),
-                                        Sense::click_and_drag(),
-                                    );
-                                    if resp.hovered() {
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            CornerRadius::same(3),
-                                            theme::BG_HOVER,
-                                        );
-                                    }
-                                    let badge_col = if wb.ext_badge == "SKP" {
-                                        Color32::from_rgb(100, 195, 255)
-                                    } else {
-                                        Color32::from_rgb(195, 205, 220)
-                                    };
-                                    let ir = egui::Rect::from_center_size(
-                                        pos2(rect.left() + 11.0, rect.center().y),
-                                        Vec2::splat(13.0),
-                                    );
-                                    paint_icon(ui.painter(), ir, IconKind::Mesh3D, badge_col);
-                                    ui.painter().text(
-                                        pos2(ir.right() + 6.0, rect.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        &wb.name,
-                                        egui::FontId::proportional(12.0),
-                                        theme::TEXT_PRIMARY,
-                                    );
-                                    let sz_kb = (wb.size_bytes as f64 / 1024.0).max(1.0);
-                                    let right_txt = format!("{} · {:.0} KB", wb.ext_badge, sz_kb);
-                                    ui.painter().text(
-                                        pos2(rect.right() - 6.0, rect.center().y),
-                                        egui::Align2::RIGHT_CENTER,
-                                        right_txt,
-                                        egui::FontId::proportional(9.5),
-                                        badge_col.gamma_multiply(0.85),
-                                    );
-
-                                    if resp.drag_started() {
-                                        actions.start_drag_asset_uri = Some(wb.res_uri.clone());
-                                    }
-                                    if resp.clicked() {
-                                        actions.quick_place_whitebox =
-                                            Some((wb.abs_path.clone(), true));
-                                    }
-                                    let hover_tip = tf(
-                                        "outliner.click_or_drag_whitebox_tooltip",
-                                        &[("rel", &wb.rel_path)],
-                                    ) /* Click to place into scene as a whitebox reference, or drag into Viewport ({rel}) */;
-                                    resp.on_hover_text(hover_tip).context_menu(|ui| {
-                                        ui.label(egui::RichText::new(&wb.name).strong());
-                                        ui.small(&wb.rel_path);
-                                        ui.separator();
-                                        if ui
-                                            .button(t("outliner.place_and_frame") /* Place & Frame Camera */)
-                                            .clicked()
-                                        {
-                                            actions.quick_place_whitebox =
-                                                Some((wb.abs_path.clone(), true));
-                                            ui.close_menu();
-                                        }
-                                        if ui
-                                            .button(t("outliner.place_at_origin") /* Place at Origin */)
-                                            .clicked()
-                                        {
-                                            actions.quick_place_whitebox =
-                                                Some((wb.abs_path.clone(), false));
-                                            ui.close_menu();
-                                        }
-                                        if ui
-                                            .button(
-                                                t("outliner.open_import_options") /* Open with Advanced Import Dialog... */,
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.open_whitebox_import_dialog =
-                                                Some(wb.abs_path.clone());
-                                            ui.close_menu();
-                                        }
-                                    });
-                                }
+                for &cat in ActorCategory::ALL {
+                    let matching_templates: Vec<&crate::actor_catalog::ActorTemplate> = catalog
+                        .iter()
+                        .filter(|tmpl| {
+                            if tmpl.category != cat {
+                                return false;
                             }
-                        });
-                    ui.add_space(6.0);
-                    if state.place_category == Some(ActorCategory::Whitebox) {
-                        ui.label(
-                            egui::RichText::new(
-                                t("outliner.whitebox_blocks_header") /* Parametric Whitebox Blocks */,
-                            )
-                            .strong()
-                            .size(11.0)
-                            .color(theme::TEXT_SECONDARY),
-                        );
-                        ui.add_space(2.0);
-                    }
-                }
+                            if needle.is_empty() {
+                                return true;
+                            }
+                            let disp = tmpl.display_label();
+                            disp.to_ascii_lowercase().contains(&needle)
+                                || tmpl.label.to_ascii_lowercase().contains(&needle)
+                                || tmpl.id.contains(&needle)
+                                || tmpl.category.label().to_ascii_lowercase().contains(&needle)
+                                || tmpl.category.label_en().to_ascii_lowercase().contains(&needle)
+                        })
+                        .collect();
 
-                for tmpl in actor_catalog() {
-                    if let Some(cat) = state.place_category {
-                        if tmpl.category != cat {
-                            continue;
-                        }
-                    }
-                    let disp = tmpl.display_label();
-                    if !needle.is_empty()
-                        && !disp.to_ascii_lowercase().contains(&needle)
-                        && !tmpl.label.to_ascii_lowercase().contains(&needle)
-                        && !tmpl.id.contains(&needle)
-                        && !tmpl.category.label().to_ascii_lowercase().contains(&needle)
-                        && !tmpl.category.label_en().to_ascii_lowercase().contains(&needle)
-                    {
+                    let matching_wbs: Vec<WhiteboxAssetEntry> = if cat == ActorCategory::Whitebox {
+                        state
+                            .whitebox_assets
+                            .iter()
+                            .filter(|wb| {
+                                needle.is_empty()
+                                    || wb.name.to_ascii_lowercase().contains(&needle)
+                                    || wb.rel_path.to_ascii_lowercase().contains(&needle)
+                                    || wb.ext_badge.to_ascii_lowercase().contains(&needle)
+                                    || "whitebox 白盒 skp sketchup".contains(&needle)
+                            })
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+
+                    let cat_count = matching_templates.len() + matching_wbs.len();
+                    if !needle.is_empty() && cat_count == 0 {
                         continue;
                     }
-                    shown += 1;
-                    let is_brush = active_stamp_template_id == Some(tmpl.id);
-                    let avail_w = ui.available_width().max(180.0);
-                    let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, 23.0), Sense::click_and_drag());
-                    if is_brush {
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(3),
-                            Color32::from_rgba_unmultiplied(82, 224, 152, 34),
-                        );
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::same(3),
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(82, 224, 152, 160)),
-                            egui::StrokeKind::Inside,
-                        );
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(rect, CornerRadius::same(3), theme::BG_HOVER);
-                    }
-                    let ir = egui::Rect::from_center_size(
-                        pos2(rect.left() + 12.0, rect.center().y),
-                        Vec2::splat(13.0),
+
+                    // Auto-expand matching categories during search; otherwise honor user fold state
+                    let is_collapsed =
+                        needle.is_empty() && state.place_collapsed_categories.contains(&cat);
+                    let cat_col = cat.color();
+
+                    // ── Collapsible Category Header Bar ──
+                    let hdr_w = (ui.available_width() - scrollbar_gutter).max(150.0);
+                    let (hdr_rect, hdr_resp) =
+                        ui.allocate_exact_size(vec2(hdr_w, 24.0), Sense::click());
+                    let hdr_bg = if hdr_resp.hovered() {
+                        Color32::from_rgb(38, 45, 59)
+                    } else {
+                        Color32::from_rgb(28, 33, 44)
+                    };
+                    ui.painter()
+                        .rect_filled(hdr_rect, CornerRadius::same(4), hdr_bg);
+                    ui.painter().rect_stroke(
+                        hdr_rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                        egui::StrokeKind::Inside,
                     );
-                    paint_icon(ui.painter(), ir, tmpl.icon, tmpl.category.color());
+                    let tri_c = pos2(hdr_rect.left() + 10.0, hdr_rect.center().y);
+                    let tri_pts = if is_collapsed {
+                        vec![
+                            pos2(tri_c.x - 2.5, tri_c.y - 4.0),
+                            pos2(tri_c.x + 3.5, tri_c.y),
+                            pos2(tri_c.x - 2.5, tri_c.y + 4.0),
+                        ]
+                    } else {
+                        vec![
+                            pos2(tri_c.x - 4.0, tri_c.y - 2.5),
+                            pos2(tri_c.x + 4.0, tri_c.y - 2.5),
+                            pos2(tri_c.x, tri_c.y + 3.5),
+                        ]
+                    };
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        tri_pts,
+                        theme::TEXT_SECONDARY,
+                        Stroke::NONE,
+                    ));
+                    let cat_icon_rect = egui::Rect::from_center_size(
+                        pos2(hdr_rect.left() + 25.0, hdr_rect.center().y),
+                        Vec2::splat(12.5),
+                    );
+                    paint_icon(ui.painter(), cat_icon_rect, cat.icon(), cat_col);
                     ui.painter().text(
-                        pos2(ir.right() + 7.0, rect.center().y),
+                        pos2(cat_icon_rect.right() + 6.0, hdr_rect.center().y),
                         egui::Align2::LEFT_CENTER,
-                        disp,
-                        egui::FontId::proportional(12.5),
-                        if is_brush {
-                            Color32::from_rgb(132, 244, 184)
+                        cat.label(),
+                        egui::FontId::proportional(11.8),
+                        cat_col,
+                    );
+                    ui.painter().text(
+                        pos2(hdr_rect.right() - 8.0, hdr_rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("({cat_count})"),
+                        egui::FontId::proportional(10.5),
+                        theme::TEXT_MUTED,
+                    );
+                    if hdr_resp.clicked() && needle.is_empty() {
+                        if state.place_collapsed_categories.contains(&cat) {
+                            state.place_collapsed_categories.remove(&cat);
                         } else {
-                            theme::TEXT_PRIMARY
-                        },
-                    );
-                    let stamp_rect = egui::Rect::from_center_size(
-                        pos2(rect.right() - 12.0, rect.center().y),
-                        Vec2::splat(16.0),
-                    );
-                    if is_brush || resp.hovered() {
-                        let over_stamp = resp
-                            .hover_pos()
-                            .is_some_and(|p| stamp_rect.contains(p));
-                        if over_stamp {
-                            ui.painter().rect_filled(
-                                stamp_rect,
-                                CornerRadius::same(3),
-                                Color32::from_rgba_unmultiplied(82, 224, 152, 55),
-                            );
+                            state.place_collapsed_categories.insert(cat);
                         }
-                        paint_icon(
-                            ui.painter(),
-                            stamp_rect.shrink(2.0),
-                            IconKind::Stamp,
-                            if is_brush || over_stamp {
-                                Color32::from_rgb(82, 224, 152)
-                            } else {
-                                theme::TEXT_MUTED
-                            },
-                        );
                     }
 
-                    if resp.drag_started() {
-                        actions.start_drag_template = Some(tmpl.id);
+                    if is_collapsed {
+                        ui.add_space(3.0);
+                        continue;
                     }
-                    if resp.clicked() {
-                        let clicked_stamp = resp
-                            .interact_pointer_pos()
-                            .is_some_and(|p| stamp_rect.contains(p));
-                        if clicked_stamp {
-                            actions.select_stamp_template = Some(tmpl.id);
-                        } else {
-                            actions.smart_spawn_template = Some(tmpl.id);
+
+                    ui.add_space(2.0);
+
+                    // ── Nested Project Whitebox Library inside the `Whitebox` category ──
+                    if cat == ActorCategory::Whitebox {
+                        let wb_card_w = (ui.available_width() - scrollbar_gutter - 6.0).max(150.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(wb_card_w, 0.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgb(31, 35, 44))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(egui::Margin::symmetric(7, 6))
+                                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                draw_inline_icon(
+                                                    ui,
+                                                    13.0,
+                                                    IconKind::Mesh3D,
+                                                    Color32::from_rgb(135, 195, 255),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        t("outliner.whitebox_library_header") /* Project Whitebox Library (assets/whiteboxes/) */,
+                                                    )
+                                                    .strong()
+                                                    .size(11.0),
+                                                );
+                                            });
+                                            ui.add_space(3.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if ui
+                                                    .small_button(
+                                                        t("outliner.import_whitebox_btn") /* + Import Whitebox */,
+                                                    )
+                                                    .on_hover_text(
+                                                        t("outliner.import_whitebox_tooltip") /* Pick a SketchUp (.skp) or 3D model from disk to import as a whitebox reference into assets/whiteboxes/ */,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if let Some(p) = rfd::FileDialog::new()
+                                                        .add_filter(
+                                                            "Whitebox 3D (.skp, .glb, .gltf, .obj, .stl, .vox)",
+                                                            &["skp", "glb", "gltf", "obj", "stl", "vox", "spxg2"],
+                                                        )
+                                                        .pick_file()
+                                                    {
+                                                        actions.open_whitebox_import_dialog = Some(p);
+                                                    }
+                                                }
+                                                if ui
+                                                    .small_button(
+                                                        t("outliner.toggle_whitebox_vis_btn") /* Toggle Whitebox */,
+                                                    )
+                                                    .on_hover_text(
+                                                        t("outliner.toggle_whitebox_vis_tooltip") /* Toggle visibility of all whitebox reference entities in the active scene */,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.toggle_all_whiteboxes_visibility = true;
+                                                }
+                                                if small_icon_button(ui, IconKind::Reset, theme::TEXT_SECONDARY, 18.0)
+                                                    .on_hover_text(
+                                                        t("outliner.refresh_whitebox_tooltip") /* Rescan assets/whiteboxes/ directory */,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    state.whitebox_dirty = true;
+                                                }
+                                            });
+                                            ui.add_space(4.0);
+
+                                            if matching_wbs.is_empty() {
+                                                if needle.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            t("outliner.no_whitebox_assets_hint") /* No whitebox files in assets/whiteboxes/ yet; drag & drop a .skp/.glb/.obj or click '+ Import Whitebox' */,
+                                                        )
+                                                        .size(10.5)
+                                                        .color(theme::TEXT_MUTED),
+                                                    );
+                                                }
+                                            } else {
+                                                for wb in &matching_wbs {
+                                                    shown += 1;
+                                                    let avail_w = ui.available_width().max(140.0);
+                                                    let (rect, resp) = ui.allocate_exact_size(
+                                                        vec2(avail_w, 24.0),
+                                                        Sense::click_and_drag(),
+                                                    );
+                                                    if resp.hovered() {
+                                                        ui.painter().rect_filled(
+                                                            rect,
+                                                            CornerRadius::same(3),
+                                                            theme::BG_HOVER,
+                                                        );
+                                                    }
+                                                    let badge_col = if wb.ext_badge == "SKP" {
+                                                        Color32::from_rgb(100, 195, 255)
+                                                    } else {
+                                                        Color32::from_rgb(195, 205, 220)
+                                                    };
+                                                    let ir = egui::Rect::from_center_size(
+                                                        pos2(rect.left() + 11.0, rect.center().y),
+                                                        Vec2::splat(13.0),
+                                                    );
+                                                    paint_icon(ui.painter(), ir, IconKind::Mesh3D, badge_col);
+                                                    ui.painter().text(
+                                                        pos2(ir.right() + 6.0, rect.center().y),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        &wb.name,
+                                                        egui::FontId::proportional(12.0),
+                                                        theme::TEXT_PRIMARY,
+                                                    );
+                                                    let sz_kb = (wb.size_bytes as f64 / 1024.0).max(1.0);
+                                                    let right_txt = format!("{} · {:.0} KB", wb.ext_badge, sz_kb);
+                                                    ui.painter().text(
+                                                        pos2(rect.right() - 6.0, rect.center().y),
+                                                        egui::Align2::RIGHT_CENTER,
+                                                        right_txt,
+                                                        egui::FontId::proportional(9.5),
+                                                        badge_col.gamma_multiply(0.85),
+                                                    );
+
+                                                    if resp.drag_started() {
+                                                        actions.start_drag_asset_uri = Some(wb.res_uri.clone());
+                                                    }
+                                                    if resp.clicked() {
+                                                        actions.quick_place_whitebox =
+                                                            Some((wb.abs_path.clone(), true));
+                                                    }
+                                                    let hover_tip = tf(
+                                                        "outliner.click_or_drag_whitebox_tooltip",
+                                                        &[("rel", &wb.rel_path)],
+                                                    ) /* Click to place into scene as a whitebox reference, or drag into Viewport ({rel}) */;
+                                                    resp.on_hover_text(hover_tip).context_menu(|ui| {
+                                                        ui.label(egui::RichText::new(&wb.name).strong());
+                                                        ui.small(&wb.rel_path);
+                                                        ui.separator();
+                                                        if ui
+                                                            .button(t("outliner.place_and_frame") /* Place & Frame Camera */)
+                                                            .clicked()
+                                                        {
+                                                            actions.quick_place_whitebox =
+                                                                Some((wb.abs_path.clone(), true));
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui
+                                                            .button(t("outliner.place_at_origin") /* Place at Origin */)
+                                                            .clicked()
+                                                        {
+                                                            actions.quick_place_whitebox =
+                                                                Some((wb.abs_path.clone(), false));
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui
+                                                            .button(
+                                                                t("outliner.open_import_options") /* Open with Advanced Import Dialog... */,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.open_whitebox_import_dialog =
+                                                                Some(wb.abs_path.clone());
+                                                            ui.close_menu();
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                        });
+                        if !matching_templates.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        t("outliner.whitebox_blocks_header") /* Parametric Whitebox Blocks */,
+                                    )
+                                    .strong()
+                                    .size(10.5)
+                                    .color(theme::TEXT_MUTED),
+                                );
+                            });
+                            ui.add_space(1.0);
                         }
                     }
-                    let tip = tmpl.display_description();
-                    resp.on_hover_text(tip).context_menu(|ui| {
-                        ui.label(egui::RichText::new(disp).strong());
-                        ui.separator();
-                        if ui
-                            .button(t("outliner.place_grounded_here") /* Place Grounded at Viewport Focus */)
-                            .clicked()
-                        {
-                            actions.smart_spawn_template = Some(tmpl.id);
-                            ui.close_menu();
+
+                    // ── Actor Template Rows under this Category ──
+                    for tmpl in matching_templates {
+                        shown += 1;
+                        let is_brush = active_stamp_template_id == Some(tmpl.id);
+                        let disp = tmpl.display_label();
+                        let row_w = (ui.available_width() - scrollbar_gutter).max(150.0);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(row_w, 23.0), Sense::click_and_drag());
+                        let inner_rect = egui::Rect::from_min_max(
+                            pos2(rect.left() + 6.0, rect.top()),
+                            rect.max,
+                        );
+                        if is_brush {
+                            ui.painter().rect_filled(
+                                inner_rect,
+                                CornerRadius::same(3),
+                                Color32::from_rgba_unmultiplied(82, 224, 152, 34),
+                            );
+                            ui.painter().rect_stroke(
+                                inner_rect,
+                                CornerRadius::same(3),
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(82, 224, 152, 160)),
+                                egui::StrokeKind::Inside,
+                            );
+                        } else if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(inner_rect, CornerRadius::same(3), theme::BG_HOVER);
                         }
-                        if ui
-                            .button(t("outliner.use_as_ray_stamp_brush") /* Use as Viewport Ray Stamp Brush */)
-                            .clicked()
-                        {
-                            actions.select_stamp_template = Some(tmpl.id);
-                            ui.close_menu();
+                        let ir = egui::Rect::from_center_size(
+                            pos2(inner_rect.left() + 12.0, inner_rect.center().y),
+                            Vec2::splat(13.0),
+                        );
+                        paint_icon(ui.painter(), ir, tmpl.icon, cat_col);
+                        ui.painter().text(
+                            pos2(ir.right() + 7.0, inner_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            disp,
+                            egui::FontId::proportional(12.2),
+                            if is_brush {
+                                Color32::from_rgb(132, 244, 184)
+                            } else {
+                                theme::TEXT_PRIMARY
+                            },
+                        );
+                        let stamp_rect = egui::Rect::from_center_size(
+                            pos2(inner_rect.right() - 12.0, inner_rect.center().y),
+                            Vec2::splat(16.0),
+                        );
+                        if is_brush || resp.hovered() {
+                            let over_stamp = resp
+                                .hover_pos()
+                                .is_some_and(|p| stamp_rect.contains(p));
+                            if over_stamp {
+                                ui.painter().rect_filled(
+                                    stamp_rect,
+                                    CornerRadius::same(3),
+                                    Color32::from_rgba_unmultiplied(82, 224, 152, 55),
+                                );
+                            }
+                            paint_icon(
+                                ui.painter(),
+                                stamp_rect.shrink(2.0),
+                                IconKind::Stamp,
+                                if is_brush || over_stamp {
+                                    Color32::from_rgb(82, 224, 152)
+                                } else {
+                                    theme::TEXT_MUTED
+                                },
+                            );
                         }
-                    });
+
+                        if resp.drag_started() {
+                            actions.start_drag_template = Some(tmpl.id);
+                        }
+                        if resp.clicked() {
+                            let clicked_stamp = resp
+                                .interact_pointer_pos()
+                                .is_some_and(|p| stamp_rect.contains(p));
+                            if clicked_stamp {
+                                actions.select_stamp_template = Some(tmpl.id);
+                            } else {
+                                actions.smart_spawn_template = Some(tmpl.id);
+                            }
+                        }
+                        let tip = tmpl.display_description();
+                        resp.on_hover_text(tip).context_menu(|ui| {
+                            ui.label(egui::RichText::new(disp).strong());
+                            ui.separator();
+                            if ui
+                                .button(t("outliner.place_grounded_here") /* Place Grounded at Viewport Focus */)
+                                .clicked()
+                            {
+                                actions.smart_spawn_template = Some(tmpl.id);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(t("outliner.use_as_ray_stamp_brush") /* Use as Viewport Ray Stamp Brush */)
+                                .clicked()
+                            {
+                                actions.select_stamp_template = Some(tmpl.id);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
                 }
                 if shown == 0 {
                     ui.weak(t("outliner.no_matching_actors") /* No matching actors. */);

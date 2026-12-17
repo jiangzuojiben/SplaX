@@ -7,6 +7,7 @@ use crate::theme;
 use egui::Color32;
 use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
 use engine_chemistry::EnvironmentFieldComp;
+use engine_element::{ElementType, ElementalComp, WeightClass};
 use engine_cinematics::{CameraBodyMode, SequencerComp, SpringArmConfig, VirtualCameraComp};
 use engine_core::render_settings::FootprintShape;
 use engine_curve::SplineComp;
@@ -206,6 +207,14 @@ impl ActorTemplate {
             "character" => t("actor.character.label") /* Character Controller (KCC) */,
             "trigger_volume" => t("actor.trigger_volume.label") /* Trigger Volume */,
             "nav_grid" => t("actor.nav_grid.label") /* Navigation Grid 2.5D */,
+            "elem_fire" => t("actor.elem_fire.label") /* Elemental Flame (Fire) */,
+            "elem_solid_fire" => t("actor.elem_solid_fire.label") /* Solidified Brazier (Fire) */,
+            "elem_water" => t("actor.elem_water.label") /* Elemental Water Pool */,
+            "elem_earth" => t("actor.elem_earth.label") /* Elemental Earth Block */,
+            "elem_ice" => t("actor.elem_ice.label") /* Elemental Ice Block */,
+            "elem_grass" => t("actor.elem_grass.label") /* Elemental Grass Tuft (Light) */,
+            "elem_wind" => t("actor.elem_wind.label") /* Elemental Wind Source */,
+            "elem_lightning" => t("actor.elem_lightning.label") /* Elemental Lightning Crystal */,
             // Cinematics, VFX & Splines
             "camera" => t("actor.camera.label") /* Game Camera */,
             "virtual_camera" => t("actor.virtual_camera.label") /* Virtual Camera Rig */,
@@ -300,6 +309,14 @@ impl ActorTemplate {
             "character" => t("actor.character.desc") /* Kinematic Character Controller capsule actor */,
             "trigger_volume" => t("actor.trigger_volume.desc") /* Luau-callback spatial TriggerVolumeComp sensor */,
             "nav_grid" => t("actor.nav_grid.desc") /* 2.5D layered dynamic pathfinding NavGridComp volume */,
+            "elem_fire" => t("actor.elem_fire.desc") /* Active Fire element (Burn Lv.1, spreads to combustibles) */,
+            "elem_solid_fire" => t("actor.elem_solid_fire.desc") /* Solidified eternal Fire source (never consumed or destroyed) */,
+            "elem_water" => t("actor.elem_water.desc") /* Conductive Water pool (evaporates with Fire, conducts Lightning) */,
+            "elem_earth" => t("actor.elem_earth.desc") /* Heavy Earth block (sows Grass, frosts with Ice, conducts Lightning) */,
+            "elem_ice" => t("actor.elem_ice.desc") /* Crystalline Ice block (freezes Water, melts into Water with Fire) */,
+            "elem_grass" => t("actor.elem_grass.desc") /* Light combustible Grass tuft (sways in Wind, flourishes with Water/Earth, burns with Fire) */,
+            "elem_wind" => t("actor.elem_wind.desc") /* Directional Wind emitter (drives Light sway animation & Fire Diffuse leaps) */,
+            "elem_lightning" => t("actor.elem_lightning.desc") /* Charged Lightning crystal (conducts Water/Earth, explodes with Fire) */,
             // Cinematics, VFX & Splines
             "camera" => t("actor.camera.desc") /* Primary gameplay camera entity */,
             "virtual_camera" => t("actor.virtual_camera.desc") /* Cinemachine-style VirtualCameraComp with SpringArm & priority blending */,
@@ -2064,21 +2081,21 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
             build: |n, _| {
                 let mut vcam = VirtualCameraComp::default();
                 vcam.priority = 20;
-                vcam.lens.fov_y_deg = 43.0;
-                vcam.body = CameraBodyMode::third_person_short_hike(1);
+                vcam.lens.fov_y_deg = 45.0;
+                vcam.body = CameraBodyMode::third_person_genshin(1);
                 vcam.spring_arm = Some(SpringArmConfig {
                     enabled: true,
                     probe_radius: 0.25,
-                    min_dist: 1.8,
-                    pull_in_speed: 14.0,
+                    min_dist: 1.35,
+                    pull_in_speed: 18.0,
                     return_speed: 4.5,
                 });
                 EntityBlueprint {
                     name: format!("ThirdPersonCamera_{}", n + 1),
                     tags: vec!["camera".into(), "vcam".into(), "third_person".into()],
                     transform: Transform {
-                        pos: [0.0, 4.6, -7.8],
-                        rot_deg: [-26.0, 0.0, 0.0],
+                        pos: [0.0, 2.8, -5.5],
+                        rot_deg: [-15.0, 0.0, 0.0],
                         scale: [1.0; 3],
                     },
                     ..Default::default()
@@ -2191,6 +2208,310 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
                     ..Default::default()
                 }
                 .with_comp("audio_room", &AudioRoomComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "elem_fire",
+            label: "Elemental Flame (Fire)",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Vfx,
+            tooltip: "Active Fire element (Burn Lv.1, spreads to combustibles)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemFire_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "fire".into()],
+                    transform: Transform { pos: [0.0, 0.45, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Cone { radius: 0.36, height: 0.78 },
+                        res_override: Some(0.08),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Fire.color_rgb(),
+                        tint_override: true,
+                        emissive_color: ElementType::Fire.color_f32(),
+                        emissive_intensity: 1.05,
+                        footprint: FootprintShape::Star,
+                        ..Default::default()
+                    },
+                )
+                .with_comp("elemental", &ElementalComp::preset(ElementType::Fire))
+            },
+        },
+        ActorTemplate {
+            id: "elem_solid_fire",
+            label: "Solidified Brazier (Fire)",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Vfx,
+            tooltip: "Solidified eternal Fire source (never consumed or destroyed)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("SolidBrazier_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "fire".into(), "solidified".into()],
+                    transform: Transform { pos: [0.0, 0.55, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Sphere { radius: 0.42 },
+                        res_override: Some(0.08),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: [255, 134, 48],
+                        tint_override: true,
+                        emissive_color: [1.0, 0.48, 0.14],
+                        emissive_intensity: 1.25,
+                        footprint: FootprintShape::Star,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "elemental",
+                    &ElementalComp::preset(ElementType::Fire).with_solidified(true),
+                )
+            },
+        },
+        ActorTemplate {
+            id: "elem_water",
+            label: "Elemental Water Pool",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Terrain,
+            tooltip: "Conductive Water pool (evaporates with Fire, conducts Lightning)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemWater_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "water".into()],
+                    transform: Transform { pos: [0.0, 0.12, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Cylinder { radius: 0.95, half_height: 0.12 },
+                        res_override: Some(0.09),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Water.color_rgb(),
+                        opacity: 0.85,
+                        roughness: 0.16,
+                        tint_override: true,
+                        emissive_color: ElementType::Water.color_f32(),
+                        emissive_intensity: 0.12,
+                        footprint: FootprintShape::SoftGaussian,
+                        ..Default::default()
+                    },
+                )
+                .with_comp("elemental", &ElementalComp::preset(ElementType::Water))
+            },
+        },
+        ActorTemplate {
+            id: "elem_earth",
+            label: "Elemental Earth Block",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Cube,
+            tooltip: "Heavy Earth block (sows Grass, frosts with Ice, conducts Lightning)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemEarth_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "earth".into()],
+                    transform: Transform { pos: [0.0, 0.4, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::RoundBox { half_extents: [0.85, 0.4, 0.85], radius: 0.08 },
+                        res_override: Some(0.09),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Earth.color_rgb(),
+                        tint_override: true,
+                        roughness: 0.88,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "elemental",
+                    &ElementalComp::preset(ElementType::Earth).with_solidified(true),
+                )
+            },
+        },
+        ActorTemplate {
+            id: "elem_ice",
+            label: "Elemental Ice Block",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Cube,
+            tooltip: "Crystalline Ice block (freezes Water, melts into Water with Fire)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemIce_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "ice".into()],
+                    transform: Transform { pos: [0.0, 0.5, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::RoundBox { half_extents: [0.55, 0.5, 0.55], radius: 0.06 },
+                        res_override: Some(0.085),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Ice.color_rgb(),
+                        roughness: 0.14,
+                        tint_override: true,
+                        emissive_color: ElementType::Ice.color_f32(),
+                        emissive_intensity: 0.24,
+                        footprint: FootprintShape::Diamond,
+                        ..Default::default()
+                    },
+                )
+                .with_comp("elemental", &ElementalComp::preset(ElementType::Ice))
+            },
+        },
+        ActorTemplate {
+            id: "elem_grass",
+            label: "Elemental Grass Tuft (Light)",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Terrain,
+            tooltip: "Light combustible Grass tuft (sways in Wind, flourishes with Water/Earth, burns with Fire)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemGrass_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "grass".into()],
+                    transform: Transform { pos: [0.0, 0.42, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Cone { radius: 0.45, height: 0.85 },
+                        res_override: Some(0.08),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Grass.color_rgb(),
+                        tint_override: true,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "elemental",
+                    &ElementalComp::preset(ElementType::Grass).with_weight(WeightClass::Light),
+                )
+            },
+        },
+        ActorTemplate {
+            id: "elem_wind",
+            label: "Elemental Wind Source",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Volume,
+            tooltip: "Directional Wind emitter (drives Light sway animation & Fire Diffuse leaps)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemWind_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "wind".into()],
+                    transform: Transform { pos: [0.0, 0.8, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Torus { major_radius: 0.48, minor_radius: 0.12 },
+                        res_override: Some(0.085),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Wind.color_rgb(),
+                        opacity: 0.78,
+                        tint_override: true,
+                        emissive_color: ElementType::Wind.color_f32(),
+                        emissive_intensity: 0.35,
+                        footprint: FootprintShape::SoftGaussian,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "elemental",
+                    &ElementalComp::preset(ElementType::Wind)
+                        .with_solidified(true)
+                        .with_wind([1.0, 0.0, 0.0], 2.2, 8.0),
+                )
+            },
+        },
+        ActorTemplate {
+            id: "elem_lightning",
+            label: "Elemental Lightning Crystal",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Vfx,
+            tooltip: "Charged Lightning crystal (conducts Water/Earth, explodes with Fire)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemLightning_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "lightning".into()],
+                    transform: Transform { pos: [0.0, 0.6, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Pyramid { half_width: 0.38, height: 1.15 },
+                        res_override: Some(0.08),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Lightning.color_rgb(),
+                        tint_override: true,
+                        emissive_color: ElementType::Lightning.color_f32(),
+                        emissive_intensity: 1.15,
+                        footprint: FootprintShape::Star,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "elemental",
+                    &ElementalComp::preset(ElementType::Lightning).with_solidified(true),
+                )
             },
         },
         ActorTemplate {

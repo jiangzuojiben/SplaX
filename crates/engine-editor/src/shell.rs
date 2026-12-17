@@ -8,6 +8,10 @@ use crate::content_browser::{
 use crate::debug_panel::{
     DebugPanelUiState, draw_enhanced_console_panel, draw_profiler_debug_panel,
 };
+use crate::element_debug_panel::{
+    ElementDebugActions, ElementDebugPanelState, draw_element_debugger_panel,
+    draw_element_viewport_overlay, viewport_screen_ray,
+};
 use crate::environment_panel::{EnvironmentPanelState, draw_environment_panel};
 use crate::gizmos::{GizmoMode, GizmoSpace, GizmoSystem, GizmoVisibility};
 use crate::i18n::{t, tf};
@@ -17,8 +21,8 @@ use crate::graphics_settings_panel::draw_graphics_settings_panel;
 use crate::inspector::{InspectorUiState, draw_entity_inspector};
 pub use crate::layout::{EditorTab, WorkspacePreset};
 use crate::layout::{
-    build_preset_dock, focus_or_open_tab, layout_file_path, load_layout_ron, save_layout_ron,
-    toggle_tab,
+    LayoutMenuState, build_preset_dock, delete_named_layout, focus_or_open_tab, layout_file_path,
+    load_layout_ron, load_named_layout, save_layout_ron, save_named_layout, toggle_tab,
 };
 use crate::living_world_tools::{
     ChemBrushState, DestructInteractionOut, DestructToolMode, DestructToolState, ViewportToolTab,
@@ -167,6 +171,8 @@ pub struct RuntimeViewState {
     pub tuner_persist_to_scene: bool,
     pub auto_return_to_scene_on_stop: bool,
     pub focused: bool,
+    /// True when the player clicked into the Play canvas to capture/lock the OS cursor for 360° free mouse-look.
+    pub cursor_captured: bool,
 }
 
 impl Default for RuntimeViewState {
@@ -181,6 +187,7 @@ impl Default for RuntimeViewState {
             tuner_persist_to_scene: true,
             auto_return_to_scene_on_stop: true,
             focused: false,
+            cursor_captured: false,
         }
     }
 }
@@ -192,6 +199,7 @@ pub struct EditorFrameOutput {
     pub scene_viewport_visible: bool,
     pub runtime_viewport_visible: bool,
     pub runtime_viewport_hovered: bool,
+    pub want_runtime_cursor_lock: bool,
     pub pick_virtual_px: Option<(u32, u32)>,
     pub commands: Vec<(EngineCommand, Option<String>)>,
     pub open_file: Option<PathBuf>,
@@ -226,6 +234,7 @@ pub struct EditorFrameOutput {
     pub live_paint_preview_dabs: Vec<(EntityId, PaintDab, PaintStrokeStyle)>,
     pub cancel_paint_preview: bool,
     pub launch_external_harness: bool,
+    pub element_actions: ElementDebugActions,
 }
 
 pub struct EditorShell {
@@ -259,10 +268,12 @@ pub struct EditorShell {
     pub sequencer_ui: SequencerUiState,
     pub audio_mixer_ui: AudioMixerUiState,
     pub input_panel_ui: InputPanelUiState,
+    pub element_debug: ElementDebugPanelState,
     pub debug_panel_ui: DebugPanelUiState,
     pub env_panel_ui: EnvironmentPanelState,
     pub post_panel_ui: PostProcessPanelState,
     pub project_ui: ProjectUiState,
+    pub layout_ui: LayoutMenuState,
     pub collapsed_nodes: HashSet<EntityId>,
     pub checkpoint_name: String,
     pub ipc_endpoint: String,
@@ -312,10 +323,12 @@ impl EditorShell {
             sequencer_ui: SequencerUiState::default(),
             audio_mixer_ui: AudioMixerUiState::default(),
             input_panel_ui: InputPanelUiState::default(),
+            element_debug: ElementDebugPanelState::default(),
             debug_panel_ui: DebugPanelUiState::default(),
             env_panel_ui: EnvironmentPanelState::default(),
             post_panel_ui: PostProcessPanelState::default(),
             project_ui: ProjectUiState::default(),
+            layout_ui: LayoutMenuState::default(),
             collapsed_nodes: HashSet::new(),
             checkpoint_name: "checkpoint_1".to_string(),
             ipc_endpoint: ipc_endpoint.into(),
@@ -1358,6 +1371,7 @@ impl EditorShell {
                     &self.dock_state,
                     self.selected_entity,
                     &mut self.project_ui,
+                    &mut self.layout_ui,
                     &mut self.export_gltf_mode,
                     &self.ipc_endpoint,
                     &self.scene_list.recent_scenes,
@@ -1380,13 +1394,8 @@ impl EditorShell {
                 draw_main_toolbar(
                     ui,
                     host,
-                    self.viewport_tool_tab,
                     self.play_tool,
-                    self.selected_entity,
-                    &mut self.outliner_ui.quick_add_search,
                     &mut self.project_ui,
-                    self.scene_closed,
-                    has_unsaved_changes,
                     &mut menu_actions,
                 );
             });
@@ -1547,6 +1556,7 @@ impl EditorShell {
             sequencer_ui: &mut self.sequencer_ui,
             audio_mixer_ui: &mut self.audio_mixer_ui,
             input_panel_ui: &mut self.input_panel_ui,
+            element_debug: &mut self.element_debug,
             debug_panel_ui: &mut self.debug_panel_ui,
             env_panel_ui: &mut self.env_panel_ui,
             post_panel_ui: &mut self.post_panel_ui,
@@ -1778,6 +1788,7 @@ impl EditorShell {
         }
         if let Some(preset) = menu_actions.switch_preset {
             self.dock_state = build_preset_dock(preset);
+            self.layout_ui.active_layout_name = None;
             out.status_message_override = Some(tf("shell.switched_workspace_to_label", &[("label", &preset.label())]) /* Switched workspace to '{label}' */);
         }
         if let Some(tab) = menu_actions.toggle_tab {
@@ -1787,12 +1798,102 @@ impl EditorShell {
             focus_or_open_tab(&mut self.dock_state, tab);
         }
         if menu_actions.save_layout {
-            match self.save_project_layout(host.project.vfs.project_root()) {
+            let root = host.project.vfs.project_root();
+            let res = if let Some(ref active_name) = self.layout_ui.active_layout_name.clone() {
+                save_named_layout(&self.dock_state, root, active_name).map(|_| ())
+            } else {
+                self.save_project_layout(root)
+            };
+            match res {
                 Ok(()) => {
+                    self.layout_ui.dirty_rescan = true;
                     out.status_message_override = Some(
                         t("shell.saved_layout_splax_studio_layout") /* Saved layout to .splax/studio_layout.ron */
-                        .into(),
+                            .into(),
                     );
+                }
+                Err(e) => {
+                    out.status_message_override = Some(e);
+                }
+            }
+        }
+        if let Some(name) = menu_actions.save_named_layout {
+            match save_named_layout(&self.dock_state, host.project.vfs.project_root(), &name) {
+                Ok((saved_name, _)) => {
+                    self.layout_ui.active_layout_name = Some(saved_name.clone());
+                    self.layout_ui.dirty_rescan = true;
+                    out.status_message_override = Some(tf(
+                        "shell.saved_named_layout",
+                        &[("name", &saved_name)],
+                    ) /* Saved layout '{name}' */);
+                }
+                Err(e) => {
+                    out.status_message_override = Some(e);
+                }
+            }
+        }
+        if let Some(name) = menu_actions.load_named_layout {
+            match load_named_layout(host.project.vfs.project_root(), &name) {
+                Ok(dock) => {
+                    self.dock_state = dock;
+                    self.layout_ui.active_layout_name = Some(name.clone());
+                    out.status_message_override = Some(tf(
+                        "shell.loaded_named_layout",
+                        &[("name", &name)],
+                    ) /* Loaded layout '{name}' */);
+                }
+                Err(e) => {
+                    out.status_message_override = Some(e);
+                }
+            }
+        }
+        if let Some(name) = menu_actions.delete_named_layout {
+            match delete_named_layout(host.project.vfs.project_root(), &name) {
+                Ok(()) => {
+                    if self.layout_ui.active_layout_name.as_deref() == Some(name.as_str()) {
+                        self.layout_ui.active_layout_name = None;
+                    }
+                    self.layout_ui.dirty_rescan = true;
+                    out.status_message_override = Some(tf(
+                        "shell.deleted_named_layout",
+                        &[("name", &name)],
+                    ) /* Deleted layout '{name}' */);
+                }
+                Err(e) => {
+                    out.status_message_override = Some(e);
+                }
+            }
+        }
+        if let Some(path) = menu_actions.load_layout_file {
+            match load_layout_ron(&path) {
+                Some(dock) => {
+                    self.dock_state = dock;
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_string);
+                    self.layout_ui.active_layout_name = stem;
+                    let _ = self.save_project_layout(host.project.vfs.project_root());
+                    out.status_message_override = Some(tf(
+                        "shell.loaded_layout_file",
+                        &[("path", &path.display().to_string())],
+                    ) /* Loaded layout from '{path}' */);
+                }
+                None => {
+                    out.status_message_override = Some(tf(
+                        "shell.failed_load_layout_file",
+                        &[("path", &path.display().to_string())],
+                    ) /* Failed to load valid layout from '{path}' */);
+                }
+            }
+        }
+        if let Some(path) = menu_actions.export_layout_file {
+            match save_layout_ron(&self.dock_state, &path) {
+                Ok(()) => {
+                    out.status_message_override = Some(tf(
+                        "shell.exported_layout_file",
+                        &[("path", &path.display().to_string())],
+                    ) /* Exported layout to '{path}' */);
                 }
                 Err(e) => {
                     out.status_message_override = Some(e);
@@ -1801,6 +1902,7 @@ impl EditorShell {
         }
         if menu_actions.reset_layout {
             self.dock_state = build_preset_dock(WorkspacePreset::DefaultUe5);
+            self.layout_ui.active_layout_name = None;
             out.status_message_override = Some(
                 t("shell.reset_workspace_default_ue5_layout") /* Reset workspace to Default UE5 Layout */
                 .into(),
@@ -2173,9 +2275,11 @@ impl EditorShell {
                         if !was_playing_before_cmd {
                             focus_or_open_tab(&mut self.dock_state, EditorTab::Runtime);
                             self.runtime_ui.focused = true;
+                            self.runtime_ui.cursor_captured = false;
                         }
                     } else if stopping_play && was_playing_before_cmd {
                         self.runtime_ui.focused = false;
+                        self.runtime_ui.cursor_captured = false;
                         if self.runtime_ui.auto_return_to_scene_on_stop {
                             focus_or_open_tab(&mut self.dock_state, EditorTab::Viewport);
                         }
@@ -2454,6 +2558,43 @@ impl EditorShell {
 
         if out.clear_edit_anim_preview {
             host.clear_edit_animation_preview(device, queue);
+        }
+
+        // Dispatch Element Debugger & Viewport Element Test Brush actions
+        if let Some(sel_id) = out.element_actions.select_entity {
+            self.selected_entity = Some(sel_id);
+        }
+        if out.element_actions.clear_log {
+            host.element_runtime.reaction_log.clear();
+        }
+        if out.element_actions.start_play && !host.mode.is_playing() {
+            host.enter_play();
+        }
+        if let Some((target_id, applied)) = out.element_actions.apply_to_entity {
+            if host.mode.is_playing() {
+                let r = host.debug_apply_element(device, queue, target_id, applied, None, None);
+                host.status_message = format!(
+                    "Element Test: +{} -> {}",
+                    crate::element_debug_panel::elem_short_label(applied),
+                    crate::element_debug_panel::reaction_short_label(r)
+                );
+            }
+        }
+        if let Some((elem, orig, dir)) = out.element_actions.spray_ray {
+            if host.mode.is_playing() {
+                let n = host.debug_spray_element(
+                    device,
+                    queue,
+                    elem,
+                    glam::Vec3::from_array(orig),
+                    glam::Vec3::from_array(dir),
+                );
+                host.status_message = format!(
+                    "Sprayed {} ({} Gaussian droplets)",
+                    crate::element_debug_panel::elem_short_label(elem),
+                    n
+                );
+            }
         }
 
         if let Some((vx, vy)) = out.pick_virtual_px {
@@ -3676,6 +3817,7 @@ struct StudioTabViewer<'a> {
     sequencer_ui: &'a mut SequencerUiState,
     audio_mixer_ui: &'a mut AudioMixerUiState,
     input_panel_ui: &'a mut InputPanelUiState,
+    element_debug: &'a mut ElementDebugPanelState,
     debug_panel_ui: &'a mut DebugPanelUiState,
     env_panel_ui: &'a mut EnvironmentPanelState,
     post_panel_ui: &'a mut PostProcessPanelState,
@@ -3778,6 +3920,15 @@ impl TabViewer for StudioTabViewer<'_> {
             }
             EditorTab::InputDebugger => {
                 draw_input_panel(ui, self.host, self.input_panel_ui);
+            }
+            EditorTab::ElementDebugger => {
+                draw_element_debugger_panel(
+                    ui,
+                    self.host,
+                    self.element_debug,
+                    *self.selected_entity,
+                    &mut self.out.element_actions,
+                );
             }
             EditorTab::ContentBrowser => self.ui_content_browser(ui),
         }
@@ -4015,47 +4166,84 @@ impl StudioTabViewer<'_> {
             );
         }
 
-        // ── Play-mode Mouse & Focus Forwarding to `host.input` (zero editor orbit hijacking!) ──
+        // ── Play-mode Mouse, Cursor Capture & Focus Forwarding to `host.input` (Genshin-style!) ──
+        let free_look_mode = self.host.wants_free_mouse_look();
         if is_playing {
-            if resp.clicked() || resp.drag_started() {
+            let (alt_down, esc_pressed) = ui.input(|i| {
+                (
+                    i.modifiers.alt,
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if is_paused || !free_look_mode || esc_pressed {
+                self.runtime_ui.cursor_captured = false;
+            }
+            let was_captured = self.runtime_ui.cursor_captured;
+            if (resp.clicked() || resp.drag_started()) && !alt_down {
                 self.runtime_ui.focused = true;
+                if free_look_mode && !is_paused {
+                    self.runtime_ui.cursor_captured = true;
+                }
             }
-            let pointer_active = resp.hovered()
-                || resp.dragged()
-                || resp.is_pointer_button_down_on()
-                || self.runtime_ui.focused;
-            if pointer_active && !ui.ctx().wants_keyboard_input() {
-                ui.input(|i| {
-                    if let Some(pos) = i.pointer.latest_pos() {
-                        let lx = (pos.x - display_rect.min.x).clamp(0.0, display_rect.width());
-                        let ly = (pos.y - display_rect.min.y).clamp(0.0, display_rect.height());
-                        self.host.input.mouse_pos = [lx * ppp, ly * ppp];
-                    }
-                    if resp.hovered() || resp.dragged() || resp.is_pointer_button_down_on() {
-                        let delta = i.pointer.delta();
-                        if delta.x.abs() > 1e-4 || delta.y.abs() > 1e-4 {
-                            self.host.input.add_mouse_delta(delta.x, delta.y);
+            let active_lock = !is_paused
+                && free_look_mode
+                && self.runtime_ui.focused
+                && self.runtime_ui.cursor_captured
+                && !alt_down
+                && !ui.ctx().wants_keyboard_input();
+            self.out.want_runtime_cursor_lock = active_lock;
+            self.host.input.cursor_locked = active_lock;
+
+            if active_lock {
+                // While OS cursor is locked, Studio's winit loop feeds raw DeviceEvent::MouseMotion,
+                // MouseInput, and MouseWheel directly to `host.input`. Keep `mouse_pos` centered for crosshair aiming!
+                self.host.input.mouse_pos = [phys_w as f32 * 0.5, phys_h as f32 * 0.5];
+                if !was_captured {
+                    // Consume the lock-acquisition click cleanly without misfiring an attack on frame 0
+                    self.host.input.set_mouse_button(0, false);
+                }
+            } else {
+                let pointer_active = resp.hovered()
+                    || resp.dragged()
+                    || resp.is_pointer_button_down_on()
+                    || self.runtime_ui.focused;
+                if pointer_active && !ui.ctx().wants_keyboard_input() {
+                    ui.input(|i| {
+                        if let Some(pos) = i.pointer.latest_pos() {
+                            let lx = (pos.x - display_rect.min.x).clamp(0.0, display_rect.width());
+                            let ly = (pos.y - display_rect.min.y).clamp(0.0, display_rect.height());
+                            self.host.input.mouse_pos = [lx * ppp, ly * ppp];
                         }
-                        self.host
-                            .input
-                            .set_mouse_button(0, i.pointer.primary_down());
-                        self.host
-                            .input
-                            .set_mouse_button(1, i.pointer.secondary_down());
-                        self.host
-                            .input
-                            .set_mouse_button(2, i.pointer.middle_down());
-                        let scroll = i.raw_scroll_delta.y;
-                        if scroll.abs() > 0.01 {
-                            self.host.input.add_mouse_wheel(scroll / 40.0);
+                        if resp.hovered() || resp.dragged() || resp.is_pointer_button_down_on() {
+                            let delta = i.pointer.delta();
+                            if delta.x.abs() > 1e-4 || delta.y.abs() > 1e-4 {
+                                self.host.input.add_mouse_delta(delta.x, delta.y);
+                            }
+                            self.host
+                                .input
+                                .set_mouse_button(0, i.pointer.primary_down());
+                            self.host
+                                .input
+                                .set_mouse_button(1, i.pointer.secondary_down());
+                            self.host
+                                .input
+                                .set_mouse_button(2, i.pointer.middle_down());
+                            let scroll = i.raw_scroll_delta.y;
+                            if scroll.abs() > 0.01 {
+                                self.host.input.add_mouse_wheel(scroll / 40.0);
+                            }
+                        } else {
+                            self.host.input.set_mouse_button(0, false);
+                            self.host.input.set_mouse_button(1, false);
+                            self.host.input.set_mouse_button(2, false);
                         }
-                    } else {
-                        self.host.input.set_mouse_button(0, false);
-                        self.host.input.set_mouse_button(1, false);
-                        self.host.input.set_mouse_button(2, false);
-                    }
-                });
+                    });
+                }
             }
+        } else {
+            self.runtime_ui.cursor_captured = false;
+            self.out.want_runtime_cursor_lock = false;
+            self.host.input.cursor_locked = false;
         }
 
         // ── Optional Unity-Style RunTime Stats Overlay ──
@@ -4134,6 +4322,19 @@ impl StudioTabViewer<'_> {
                     .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -44.0))
                     .show(ui.ctx(), |ui| {
                         ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button(t("shell.runtime.tuner_preset_genshin") /* Genshin Free-Look */)
+                                .clicked()
+                            {
+                                let tgt = match vc.body {
+                                    engine_cinematics::CameraBodyMode::ThirdPersonOrbit { target_entity, .. }
+                                    | engine_cinematics::CameraBodyMode::FollowTarget { target_entity, .. } => target_entity,
+                                    _ => 1,
+                                };
+                                vc.body = engine_cinematics::CameraBodyMode::third_person_genshin(tgt);
+                                vc.lens.fov_y_deg = 45.0;
+                                changed = true;
+                            }
                             if ui
                                 .small_button(t("shell.runtime.tuner_preset_short_hike") /* A Short Hike Airy */)
                                 .clicked()
@@ -4288,9 +4489,11 @@ impl StudioTabViewer<'_> {
             }
         }
 
-        // ── Bottom Status Hint Pill (Edit preview vs Play focus reminder) ──
+        // ── Bottom Status Hint Pill (Edit preview vs Play focus / Genshin cursor-lock reminder) ──
         let hint_text = if !is_playing {
             Some(t("shell.runtime.edit_preview_hint") /* RunTime Preview · Click ▶ Play (F5) to run */)
+        } else if free_look_mode && !self.runtime_ui.cursor_captured && !is_paused {
+            Some(t("shell.runtime.free_look_hint") /* Click canvas to lock free camera · Move mouse to turn · Scroll to zoom · Hold Alt for cursor · Esc to unlock */)
         } else if !self.runtime_ui.focused && !resp.hovered() {
             Some(t("shell.runtime.click_to_focus_hint") /* Click canvas to focus · WASD Move · Space Jump · RMB Orbit · LMB Action */)
         } else {
@@ -4544,32 +4747,68 @@ impl StudioTabViewer<'_> {
 
             ui.separator();
 
-            // W / E / R Transform Gizmo Mode + World/Local Space + Grid/Angle Snap
-            for (mode, short, tip) in [
-                (
-                    GizmoMode::Translate,
-                    "W",
-                    t("shell.translate_gizmo_w_xyz_axes") /* Translate Gizmo (W) — XYZ axes + XY/XZ/YZ planes */,
-                ),
-                (
-                    GizmoMode::Rotate,
-                    "E",
-                    t("shell.rotate_gizmo_e_xyz_rings") /* Rotate Gizmo (E) — XYZ rings + angle arc */,
-                ),
-                (
-                    GizmoMode::Scale,
-                    "R",
-                    t("shell.scale_gizmo_r_xyz_handles") /* Scale Gizmo (R) — XYZ handles + uniform center */,
-                ),
-            ] {
-                if ui
-                    .selectable_label(self.gizmos.mode == mode, short)
-                    .on_hover_text(tip)
-                    .clicked()
+            // Viewport Editor Mode selector (moved from Main Toolbar to replace W/E/R buttons; W/E/R hotkeys & right tool rail still active!)
+            let cur_tab = *self.viewport_tool_tab;
+            let mode_icon = match cur_tab {
+                ViewportToolTab::SelectGizmo => IconKind::Select,
+                ViewportToolTab::SplatPaint => IconKind::Paint,
+                ViewportToolTab::TerrainSculpt => IconKind::Terrain,
+                ViewportToolTab::ChemBrush => IconKind::Chem,
+                ViewportToolTab::DestructTool => IconKind::Destruct,
+            };
+            icons::draw_inline_icon(ui, 13.0, mode_icon, theme::ACCENT_BLUE);
+            let mut selected_mode = cur_tab;
+            egui::ComboBox::from_id_salt("viewport_editor_mode_combo")
+                .width(108.0)
+                .selected_text(cur_tab.label())
+                .show_ui(ui, |ui| {
+                    for tab in [
+                        ViewportToolTab::SelectGizmo,
+                        ViewportToolTab::SplatPaint,
+                        ViewportToolTab::TerrainSculpt,
+                        ViewportToolTab::ChemBrush,
+                        ViewportToolTab::DestructTool,
+                    ] {
+                        ui.selectable_value(&mut selected_mode, tab, tab.label());
+                    }
+                });
+            if selected_mode != cur_tab {
+                let was_painting = cur_tab == ViewportToolTab::SplatPaint;
+                *self.viewport_tool_tab = selected_mode;
+                if was_painting
+                    && selected_mode != ViewportToolTab::SplatPaint
+                    && self.splat_paint.is_dragging()
                 {
-                    self.gizmos.mode = mode;
+                    self.splat_paint.end_stroke();
+                    self.out.cancel_paint_preview = true;
+                }
+                match selected_mode {
+                    ViewportToolTab::SelectGizmo | ViewportToolTab::SplatPaint => {
+                        self.terrain_brush.mode = TerrainBrushMode::Off;
+                        self.terrain_brush.end_stroke();
+                        self.chem_brush.active = false;
+                        self.chem_brush.end_stroke();
+                        self.destruct_tool.mode = DestructToolMode::Off;
+                    }
+                    ViewportToolTab::TerrainSculpt => {
+                        self.chem_brush.active = false;
+                        self.chem_brush.end_stroke();
+                        self.destruct_tool.mode = DestructToolMode::Off;
+                    }
+                    ViewportToolTab::ChemBrush => {
+                        self.terrain_brush.mode = TerrainBrushMode::Off;
+                        self.terrain_brush.end_stroke();
+                        self.destruct_tool.mode = DestructToolMode::Off;
+                    }
+                    ViewportToolTab::DestructTool => {
+                        self.terrain_brush.mode = TerrainBrushMode::Off;
+                        self.terrain_brush.end_stroke();
+                        self.chem_brush.active = false;
+                        self.chem_brush.end_stroke();
+                    }
                 }
             }
+
             let space_label = match self.gizmos.space {
                 GizmoSpace::World => t("shell.world") /* World */,
                 GizmoSpace::Local => t("shell.local") /* Local */,
@@ -4841,6 +5080,19 @@ impl StudioTabViewer<'_> {
             self.host.renderer.virtual_size(),
             &self.host.debug_draw,
         );
+        // 3D Elemental Badges, Wind Direction Arrows & Test Sprayer HUD
+        if !self.scene_closed {
+            draw_element_viewport_overlay(
+                ui,
+                resp.rect,
+                &eff_cam,
+                self.host.renderer.virtual_size(),
+                self.host.active_world(),
+                *self.selected_entity,
+                self.element_debug,
+                is_playing,
+            );
+        }
         // Unity Cinemachine + A Short Hike 3D Trajectory Cage in Scene viewport
         // (visible when Cam Debug is enabled OR when a VirtualCameraComp entity is selected)
         let selected_is_vcam = (*self.selected_entity).is_some_and(|sid| {
@@ -5005,9 +5257,36 @@ impl StudioTabViewer<'_> {
             !is_playing && !previewing_game_cam && !self.scene_closed,
         );
 
+        // Interactive Play-mode Viewport Element Test Sprayer (left-click shoots elemental splat droplets!)
+        let mut elem_spray_consumed = false;
+        if self.element_debug.spray_mode_enabled {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.element_debug.spray_mode_enabled = false;
+            } else if resp.hovered() && ui.input(|i| i.pointer.primary_clicked()) {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    if is_playing {
+                        if let Some((orig, dir)) = viewport_screen_ray(
+                            &eff_cam,
+                            resp.rect,
+                            pos,
+                            self.host.renderer.virtual_size(),
+                        ) {
+                            self.out.element_actions.spray_ray =
+                                Some((self.element_debug.active_test_element, orig, dir));
+                            elem_spray_consumed = true;
+                        }
+                    } else {
+                        self.out.element_actions.start_play = true;
+                        elem_spray_consumed = true;
+                    }
+                }
+            }
+        }
+
         // Drag consumption suppresses LMB orbit only for active drag-sculpt/paint tools & gizmos.
         // DestructTool & Decal/Eyedropper act on click only so LMB drag continues orbiting smoothly!
         let drag_consumed = debug_overlay_consumed
+            || elem_spray_consumed
             || level_tools_res.consumed_pointer
             || gizmo_res.consumed_pointer
             || splat_paint_res.consumed_drag
@@ -5683,6 +5962,11 @@ fn sync_egui_keys_to_input(ctx: &egui::Context, input: &mut engine_core::input::
             input.press_key("ctrl");
         } else if input.is_pressed("ctrl") {
             input.release_key("ctrl");
+        }
+        if i.modifiers.alt {
+            input.press_key("alt");
+        } else if input.is_pressed("alt") {
+            input.release_key("alt");
         }
     });
 }

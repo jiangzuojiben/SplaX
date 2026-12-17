@@ -822,7 +822,12 @@ pub fn component_icon_and_color(type_id: &str) -> (IconKind, Color32) {
         "script" | "ability_system" | "custom_data" | "prefab_ref" => {
             (IconKind::Script, CAT_SCRIPT)
         }
-        "character_controller" | "trigger_volume" | "nav_grid" | "nav_agent" => {
+        "character_controller"
+        | "trigger_volume"
+        | "nav_grid"
+        | "nav_agent"
+        | "elemental"
+        | "element_brush" => {
             (IconKind::Character, CAT_GAMEPLAY)
         }
         "ui_canvas" | "player_input" => (IconKind::Input, CAT_INPUT),
