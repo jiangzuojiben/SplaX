@@ -447,6 +447,7 @@ pub fn debug_view_label(dv: DebugView) -> &'static str {
         DebugView::WaterNormals => t("debug_view.full.water_wave_normals_fft_ripples") /* Water Wave Normals (FFT + Ripples) */,
         DebugView::WaterRefraction => t("debug_view.full.water_refraction_caustics") /* Water Refraction & Caustics */,
         DebugView::WaterReflection => t("debug_view.full.water_reflections_ssr_surfel_sky") /* Water Reflections (SSR + Surfel + Sky) */,
+        DebugView::ChemistryField => t("debug_view.full.chemistry_field_heatmap") /* Chemistry Field Heatmap (8-Ch) */,
     }
 }
 
@@ -498,6 +499,7 @@ pub fn debug_view_short_label(dv: DebugView) -> &'static str {
         DebugView::WaterNormals => t("debug_view.short.water_norm") /* Water Norm */,
         DebugView::WaterRefraction => t("debug_view.short.water_refr") /* Water Refr */,
         DebugView::WaterReflection => t("debug_view.short.water_refl") /* Water Refl */,
+        DebugView::ChemistryField => t("debug_view.short.chem_field") /* Chem Field */,
     }
 }
 

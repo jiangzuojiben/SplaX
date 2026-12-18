@@ -25,6 +25,13 @@ struct StyleUniform {
     sun_color: vec4<f32>,
 };
 
+struct ChemDebugUniform {
+    // xy = (origin_x, origin_z), zw = (inv_size_x, inv_size_z)
+    bounds: vec4<f32>,
+    // x = grid_x, y = grid_z, z = cell_size, w = active (1.0 when field exists)
+    grid_params: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> style: StyleUniform;
 @group(0) @binding(2) var gbuf_albedo: texture_2d<f32>;
@@ -32,6 +39,8 @@ struct StyleUniform {
 @group(0) @binding(4) var gbuf_depth: texture_2d<f32>;
 @group(0) @binding(5) var gbuf_pbr: texture_2d<u32>;
 @group(0) @binding(6) var gbuf_mat_kind: texture_2d<u32>;
+@group(0) @binding(7) var<uniform> chem_u: ChemDebugUniform;
+@group(0) @binding(8) var chem_heatmap_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -119,6 +128,43 @@ fn shading_model_color(sm: u32) -> vec3<f32> {
     return vec3<f32>(0.43, 0.94, 0.86);                   // VolumetricMedia / other
 }
 
+fn reconstruct_world_pos_dbg(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
+    let vw = cam.viewport_focal.x;
+    let vh = cam.viewport_focal.y;
+    let fx = max(cam.viewport_focal.z, 1e-4);
+    let fy = max(cam.viewport_focal.w, 1e-4);
+    let is_ortho = cam.params.x > 0.5;
+    let jit_ndc = select(-cam.proj[2].xy, cam.proj[3].xy, is_ortho);
+    let ndc_x = (uv.x * 2.0 - 1.0) - jit_ndc.x;
+    let ndc_y = (1.0 - uv.y * 2.0) - jit_ndc.y;
+    var view_p: vec3<f32>;
+    if (is_ortho) {
+        view_p = vec3<f32>(ndc_x * (0.5 * vw / fx), ndc_y * (0.5 * vh / fy), -linear_depth);
+    } else {
+        view_p = vec3<f32>(
+            (ndc_x * 0.5 * vw / fx) * linear_depth,
+            (ndc_y * 0.5 * vh / fy) * linear_depth,
+            -linear_depth
+        );
+    }
+    let r = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+    let t = cam.view[3].xyz;
+    return transpose(r) * (view_p - t);
+}
+
+fn sample_chem_heatmap_bilinear(uv: vec2<f32>, dims: vec2<f32>) -> vec3<f32> {
+    let max_c = max(dims - vec2<f32>(1.0), vec2<f32>(0.0));
+    let f = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * max_c;
+    let i0 = vec2<i32>(floor(f));
+    let i1 = min(i0 + vec2<i32>(1, 1), vec2<i32>(max_c));
+    let frac = f - vec2<f32>(i0);
+    let c00 = textureLoad(chem_heatmap_tex, i0, 0).rgb;
+    let c10 = textureLoad(chem_heatmap_tex, vec2<i32>(i1.x, i0.y), 0).rgb;
+    let c01 = textureLoad(chem_heatmap_tex, vec2<i32>(i0.x, i1.y), 0).rgb;
+    let c11 = textureLoad(chem_heatmap_tex, i1, 0).rgb;
+    return mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y);
+}
+
 fn eval_gbuffer_debug(uv: vec2<f32>) -> DebugColorOut {
     let dims = vec2<i32>(textureDimensions(gbuf_albedo));
     let px = clamp(vec2<i32>(floor(uv * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
@@ -193,6 +239,40 @@ fn eval_gbuffer_debug(uv: vec2<f32>) -> DebugColorOut {
             }
         }
         return DebugColorOut(vec3<f32>(clamp(lum * 0.65 + 0.18, 0.12, 0.85)), true);
+    }
+
+    // 47 = Chemistry Field Heatmap (8-channel world-space projection + cell grid + 3D normal relief)
+    if (debug_mode == 47u) {
+        let base = alb_a.rgb / max(alb_a.a, 0.12);
+        let n = decode_octahedral_normal(textureLoad(gbuf_normal, px, 0).xy);
+        let key_dir = normalize(vec3<f32>(0.42, 0.84, 0.34));
+        let relief = 0.72 + 0.28 * (dot(n, key_dir) * 0.5 + 0.5);
+        let base_lum = dot(base, vec3<f32>(0.2126, 0.7152, 0.0722));
+        if (chem_u.grid_params.w < 0.5) {
+            return DebugColorOut(vec3<f32>(base_lum * 0.45 + 0.08) * relief, true);
+        }
+        let d = textureLoad(gbuf_depth, px, 0).r;
+        let wp = reconstruct_world_pos_dbg(uv, d);
+        let chem_uv = (wp.xz - chem_u.bounds.xy) * chem_u.bounds.zw;
+        if (chem_uv.x < 0.0 || chem_uv.x > 1.0 || chem_uv.y < 0.0 || chem_uv.y > 1.0) {
+            // Outside chemistry field footprint: dimmed neutral slate with 3D relief
+            let out_col = vec3<f32>(0.10, 0.12, 0.16) + vec3<f32>(base_lum * 0.22);
+            return DebugColorOut(out_col * relief, true);
+        }
+        let heat = sample_chem_heatmap_bilinear(chem_uv, chem_u.grid_params.xy);
+        // Subtle world-space chemistry cell grid lines + crisp outer footprint border
+        let cs = max(chem_u.grid_params.z, 0.05);
+        let cell_pos = (wp.xz - chem_u.bounds.xy) / cs;
+        let cell_f = abs(fract(cell_pos + 0.5) - 0.5);
+        let grid_line = 1.0 - smoothstep(0.0, 0.055, min(cell_f.x, cell_f.y));
+        let edge_dist = min(min(chem_uv.x, 1.0 - chem_uv.x), min(chem_uv.y, 1.0 - chem_uv.y));
+        let border = 1.0 - smoothstep(0.0, 0.008, edge_dist);
+        // Preserve slight 3D albedo silhouette hint on elevated objects (barrels, ice, bridge, dummies)
+        let elev_hint = clamp((wp.y - 0.12) * 0.45, 0.0, 0.22);
+        var col = mix(heat, vec3<f32>(base_lum * 0.85 + 0.15), elev_hint) * relief;
+        col = mix(col, vec3<f32>(0.04, 0.06, 0.09), grid_line * 0.28);
+        col = mix(col, vec3<f32>(0.40, 0.92, 1.0), border * 0.85);
+        return DebugColorOut(col, true);
     }
 
     // Fallback: visualize PBR (R=roughness, G=metallic, B=ao)

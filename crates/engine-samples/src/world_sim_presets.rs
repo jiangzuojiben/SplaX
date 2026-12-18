@@ -1,4 +1,10 @@
 use crate::blueprint::{SampleBlueprint, spawn_sample};
+use engine_anim::{
+    AnimClip, AnimNotifyEvent, AnimNotifyKind, AnimParamValue, AnimPlayerComp, AnimState,
+    AnimStateMachine, AnimTransition, BoneDef, BoneTrack, CompareOp, Easing, Keyframe,
+    SkeletonComp, SkeletonRig, TransitionCondition,
+};
+use engine_audio::{AudioBackendKind, AudioBankComp, AudioListenerComp};
 use engine_chemistry::{EnvironmentFieldComp, EnvironmentFieldConfig};
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_render_config::render_settings::{FootprintShape, RenderSettings, StylizationPipelineMode};
@@ -6,9 +12,13 @@ use engine_destruct::{
     AnchorPolicy, DestructibleVoxelComp, VoxelMaterialKind, VoxelRecipe, VoxelVolume,
 };
 use engine_ecs::components::{
-    CameraComp, DirectionalLightComp, EntityId, PointLightComp, ScriptComp, SkyLightComp, Transform,
+    CameraComp, DirectionalLightComp, EntityId, MpmBodyComp, MpmMaterialKind, PointLightComp,
+    ScriptComp, SkyLightComp, Transform,
 };
 use engine_ecs::world::{GameWorld, SceneMeta};
+use engine_gameplay::{
+    CharacterControlMode, CharacterControllerComp, NavAgentComp, NavGoal, NavGridComp,
+};
 use engine_gas::{AbilitySystemComp, GameplayTag};
 use engine_pcg::{
     ClimateConfig, GrammarRule, PcgLandmarkKind, PcgNode, PcgWorldComp, PcgWorldRecipe,
@@ -21,6 +31,139 @@ use engine_terrain::{BiomeLayer, TerrainComp, TerrainGenConfig, TrailReaction};
 use engine_wind::{WindFieldComp, WindResponderComp};
 use glam::Vec3;
 use std::collections::BTreeMap;
+
+fn build_lab_biped_anim(rig_name: &str) -> (SkeletonComp, AnimPlayerComp) {
+    let rig = SkeletonRig {
+        name: rig_name.into(),
+        bones: vec![
+            BoneDef {
+                name: "Root".into(),
+                parent: None,
+                rest_pos: [0.0; 3],
+                rest_rot_deg: [0.0; 3],
+                rest_scale: [1.0; 3],
+                bound_entity_name: None,
+                spring: None,
+            },
+            BoneDef {
+                name: "Torso".into(),
+                parent: Some(0),
+                rest_pos: [0.0, 0.56, 0.0],
+                rest_rot_deg: [0.0; 3],
+                rest_scale: [1.0; 3],
+                bound_entity_name: None,
+                spring: None,
+            },
+        ],
+        sockets: vec![],
+        weight_zones: vec![],
+    };
+    let idle_clip = AnimClip {
+        name: "Idle".into(),
+        duration: 0.90,
+        looping: true,
+        quantize_fps: None,
+        tracks: vec![BoneTrack {
+            bone_name: "Torso".into(),
+            keyframes: vec![
+                Keyframe::pos(0.0, [0.0, 0.56, 0.0], Easing::EaseInOut),
+                Keyframe::pos(0.45, [0.0, 0.59, 0.0], Easing::EaseInOut),
+                Keyframe::pos(0.90, [0.0, 0.56, 0.0], Easing::Linear),
+            ],
+        }],
+        notifies: vec![],
+    };
+    let run_clip = AnimClip {
+        name: "Run".into(),
+        duration: 0.46,
+        looping: true,
+        quantize_fps: None,
+        tracks: vec![BoneTrack {
+            bone_name: "Torso".into(),
+            keyframes: vec![
+                Keyframe::pos(0.0, [0.0, 0.54, 0.0], Easing::EaseOut),
+                Keyframe::pos(0.23, [0.0, 0.62, 0.0], Easing::EaseIn),
+                Keyframe::pos(0.46, [0.0, 0.54, 0.0], Easing::Linear),
+            ],
+        }],
+        notifies: vec![
+            AnimNotifyEvent {
+                time: 0.10,
+                tag: "Cue.Footstep.L".into(),
+                kind: AnimNotifyKind::GameplayCue,
+                magnitude: 1.0,
+                payload: serde_json::Value::Null,
+            },
+            AnimNotifyEvent {
+                time: 0.33,
+                tag: "Cue.Footstep.R".into(),
+                kind: AnimNotifyKind::GameplayCue,
+                magnitude: 1.0,
+                payload: serde_json::Value::Null,
+            },
+        ],
+    };
+    let sm = AnimStateMachine {
+        entry_state: "Idle".into(),
+        states: vec![
+            AnimState {
+                name: "Idle".into(),
+                clip_name: "Idle".into(),
+                speed: 1.0,
+                looping: Some(true),
+            },
+            AnimState {
+                name: "Run".into(),
+                clip_name: "Run".into(),
+                speed: 1.0,
+                looping: Some(true),
+            },
+        ],
+        transitions: vec![
+            AnimTransition {
+                from_state: "Idle".into(),
+                to_state: "Run".into(),
+                crossfade_duration: 0.08,
+                priority: 1,
+                conditions: vec![TransitionCondition::Float {
+                    param: "Speed".into(),
+                    op: CompareOp::Greater,
+                    value: 0.15,
+                }],
+            },
+            AnimTransition {
+                from_state: "Run".into(),
+                to_state: "Idle".into(),
+                crossfade_duration: 0.08,
+                priority: 1,
+                conditions: vec![TransitionCondition::Float {
+                    param: "Speed".into(),
+                    op: CompareOp::LessEq,
+                    value: 0.15,
+                }],
+            },
+        ],
+        initial_params: BTreeMap::from([
+            ("Speed".into(), AnimParamValue::Float(0.0)),
+            ("Grounded".into(), AnimParamValue::Bool(true)),
+            ("VerticalVel".into(), AnimParamValue::Float(0.0)),
+            ("Moving".into(), AnimParamValue::Bool(false)),
+        ]),
+    };
+    (
+        SkeletonComp {
+            rig,
+            skinned: false,
+            ..Default::default()
+        },
+        AnimPlayerComp {
+            clips: vec![idle_clip, run_clip],
+            state_machine: Some(sm),
+            quantize_fps: Some(12.0),
+            ..Default::default()
+        },
+    )
+}
 
 /// Compute exact Euler `rot_deg` (`YXZ`) matching `orbit_camera_from_comp` so a camera at `eye`
 /// looks cleanly at `target` with zero roll.
@@ -552,7 +695,7 @@ pub fn preset_chemistry_destruct_lab() -> GameWorld {
     spawn_station_beacon(
         &mut world,
         "Beacon_Cryo",
-        [-0.35, 0.0, 2.95],
+        [-1.05, 0.0, 3.15],
         [0.32, 0.86, 1.0],
         [136, 228, 255],
         12,
@@ -1012,7 +1155,7 @@ pub fn preset_chemistry_destruct_lab() -> GameWorld {
         },
     );
 
-    // ── 8. Three GAS Elemental Test Dummies (State.Burning / State.Wet / State.Electrified parity) ──
+    // ── 8. Four GAS Elemental Test Dummies (State.Burning / State.Wet / State.Frozen / State.Electrified parity) ──
     spawn_chem_dummy(
         &mut world,
         "ChemDummy_Fire",
@@ -1021,6 +1164,15 @@ pub fn preset_chemistry_destruct_lab() -> GameWorld {
         [194, 112, 54],
         120,
         "Role.WildfireProbe",
+    );
+    spawn_chem_dummy(
+        &mut world,
+        "ChemDummy_Cryo",
+        [-0.35, -0.02, 2.38],
+        [142, 232, 255],
+        [92, 186, 224],
+        123,
+        "Role.CryoProbe",
     );
     spawn_chem_dummy(
         &mut world,
@@ -1039,6 +1191,299 @@ pub fn preset_chemistry_destruct_lab() -> GameWorld {
         [152, 158, 172],
         122,
         "Role.InsulatedProbe",
+    );
+
+    // ── 8b. MPM Thermal Updraft Probe in Bay 2 (lifted by ThermalUpdraft velocity impulses on wildfire!) ──
+    spawn_sample(
+        &mut world,
+        SampleBlueprint {
+            name: "ThermalFloatOrb".into(),
+            tags: vec!["mpm".into(), "chemistry".into(), "updraft_probe".into()],
+            transform: Transform {
+                pos: [-2.55, 0.26, 2.68],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.24 },
+                op: CsgOp::Union,
+                modifiers: Vec::new(),
+                res_override: Some(0.10),
+                splat_scale: 0.94,
+                anisotropy: 0.20,
+                jitter: 0.10,
+            }),
+            material: Some(PixelMaterialComp {
+                color: [255, 192, 72],
+                color_alt: Some([238, 122, 46]),
+                color_noise: 0.08,
+                ramp_id: 5,
+                footprint: FootprintShape::HardDisc,
+                opacity: 0.98,
+                outline_group_id: 125,
+                emissive_color: [1.0, 0.62, 0.20],
+                emissive_intensity: 0.45,
+                ..Default::default()
+            }),
+            mpm_body: Some(MpmBodyComp {
+                material: MpmMaterialKind::Elastic,
+                youngs_modulus: 620.0,
+                poissons_ratio: 0.28,
+                density: 0.55,
+                fill_interior: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+
+    // ── 8c. 2.5D Chemistry-Aware NavGrid & AI Patrol Bot (auto-detours around active fire / electricity / frost!) ──
+    spawn_sample(
+        &mut world,
+        SampleBlueprint {
+            name: "LabNavGrid".into(),
+            tags: vec!["nav".into(), "navgrid".into(), "chemistry".into()],
+            nav_grid: Some(NavGridComp {
+                bounds_min: [-5.35, -4.55],
+                bounds_max: [5.35, 4.55],
+                cell_size: 0.35,
+                agent_radius: 0.26,
+                agent_height: 1.15,
+                max_step_height: 0.35,
+                max_drop_height: 0.60,
+                max_slope_deg: 45.0,
+                hazard_cost_weight: 18.0,
+                auto_bake_on_play: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+
+    let (bot_skel, bot_anim) = build_lab_biped_anim("ChemPatrolBot_Rig");
+    let mut bot_asc = AbilitySystemComp::combat_starter(120.0, 60.0, 8.0);
+    bot_asc.add_loose_tag(&GameplayTag::new("Role.HazardPatrol"));
+    let bot_id = spawn_sample(
+        &mut world,
+        SampleBlueprint {
+            name: "ChemPatrolBot".into(),
+            tags: vec!["npc".into(), "nav_agent".into(), "chemistry".into()],
+            transform: Transform {
+                pos: [-3.45, 0.0, 3.65],
+                rot_deg: [0.0, 90.0, 0.0],
+                scale: [1.0; 3],
+            },
+            character_controller: Some(CharacterControllerComp {
+                radius: 0.26,
+                height: 1.15,
+                move_speed: 2.6,
+                step_height: 0.35,
+                control_mode: CharacterControlMode::NavAgent,
+                auto_drive_anim: true,
+                ..Default::default()
+            }),
+            nav_agent: Some(NavAgentComp {
+                goal: NavGoal::Patrol {
+                    waypoints: vec![
+                        [-3.45, 0.0, 3.65],
+                        [-2.60, 0.0, 0.65],
+                        [3.75, 0.0, 0.20],
+                        [1.85, 0.0, 3.65],
+                    ],
+                    loop_patrol: true,
+                    wait_seconds: 0.35,
+                },
+                stopping_distance: 0.38,
+                repath_interval: 0.30,
+                avoidance_strength: 1.0,
+                avoidance_radius: 0.42,
+                avoid_hazards: true,
+                ..Default::default()
+            }),
+            ability_system: Some(bot_asc),
+            skeleton: Some(bot_skel),
+            anim_player: Some(bot_anim),
+            ..Default::default()
+        },
+    );
+    spawn_sample(
+        &mut world,
+        SampleBlueprint {
+            name: "ChemPatrolBotBody".into(),
+            tags: vec!["npc_mesh".into()],
+            parent: Some(bot_id),
+            transform: Transform {
+                pos: [0.0, 0.50, 0.0],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Capsule {
+                    radius: 0.22,
+                    half_height: 0.28,
+                },
+                op: CsgOp::Union,
+                modifiers: Vec::new(),
+                res_override: Some(0.08),
+                splat_scale: 0.92,
+                anisotropy: 0.16,
+                jitter: 0.05,
+            }),
+            material: Some(PixelMaterialComp {
+                color: [66, 206, 174],
+                color_alt: Some([46, 152, 134]),
+                color_noise: 0.05,
+                ramp_id: 3,
+                footprint: FootprintShape::HardDisc,
+                opacity: 0.98,
+                outline_group_id: 126,
+                roughness: 0.42,
+                metallic: 0.25,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    spawn_sample(
+        &mut world,
+        SampleBlueprint {
+            name: "ChemPatrolBotHead".into(),
+            tags: vec!["npc_mesh".into()],
+            parent: Some(bot_id),
+            transform: Transform {
+                pos: [0.0, 0.96, 0.0],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.18 },
+                op: CsgOp::Union,
+                modifiers: Vec::new(),
+                res_override: Some(0.08),
+                splat_scale: 0.92,
+                anisotropy: 0.14,
+                jitter: 0.04,
+            }),
+            material: Some(PixelMaterialComp {
+                color: [244, 212, 92],
+                ramp_id: 4,
+                footprint: FootprintShape::HardDisc,
+                opacity: 0.98,
+                outline_group_id: 127,
+                emissive_color: [1.0, 0.85, 0.35],
+                emissive_intensity: 0.35,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+
+    // ── 8d. Playable Lab Explorer (WASD + Shift + Space KCC: ice friction + hazard GAS + Surface Audio!) ──
+    let (hero_skel, hero_anim) = build_lab_biped_anim("ChemLabExplorer_Rig");
+    let mut hero_asc = AbilitySystemComp::combat_starter(150.0, 100.0, 12.0);
+    hero_asc.add_loose_tag(&GameplayTag::new("Role.LabExplorer"));
+    let hero_id = spawn_sample(
+        &mut world,
+        SampleBlueprint {
+            name: "ChemLabExplorer".into(),
+            tags: vec!["player".into(), "character".into(), "chemistry".into()],
+            transform: Transform {
+                pos: [1.05, 0.0, 3.92],
+                rot_deg: [0.0, 180.0, 0.0],
+                scale: [1.0; 3],
+            },
+            character_controller: Some(CharacterControllerComp {
+                control_mode: CharacterControlMode::PlayerInput,
+                radius: 0.26,
+                height: 1.20,
+                move_speed: 3.4,
+                step_height: 0.35,
+                auto_drive_anim: true,
+                ..Default::default()
+            }),
+            audio_listener: Some(AudioListenerComp::default()),
+            ability_system: Some(hero_asc),
+            skeleton: Some(hero_skel),
+            anim_player: Some(hero_anim),
+            ..Default::default()
+        },
+    );
+    spawn_sample(
+        &mut world,
+        SampleBlueprint {
+            name: "ChemLabExplorerBody".into(),
+            tags: vec!["character_mesh".into()],
+            parent: Some(hero_id),
+            transform: Transform {
+                pos: [0.0, 0.54, 0.0],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Capsule {
+                    radius: 0.23,
+                    half_height: 0.30,
+                },
+                op: CsgOp::Union,
+                modifiers: Vec::new(),
+                res_override: Some(0.08),
+                splat_scale: 0.92,
+                anisotropy: 0.16,
+                jitter: 0.05,
+            }),
+            material: Some(PixelMaterialComp {
+                color: [72, 166, 248],
+                color_alt: Some([48, 122, 206]),
+                color_noise: 0.05,
+                ramp_id: 3,
+                footprint: FootprintShape::HardDisc,
+                opacity: 0.98,
+                outline_group_id: 128,
+                roughness: 0.45,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    spawn_sample(
+        &mut world,
+        SampleBlueprint {
+            name: "ChemLabExplorerHead".into(),
+            tags: vec!["character_mesh".into()],
+            parent: Some(hero_id),
+            transform: Transform {
+                pos: [0.0, 1.02, 0.0],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.19 },
+                op: CsgOp::Union,
+                modifiers: Vec::new(),
+                res_override: Some(0.08),
+                splat_scale: 0.92,
+                anisotropy: 0.14,
+                jitter: 0.04,
+            }),
+            material: Some(PixelMaterialComp {
+                color: [242, 246, 255],
+                ramp_id: 1,
+                footprint: FootprintShape::HardDisc,
+                opacity: 0.98,
+                outline_group_id: 129,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+
+    // ── 8e. Surface-Material Audio Bank (probes Ice / Water / Wood / Stone footsteps from ChemField!) ──
+    spawn_sample(
+        &mut world,
+        SampleBlueprint {
+            name: "SceneAudioBank".into(),
+            tags: vec!["audio".into(), "bank".into()],
+            audio_bank: Some(AudioBankComp {
+                backend_preference: AudioBackendKind::Auto,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
     );
 
     // ── 9. Interactive Luau Lab Controller (quiet on Play entry; hotkeys 1-7, W, C, Space) ──
@@ -1409,8 +1854,14 @@ mod tests {
             "CantileverBridge",
             "DestructibleStatue",
             "ChemDummy_Fire",
+            "ChemDummy_Cryo",
             "ChemDummy_Conductor",
             "ChemDummy_Insulated",
+            "ThermalFloatOrb",
+            "LabNavGrid",
+            "ChemPatrolBot",
+            "ChemLabExplorer",
+            "SceneAudioBank",
             "MainCamera",
             "Cam_PyroOil",
             "Cam_CryoElectro",

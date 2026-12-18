@@ -504,10 +504,51 @@ pub struct ImportedSplatPoolBuffers {
     pub gstex_meta: RgBufferId,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ChemDebugUniform {
+    bounds: [f32; 4],
+    grid_params: [f32; 4],
+}
+
+struct ChemHeatmapGpu {
+    _tex: wgpu::Texture,
+    view: std::sync::Arc<wgpu::TextureView>,
+    dims: (u32, u32),
+    id: PhysicalId,
+}
+
+fn create_chem_heatmap_gpu(device: &wgpu::Device, w: u32, h: u32) -> ChemHeatmapGpu {
+    let tw = w.max(1);
+    let th = h.max(1);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("chemistry_debug_heatmap_rgba8"),
+        size: wgpu::Extent3d {
+            width: tw,
+            height: th,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = std::sync::Arc::new(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+    ChemHeatmapGpu {
+        _tex: tex,
+        view,
+        dims: (tw, th),
+        id: PhysicalId::next(),
+    }
+}
+
 /// Stable `PhysicalId`s for static uniforms, textures, samplers, and imported pool slots.
 struct StaticPhysicalIds {
     cam_buf: PhysicalId,
     style_buf: PhysicalId,
+    chem_debug_buf: PhysicalId,
     style_final_buf: PhysicalId,
     palette_buf: PhysicalId,
     lighting_buf: PhysicalId,
@@ -598,6 +639,7 @@ impl StaticPhysicalIds {
         Self {
             cam_buf: PhysicalId::next(),
             style_buf: PhysicalId::next(),
+            chem_debug_buf: PhysicalId::next(),
             style_final_buf: PhysicalId::next(),
             palette_buf: PhysicalId::next(),
             lighting_buf: PhysicalId::next(),
@@ -1979,6 +2021,8 @@ struct StaticPipelines {
 
     cam_buf: wgpu::Buffer,
     style_buf: wgpu::Buffer,
+    chem_debug_buf: wgpu::Buffer,
+    chem_heatmap: std::sync::RwLock<ChemHeatmapGpu>,
     style_final_buf: wgpu::Buffer,
     palette_buf: wgpu::Buffer,
     lighting_buf: wgpu::Buffer,
@@ -2446,6 +2490,18 @@ impl SplatRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let chem_debug_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chem_debug_uniform"),
+            size: std::mem::size_of::<ChemDebugUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let init_chem_u = ChemDebugUniform {
+            bounds: [0.0, 0.0, 1.0, 1.0],
+            grid_params: [1.0, 1.0, 0.25, 0.0],
+        };
+        queue.write_buffer(&chem_debug_buf, 0, bytemuck::bytes_of(&init_chem_u));
+        let chem_heatmap = std::sync::RwLock::new(create_chem_heatmap_gpu(device, 1, 1));
         let style_final_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("style_final_uniform"),
             size: std::mem::size_of::<StyleUniform>() as u64,
@@ -5032,6 +5088,8 @@ impl SplatRenderer {
                 tex_unfilterable_entry(4), // gbuf_depth
                 tex_uint_entry(5),         // gbuf_pbr
                 tex_uint_entry(6),         // gbuf_mat_kind
+                uniform_entry(7, wgpu::ShaderStages::FRAGMENT), // chem_debug_u
+                tex_unfilterable_entry(8), // chem_heatmap_tex
             ],
         });
         let debug_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -5940,6 +5998,8 @@ impl SplatRenderer {
                 ids: StaticPhysicalIds::new(),
                 cam_buf,
                 style_buf,
+                chem_debug_buf,
+                chem_heatmap,
                 style_final_buf,
                 palette_buf,
                 lighting_buf,
@@ -6476,6 +6536,65 @@ impl SplatRenderer {
     /// Clear all active water draws (causes RenderGraph to completely cull water passes).
     pub fn clear_water_frame(&mut self) {
         self.res.water.clear_frame();
+    }
+
+    /// Upload the 8-channel chemistry diagnostic heatmap (`render_heatmap_rgba8`) for
+    /// `DebugView::ChemistryField` 3D world-space projection (works in both Edit and Play modes).
+    pub fn sync_chemistry_heatmap(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        origin_xz: [f32; 2],
+        cell_size: f32,
+        grid_x: u32,
+        grid_z: u32,
+        rgba: Option<&[u8]>,
+    ) {
+        let Some(pixels) = rgba else {
+            let u = ChemDebugUniform {
+                bounds: [0.0, 0.0, 1.0, 1.0],
+                grid_params: [1.0, 1.0, 0.25, 0.0],
+            };
+            queue.write_buffer(&self.res.chem_debug_buf, 0, bytemuck::bytes_of(&u));
+            return;
+        };
+        let gx = grid_x.max(1);
+        let gz = grid_z.max(1);
+        let expected_bytes = (gx as usize).saturating_mul(gz as usize).saturating_mul(4);
+        if pixels.len() < expected_bytes {
+            return;
+        }
+        let world_x = ((gx.saturating_sub(1).max(1)) as f32 * cell_size.max(0.05)).max(0.05);
+        let world_z = ((gz.saturating_sub(1).max(1)) as f32 * cell_size.max(0.05)).max(0.05);
+        let u = ChemDebugUniform {
+            bounds: [origin_xz[0], origin_xz[1], 1.0 / world_x, 1.0 / world_z],
+            grid_params: [gx as f32, gz as f32, cell_size.max(0.05), 1.0],
+        };
+        queue.write_buffer(&self.res.chem_debug_buf, 0, bytemuck::bytes_of(&u));
+
+        let mut guard = self.res.chem_heatmap.write().expect("chem_heatmap lock");
+        if guard.dims != (gx, gz) {
+            *guard = create_chem_heatmap_gpu(device, gx, gz);
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &guard._tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels[..expected_bytes],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(gx * 4),
+                rows_per_image: Some(gz),
+            },
+            wgpu::Extent3d {
+                width: gx,
+                height: gz,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     /// Wake up multi-rate Surfel GI & Far World RC (e.g. as streamed SPXG v2 LOD pages arrive).
@@ -16580,6 +16699,10 @@ impl SplatRenderer {
                             .color_target(output_tex);
                     },
                     move |ctx| {
+                        let (chem_view, chem_id) = {
+                            let g = res.chem_heatmap.read().expect("chem_heatmap read");
+                            (std::sync::Arc::clone(&g.view), g.id)
+                        };
                         let keys = [
                             PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                             PhysicalBindingKey::buffer(res.ids.style_buf, 0),
@@ -16588,6 +16711,8 @@ impl SplatRenderer {
                             ctx.resources.tex_binding_key(gbuf.depth),
                             ctx.resources.tex_binding_key(gbuf.pbr),
                             ctx.resources.tex_binding_key(gbuf.mat_kind),
+                            PhysicalBindingKey::buffer(res.ids.chem_debug_buf, 0),
+                            PhysicalBindingKey::texture(chem_id, 0),
                         ];
                         let bg = ctx.bind_cache.get_or_create(
                             res.debug_resolve_layout_key,
@@ -16603,6 +16728,8 @@ impl SplatRenderer {
                                     ctx.resources.texture_view(gbuf.depth),
                                     ctx.resources.texture_view(gbuf.pbr),
                                     ctx.resources.texture_view(gbuf.mat_kind),
+                                    &res.chem_debug_buf,
+                                    chem_view.as_ref(),
                                 )
                             },
                         );
@@ -18265,6 +18392,10 @@ impl SplatRenderer {
         } else if self.last_compare_mode == DebugCompareMode::Single
             && self.last_debug_view.is_gbuffer_only()
         {
+            let chem_view = {
+                let g = self.res.chem_heatmap.read().expect("chem_heatmap read");
+                std::sync::Arc::clone(&g.view)
+            };
             let debug_bg = make_debug_resolve_bg(
                 device,
                 &self.res.debug_resolve_bgl,
@@ -18275,6 +18406,8 @@ impl SplatRenderer {
                 rt_d.view.as_ref(),
                 rt_pbr.view.as_ref(),
                 rt_mk.view.as_ref(),
+                &self.res.chem_debug_buf,
+                chem_view.as_ref(),
             );
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("png_export_debug_resolve"),
@@ -19401,6 +19534,8 @@ fn make_debug_resolve_bg(
     depth: &wgpu::TextureView,
     pbr: &wgpu::TextureView,
     mat_kind: &wgpu::TextureView,
+    chem_debug_buf: &wgpu::Buffer,
+    chem_heatmap_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("debug_resolve_bg"),
@@ -19413,6 +19548,8 @@ fn make_debug_resolve_bg(
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(depth) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(pbr) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(mat_kind) },
+            wgpu::BindGroupEntry { binding: 7, resource: chem_debug_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(chem_heatmap_view) },
         ],
     })
 }

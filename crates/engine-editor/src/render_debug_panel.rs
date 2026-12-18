@@ -61,6 +61,14 @@ fn translate_legend_label(en: &'static str) -> &'static str {
         "+6 EV (Clip)" => t("render_debug.n_6_ev_clip") /* +6 EV (Clip) */,
         "NaN / Inf Detected!" => t("render_debug.nan_inf_detected") /* NaN / Inf Detected! */,
         "Finite (Clean)" => t("render_debug.finite_clean") /* Finite (Clean) */,
+        "Fuel (Grass)" => t("render_debug.chem_fuel") /* Fuel (Grass) */,
+        "Oil Slick" => t("render_debug.chem_oil") /* Oil Slick */,
+        "Water (Wet)" => t("render_debug.chem_water") /* Water (Wet) */,
+        "Frost / Ice" => t("render_debug.chem_frost") /* Frost / Ice */,
+        "Fire / Heat" => t("render_debug.chem_fire") /* Fire / Heat */,
+        "Char / Ash" => t("render_debug.chem_char") /* Char / Ash */,
+        "Electric Arc" => t("render_debug.chem_electric") /* Electric Arc */,
+        "Metal Cond." => t("render_debug.chem_metal") /* Metal Cond. */,
         other => other,
     }
 }

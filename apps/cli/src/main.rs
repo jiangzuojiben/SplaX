@@ -2198,6 +2198,7 @@ enum CliPass {
     WaterNormals,
     WaterRefraction,
     WaterReflection,
+    ChemistryField,
 }
 
 impl From<CliPass> for DebugView {
@@ -2249,6 +2250,7 @@ impl From<CliPass> for DebugView {
             CliPass::WaterNormals => DebugView::WaterNormals,
             CliPass::WaterRefraction => DebugView::WaterRefraction,
             CliPass::WaterReflection => DebugView::WaterReflection,
+            CliPass::ChemistryField => DebugView::ChemistryField,
         }
     }
 }
@@ -7189,6 +7191,13 @@ fn dispatch_offline_part2(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                         .iter()
                         .any(|v| v.source_kind == engine_render::volume::VOL_SOURCE_DYNAMIC_SIM);
                     renderer.set_scene_volumes(vol_input);
+                    sync_cli_chemistry_heatmap(
+                        &state.world,
+                        &gpu.device,
+                        &gpu.queue,
+                        &mut renderer,
+                        &eff_settings,
+                    );
                     let dummy = gpu.device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("shot_dummy"),
                         size: wgpu::Extent3d {
@@ -11746,6 +11755,58 @@ fn ensure_offline_chemistry_seeded(
         }
     }
     Ok(cid)
+}
+
+fn sync_cli_chemistry_heatmap(
+    world: &engine_ecs::world::GameWorld,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut SplatRenderer,
+    eff_settings: &engine_render_config::render_settings::RenderSettings,
+) {
+    if eff_settings.debug_view != DebugView::ChemistryField {
+        return;
+    }
+    let chem_ent = world.entity_ids().iter().copied().find(|&id| {
+        world.is_effective_active(id)
+            && world
+                .hecs_entity(id)
+                .map(|e| world.ecs.get::<&EnvironmentFieldComp>(e).is_ok())
+                .unwrap_or(false)
+    });
+    let Some(cid) = chem_ent else {
+        renderer.sync_chemistry_heatmap(device, queue, [0.0, 0.0], 0.25, 1, 1, None);
+        return;
+    };
+    let Some(e) = world.hecs_entity(cid) else {
+        renderer.sync_chemistry_heatmap(device, queue, [0.0, 0.0], 0.25, 1, 1, None);
+        return;
+    };
+    let payload = world.ecs.get::<&EnvironmentFieldComp>(e).ok().map(|ef| {
+        if let Some(ref grid) = ef.runtime_grid {
+            let (w, h, rgba) = render_heatmap_rgba8(grid);
+            ([grid.origin_x(), grid.origin_z()], grid.cell_size(), w, h, rgba)
+        } else {
+            let mut cloned = (*ef).clone();
+            engine_runtime::host::seed_env_field_from_world_terrain(world, &mut cloned);
+            let grid = cloned.ensure_grid();
+            let (w, h, rgba) = render_heatmap_rgba8(grid);
+            ([grid.origin_x(), grid.origin_z()], grid.cell_size(), w, h, rgba)
+        }
+    });
+    if let Some((origin_xz, cell_size, w, h, rgba)) = payload {
+        renderer.sync_chemistry_heatmap(
+            device,
+            queue,
+            origin_xz,
+            cell_size,
+            w,
+            h,
+            Some(&rgba),
+        );
+    } else {
+        renderer.sync_chemistry_heatmap(device, queue, [0.0, 0.0], 0.25, 1, 1, None);
+    }
 }
 
 #[cfg(test)]
