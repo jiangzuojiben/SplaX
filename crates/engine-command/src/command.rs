@@ -75,13 +75,17 @@ impl CameraPatch {
             cam.pitch = p.clamp(-1.48, 1.48);
         }
         if let Some(d) = self.distance {
-            cam.distance = d.clamp(0.5, 120.0);
+            cam.distance = d.clamp(0.5, 4000.0);
+            let needed_far = (cam.distance * 3.5).max(120.0);
+            if cam.far < needed_far {
+                cam.far = needed_far;
+            }
         }
         if let Some(fov) = self.fov_y_deg {
             cam.fov_y_deg = fov.clamp(10.0, 120.0);
         }
         if let Some(hh) = self.ortho_half_height {
-            cam.ortho_half_height = hh.clamp(0.2, 60.0);
+            cam.ortho_half_height = hh.clamp(0.2, 2000.0);
         }
         if let Some(proj) = self.projection {
             cam.projection = proj;

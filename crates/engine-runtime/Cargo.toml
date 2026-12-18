@@ -27,6 +27,7 @@ engine-terrain.workspace = true
 engine-water.workspace = true
 engine-pcg.workspace = true
 engine-chemistry.workspace = true
+engine-element.workspace = true
 engine-destruct.workspace = true
 engine-gameplay.workspace = true
 engine-audio.workspace = true
@@ -40,6 +41,7 @@ engine-assets.workspace = true
 engine-command.workspace = true
 engine-script = { path = "../engine-script", default-features = false, optional = true }
 engine-gpu.workspace = true
+engine-physics.workspace = true
 engine-physics-mpm.workspace = true
 engine-render.workspace = true
 wgpu.workspace = true

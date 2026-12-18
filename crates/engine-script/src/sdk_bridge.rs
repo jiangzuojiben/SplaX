@@ -82,15 +82,15 @@ fn compute_view_proj(eye: [f32; 3], target: [f32; 3], fov_deg: f32, vw: u32, vh:
 fn parse_mouse_button(v: Value) -> Option<usize> {
     match v {
         Value::Integer(i) => match i {
-            0 | 1 => Some(0),
-            2 => Some(1),
-            3 => Some(2),
+            0 => Some(0),
+            1 => Some(1),
+            2 => Some(2),
             _ => None,
         },
         Value::Number(n) => match n as i32 {
-            0 | 1 => Some(0),
-            2 => Some(1),
-            3 => Some(2),
+            0 => Some(0),
+            1 => Some(1),
+            2 => Some(2),
             _ => None,
         },
         Value::String(s) => match s.to_str().ok()?.to_ascii_lowercase().as_str() {
@@ -1884,6 +1884,7 @@ pub(crate) fn attach_sdk_apis(
     attach_vfx_and_contact_sdk(lua, ctx)?;
     attach_wind_sdk(lua, ctx)?;
     attach_water_sdk(lua, ctx)?;
+    attach_element_sdk(lua, ctx)?;
     attach_render_ext_sdk(lua, ctx)?;
 
     Ok(())
@@ -2040,6 +2041,428 @@ fn attach_water_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
         )?,
     )?;
     ctx.set("water", water_api)?;
+    Ok(())
+}
+
+fn attach_element_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
+    use crate::commands::ScriptElementAction;
+    use engine_element::{ElementType, WeightClass, resolve_reaction};
+
+    let elem_api = lua.create_table()?;
+
+    elem_api.set(
+        "get",
+        lua.create_function(|lua, entity_id: u64| -> LuaResult<Table> {
+            let tbl = lua.create_table()?;
+            let mut found = None;
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let br = b.borrow();
+                let mut cur = Some(EntityId(entity_id));
+                let mut depth = 0;
+                while let Some(id) = cur {
+                    if depth > 32 {
+                        break;
+                    }
+                    if let Some(el) = br.elementals.get(&id) {
+                        found = Some((id, el.clone()));
+                        break;
+                    }
+                    cur = br.parents.get(&id).copied().flatten();
+                    depth += 1;
+                }
+            }
+            if let Some((owner_id, el)) = found {
+                tbl.set("entity", owner_id.0)?;
+                tbl.set("primary", el.primary.as_str())?;
+                tbl.set("primary_zh", el.primary.label_zh())?;
+                if let Some(sec) = el.secondary {
+                    tbl.set("secondary", sec.as_str())?;
+                    tbl.set("secondary_zh", sec.label_zh())?;
+                }
+                if let Some(rem) = el.secondary_remaining_sec {
+                    tbl.set("secondary_remaining", rem)?;
+                }
+                tbl.set("weight", el.weight.as_str())?;
+                tbl.set("weight_zh", el.weight.label_zh())?;
+                tbl.set("solidified", el.solidified)?;
+                tbl.set("combustible", el.combustible)?;
+                tbl.set("conductive", el.is_currently_conductive())?;
+                tbl.set("burn_level", el.effective_burn_level())?;
+                tbl.set("burn_remaining", el.burn_remaining_sec)?;
+                tbl.set("burn_duration", el.burn_duration_sec)?;
+                tbl.set("flourishing", el.flourishing_remaining_sec > 0.0)?;
+                tbl.set("wind_dir", vec3_to_table(lua, el.wind_dir)?)?;
+                tbl.set("wind_strength", el.wind_strength)?;
+                tbl.set("wind_radius", el.wind_radius)?;
+                tbl.set("dip_absorbable", el.dip_absorbable)?;
+                tbl.set("wind_carrier", el.wind_carrier)?;
+                let dip_el = el.element_for_dip(None);
+                tbl.set("can_dip", dip_el != ElementType::Default && el.can_dip_element(dip_el))?;
+                tbl.set("consumed", el.consumed)?;
+                let rgb = el.primary.color_rgb();
+                let c = lua.create_table()?;
+                c.set(1, rgb[0])?;
+                c.set(2, rgb[1])?;
+                c.set(3, rgb[2])?;
+                tbl.set("color", c)?;
+            } else {
+                tbl.set("entity", entity_id)?;
+                tbl.set("primary", "default")?;
+                tbl.set("primary_zh", "默认")?;
+                tbl.set("weight", "heavy")?;
+                tbl.set("weight_zh", "重质")?;
+                tbl.set("solidified", false)?;
+                tbl.set("combustible", false)?;
+                tbl.set("conductive", false)?;
+                tbl.set("burn_level", 0)?;
+                tbl.set("burn_remaining", 0.0)?;
+                tbl.set("burn_duration", 0.0)?;
+                tbl.set("flourishing", false)?;
+                tbl.set("wind_dir", vec3_to_table(lua, [1.0, 0.0, 0.0])?)?;
+                tbl.set("wind_strength", 0.0)?;
+                tbl.set("wind_radius", 0.0)?;
+                tbl.set("dip_absorbable", false)?;
+                tbl.set("wind_carrier", false)?;
+                tbl.set("can_dip", false)?;
+                tbl.set("consumed", false)?;
+            }
+            Ok(tbl)
+        })?,
+    )?;
+
+    elem_api.set(
+        "resolve",
+        lua.create_function(|_, (target_s, applied_s): (String, String)| -> LuaResult<String> {
+            let t = ElementType::parse(&target_s).unwrap_or(ElementType::Default);
+            let a = ElementType::parse(&applied_s).unwrap_or(ElementType::Default);
+            Ok(resolve_reaction(t, a).as_str().to_string())
+        })?,
+    )?;
+
+    elem_api.set(
+        "brush_state",
+        lua.create_function(|lua, entity_opt: Option<u64>| -> LuaResult<Value> {
+            let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() else {
+                return Ok(Value::Nil);
+            };
+            let br = b.borrow();
+            let eid = entity_opt.map(EntityId).unwrap_or(br.current_owner);
+            let Some(brush) = br.element_brushes.get(&eid) else {
+                return Ok(Value::Nil);
+            };
+            let tbl = lua.create_table()?;
+            tbl.set("element", brush.dipped_element.as_str())?;
+            tbl.set("element_zh", brush.dipped_element.label_zh())?;
+            tbl.set("charge", brush.charge)?;
+            tbl.set("max_charge", brush.max_charge)?;
+            tbl.set("cast_cost", brush.cast_cost)?;
+            tbl.set("can_cast", brush.can_cast())?;
+            tbl.set("dip_range", brush.dip_range)?;
+            tbl.set("cooldown", brush.cooldown_remaining_sec)?;
+            tbl.set("total_dips", brush.total_dips)?;
+            tbl.set("total_casts", brush.total_casts)?;
+            let rgb = brush.dipped_element.color_rgb();
+            let c = lua.create_table()?;
+            c.set(1, rgb[0])?;
+            c.set(2, rgb[1])?;
+            c.set(3, rgb[2])?;
+            tbl.set("color", c)?;
+            Ok(Value::Table(tbl))
+        })?,
+    )?;
+
+    elem_api.set(
+        "recent_reactions",
+        lua.create_function(|lua, limit_opt: Option<usize>| -> LuaResult<Table> {
+            let out = lua.create_table()?;
+            let limit = limit_opt.unwrap_or(10).min(64);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let br = b.borrow();
+                for (i, rec) in br.recent_element_reactions.iter().take(limit).enumerate() {
+                    let row = lua.create_table()?;
+                    row.set("seq", rec.seq)?;
+                    row.set("time", rec.time_sec)?;
+                    row.set("target", rec.target_entity.0)?;
+                    row.set("target_name", rec.target_name.as_str())?;
+                    row.set("target_element", rec.target_element.as_str())?;
+                    row.set("target_element_zh", rec.target_element.label_zh())?;
+                    row.set("applied_element", rec.applied_element.as_str())?;
+                    row.set("applied_element_zh", rec.applied_element.label_zh())?;
+                    row.set("reaction", rec.reaction.as_str())?;
+                    row.set("reaction_zh", rec.reaction.label_zh())?;
+                    row.set("pos", vec3_to_table(lua, rec.world_pos)?)?;
+                    row.set("solidified", rec.target_solidified)?;
+                    row.set("detail", rec.detail.as_str())?;
+                    out.set(i + 1, row)?;
+                }
+            }
+            Ok(out)
+        })?,
+    )?;
+
+    elem_api.set(
+        "find_nearest",
+        lua.create_function(
+            |lua, (pos_v, radius, exclude_opt): (Value, f32, Option<u64>)| -> LuaResult<Value> {
+                let Some(origin) = parse_vec3_value(pos_v) else {
+                    return Ok(Value::Nil);
+                };
+                let o = Vec3::from_array(origin);
+                let exclude = exclude_opt.map(EntityId);
+                let mut best: Option<(EntityId, f32, ElementType)> = None;
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let br = b.borrow();
+                    for (&id, el) in &br.elementals {
+                        if Some(id) == exclude || el.consumed || el.primary == ElementType::Default {
+                            continue;
+                        }
+                        if !br.active.get(&id).copied().unwrap_or(true) {
+                            continue;
+                        }
+                        let dip_el = el.element_for_dip(None);
+                        if dip_el == ElementType::Default || !el.can_dip_element(dip_el) {
+                            continue;
+                        }
+                        let Some(&epos) = br.positions.get(&id) else {
+                            continue;
+                        };
+                        let d = Vec3::from_array(epos).distance(o);
+                        if d <= radius && best.map(|b| d < b.1).unwrap_or(true) {
+                            best = Some((id, d, dip_el));
+                        }
+                    }
+                }
+                if let Some((id, dist, elem)) = best {
+                    let tbl = lua.create_table()?;
+                    tbl.set("entity", id.0)?;
+                    tbl.set("distance", dist)?;
+                    tbl.set("element", elem.as_str())?;
+                    tbl.set("element_zh", elem.label_zh())?;
+                    Ok(Value::Table(tbl))
+                } else {
+                    Ok(Value::Nil)
+                }
+            },
+        )?,
+    )?;
+
+    elem_api.set(
+        "set_primary",
+        lua.create_function(
+            |lua, (entity_id, elem_s, reset_defaults): (u64, String, Option<bool>)| -> LuaResult<()> {
+                if let Some(elem) = ElementType::parse(&elem_s) {
+                    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                        b.borrow_mut().commands.push(ScriptCommand::ElementAction(
+                            ScriptElementAction::SetPrimary {
+                                entity: EntityId(entity_id),
+                                element: elem,
+                                reset_defaults: reset_defaults.unwrap_or(false),
+                            },
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    elem_api.set(
+        "set_secondary",
+        lua.create_function(
+            |lua, (entity_id, elem_opt, duration_opt): (u64, Option<String>, Option<f32>)| -> LuaResult<()> {
+                let element = elem_opt.and_then(|s| ElementType::parse(&s));
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::ElementAction(
+                        ScriptElementAction::SetSecondary {
+                            entity: EntityId(entity_id),
+                            element,
+                            duration_sec: duration_opt,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    elem_api.set(
+        "set_traits",
+        lua.create_function(|lua, (entity_id, opts): (u64, Table)| -> LuaResult<()> {
+            let weight = opts.get::<String>("weight").ok().and_then(|s| {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "light" | "轻质" => Some(WeightClass::Light),
+                    "heavy" | "重质" => Some(WeightClass::Heavy),
+                    _ => None,
+                }
+            });
+            let solidified = opts.get::<bool>("solidified").ok();
+            let combustible = opts.get::<bool>("combustible").ok();
+            let conductive = opts.get::<bool>("conductive").ok();
+            let wind_dir = opts
+                .get::<Value>("wind_dir")
+                .ok()
+                .and_then(parse_vec3_value);
+            let wind_strength = opts.get::<f32>("wind_strength").ok();
+            let wind_radius = opts.get::<f32>("wind_radius").ok();
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::ElementAction(
+                    ScriptElementAction::SetTraits {
+                        entity: EntityId(entity_id),
+                        weight,
+                        solidified,
+                        combustible,
+                        conductive,
+                        wind_dir,
+                        wind_strength,
+                        wind_radius,
+                    },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    elem_api.set(
+        "apply",
+        lua.create_function(
+            |lua, (target_id, applied_s, opts): (u64, String, Option<Table>)| -> LuaResult<()> {
+                let Some(applied) = ElementType::parse(&applied_s) else {
+                    return Ok(());
+                };
+                let hit_pos = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<Value>("pos").ok())
+                    .and_then(parse_vec3_value);
+                let source = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<u64>("source").ok())
+                    .map(EntityId);
+                let wind_dir = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<Value>("wind_dir").ok())
+                    .and_then(parse_vec3_value);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::ElementAction(
+                        ScriptElementAction::Apply {
+                            target: EntityId(target_id),
+                            applied,
+                            hit_pos,
+                            source,
+                            wind_dir,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    elem_api.set(
+        "dip_entity",
+        lua.create_function(
+            |lua, (caster_id, target_id, hit_pos_v): (u64, u64, Option<Value>)| -> LuaResult<()> {
+                let hit_pos = hit_pos_v.and_then(parse_vec3_value);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::ElementAction(
+                        ScriptElementAction::DipEntity {
+                            caster: EntityId(caster_id),
+                            target: EntityId(target_id),
+                            hit_pos,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    elem_api.set(
+        "dip_ray",
+        lua.create_function(
+            |lua, (caster_id, origin_v, dir_v, max_range): (u64, Value, Value, Option<f32>)| -> LuaResult<()> {
+                let (Some(origin), Some(dir)) = (parse_vec3_value(origin_v), parse_vec3_value(dir_v)) else {
+                    return Ok(());
+                };
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::ElementAction(
+                        ScriptElementAction::DipRay {
+                            caster: EntityId(caster_id),
+                            origin,
+                            dir,
+                            max_range,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    elem_api.set(
+        "cast",
+        lua.create_function(
+            |lua, (caster_id, origin_v, dir_v): (u64, Value, Value)| -> LuaResult<()> {
+                let (Some(origin), Some(dir)) = (parse_vec3_value(origin_v), parse_vec3_value(dir_v)) else {
+                    return Ok(());
+                };
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::ElementAction(
+                        ScriptElementAction::Cast {
+                            caster: EntityId(caster_id),
+                            origin,
+                            dir,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    elem_api.set(
+        "clear_brush",
+        lua.create_function(|lua, caster_opt: Option<u64>| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                let caster = caster_opt.map(EntityId).unwrap_or(br.current_owner);
+                br.commands.push(ScriptCommand::ElementAction(
+                    ScriptElementAction::ClearBrush { caster },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    elem_api.set(
+        "spray",
+        lua.create_function(
+            |lua, (elem_s, origin_v, dir_v, count_opt, speed_opt): (String, Value, Value, Option<u8>, Option<f32>)| -> LuaResult<()> {
+                let Some(element) = ElementType::parse(&elem_s) else {
+                    return Ok(());
+                };
+                let (Some(origin), Some(dir)) = (parse_vec3_value(origin_v), parse_vec3_value(dir_v)) else {
+                    return Ok(());
+                };
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    let caster = Some(br.current_owner);
+                    br.commands.push(ScriptCommand::ElementAction(
+                        ScriptElementAction::Spray {
+                            element,
+                            origin,
+                            dir,
+                            count: count_opt.unwrap_or(5).clamp(1, 12),
+                            speed: speed_opt.unwrap_or(15.0).clamp(2.0, 50.0),
+                            caster,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    ctx.set("element", elem_api)?;
     Ok(())
 }
 
@@ -3527,4 +3950,33 @@ fn attach_render_ext_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
     ctx.set("splat", splat_api)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod mouse_button_tests {
+    use super::parse_mouse_button;
+    use mlua::{Lua, Value};
+
+    #[test]
+    fn mouse_buttons_map_0_left_1_right_2_middle_distinctly() {
+        let lua = Lua::new();
+        assert_eq!(parse_mouse_button(Value::Integer(0)), Some(0));
+        assert_eq!(parse_mouse_button(Value::Integer(1)), Some(1));
+        assert_eq!(parse_mouse_button(Value::Integer(2)), Some(2));
+        assert_eq!(parse_mouse_button(Value::Number(0.0)), Some(0));
+        assert_eq!(parse_mouse_button(Value::Number(1.0)), Some(1));
+        assert_eq!(parse_mouse_button(Value::Number(2.0)), Some(2));
+        assert_eq!(
+            parse_mouse_button(Value::String(lua.create_string("left").unwrap())),
+            Some(0)
+        );
+        assert_eq!(
+            parse_mouse_button(Value::String(lua.create_string("right").unwrap())),
+            Some(1)
+        );
+        assert_eq!(
+            parse_mouse_button(Value::String(lua.create_string("middle").unwrap())),
+            Some(2)
+        );
+    }
 }

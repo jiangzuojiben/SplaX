@@ -29,7 +29,7 @@ SplaX 采用**方案 A：语义化 Key + 按模块拆分的编译期嵌入 JSON 
 | 模块文件 | 职责范围与前缀 | 对应 Rust 源码 |
 | :--- | :--- | :--- |
 | **`common.json`** | 跨 3+ 作用域复用的高频通用词（`common.*`）、语言选择器（`i18n.*`）、渲染/平台枚举标签（`enum.*`）、46 个渲染调试视图与四分屏预设（`debug_view.*`）、全部 65 个已注册 ECS 组件标题（`component.<type_id>`） | `crates/engine-editor/src/i18n.rs` + 全工作区高频通用词 |
-| **`studio.json`** | Studio 主外壳与窗口（`studio.*`）、停靠标签页与工作区布局预设（`layout.*`）、菜单栏/主工具栏/实验室/命令面板/快捷键弹窗（`menu.*`、`toolbar.*`、`lab.*`、`palette_cmd.*`、`shortcuts.*`）、工程设置（`project.*`）、世界大纲（`outliner.*`）、66 个 Actor 放置模板（`actor.*`）、资产导入向导（`import.*`）、主壳状态栏与交互（`shell.*`） | `apps/studio/src/main.rs`、`layout.rs`、`menubar.rs`、`project_panel.rs`、`outliner.rs`、`actor_catalog.rs`、`import_dialog.rs`、`shell.rs` |
+| **`studio.json`** | Studio 主外壳与窗口（`studio.*`）、停靠标签页与工作区布局预设（`layout.*`）、菜单栏/主工具栏/实验室/命令面板/快捷键弹窗（`menu.*`、`toolbar.*`、`lab.*`、`palette_cmd.*`、`shortcuts.*`）、工程设置（`project.*`）、对象列表（`outliner.*`）、66 个 Actor 放置模板（`actor.*`）、资产导入向导（`import.*`）、主壳状态栏与交互（`shell.*`） | `apps/studio/src/main.rs`、`layout.rs`、`menubar.rs`、`project_panel.rs`、`outliner.rs`、`actor_catalog.rs`、`import_dialog.rs`、`shell.rs` |
 | **`panels.json`** | 独立编辑器功能面板与视口工具：`graphics.*`、`world.*`、`style.*`、`env.*`、`post.*`、`render_debug.*`、`content.*`、`preview.*`、`audio.*`、`input.*`、`debug.*`、`timeline.*`、`sequencer.*`、`curve.*`、`profiler.*`、`gizmo.*`、`paint.*`、`terrain_tool.*`、`living_world.*` | `crates/engine-editor/src/{graphics_settings,world_settings,style,environment,post_process,render_debug,content_browser,audio,input,debug,timeline,sequencer,curve_ui,profile_canvas,gizmos,paint_tool,terrain_tools,living_world_tools}*.rs`、`asset_preview/*.rs` |
 | **`inspector.json`** | 细节面板头部与 8 大分类（`inspector.header.*`、`inspector.cat.*`）、共享检视辅助（`inspector.shared.*`）以及 65 个组件检查器字段（严格按组件 `type_id` 分域：`inspector.<component_type_id>.*`） | `crates/engine-editor/src/inspector/mod.rs`、`crates/engine-editor/src/inspector/components_ui.rs` |
 | **`harness.json`** | 独立智能体工作台全部页面与模块化专业工具集：`harness.app.*`、`harness.canvas.*`、`harness.monitor.*`、`harness.templates.*`、`harness.ipc.*`、`harness.tools.*`、`harness.scopes.*`、`harness.lookdev.*`、`harness.looks.*` | `apps/harness/src/*.rs`、`apps/harness/src/tools/*.rs` |
@@ -121,7 +121,7 @@ ui.label(
 | 英文原词 | 规范中文译名 | 备注 |
 | :--- | :--- | :--- |
 | Viewport | 视口 | — |
-| Outliner | 世界大纲 | — |
+| Outliner | 对象列表 | — |
 | Details / Inspector | 细节面板 / 检查器 | 面板标题统一为“细节面板” |
 | Place Actors | 放置对象 | — |
 | Content Browser / Content Drawer | 内容浏览器 / 内容抽屉 | — |

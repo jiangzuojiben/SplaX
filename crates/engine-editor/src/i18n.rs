@@ -608,6 +608,9 @@ pub fn component_display_title(type_id: &str, fallback_en: &'static str) -> &'st
         "trigger_volume" => t("component.trigger_volume") /* Trigger Volume (Luau Sensor) */,
         "nav_grid" => t("component.nav_grid") /* NavGrid (2.5D Layered) */,
         "nav_agent" => t("component.nav_agent") /* NavAgent (AI Pathing + RVO) */,
+        // ElementPlugin (2)
+        "elemental" => t("component.elemental") /* Elemental Properties */,
+        "element_brush" => t("component.element_brush") /* Elemental Brush */,
         // AudioPlugin (4)
         "audio_listener" => t("component.audio_listener") /* Audio Listener (3D) */,
         "audio_source" => t("component.audio_source") /* Audio Source (Godot / Wwise) */,
@@ -634,8 +637,8 @@ mod tests {
         set_language(UiLanguage::ZhCn);
         assert!(is_zh());
         assert_eq!(EditorTab::Viewport.title(), "视口");
-        assert_eq!(EditorTab::Hierarchy.title(), "世界大纲");
-        assert_eq!(EditorTab::Inspector.title(), "细节面板");
+        assert_eq!(EditorTab::Hierarchy.title(), "对象列表");
+        assert_eq!(EditorTab::Inspector.title(), "属性");
         assert_eq!(EditorTab::GraphicsSettings.title(), "图形设置");
         assert_eq!(WorkspacePreset::DefaultUe5.label(), "UE5 默认（关卡编辑）");
         assert_eq!(component_display_title("directional_light", "DirectionalLight"), "方向光（太阳光）");

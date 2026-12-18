@@ -57,6 +57,7 @@ if /i "%ACTION%"=="test" goto :cmd_test
 if /i "%ACTION%"=="studio" goto :cmd_studio
 if /i "%ACTION%"=="player" goto :cmd_player
 if /i "%ACTION%"=="cli" goto :cmd_cli
+if /i "%ACTION%"=="shortcut" goto :cmd_shortcut
 
 echo [Error] Unknown command: "%ACTION%"
 echo.
@@ -73,10 +74,11 @@ echo   [3] Launch Player + Living World Showcase (Play Mode)
 echo   [4] Build Desktop Apps (Release: studio / player / cli)
 echo   [5] Build Desktop Apps (Debug: studio / player / cli)
 echo   [6] Run Workspace Tests (single-threaded GPU safe)
+echo   [7] Create Desktop Shortcut (SplaX Studio)
 echo   [0] Exit
 echo ============================================================
 set "CHOICE="
-set /p "CHOICE=Select an option [1-6, 0]: "
+set /p "CHOICE=Select an option [1-7, 0]: "
 
 if "%CHOICE%"=="1" (
     set "SCENE_ARG="
@@ -105,6 +107,11 @@ if "%CHOICE%"=="5" (
 if "%CHOICE%"=="6" (
     echo [Test] Running full workspace test suite...
     "%CARGO_BIN%" test --workspace %OFFLINE_FLAG% -- --test-threads=1
+    pause
+    exit /b %ERRORLEVEL%
+)
+if "%CHOICE%"=="7" (
+    call :create_desktop_shortcut
     pause
     exit /b %ERRORLEVEL%
 )
@@ -266,6 +273,32 @@ goto :collect_cli_args
 "%EXE_PATH%" %CLI_ARGS%
 exit /b %ERRORLEVEL%
 
+:cmd_shortcut
+set "SHORTCUT_PROJECT=%~1"
+call :create_desktop_shortcut
+exit /b %ERRORLEVEL%
+
+:create_desktop_shortcut
+set "EXE_PATH=%ROOT_DIR%\target\release\splax-studio.exe"
+set "ICON_PATH=%ROOT_DIR%\apps\studio\assets\splax_studio.ico"
+if not exist "%EXE_PATH%" (
+    echo [Info] "%EXE_PATH%" not found; building splax-studio ^(release^)...
+    set "PROFILE=release"
+    call :do_build_single splax-studio
+    if errorlevel 1 exit /b %ERRORLEVEL%
+)
+set "PROJ_ARG="
+set "WORK_DIR=%ROOT_DIR%"
+if not "%SHORTCUT_PROJECT%"=="" (
+    for %%I in ("%SHORTCUT_PROJECT%") do set "PROJ_ARG=%%~fI"
+) else if exist "%ROOT_DIR%\..\SplaXProject\game\splax.project.ron" (
+    for %%I in ("%ROOT_DIR%\..\SplaXProject\game") do set "PROJ_ARG=%%~fI"
+    for %%I in ("%ROOT_DIR%\..\SplaXProject") do set "WORK_DIR=%%~fI"
+)
+echo [Shortcut] Creating Desktop shortcut for SplaX Studio...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'SplaX Studio.lnk'; $sc = $ws.CreateShortcut($lnk); $sc.TargetPath = '%EXE_PATH%'; $proj = '%PROJ_ARG%'; if ($proj -ne '') { $sc.Arguments = '--project \"' + $proj + '\"' } else { $sc.Arguments = '' }; $sc.WorkingDirectory = '%WORK_DIR%'; if (Test-Path '%ICON_PATH%') { $sc.IconLocation = '%ICON_PATH%,0' }; $sc.Description = 'SplaX Studio'; $sc.Save(); Write-Host ('[OK] Desktop shortcut created: ' + $lnk); Write-Host ('     Target   : ' + $sc.TargetPath); Write-Host ('     Arguments: ' + $sc.Arguments); Write-Host ('     WorkDir  : ' + $sc.WorkingDirectory)"
+exit /b %ERRORLEVEL%
+
 :print_linker_info
 if "%SPLAX_LINKER_HINT%"=="1" exit /b 0
 set "SPLAX_LINKER_HINT=1"
@@ -327,6 +360,7 @@ echo   player [scene.ron] [opts]   Launch splax-player.exe (default: scenes\livi
 echo   cli ^<args...^>               Run splax.exe with workspace root as CWD
 echo   build [release^|debug] [all^|pkg...]  Build desktop apps (default), all workspace crates, or specific crate(s)
 echo   test [args...]              Run workspace tests (default: -- --test-threads=1)
+echo   shortcut                    Create Desktop shortcut for SplaX Studio (Release)
 echo   help                        Show this help message
 echo.
 echo Options for studio / player:

@@ -107,11 +107,35 @@ impl OrbitCamera {
         let r = radius.max(0.6);
         self.distance = r * 2.75;
         self.ortho_half_height = r * 1.15;
+        // Scale clip planes for large architectural levels / whiteboxes (100m–2000m+)
+        // while keeping normal scenes (< 20m radius) at the exact 0.1 / 120.0 defaults.
+        let required_far = self.distance + r * 4.0;
+        self.far = required_far.max(120.0);
+        self.near = if self.far > 400.0 {
+            (self.far / 8000.0).clamp(0.1, 2.0)
+        } else {
+            0.1
+        };
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.yaw -= dx * 0.0075;
         self.pitch = (self.pitch + dy * 0.0075).clamp(-1.48, 1.48);
+    }
+
+    /// Unity Scene View style first-person free-look: rotates yaw/pitch in place around the
+    /// camera's current `eye_position()`, shifting `target` along the new forward ray.
+    pub fn fps_look(&mut self, dx: f32, dy: f32) {
+        let eye = self.eye_position();
+        self.yaw -= dx * 0.0055;
+        self.pitch = (self.pitch + dy * 0.0055).clamp(-1.50, 1.50);
+        let (forward, _, _) = self.basis();
+        self.target = eye + forward * self.distance;
+    }
+
+    /// Translate both the camera eye and orbit target together in world space (free-fly preview).
+    pub fn fly_translate(&mut self, delta: Vec3) {
+        self.target += delta;
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32, viewport_h: f32) {
@@ -128,8 +152,17 @@ impl OrbitCamera {
 
     pub fn zoom(&mut self, scroll_delta: f32) {
         let factor = (1.0 - scroll_delta * 0.12).clamp(0.5, 1.8);
-        self.distance = (self.distance * factor).clamp(1.2, 80.0);
-        self.ortho_half_height = (self.ortho_half_height * factor).clamp(0.5, 35.0);
+        self.distance = (self.distance * factor).clamp(0.5, 4000.0);
+        self.ortho_half_height = (self.ortho_half_height * factor).clamp(0.2, 2000.0);
+        let needed_far = (self.distance * 3.5).max(120.0);
+        if self.far < needed_far {
+            self.far = needed_far;
+        }
+        self.near = if self.far > 400.0 {
+            (self.far / 8000.0).clamp(0.1, 2.0)
+        } else {
+            0.1
+        };
     }
 
     pub fn basis(&self) -> (Vec3, Vec3, Vec3) {
@@ -419,5 +452,35 @@ mod tests {
         let j32 = halton_jitter_23_cycle(32, 32);
         assert_eq!(j0, j32);
         assert!(j0[0] > -0.5 && j0[0] < 0.5 && j0[1] > -0.5 && j0[1] < 0.5);
+    }
+
+    #[test]
+    fn fps_look_keeps_eye_position_fixed_and_turns_intuitively() {
+        let mut cam = OrbitCamera::new_isometric();
+        cam.set_perspective_preset();
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let eye_before = cam.eye_position();
+        let (_, right_before, _) = cam.basis();
+
+        cam.fps_look(20.0, -15.0);
+        let eye_after = cam.eye_position();
+        assert!(
+            (eye_after - eye_before).length() < 1e-4,
+            "fps_look must rotate around eye_position without translating eye"
+        );
+        let (fwd_after, _, _) = cam.basis();
+        assert!(
+            fwd_after.dot(right_before) > 0.0,
+            "dragging mouse right must turn forward toward right"
+        );
+        assert!(
+            fwd_after.y > 0.0,
+            "dragging mouse up (dy < 0) must pitch forward upward"
+        );
+
+        let delta = Vec3::new(1.5, -0.5, 2.25);
+        cam.fly_translate(delta);
+        assert!((cam.eye_position() - (eye_after + delta)).length() < 1e-4);
     }
 }

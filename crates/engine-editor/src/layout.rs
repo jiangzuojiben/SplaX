@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const STUDIO_LAYOUT_REL_PATH: &str = ".splax/studio_layout.ron";
+pub const STUDIO_LAYOUTS_DIR_REL: &str = ".splax/layouts";
 
 /// Dockable Studio tabs (serializable for `.splax/studio_layout.ron` persistence).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -17,6 +18,7 @@ pub enum EditorTab {
     Hierarchy,
     #[serde(alias = "Details")]
     Inspector,
+    SceneList,
     PlaceActors,
     StyleAndPalette,
     GraphicsSettings,
@@ -33,6 +35,9 @@ pub enum EditorTab {
     Sequencer,
     AudioMixer,
     InputDebugger,
+    ElementDebugger,
+    Character3CTool,
+    PhysicsWorkbench,
     ContentBrowser,
     AssetViewer,
 }
@@ -43,6 +48,7 @@ impl EditorTab {
         EditorTab::Runtime,
         EditorTab::AssetViewer,
         EditorTab::Hierarchy,
+        EditorTab::SceneList,
         EditorTab::Inspector,
         EditorTab::PlaceActors,
         EditorTab::ContentBrowser,
@@ -58,6 +64,9 @@ impl EditorTab {
         EditorTab::Sequencer,
         EditorTab::AudioMixer,
         EditorTab::InputDebugger,
+        EditorTab::ElementDebugger,
+        EditorTab::Character3CTool,
+        EditorTab::PhysicsWorkbench,
     ];
 
     pub const MENU_GROUPS: &'static [&'static str] = &[
@@ -75,6 +84,7 @@ impl EditorTab {
             EditorTab::Runtime => t("layout.tab.runtime") /* RunTime */,
             EditorTab::AssetViewer => t("layout.tab.asset_viewer") /* Asset Viewer */,
             EditorTab::Hierarchy => t("layout.tab.outliner") /* Outliner */,
+            EditorTab::SceneList => t("layout.tab.scene_list") /* Scene List */,
             EditorTab::Inspector => t("layout.tab.details") /* Details */,
             EditorTab::PlaceActors => t("layout.tab.place_actors") /* Place Actors */,
             EditorTab::StyleAndPalette => t("layout.tab.style_palette") /* Style & Palette */,
@@ -90,6 +100,9 @@ impl EditorTab {
             EditorTab::Sequencer => t("layout.tab.sequencer") /* Sequencer */,
             EditorTab::AudioMixer => t("layout.tab.audio_mixer") /* Audio Mixer */,
             EditorTab::InputDebugger => t("layout.tab.enhanced_input") /* Enhanced Input */,
+            EditorTab::ElementDebugger => t("layout.tab.element_debugger") /* Element Debugger */,
+            EditorTab::Character3CTool => t("layout.tab.character_3c_tool") /* Character 3C Tool */,
+            EditorTab::PhysicsWorkbench => t("layout.tab.physics_workbench") /* Physics Workbench */,
             EditorTab::ContentBrowser => t("layout.tab.content_browser") /* Content Browser */,
         }
     }
@@ -101,6 +114,7 @@ impl EditorTab {
             EditorTab::Runtime => t_lang(UiLanguage::EnUs, "layout.tab.runtime") /* RunTime */,
             EditorTab::AssetViewer => t_lang(UiLanguage::EnUs, "layout.tab.asset_viewer") /* Asset Viewer */,
             EditorTab::Hierarchy => t_lang(UiLanguage::EnUs, "layout.tab.outliner") /* Outliner */,
+            EditorTab::SceneList => t_lang(UiLanguage::EnUs, "layout.tab.scene_list") /* Scene List */,
             EditorTab::Inspector => t_lang(UiLanguage::EnUs, "layout.tab.details") /* Details */,
             EditorTab::PlaceActors => t_lang(UiLanguage::EnUs, "layout.tab.place_actors") /* Place Actors */,
             EditorTab::StyleAndPalette => t_lang(UiLanguage::EnUs, "layout.tab.style_palette") /* Style & Palette */,
@@ -116,6 +130,9 @@ impl EditorTab {
             EditorTab::Sequencer => t_lang(UiLanguage::EnUs, "layout.tab.sequencer") /* Sequencer */,
             EditorTab::AudioMixer => t_lang(UiLanguage::EnUs, "layout.tab.audio_mixer") /* Audio Mixer */,
             EditorTab::InputDebugger => t_lang(UiLanguage::EnUs, "layout.tab.enhanced_input") /* Enhanced Input */,
+            EditorTab::ElementDebugger => t_lang(UiLanguage::EnUs, "layout.tab.element_debugger") /* Element Debugger */,
+            EditorTab::Character3CTool => t_lang(UiLanguage::EnUs, "layout.tab.character_3c_tool") /* Character 3C Tool */,
+            EditorTab::PhysicsWorkbench => t_lang(UiLanguage::EnUs, "layout.tab.physics_workbench") /* Physics Workbench */,
             EditorTab::ContentBrowser => t_lang(UiLanguage::EnUs, "layout.tab.content_browser") /* Content Browser */,
         }
     }
@@ -142,6 +159,7 @@ impl EditorTab {
             | EditorTab::Runtime
             | EditorTab::AssetViewer
             | EditorTab::Hierarchy
+            | EditorTab::SceneList
             | EditorTab::Inspector
             | EditorTab::PlaceActors
             | EditorTab::ContentBrowser => "Core Level Editor",
@@ -155,6 +173,9 @@ impl EditorTab {
             EditorTab::ConsoleAndHistory
             | EditorTab::Profiler
             | EditorTab::RenderDebugger
+            | EditorTab::ElementDebugger
+            | EditorTab::Character3CTool
+            | EditorTab::PhysicsWorkbench
             | EditorTab::AgentPipeline => {
                 "Developer & Diagnostics"
             }
@@ -230,8 +251,16 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
     let s = dock.main_surface_mut();
     match preset {
         WorkspacePreset::DefaultUe5 => {
-            // Pure UE5 1A+2A: 73% Viewport, Right column split 38% Outliner / 62% Details+World+Style
-            let [_vp, right] = s.split_right(NodeIndex::root(), 0.73, vec![EditorTab::Hierarchy]);
+            // Pure UE5 1A+2A: 73% Viewport, Right column split 38% Outliner/SceneList/PlaceActors / 62% Details+World+Style
+            let [_vp, right] = s.split_right(
+                NodeIndex::root(),
+                0.73,
+                vec![
+                    EditorTab::Hierarchy,
+                    EditorTab::SceneList,
+                    EditorTab::PlaceActors,
+                ],
+            );
             let [_, _details] = s.split_below(
                 right,
                 0.38,
@@ -258,8 +287,15 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
                     EditorTab::GraphicsSettings,
                 ],
             );
-            let [center_left, _left] =
-                s.split_left(NodeIndex::root(), 0.21, vec![EditorTab::Hierarchy]);
+            let [center_left, _left] = s.split_left(
+                NodeIndex::root(),
+                0.21,
+                vec![
+                    EditorTab::Hierarchy,
+                    EditorTab::SceneList,
+                    EditorTab::PlaceActors,
+                ],
+            );
             let [_, _bottom] = s.split_below(
                 center_left,
                 0.74,
@@ -317,6 +353,9 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
                     EditorTab::ConsoleAndHistory,
                     EditorTab::Profiler,
                     EditorTab::InputDebugger,
+                    EditorTab::ElementDebugger,
+                    EditorTab::Character3CTool,
+                    EditorTab::PhysicsWorkbench,
                     EditorTab::ContentBrowser,
                 ],
             );
@@ -354,6 +393,9 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
         | EditorTab::StyleAndPalette
         | EditorTab::GraphicsSettings
         | EditorTab::RenderDebugger
+        | EditorTab::ElementDebugger
+        | EditorTab::Character3CTool
+        | EditorTab::PhysicsWorkbench
         | EditorTab::AgentPipeline => &[
             EditorTab::Inspector,
             EditorTab::WorldSettings,
@@ -362,10 +404,14 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
             EditorTab::StyleAndPalette,
             EditorTab::GraphicsSettings,
             EditorTab::RenderDebugger,
+            EditorTab::ElementDebugger,
+            EditorTab::Character3CTool,
+            EditorTab::PhysicsWorkbench,
             EditorTab::AgentPipeline,
         ],
-        EditorTab::Hierarchy => &[EditorTab::PlaceActors],
-        EditorTab::PlaceActors => &[EditorTab::Hierarchy],
+        EditorTab::Hierarchy => &[EditorTab::SceneList, EditorTab::PlaceActors],
+        EditorTab::SceneList => &[EditorTab::Hierarchy, EditorTab::PlaceActors],
+        EditorTab::PlaceActors => &[EditorTab::Hierarchy, EditorTab::SceneList],
         EditorTab::ContentBrowser
         | EditorTab::ConsoleAndHistory
         | EditorTab::Profiler
@@ -405,6 +451,7 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
             surface.split_left(anchor, 0.22, vec![tab]);
         }
         EditorTab::Hierarchy
+        | EditorTab::SceneList
         | EditorTab::Inspector
         | EditorTab::WorldSettings
         | EditorTab::EnvironmentLighting
@@ -412,6 +459,9 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
         | EditorTab::StyleAndPalette
         | EditorTab::GraphicsSettings
         | EditorTab::RenderDebugger
+        | EditorTab::ElementDebugger
+        | EditorTab::Character3CTool
+        | EditorTab::PhysicsWorkbench
         | EditorTab::AgentPipeline => {
             surface.split_right(anchor, 0.74, vec![tab]);
         }
@@ -446,8 +496,115 @@ struct PersistedLayout {
     dock_state: DockState<EditorTab>,
 }
 
+fn fallback_splax_home() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join(".splax"))
+}
+
 pub fn layout_file_path(project_root: Option<&Path>) -> Option<PathBuf> {
-    project_root.map(|r| r.join(STUDIO_LAYOUT_REL_PATH))
+    project_root
+        .map(|r| r.join(STUDIO_LAYOUT_REL_PATH))
+        .or_else(|| fallback_splax_home().map(|h| h.join("studio_layout.ron")))
+}
+
+pub fn named_layouts_dir(project_root: Option<&Path>) -> Option<PathBuf> {
+    project_root
+        .map(|r| r.join(STUDIO_LAYOUTS_DIR_REL))
+        .or_else(|| fallback_splax_home().map(|h| h.join("layouts")))
+}
+
+/// Sanitize a user-entered layout name into a safe cross-platform filename stem (preserving Unicode/CJK).
+pub fn sanitize_layout_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| {
+            !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                && !c.is_control()
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(48).collect())
+    }
+}
+
+/// List all saved named layout stems inside `.splax/layouts/` (sorted alphabetically).
+pub fn list_named_layouts(project_root: Option<&Path>) -> Vec<String> {
+    let Some(dir) = named_layouts_dir(project_root) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ron"))
+        {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if !stem.trim().is_empty() {
+                    names.push(stem.to_string());
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+pub fn save_named_layout(
+    dock: &DockState<EditorTab>,
+    project_root: Option<&Path>,
+    raw_name: &str,
+) -> Result<(String, PathBuf), String> {
+    let name = sanitize_layout_name(raw_name)
+        .ok_or_else(|| "Layout name cannot be empty or contain invalid filename characters".to_string())?;
+    let dir = named_layouts_dir(project_root)
+        .ok_or_else(|| "No layout storage directory available".to_string())?;
+    let path = dir.join(format!("{name}.ron"));
+    save_layout_ron(dock, &path)?;
+    // Also persist as active default layout so reopening Studio restores it automatically
+    if let Some(active_path) = layout_file_path(project_root) {
+        let _ = save_layout_ron(dock, &active_path);
+    }
+    Ok((name, path))
+}
+
+pub fn load_named_layout(
+    project_root: Option<&Path>,
+    name: &str,
+) -> Result<DockState<EditorTab>, String> {
+    let safe = sanitize_layout_name(name)
+        .ok_or_else(|| format!("Invalid layout name '{name}'"))?;
+    let dir = named_layouts_dir(project_root)
+        .ok_or_else(|| "No layout storage directory available".to_string())?;
+    let path = dir.join(format!("{safe}.ron"));
+    let dock = load_layout_ron(&path)
+        .ok_or_else(|| format!("Failed loading layout from '{}'", path.display()))?;
+    if let Some(active_path) = layout_file_path(project_root) {
+        let _ = save_layout_ron(&dock, &active_path);
+    }
+    Ok(dock)
+}
+
+pub fn delete_named_layout(project_root: Option<&Path>, name: &str) -> Result<(), String> {
+    let safe = sanitize_layout_name(name)
+        .ok_or_else(|| format!("Invalid layout name '{name}'"))?;
+    let dir = named_layouts_dir(project_root)
+        .ok_or_else(|| "No layout storage directory available".to_string())?;
+    let path = dir.join(format!("{safe}.ron"));
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("Failed deleting layout '{}': {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 pub fn save_layout_ron(dock: &DockState<EditorTab>, path: &Path) -> Result<(), String> {
@@ -485,7 +642,44 @@ pub fn load_layout_ron(path: &Path) -> Option<DockState<EditorTab>> {
             parsed.dock_state.set_active_tab((surf, node, vp_idx));
         }
     }
+    // Auto-inject `SceneList` tab beside `Hierarchy` when loading older saved layouts.
+    if parsed.dock_state.find_tab(&EditorTab::SceneList).is_none() {
+        if let Some((surf, node, h_idx)) = parsed.dock_state.find_tab(&EditorTab::Hierarchy) {
+            parsed.dock_state.set_focused_node_and_surface((surf, node));
+            parsed.dock_state.push_to_focused_leaf(EditorTab::SceneList);
+            parsed.dock_state.set_active_tab((surf, node, h_idx));
+        }
+    }
     Some(parsed.dock_state)
+}
+
+/// Cached UI state for the top-right Window Layout Save/Load menu.
+#[derive(Clone, Debug)]
+pub struct LayoutMenuState {
+    pub save_name_draft: String,
+    pub active_layout_name: Option<String>,
+    pub saved_layouts_cache: Vec<String>,
+    pub dirty_rescan: bool,
+}
+
+impl Default for LayoutMenuState {
+    fn default() -> Self {
+        Self {
+            save_name_draft: String::new(),
+            active_layout_name: None,
+            saved_layouts_cache: Vec::new(),
+            dirty_rescan: true,
+        }
+    }
+}
+
+impl LayoutMenuState {
+    pub fn ensure_scanned(&mut self, project_root: Option<&Path>) {
+        if self.dirty_rescan {
+            self.saved_layouts_cache = list_named_layouts(project_root);
+            self.dirty_rescan = false;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -540,5 +734,37 @@ mod tests {
         assert!(is_tab_open(&stripped, EditorTab::Viewport));
         assert!(!is_tab_open(&stripped, EditorTab::AgentPipeline));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn named_layouts_save_list_load_delete_and_sanitize() {
+        assert_eq!(
+            sanitize_layout_name("  元素调试布局  ").as_deref(),
+            Some("元素调试布局")
+        );
+        assert_eq!(sanitize_layout_name("../bad:name*?"), Some("badname".into()));
+        assert_eq!(sanitize_layout_name("   ...   "), None);
+
+        let root = std::env::temp_dir().join(format!("splax_named_layouts_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut dock = build_preset_dock(WorkspacePreset::DefaultUe5);
+        focus_or_open_tab(&mut dock, EditorTab::ElementDebugger);
+
+        let (saved_name, _) =
+            save_named_layout(&dock, Some(&root), "元素调试").expect("save_named_layout");
+        assert_eq!(saved_name, "元素调试");
+
+        let list = list_named_layouts(Some(&root));
+        assert_eq!(list, vec!["元素调试".to_string()]);
+
+        let loaded = load_named_layout(Some(&root), "元素调试").expect("load_named_layout");
+        assert!(is_tab_open(&loaded, EditorTab::ElementDebugger));
+        assert!(is_tab_open(&loaded, EditorTab::Viewport));
+
+        delete_named_layout(Some(&root), "元素调试").expect("delete_named_layout");
+        assert!(list_named_layouts(Some(&root)).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

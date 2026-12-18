@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod cinematics_bridge;
+pub mod element_bridge;
 pub(crate) mod gameplay;
 pub mod grading_harness;
 pub mod harness_bridge;
@@ -9,6 +10,7 @@ pub mod lighting_harness;
 pub mod living_fx_bridge;
 pub mod mpm_builder;
 pub mod native_plugins;
+pub mod physics_bridge;
 pub mod recorder;
 pub mod rpc;
 pub mod schedule;

@@ -1556,7 +1556,7 @@ impl GizmoSystem {
 
 // ─────────────────────────── Projection & Component Drawers ───────────────────────────
 
-struct Projector<'a> {
+pub(crate) struct Projector<'a> {
     view: Mat4,
     view_proj: Mat4,
     near_half: f32,
@@ -1568,7 +1568,7 @@ struct Projector<'a> {
 impl<'a> Projector<'a> {
     /// Precompute `view` and `view_proj` ONCE per frame instead of rebuilding camera uniforms
     /// on every projected gizmo vertex!
-    fn new(camera: &'a OrbitCamera, rect: egui::Rect, virt_w: u32, virt_h: u32) -> Self {
+    pub(crate) fn new(camera: &'a OrbitCamera, rect: egui::Rect, virt_w: u32, virt_h: u32) -> Self {
         let u = camera.build_uniform(virt_w.max(1), virt_h.max(1), 0.0);
         Self {
             view: Mat4::from_cols_array_2d(&u.view),
@@ -1581,7 +1581,7 @@ impl<'a> Projector<'a> {
     }
 
     #[inline]
-    fn project(&self, world_pos: Vec3) -> Option<egui::Pos2> {
+    pub(crate) fn project(&self, world_pos: Vec3) -> Option<egui::Pos2> {
         if !world_pos.is_finite() {
             return None;
         }
@@ -1606,13 +1606,13 @@ impl<'a> Projector<'a> {
         ))
     }
 
-    fn line(&self, painter: &egui::Painter, a: Vec3, b: Vec3, stroke: egui::Stroke) {
+    pub(crate) fn line(&self, painter: &egui::Painter, a: Vec3, b: Vec3, stroke: egui::Stroke) {
         if let (Some(p0), Some(p1)) = (self.project(a), self.project(b)) {
             painter.line_segment([p0, p1], stroke);
         }
     }
 
-    fn arrow(&self, painter: &egui::Painter, a: Vec3, b: Vec3, color: egui::Color32, width: f32) {
+    pub(crate) fn arrow(&self, painter: &egui::Painter, a: Vec3, b: Vec3, color: egui::Color32, width: f32) {
         if let (Some(p0), Some(p1)) = (self.project(a), self.project(b)) {
             draw_arrow_2d(painter, p0, p1, color, width, 6.0);
         }

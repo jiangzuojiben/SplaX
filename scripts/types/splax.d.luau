@@ -250,11 +250,27 @@ export type AnimApi = {
     detach_socket: (entity: EntityId) -> (),
 }
 
+export type CharacterState = {
+    grounded: boolean,
+    vx: number,
+    vy: number,
+    vz: number,
+    speed: number,
+    ground_entity: EntityId?,
+    coyote_timer: number,
+    jump_buffer_timer: number,
+    last_jump_height: number,
+    last_jump_distance: number,
+    last_air_time: number,
+    peak_speed: number,
+}
+
 export type CharApi = {
     move: (entity: EntityId, wish_xz: Vec2, jump: boolean?, sprint: boolean?) -> (),
     teleport: (entity: EntityId, pos: Vec3) -> (),
     is_grounded: (entity: EntityId) -> boolean,
     velocity: (entity: EntityId) -> Vec3?,
+    state: (entity: EntityId) -> CharacterState?,
 }
 
 export type NavApi = {
@@ -438,6 +454,79 @@ export type WaterApi = {
     inject_wave: (x: number, z: number, radius: number?, amplitude: number?, dir_x: number?, dir_z: number?) -> (),
 }
 
+export type ElementalInfo = {
+    entity: EntityId,
+    primary: string,
+    primary_zh: string,
+    secondary: string?,
+    secondary_zh: string?,
+    secondary_remaining: number?,
+    weight: string,
+    weight_zh: string,
+    solidified: boolean,
+    combustible: boolean,
+    conductive: boolean,
+    burn_level: number,
+    burn_remaining: number,
+    burn_duration: number,
+    flourishing: boolean,
+    wind_dir: Vec3,
+    wind_strength: number,
+    wind_radius: number,
+    dip_absorbable: boolean,
+    wind_carrier: boolean,
+    can_dip: boolean,
+    consumed: boolean,
+    color: { number }?,
+}
+
+export type ElementBrushState = {
+    element: string,
+    element_zh: string,
+    charge: number,
+    max_charge: number,
+    cast_cost: number,
+    can_cast: boolean,
+    dip_range: number,
+    cooldown: number,
+    total_dips: number,
+    total_casts: number,
+    color: { number },
+}
+
+export type ElementReactionRecord = {
+    seq: number,
+    time: number,
+    target: EntityId,
+    target_name: string,
+    target_element: string,
+    target_element_zh: string,
+    applied_element: string,
+    applied_element_zh: string,
+    reaction: string,
+    reaction_zh: string,
+    pos: Vec3,
+    solidified: boolean,
+    detail: string,
+}
+
+export type ElementApi = {
+    get: (entity: EntityId) -> ElementalInfo,
+    resolve: (target_element: string, applied_element: string) -> string,
+    brush_state: (entity: EntityId?) -> ElementBrushState?,
+    recent_reactions: (limit: number?) -> { ElementReactionRecord },
+    find_nearest: (pos: Vec3, radius: number, exclude: EntityId?) -> { entity: EntityId, distance: number, element: string, element_zh: string }?,
+    set_primary: (entity: EntityId, element: string, reset_defaults: boolean?) -> (),
+    set_secondary: (entity: EntityId, element: string?, duration_sec: number?) -> (),
+    set_traits: (entity: EntityId, opts: { weight: string?, solidified: boolean?, combustible: boolean?, conductive: boolean?, wind_dir: Vec3?, wind_strength: number?, wind_radius: number? }) -> (),
+    apply: (target: EntityId, applied_element: string, opts: { pos: Vec3?, source: EntityId?, wind_dir: Vec3? }?) -> (),
+    dip_entity: (caster: EntityId, target: EntityId, hit_pos: Vec3?) -> (),
+    dip_ray: (caster: EntityId, origin: Vec3, dir: Vec3, max_range: number?) -> (),
+    cast: (caster: EntityId, origin: Vec3, dir: Vec3) -> (),
+    clear_brush: (caster: EntityId?) -> (),
+    spray: (element: string, origin: Vec3, dir: Vec3, count: number?, speed: number?) -> (),
+}
+
 export type ScriptContext = {
     owner: EntityId,
     target: EntityId?,
@@ -482,6 +571,7 @@ export type ScriptContext = {
     contact: ContactApi,
     wind: WindApi,
     water: WaterApi,
+    element: ElementApi,
     render: RenderApi,
     texture: TextureApi,
     splat: SplatApi,

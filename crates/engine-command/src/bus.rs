@@ -543,6 +543,14 @@ impl CommandBus {
         !self.redo_stack.is_empty()
     }
 
+    /// Monotonic document state fingerprint `(undo_depth, top_undo_id)` for unsaved-change tracking.
+    pub fn document_revision(&self) -> (usize, u64) {
+        (
+            self.undo_stack.len(),
+            self.undo_stack.last().map(|r| r.id).unwrap_or(0),
+        )
+    }
+
     pub fn recent_log(&self) -> &[HistoryEntryInfo] {
         &self.log_entries
     }

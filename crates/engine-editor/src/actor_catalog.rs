@@ -7,6 +7,7 @@ use crate::theme;
 use egui::Color32;
 use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
 use engine_chemistry::EnvironmentFieldComp;
+use engine_element::{ElementType, ElementalComp, WeightClass};
 use engine_cinematics::{CameraBodyMode, SequencerComp, SpringArmConfig, VirtualCameraComp};
 use engine_render_config::render_settings::FootprintShape;
 use engine_curve::SplineComp;
@@ -37,6 +38,7 @@ use engine_wind::{WindFieldComp, WindMotorComp};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ActorCategory {
     Basic,
+    Whitebox,
     ProceduralWorld,
     Lights,
     Volumes,
@@ -49,6 +51,7 @@ pub enum ActorCategory {
 impl ActorCategory {
     pub const ALL: &'static [ActorCategory] = &[
         ActorCategory::Basic,
+        ActorCategory::Whitebox,
         ActorCategory::ProceduralWorld,
         ActorCategory::Lights,
         ActorCategory::Volumes,
@@ -61,6 +64,7 @@ impl ActorCategory {
     pub fn label(self) -> &'static str {
         match self {
             Self::Basic => t("actor.cat.basic_shapes") /* Basic & Shapes */,
+            Self::Whitebox => t("actor.cat.whitebox") /* Whitebox */,
             Self::ProceduralWorld => t("actor.cat.nature_arch_cables") /* Nature, Arch & Cables */,
             Self::Lights => t("actor.cat.lights_sky") /* Lights & Sky */,
             Self::Volumes => t("actor.cat.volumes_weather") /* Volumes & Weather */,
@@ -75,6 +79,7 @@ impl ActorCategory {
     pub fn label_en(self) -> &'static str {
         match self {
             Self::Basic => t_lang(UiLanguage::EnUs, "actor.cat.basic_shapes") /* Basic & Shapes */,
+            Self::Whitebox => t_lang(UiLanguage::EnUs, "actor.cat.whitebox") /* Whitebox */,
             Self::ProceduralWorld => t_lang(UiLanguage::EnUs, "actor.cat.nature_arch_cables") /* Nature, Arch & Cables */,
             Self::Lights => t_lang(UiLanguage::EnUs, "actor.cat.lights_sky") /* Lights & Sky */,
             Self::Volumes => t_lang(UiLanguage::EnUs, "actor.cat.volumes_weather") /* Volumes & Weather */,
@@ -88,6 +93,7 @@ impl ActorCategory {
     pub fn icon(self) -> IconKind {
         match self {
             Self::Basic => IconKind::Cube,
+            Self::Whitebox => IconKind::Grid,
             Self::ProceduralWorld => IconKind::Terrain,
             Self::Lights => IconKind::Light,
             Self::Volumes => IconKind::Volume,
@@ -101,6 +107,7 @@ impl ActorCategory {
     pub fn color(self) -> Color32 {
         match self {
             Self::Basic => theme::CAT_MESH,
+            Self::Whitebox => Color32::from_rgb(205, 212, 224),
             Self::ProceduralWorld => theme::CAT_TERRAIN,
             Self::Lights => theme::CAT_LIGHT,
             Self::Volumes => theme::CAT_TERRAIN,
@@ -136,6 +143,18 @@ impl ActorTemplate {
             "empty" => t("actor.empty.label") /* Empty Actor */,
             "terrain" => t("actor.terrain.label") /* Terrain Heightfield */,
             "sprite_2d" => t("actor.sprite_2d.label") /* Pixel Sprite 2D */,
+            // Whitebox / Level Blockout Primitives
+            "wb_floor" => t("actor.wb_floor.label") /* Whitebox Floor (10x10m) */,
+            "wb_wall" => t("actor.wb_wall.label") /* Whitebox Wall (6x3m) */,
+            "wb_block" => t("actor.wb_block.label") /* Whitebox Block (2x2x2m) */,
+            "wb_platform" => t("actor.wb_platform.label") /* Whitebox Platform (4x4m) */,
+            "wb_ramp" => t("actor.wb_ramp.label") /* Whitebox Ramp (Slope) */,
+            "wb_stairs" => t("actor.wb_stairs.label") /* Whitebox Stairs */,
+            "wb_arch" => t("actor.wb_arch.label") /* Whitebox Doorway / Arch */,
+            "wb_pillar" => t("actor.wb_pillar.label") /* Whitebox Pillar (4m) */,
+            "wb_cover" => t("actor.wb_cover.label") /* Whitebox Cover (Waist-High) */,
+            "wb_bridge" => t("actor.wb_bridge.label") /* Whitebox Bridge (8m) */,
+            "wb_human_ref" => t("actor.wb_human_ref.label") /* Scale Reference Dummy (1.8m) */,
             // Nature, Arch, Water & Cables
             "proc_tree_billow" => t("actor.proc_tree_billow.label") /* Stylized Tree (Billow) */,
             "proc_tree_conifer" => t("actor.proc_tree_conifer.label") /* Conifer Pine Tree */,
@@ -188,6 +207,14 @@ impl ActorTemplate {
             "character" => t("actor.character.label") /* Character Controller (KCC) */,
             "trigger_volume" => t("actor.trigger_volume.label") /* Trigger Volume */,
             "nav_grid" => t("actor.nav_grid.label") /* Navigation Grid 2.5D */,
+            "elem_fire" => t("actor.elem_fire.label") /* Elemental Flame (Fire) */,
+            "elem_solid_fire" => t("actor.elem_solid_fire.label") /* Solidified Brazier (Fire) */,
+            "elem_water" => t("actor.elem_water.label") /* Elemental Water Pool */,
+            "elem_earth" => t("actor.elem_earth.label") /* Elemental Earth Block */,
+            "elem_ice" => t("actor.elem_ice.label") /* Elemental Ice Block */,
+            "elem_grass" => t("actor.elem_grass.label") /* Elemental Grass Tuft (Light) */,
+            "elem_wind" => t("actor.elem_wind.label") /* Elemental Wind Source */,
+            "elem_lightning" => t("actor.elem_lightning.label") /* Elemental Lightning Crystal */,
             // Cinematics, VFX & Splines
             "camera" => t("actor.camera.label") /* Game Camera */,
             "virtual_camera" => t("actor.virtual_camera.label") /* Virtual Camera Rig */,
@@ -218,6 +245,18 @@ impl ActorTemplate {
             "empty" => t("actor.empty.desc") /* Empty transform node (child of currently selected entity if any) */,
             "terrain" => t("actor.terrain.desc") /* Chunked 2.5D sculptable heightfield terrain */,
             "sprite_2d" => t("actor.sprite_2d.desc") /* 2D Pixel Art Sprite Extrusion (Inflated 16x16 Sword) */,
+            // Whitebox / Level Blockout Primitives
+            "wb_floor" => t("actor.wb_floor.desc") /* 10m x 10m neutral greybox floor slab for level blockout */,
+            "wb_wall" => t("actor.wb_wall.desc") /* 6m wide x 3m tall greybox wall segment */,
+            "wb_block" => t("actor.wb_block.desc") /* 2m x 2m x 2m greybox massing cube */,
+            "wb_platform" => t("actor.wb_platform.desc") /* 4m x 4m elevated greybox platform */,
+            "wb_ramp" => t("actor.wb_ramp.desc") /* Tilted 20-degree greybox ramp slab for traversal testing */,
+            "wb_stairs" => t("actor.wb_stairs.desc") /* Neutral greybox parametric staircase for elevation metrics */,
+            "wb_arch" => t("actor.wb_arch.desc") /* Neutral greybox archway / doorway framing block */,
+            "wb_pillar" => t("actor.wb_pillar.desc") /* 0.6m x 4m cylindrical greybox support column */,
+            "wb_cover" => t("actor.wb_cover.desc") /* 2.2m x 1.2m waist-high greybox combat cover block */,
+            "wb_bridge" => t("actor.wb_bridge.desc") /* 8m x 2.5m greybox walkway bridge spanning gaps */,
+            "wb_human_ref" => t("actor.wb_human_ref.desc") /* High-contrast 1.8m human scale reference capsule */,
             // Nature, Arch, Water & Cables
             "proc_tree_billow" => t("actor.proc_tree_billow.desc") /* Procedural L-system tree with fluffy billow canopy & wind sway */,
             "proc_tree_conifer" => t("actor.proc_tree_conifer.desc") /* Tiered conifer pine tree with drooping boughs */,
@@ -270,6 +309,14 @@ impl ActorTemplate {
             "character" => t("actor.character.desc") /* Kinematic Character Controller capsule actor */,
             "trigger_volume" => t("actor.trigger_volume.desc") /* Luau-callback spatial TriggerVolumeComp sensor */,
             "nav_grid" => t("actor.nav_grid.desc") /* 2.5D layered dynamic pathfinding NavGridComp volume */,
+            "elem_fire" => t("actor.elem_fire.desc") /* Active Fire element (Burn Lv.1, spreads to combustibles) */,
+            "elem_solid_fire" => t("actor.elem_solid_fire.desc") /* Solidified eternal Fire source (never consumed or destroyed) */,
+            "elem_water" => t("actor.elem_water.desc") /* Conductive Water pool (evaporates with Fire, conducts Lightning) */,
+            "elem_earth" => t("actor.elem_earth.desc") /* Heavy Earth block (sows Grass, frosts with Ice, conducts Lightning) */,
+            "elem_ice" => t("actor.elem_ice.desc") /* Crystalline Ice block (freezes Water, melts into Water with Fire) */,
+            "elem_grass" => t("actor.elem_grass.desc") /* Light combustible Grass tuft (sways in Wind, flourishes with Water/Earth, burns with Fire) */,
+            "elem_wind" => t("actor.elem_wind.desc") /* Directional Wind emitter (drives Light sway animation & Fire Diffuse leaps) */,
+            "elem_lightning" => t("actor.elem_lightning.desc") /* Charged Lightning crystal (conducts Water/Earth, explodes with Fire) */,
             // Cinematics, VFX & Splines
             "camera" => t("actor.camera.desc") /* Primary gameplay camera entity */,
             "virtual_camera" => t("actor.virtual_camera.desc") /* Cinemachine-style VirtualCameraComp with SpringArm & priority blending */,
@@ -454,6 +501,312 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
                     ..Default::default()
                 })
                 .with_comp("material", &PixelMaterialComp { color: [118, 178, 245], ..Default::default() })
+            },
+        },
+        // ── Whitebox / Level Blockout Primitives (Neutral Greybox + Scale References) ──
+        ActorTemplate {
+            id: "wb_floor",
+            label: "Whitebox Floor (10x10m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Grid,
+            tooltip: "10m x 10m neutral greybox floor slab for level blockout",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Floor_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "ground".into()],
+                    transform: Transform { pos: [0.0, -0.2, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [5.0, 0.2, 5.0], radius: 0.02 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.20),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [176, 181, 190],
+                    roughness: 0.88,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_wall",
+            label: "Whitebox Wall (6x3m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "6m wide x 3m tall greybox wall segment",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Wall_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "wall".into()],
+                    transform: Transform { pos: [0.0, 1.5, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [3.0, 1.5, 0.2], radius: 0.02 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.14),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [194, 198, 206],
+                    roughness: 0.85,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_block",
+            label: "Whitebox Block (2x2x2m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "2m x 2m x 2m greybox massing cube",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Block_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "block".into()],
+                    transform: Transform { pos: [0.0, 1.0, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [1.0, 1.0, 1.0], radius: 0.03 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.12),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [204, 208, 214],
+                    roughness: 0.82,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_platform",
+            label: "Whitebox Platform (4x4m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Grid,
+            tooltip: "4m x 4m elevated greybox platform",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Platform_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "platform".into()],
+                    transform: Transform { pos: [0.0, 1.75, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [2.0, 0.25, 2.0], radius: 0.02 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.14),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [164, 178, 198],
+                    roughness: 0.84,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_ramp",
+            label: "Whitebox Ramp (Slope)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "Tilted 20-degree greybox ramp slab for traversal testing",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Ramp_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "ramp".into()],
+                    transform: Transform {
+                        pos: [0.0, 0.8, 0.0],
+                        rot_deg: [20.0, 0.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [1.25, 0.16, 2.4], radius: 0.02 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.12),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [152, 188, 176],
+                    roughness: 0.82,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_stairs",
+            label: "Whitebox Stairs",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Grid,
+            tooltip: "Neutral greybox parametric staircase for elevation metrics",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Stairs_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "stairs".into()],
+                    ..Default::default()
+                }
+                .with_comp("arch_build", &ArchBuildComp {
+                    kind: ArchKind::Stairs,
+                    width: 2.2,
+                    height: 2.4,
+                    depth: 3.2,
+                    segments: 10,
+                    primary_color: [186, 192, 200],
+                    trim_color: [148, 156, 168],
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_arch",
+            label: "Whitebox Doorway / Arch",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "Neutral greybox archway / doorway framing block",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Arch_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "doorway".into()],
+                    ..Default::default()
+                }
+                .with_comp("arch_build", &ArchBuildComp {
+                    kind: ArchKind::Arch,
+                    width: 3.2,
+                    height: 3.4,
+                    depth: 0.65,
+                    primary_color: [192, 196, 204],
+                    trim_color: [158, 164, 176],
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_pillar",
+            label: "Whitebox Pillar (4m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "0.6m x 4m cylindrical greybox support column",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Pillar_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "pillar".into()],
+                    transform: Transform { pos: [0.0, 2.0, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::Cylinder { radius: 0.35, half_height: 2.0 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.10),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [188, 192, 200],
+                    roughness: 0.84,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_cover",
+            label: "Whitebox Cover (Waist-High)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "2.2m x 1.2m waist-high greybox combat cover block",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Cover_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "cover".into()],
+                    transform: Transform { pos: [0.0, 0.6, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [1.1, 0.6, 0.3], radius: 0.04 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.09),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [212, 184, 132],
+                    roughness: 0.82,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_bridge",
+            label: "Whitebox Bridge (8m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Grid,
+            tooltip: "8m x 2.5m greybox walkway bridge spanning gaps",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_Bridge_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "bridge".into()],
+                    transform: Transform { pos: [0.0, 1.5, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [4.0, 0.18, 1.25], radius: 0.02 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.16),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [172, 182, 194],
+                    roughness: 0.85,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "wb_human_ref",
+            label: "Scale Reference Dummy (1.8m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Character,
+            tooltip: "High-contrast 1.8m human scale reference capsule",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("WB_ScaleRef_1.8m_{}", n + 1),
+                    parent,
+                    tags: vec!["whitebox".into(), "reference".into(), "scale_ref".into()],
+                    transform: Transform { pos: [0.0, 0.9, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::Capsule { radius: 0.24, half_height: 0.66 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.08),
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp {
+                    color: [236, 134, 52],
+                    roughness: 0.65,
+                    footprint: FootprintShape::HardDisc,
+                    ..Default::default()
+                })
             },
         },
         // ── Nature, Arch & Cables (Phase 3 Procedural Generators) ──
@@ -1728,21 +2081,21 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
             build: |n, _| {
                 let mut vcam = VirtualCameraComp::default();
                 vcam.priority = 20;
-                vcam.lens.fov_y_deg = 43.0;
-                vcam.body = CameraBodyMode::third_person_short_hike(1);
+                vcam.lens.fov_y_deg = 45.0;
+                vcam.body = CameraBodyMode::third_person_genshin(1);
                 vcam.spring_arm = Some(SpringArmConfig {
                     enabled: true,
                     probe_radius: 0.25,
-                    min_dist: 1.8,
-                    pull_in_speed: 14.0,
+                    min_dist: 1.35,
+                    pull_in_speed: 18.0,
                     return_speed: 4.5,
                 });
                 EntityBlueprint {
                     name: format!("ThirdPersonCamera_{}", n + 1),
                     tags: vec!["camera".into(), "vcam".into(), "third_person".into()],
                     transform: Transform {
-                        pos: [0.0, 4.6, -7.8],
-                        rot_deg: [-26.0, 0.0, 0.0],
+                        pos: [0.0, 2.8, -5.5],
+                        rot_deg: [-15.0, 0.0, 0.0],
                         scale: [1.0; 3],
                     },
                     ..Default::default()
@@ -1855,6 +2208,310 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
                     ..Default::default()
                 }
                 .with_comp("audio_room", &AudioRoomComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "elem_fire",
+            label: "Elemental Flame (Fire)",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Vfx,
+            tooltip: "Active Fire element (Burn Lv.1, spreads to combustibles)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemFire_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "fire".into()],
+                    transform: Transform { pos: [0.0, 0.45, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Cone { radius: 0.36, height: 0.78 },
+                        res_override: Some(0.08),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Fire.color_rgb(),
+                        tint_override: true,
+                        emissive_color: ElementType::Fire.color_f32(),
+                        emissive_intensity: 1.05,
+                        footprint: FootprintShape::Star,
+                        ..Default::default()
+                    },
+                )
+                .with_comp("elemental", &ElementalComp::preset(ElementType::Fire))
+            },
+        },
+        ActorTemplate {
+            id: "elem_solid_fire",
+            label: "Solidified Brazier (Fire)",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Vfx,
+            tooltip: "Solidified eternal Fire source (never consumed or destroyed)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("SolidBrazier_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "fire".into(), "solidified".into()],
+                    transform: Transform { pos: [0.0, 0.55, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Sphere { radius: 0.42 },
+                        res_override: Some(0.08),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: [255, 134, 48],
+                        tint_override: true,
+                        emissive_color: [1.0, 0.48, 0.14],
+                        emissive_intensity: 1.25,
+                        footprint: FootprintShape::Star,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "elemental",
+                    &ElementalComp::preset(ElementType::Fire).with_solidified(true),
+                )
+            },
+        },
+        ActorTemplate {
+            id: "elem_water",
+            label: "Elemental Water Pool",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Terrain,
+            tooltip: "Conductive Water pool (evaporates with Fire, conducts Lightning)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemWater_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "water".into()],
+                    transform: Transform { pos: [0.0, 0.12, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Cylinder { radius: 0.95, half_height: 0.12 },
+                        res_override: Some(0.09),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Water.color_rgb(),
+                        opacity: 0.85,
+                        roughness: 0.16,
+                        tint_override: true,
+                        emissive_color: ElementType::Water.color_f32(),
+                        emissive_intensity: 0.12,
+                        footprint: FootprintShape::SoftGaussian,
+                        ..Default::default()
+                    },
+                )
+                .with_comp("elemental", &ElementalComp::preset(ElementType::Water))
+            },
+        },
+        ActorTemplate {
+            id: "elem_earth",
+            label: "Elemental Earth Block",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Cube,
+            tooltip: "Heavy Earth block (sows Grass, frosts with Ice, conducts Lightning)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemEarth_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "earth".into()],
+                    transform: Transform { pos: [0.0, 0.4, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::RoundBox { half_extents: [0.85, 0.4, 0.85], radius: 0.08 },
+                        res_override: Some(0.09),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Earth.color_rgb(),
+                        tint_override: true,
+                        roughness: 0.88,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "elemental",
+                    &ElementalComp::preset(ElementType::Earth).with_solidified(true),
+                )
+            },
+        },
+        ActorTemplate {
+            id: "elem_ice",
+            label: "Elemental Ice Block",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Cube,
+            tooltip: "Crystalline Ice block (freezes Water, melts into Water with Fire)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemIce_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "ice".into()],
+                    transform: Transform { pos: [0.0, 0.5, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::RoundBox { half_extents: [0.55, 0.5, 0.55], radius: 0.06 },
+                        res_override: Some(0.085),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Ice.color_rgb(),
+                        roughness: 0.14,
+                        tint_override: true,
+                        emissive_color: ElementType::Ice.color_f32(),
+                        emissive_intensity: 0.24,
+                        footprint: FootprintShape::Diamond,
+                        ..Default::default()
+                    },
+                )
+                .with_comp("elemental", &ElementalComp::preset(ElementType::Ice))
+            },
+        },
+        ActorTemplate {
+            id: "elem_grass",
+            label: "Elemental Grass Tuft (Light)",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Terrain,
+            tooltip: "Light combustible Grass tuft (sways in Wind, flourishes with Water/Earth, burns with Fire)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemGrass_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "grass".into()],
+                    transform: Transform { pos: [0.0, 0.42, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Cone { radius: 0.45, height: 0.85 },
+                        res_override: Some(0.08),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Grass.color_rgb(),
+                        tint_override: true,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "elemental",
+                    &ElementalComp::preset(ElementType::Grass).with_weight(WeightClass::Light),
+                )
+            },
+        },
+        ActorTemplate {
+            id: "elem_wind",
+            label: "Elemental Wind Source",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Volume,
+            tooltip: "Directional Wind emitter (drives Light sway animation & Fire Diffuse leaps)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemWind_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "wind".into()],
+                    transform: Transform { pos: [0.0, 0.8, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Torus { major_radius: 0.48, minor_radius: 0.12 },
+                        res_override: Some(0.085),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Wind.color_rgb(),
+                        opacity: 0.78,
+                        tint_override: true,
+                        emissive_color: ElementType::Wind.color_f32(),
+                        emissive_intensity: 0.35,
+                        footprint: FootprintShape::SoftGaussian,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "elemental",
+                    &ElementalComp::preset(ElementType::Wind)
+                        .with_solidified(true)
+                        .with_wind([1.0, 0.0, 0.0], 2.2, 8.0),
+                )
+            },
+        },
+        ActorTemplate {
+            id: "elem_lightning",
+            label: "Elemental Lightning Crystal",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Vfx,
+            tooltip: "Charged Lightning crystal (conducts Water/Earth, explodes with Fire)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("ElemLightning_{}", n + 1),
+                    parent,
+                    tags: vec!["element".into(), "lightning".into()],
+                    transform: Transform { pos: [0.0, 0.6, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Pyramid { half_width: 0.38, height: 1.15 },
+                        res_override: Some(0.08),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: ElementType::Lightning.color_rgb(),
+                        tint_override: true,
+                        emissive_color: ElementType::Lightning.color_f32(),
+                        emissive_intensity: 1.15,
+                        footprint: FootprintShape::Star,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "elemental",
+                    &ElementalComp::preset(ElementType::Lightning).with_solidified(true),
+                )
             },
         },
         ActorTemplate {

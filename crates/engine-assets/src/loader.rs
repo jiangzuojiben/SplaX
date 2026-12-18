@@ -46,7 +46,7 @@ pub fn load_asset_from_path_with_options(
             Ok((world, None))
         }
         _ => Err(format!(
-            "Unsupported file extension '.{ext}'. Supported: .ron, .json, .glb, .gltf, .obj, .stl, .vox, .spz, .gsz, .compressed.ply, .ply, .splat, .bin, .spxg2, .fbx"
+            "Unsupported file extension '.{ext}'. Supported: .ron, .json, .glb, .gltf, .obj, .stl, .skp, .vox, .spz, .gsz, .compressed.ply, .ply, .splat, .bin, .spxg2, .fbx"
         )),
     }
 }

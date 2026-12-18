@@ -1,8 +1,8 @@
 use crate::commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel, ScriptStepOutput};
 use crate::gas_bridge::{
-    BRIDGE_FEAT_ALL, BRIDGE_FEAT_AUDIO, BRIDGE_FEAT_DEBUG, BRIDGE_FEAT_GAS, BRIDGE_FEAT_INPUT,
-    BRIDGE_FEAT_SCENE, BRIDGE_FEAT_UI, BRIDGE_FEAT_WORLD, FrameBridge, build_script_context,
-    scan_source_bridge_features,
+    BRIDGE_FEAT_ALL, BRIDGE_FEAT_AUDIO, BRIDGE_FEAT_DEBUG, BRIDGE_FEAT_ELEMENT, BRIDGE_FEAT_GAS,
+    BRIDGE_FEAT_INPUT, BRIDGE_FEAT_SCENE, BRIDGE_FEAT_UI, BRIDGE_FEAT_WORLD, FrameBridge,
+    build_script_context, scan_source_bridge_features,
 };
 use crate::reloader::ScriptHotReloader;
 pub use crate::snapshot::{ScriptBackendKind, ScriptRuntimeSnapshot, normalize_module_name};
@@ -147,6 +147,7 @@ fn commands_mutate_world(cmds: &[ScriptCommand]) -> bool {
                 | ScriptCommand::VfxAction(_)
                 | ScriptCommand::WindAction(_)
                 | ScriptCommand::WaterAction(_)
+                | ScriptCommand::ElementAction(_)
                 | ScriptCommand::SequenceAction(_)
                 | ScriptCommand::RenderExt(_)
                 | ScriptCommand::Texture(_)
@@ -592,6 +593,10 @@ impl LuauRuntime {
         }
         if (features & BRIDGE_FEAT_SCENE) != 0 {
             bridge.current_scene_uri = self.runtime_snapshot.current_scene_uri.clone();
+        }
+        if (features & BRIDGE_FEAT_ELEMENT) != 0 {
+            bridge.recent_element_reactions =
+                self.runtime_snapshot.recent_element_reactions.clone();
         }
         bridge.vfs = self.vfs.clone();
         bridge.next_audio_playing_id = self.next_audio_playing_id;
@@ -4025,6 +4030,9 @@ impl LuauRuntime {
                 }
                 ScriptCommand::WaterAction(act) => {
                     out.water_actions.push(act);
+                }
+                ScriptCommand::ElementAction(act) => {
+                    out.element_actions.push(act);
                 }
                 ScriptCommand::SequenceAction(act) => {
                     out.sequence_actions.push(act);

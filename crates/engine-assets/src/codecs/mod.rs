@@ -5,6 +5,7 @@ pub mod mesh_to_splats;
 pub mod normal_orient;
 pub mod obj_codec;
 pub mod ply_codec;
+pub mod skp_codec;
 pub mod spz_codec;
 pub mod stl_codec;
 pub mod vox_codec;
@@ -35,6 +36,7 @@ pub enum AssetFormat {
     Gltf,
     Obj,
     Stl,
+    Skp,
     Vox,
 }
 
@@ -70,6 +72,7 @@ impl AssetFormat {
             "gltf" => Some(AssetFormat::Gltf),
             "obj" => Some(AssetFormat::Obj),
             "stl" => Some(AssetFormat::Stl),
+            "skp" => Some(AssetFormat::Skp),
             "vox" => Some(AssetFormat::Vox),
             _ => None,
         }
@@ -87,6 +90,7 @@ impl AssetFormat {
             AssetFormat::Gltf => "gltf",
             AssetFormat::Obj => "obj",
             AssetFormat::Stl => "stl",
+            AssetFormat::Skp => "skp",
             AssetFormat::Vox => "vox",
         }
     }
@@ -103,6 +107,7 @@ impl AssetFormat {
             AssetFormat::Gltf => "glTF 2.0 (.gltf)",
             AssetFormat::Obj => "Wavefront OBJ",
             AssetFormat::Stl => "STL Triangle Mesh (.stl)",
+            AssetFormat::Skp => "SketchUp Model (.skp)",
             AssetFormat::Vox => "MagicaVoxel VOX",
         }
     }
@@ -186,6 +191,7 @@ impl CoordSystem {
                 | AssetFormat::Gltf
                 | AssetFormat::Obj
                 | AssetFormat::Stl
+                | AssetFormat::Skp
                 | AssetFormat::Vox
                 | AssetFormat::InkRaw
                 | AssetFormat::SpxgV2 => CoordSystem::SplaxYUp,
@@ -550,7 +556,13 @@ pub fn export_lossiness_warnings(
     let mut warnings = Vec::new();
     let is_mesh_src = matches!(
         src_fmt,
-        Some(AssetFormat::Glb | AssetFormat::Gltf | AssetFormat::Obj | AssetFormat::Stl)
+        Some(
+            AssetFormat::Glb
+                | AssetFormat::Gltf
+                | AssetFormat::Obj
+                | AssetFormat::Stl
+                | AssetFormat::Skp
+        )
     );
     let is_lossy_3dgs = matches!(
         out_fmt,
@@ -931,7 +943,7 @@ pub fn import_splats_from_path(
         .map_err(|e| format!("Failed to read asset '{}': {e}", path.display()))?;
     let mut format = AssetFormat::from_path(path).ok_or_else(|| {
         format!(
-            "Unsupported 3D asset extension on '{}'. Supported: .ply, .compressed.ply, .spz, .splat, .bin, .spxg2, .glb, .gltf, .obj, .stl, .vox, .fbx",
+            "Unsupported 3D asset extension on '{}'. Supported: .ply, .compressed.ply, .spz, .splat, .bin, .spxg2, .glb, .gltf, .obj, .stl, .skp, .vox, .fbx",
             path.display()
         )
     })?;
@@ -1023,6 +1035,10 @@ pub fn import_splats_from_bytes(
             let wb = stl_codec::decode_stl(name, bytes, &s_opts)?;
             (wb, AssetFormat::Stl)
         }
+        AssetFormat::Skp => {
+            let wb = skp_codec::decode_skp(name, bytes, &s_opts)?;
+            (wb, AssetFormat::Skp)
+        }
         AssetFormat::Vox => {
             let wb = vox_codec::decode_vox_to_splats(name, bytes, &s_opts)?;
             (wb, AssetFormat::Vox)
@@ -1067,6 +1083,10 @@ pub fn export_splats_to_bytes(
         AssetFormat::Gltf => gltf_codec::encode_gltf_embedded(splats, opts),
         AssetFormat::Obj => Ok(obj_codec::encode_obj(splats, coord)),
         AssetFormat::Stl => Ok(stl_codec::encode_stl(splats, coord)),
+        AssetFormat::Skp => Err(
+            "SketchUp (.skp) export is not supported; export as .glb, .obj, .stl, or .spxg2 instead"
+                .to_string(),
+        ),
         AssetFormat::Vox => vox_codec::encode_splats_to_vox(splats, opts.vox_voxel_size),
     }
 }

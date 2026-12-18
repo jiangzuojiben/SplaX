@@ -54,6 +54,8 @@
   "component.destructible_voxel": "可破坏体素结构",
   "component.directional_light": "方向光（太阳光）",
   "component.dynamic_splat": "动态 Splat 缓冲池",
+  "component.element_brush": "元素画笔 (ElementBrush)",
+  "component.elemental": "元素属性 (Elemental)",
   "component.environment_field": "元素化学反应场",
   "component.force_field": "物理力场",
   "component.geo_form": "程序化岩石 / 有机体",

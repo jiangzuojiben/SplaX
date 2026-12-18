@@ -99,6 +99,15 @@ pub struct CharacterRuntimeState {
     /// Keeps programmatic jumps at full height while ascending (`vel.y > 0`) without short-hop trim.
     pub scripted_jump_rising: bool,
     pub step_count: u64,
+    /// Live 3C Metrics tracking (takeoff origin, current air apex, last measured jump height/distance/airtime, peak speed).
+    pub air_tracking_active: bool,
+    pub air_start_pos: [f32; 3],
+    pub air_peak_y: f32,
+    pub cur_air_time: f32,
+    pub last_jump_height: f32,
+    pub last_jump_distance: f32,
+    pub last_air_time: f32,
+    pub peak_horizontal_speed: f32,
 }
 
 impl Default for CharacterRuntimeState {
@@ -115,11 +124,19 @@ impl Default for CharacterRuntimeState {
             scripted_sprint: false,
             scripted_jump_rising: false,
             step_count: 0,
+            air_tracking_active: false,
+            air_start_pos: [0.0; 3],
+            air_peak_y: 0.0,
+            cur_air_time: 0.0,
+            last_jump_height: 0.0,
+            last_jump_distance: 0.0,
+            last_air_time: 0.0,
+            peak_horizontal_speed: 0.0,
         }
     }
 }
 
-/// Read-only diagnostics snapshot for Inspector / CLI / Luau (`ctx:char_state`).
+/// Read-only diagnostics snapshot for Inspector / CLI / Luau (`ctx.char.state`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct CharacterInspectSnapshot {
     pub velocity: [f32; 3],
@@ -129,6 +146,14 @@ pub struct CharacterInspectSnapshot {
     pub ground_entity: Option<u64>,
     pub coyote_timer: f32,
     pub jump_buffer_timer: f32,
+    #[serde(default)]
+    pub last_jump_height: f32,
+    #[serde(default)]
+    pub last_jump_distance: f32,
+    #[serde(default)]
+    pub last_air_time: f32,
+    #[serde(default)]
+    pub peak_horizontal_speed: f32,
 }
 
 /// ECS Component #27: Standard Kinematic Character Controller (KCC).
@@ -228,6 +253,15 @@ impl CharacterControllerComp {
         self.runtime = CharacterRuntimeState::default();
     }
 
+    pub fn reset_metrics(&mut self) {
+        self.runtime.air_tracking_active = false;
+        self.runtime.last_jump_height = 0.0;
+        self.runtime.last_jump_distance = 0.0;
+        self.runtime.last_air_time = 0.0;
+        self.runtime.cur_air_time = 0.0;
+        self.runtime.peak_horizontal_speed = 0.0;
+    }
+
     pub fn inspect_snapshot(&self) -> CharacterInspectSnapshot {
         let v = self.runtime.velocity;
         CharacterInspectSnapshot {
@@ -238,6 +272,10 @@ impl CharacterControllerComp {
             ground_entity: self.runtime.ground_entity,
             coyote_timer: self.runtime.coyote_timer,
             jump_buffer_timer: self.runtime.jump_buffer_timer,
+            last_jump_height: self.runtime.last_jump_height,
+            last_jump_distance: self.runtime.last_jump_distance,
+            last_air_time: self.runtime.last_air_time,
+            peak_horizontal_speed: self.runtime.peak_horizontal_speed,
         }
     }
 }
@@ -394,12 +432,33 @@ pub fn step_character_controller(
         safe_f32(comp.runtime.velocity[1], 0.0),
         safe_f32(comp.runtime.velocity[2], 0.0),
     );
-    let eff_accel = if grounded {
-        comp.acceleration * chem.friction_mult
-    } else {
-        comp.acceleration * comp.air_control
-    };
     let cur_horiz = Vec2::new(vel.x, vel.z);
+    let has_wish = wish.length_squared() > 1e-4;
+    let eff_accel = if grounded {
+        let base = comp.acceleration * chem.friction_mult;
+        if !has_wish {
+            // Decisive Genshin-style ground brake (respects ice/chemistry friction)
+            base * 1.15
+        } else {
+            let cur_len = cur_horiz.length();
+            if cur_len > 0.25 {
+                let align = (cur_horiz / cur_len).dot(wish.normalize_or_zero());
+                if align < 0.25 {
+                    // Crisp carving / 180° pivot authority so direction changes never feel muddy
+                    base * 1.35
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
+        }
+    } else if has_wish {
+        comp.acceleration * comp.air_control
+    } else {
+        // Preserve jump horizontal arc gracefully when releasing WASD mid-air
+        comp.acceleration * comp.air_control * 0.25
+    };
     let diff = target_horiz - cur_horiz;
     let max_delta = eff_accel * dt;
     let new_horiz = if diff.length_squared() <= max_delta * max_delta {
@@ -681,17 +740,57 @@ pub fn step_character_controller(
         grounded = true;
     }
 
-    // 8. Smooth yaw turning toward horizontal travel direction
+    // 8. Genshin-style smooth yaw turning toward intended travel direction (zero idle twist!)
     let horiz_speed = vel.x.hypot(vel.z);
-    let new_yaw_deg = if comp.turn_speed_deg > 0.0 && horiz_speed > 0.12 {
-        let target_yaw = vel.x.atan2(vel.z).to_degrees();
-        let mut delta = (target_yaw - cur_yaw + 180.0).rem_euclid(360.0) - 180.0;
-        let max_turn = comp.turn_speed_deg * dt;
-        delta = delta.clamp(-max_turn, max_turn);
-        Some(cur_yaw + delta)
+    let desired_heading = if grounded && wish.length_squared() > 0.01 {
+        // Follow player's camera-relative wish direction immediately on ground for crisp 180°/90° pivots
+        Some(wish.x.atan2(wish.y).to_degrees())
+    } else if horiz_speed > 0.12 {
+        Some(vel.x.atan2(vel.z).to_degrees())
     } else {
         None
     };
+    let new_yaw_deg = if comp.turn_speed_deg > 0.0 {
+        desired_heading.map(|target_yaw| {
+            let delta = (target_yaw - cur_yaw + 180.0).rem_euclid(360.0) - 180.0;
+            if delta.abs() < 0.05 {
+                target_yaw
+            } else {
+                let max_turn = comp.turn_speed_deg * dt;
+                // Exponential angular ease-in/out capped by `turn_speed_deg` (snappy start, smooth settle)
+                let smooth_rate = (comp.turn_speed_deg / 42.0).clamp(6.0, 26.0);
+                let step = (delta * (1.0 - (-smooth_rate * dt).exp())).clamp(-max_turn, max_turn);
+                cur_yaw + step
+            }
+        })
+    } else {
+        None
+    };
+
+    // Track live 3C jump height, horizontal jump distance, airtime & peak speed telemetry.
+    comp.runtime.peak_horizontal_speed = comp.runtime.peak_horizontal_speed.max(horiz_speed);
+    if jumped_this_tick || (was_grounded && !grounded) {
+        comp.runtime.air_tracking_active = true;
+        comp.runtime.air_start_pos = start_pos.to_array();
+        comp.runtime.air_peak_y = pos.y.max(start_pos.y);
+        comp.runtime.cur_air_time = dt;
+        comp.runtime.last_jump_height = (comp.runtime.air_peak_y - start_pos.y).max(0.0);
+        comp.runtime.last_jump_distance =
+            (pos.x - start_pos.x).hypot(pos.z - start_pos.z);
+        comp.runtime.last_air_time = dt;
+    } else if comp.runtime.air_tracking_active {
+        comp.runtime.air_peak_y = comp.runtime.air_peak_y.max(pos.y);
+        comp.runtime.cur_air_time += dt;
+        let sx = comp.runtime.air_start_pos[0];
+        let sy = comp.runtime.air_start_pos[1];
+        let sz = comp.runtime.air_start_pos[2];
+        comp.runtime.last_jump_height = (comp.runtime.air_peak_y - sy).max(0.0);
+        comp.runtime.last_jump_distance = (pos.x - sx).hypot(pos.z - sz);
+        comp.runtime.last_air_time = comp.runtime.cur_air_time;
+        if grounded {
+            comp.runtime.air_tracking_active = false;
+        }
+    }
 
     comp.runtime.velocity = vel.to_array();
     comp.runtime.grounded = grounded;

@@ -5965,6 +5965,7 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                             | AssetFormat::Gltf
                             | AssetFormat::Obj
                             | AssetFormat::Stl
+                            | AssetFormat::Skp
                             | AssetFormat::Vox
                     ) && imp_opts.stylize_pixel;
                     let mut bp = EntityBlueprint {

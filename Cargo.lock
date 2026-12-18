@@ -1317,11 +1317,13 @@ dependencies = [
  "engine-debug",
  "engine-destruct",
  "engine-ecs",
+ "engine-element",
  "engine-gameplay",
  "engine-gas",
  "engine-gpu",
  "engine-input",
  "engine-pcg",
+ "engine-physics",
  "engine-physics-mpm",
  "engine-pipeline",
  "engine-render",
@@ -1346,6 +1348,21 @@ dependencies = [
  "serde",
  "serde_json",
  "wgpu",
+]
+
+[[package]]
+name = "engine-element"
+version = "0.7.5"
+dependencies = [
+ "engine-core",
+ "engine-ecs",
+ "engine-gas",
+ "engine-splat",
+ "glam 0.29.3",
+ "ron",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1412,6 +1429,17 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "engine-physics"
+version = "0.7.5"
+dependencies = [
+ "engine-core",
+ "engine-ecs",
+ "glam 0.29.3",
+ "schemars",
+ "serde",
 ]
 
 [[package]]
@@ -1500,11 +1528,13 @@ dependencies = [
  "engine-debug",
  "engine-destruct",
  "engine-ecs",
+ "engine-element",
  "engine-gameplay",
  "engine-gas",
  "engine-gpu",
  "engine-input",
  "engine-pcg",
+ "engine-physics",
  "engine-physics-mpm",
  "engine-pipeline",
  "engine-render",
@@ -1578,10 +1608,12 @@ dependencies = [
  "engine-curve",
  "engine-destruct",
  "engine-ecs",
+ "engine-element",
  "engine-gameplay",
  "engine-gas",
  "engine-input",
  "engine-pcg",
+ "engine-physics",
  "engine-render-config",
  "engine-splat",
  "engine-terrain",
@@ -1611,6 +1643,7 @@ dependencies = [
  "engine-debug",
  "engine-destruct",
  "engine-ecs",
+ "engine-element",
  "engine-gameplay",
  "engine-gas",
  "engine-input",
@@ -4219,6 +4252,7 @@ dependencies = [
  "engine-samples",
  "engine-vfs",
  "env_logger",
+ "image",
  "log",
  "wgpu",
  "winit",

@@ -224,7 +224,13 @@ fn camera_horizontal_basis(cam: &OrbitCamera) -> ([f32; 2], [f32; 2]) {
     let eye = cam.eye_position();
     let mut fwd = Vec3::new(cam.target.x - eye.x, 0.0, cam.target.z - eye.z);
     if fwd.length_squared() < 1e-6 {
-        fwd = Vec3::new(0.0, 0.0, -1.0);
+        // Fallback smoothly to camera yaw when looking nearly straight down/up
+        let sy = cam.yaw.sin();
+        let cy = cam.yaw.cos();
+        fwd = Vec3::new(-sy, 0.0, -cy).normalize_or_zero();
+        if fwd.length_squared() < 1e-6 {
+            fwd = Vec3::new(0.0, 0.0, -1.0);
+        }
     } else {
         fwd = fwd.normalize();
     }
@@ -244,6 +250,7 @@ pub(crate) fn step_play_gameplay_tick(
     input_actions: &InputActionMap,
     conventions: &GameplayConventions,
     effective_cam: &OrbitCamera,
+    camera_basis_override: Option<([f32; 2], [f32; 2])>,
     char_move_holds: &mut HashMap<EntityId, CharMoveHold>,
     dt: f32,
     sim_time: f32,
@@ -486,7 +493,8 @@ pub(crate) fn step_play_gameplay_tick(
     }
 
     // 5. Step all active CharacterControllerComps (PlayerInput / NavAgent / ScriptOnly) via sparse hecs query
-    let (cam_fwd, cam_right) = camera_horizontal_basis(effective_cam);
+    let (cam_fwd, cam_right) =
+        camera_basis_override.unwrap_or_else(|| camera_horizontal_basis(effective_cam));
     let mut kcc_entries: Vec<(EntityId, engine_ecs::hecs::Entity)> = pw
         .ecs
         .query::<(&EntityId, &EffectiveActive, &CharacterControllerComp)>()
