@@ -452,11 +452,27 @@ export type AnimApi = {
     detach_socket: (entity: EntityId) -> (),
 }
 
+export type CharacterState = {
+    grounded: boolean,
+    vx: number,
+    vy: number,
+    vz: number,
+    speed: number,
+    ground_entity: EntityId?,
+    coyote_timer: number,
+    jump_buffer_timer: number,
+    last_jump_height: number,
+    last_jump_distance: number,
+    last_air_time: number,
+    peak_speed: number,
+}
+
 export type CharApi = {
     move: (entity: EntityId, wish_xz: Vec2, jump: boolean?, sprint: boolean?) -> (),
     teleport: (entity: EntityId, pos: Vec3) -> (),
     is_grounded: (entity: EntityId) -> boolean,
     velocity: (entity: EntityId) -> Vec3?,
+    state: (entity: EntityId) -> CharacterState?,
 }
 
 export type NavApi = {
@@ -659,6 +675,9 @@ export type ElementalInfo = {
     wind_dir: Vec3,
     wind_strength: number,
     wind_radius: number,
+    dip_absorbable: boolean,
+    wind_carrier: boolean,
+    can_dip: boolean,
     consumed: boolean,
     color: { number }?,
 }

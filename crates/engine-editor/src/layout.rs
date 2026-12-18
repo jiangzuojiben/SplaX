@@ -36,6 +36,8 @@ pub enum EditorTab {
     AudioMixer,
     InputDebugger,
     ElementDebugger,
+    Character3CTool,
+    PhysicsWorkbench,
     ContentBrowser,
     AssetViewer,
 }
@@ -63,6 +65,8 @@ impl EditorTab {
         EditorTab::AudioMixer,
         EditorTab::InputDebugger,
         EditorTab::ElementDebugger,
+        EditorTab::Character3CTool,
+        EditorTab::PhysicsWorkbench,
     ];
 
     pub const MENU_GROUPS: &'static [&'static str] = &[
@@ -97,6 +101,8 @@ impl EditorTab {
             EditorTab::AudioMixer => t("layout.tab.audio_mixer") /* Audio Mixer */,
             EditorTab::InputDebugger => t("layout.tab.enhanced_input") /* Enhanced Input */,
             EditorTab::ElementDebugger => t("layout.tab.element_debugger") /* Element Debugger */,
+            EditorTab::Character3CTool => t("layout.tab.character_3c_tool") /* Character 3C Tool */,
+            EditorTab::PhysicsWorkbench => t("layout.tab.physics_workbench") /* Physics Workbench */,
             EditorTab::ContentBrowser => t("layout.tab.content_browser") /* Content Browser */,
         }
     }
@@ -125,6 +131,8 @@ impl EditorTab {
             EditorTab::AudioMixer => t_lang(UiLanguage::EnUs, "layout.tab.audio_mixer") /* Audio Mixer */,
             EditorTab::InputDebugger => t_lang(UiLanguage::EnUs, "layout.tab.enhanced_input") /* Enhanced Input */,
             EditorTab::ElementDebugger => t_lang(UiLanguage::EnUs, "layout.tab.element_debugger") /* Element Debugger */,
+            EditorTab::Character3CTool => t_lang(UiLanguage::EnUs, "layout.tab.character_3c_tool") /* Character 3C Tool */,
+            EditorTab::PhysicsWorkbench => t_lang(UiLanguage::EnUs, "layout.tab.physics_workbench") /* Physics Workbench */,
             EditorTab::ContentBrowser => t_lang(UiLanguage::EnUs, "layout.tab.content_browser") /* Content Browser */,
         }
     }
@@ -166,6 +174,8 @@ impl EditorTab {
             | EditorTab::Profiler
             | EditorTab::RenderDebugger
             | EditorTab::ElementDebugger
+            | EditorTab::Character3CTool
+            | EditorTab::PhysicsWorkbench
             | EditorTab::AgentPipeline => {
                 "Developer & Diagnostics"
             }
@@ -344,6 +354,8 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
                     EditorTab::Profiler,
                     EditorTab::InputDebugger,
                     EditorTab::ElementDebugger,
+                    EditorTab::Character3CTool,
+                    EditorTab::PhysicsWorkbench,
                     EditorTab::ContentBrowser,
                 ],
             );
@@ -382,6 +394,8 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
         | EditorTab::GraphicsSettings
         | EditorTab::RenderDebugger
         | EditorTab::ElementDebugger
+        | EditorTab::Character3CTool
+        | EditorTab::PhysicsWorkbench
         | EditorTab::AgentPipeline => &[
             EditorTab::Inspector,
             EditorTab::WorldSettings,
@@ -391,6 +405,8 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
             EditorTab::GraphicsSettings,
             EditorTab::RenderDebugger,
             EditorTab::ElementDebugger,
+            EditorTab::Character3CTool,
+            EditorTab::PhysicsWorkbench,
             EditorTab::AgentPipeline,
         ],
         EditorTab::Hierarchy => &[EditorTab::SceneList, EditorTab::PlaceActors],
@@ -444,6 +460,8 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
         | EditorTab::GraphicsSettings
         | EditorTab::RenderDebugger
         | EditorTab::ElementDebugger
+        | EditorTab::Character3CTool
+        | EditorTab::PhysicsWorkbench
         | EditorTab::AgentPipeline => {
             surface.split_right(anchor, 0.74, vec![tab]);
         }

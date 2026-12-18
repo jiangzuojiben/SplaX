@@ -21,6 +21,7 @@ engine-chemistry.workspace = true
 engine-element.workspace = true
 engine-destruct.workspace = true
 engine-gameplay.workspace = true
+engine-physics.workspace = true
 engine-audio.workspace = true
 engine-ui.workspace = true
 engine-input.workspace = true

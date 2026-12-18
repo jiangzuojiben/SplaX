@@ -9,6 +9,7 @@ engine-ecs.workspace = true
 engine-gas.workspace = true
 engine-splat.workspace = true
 glam.workspace = true
+ron.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true

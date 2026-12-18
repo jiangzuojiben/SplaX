@@ -1,4 +1,7 @@
-use crate::types::{ElementBrushComp, ElementType, ElementalComp, ReactionKind};
+use crate::types::{
+    ElementBrushComp, ElementType, ElementalComp, ReactionEffectDuration, ReactionKind,
+    ReactionSpec,
+};
 use engine_ecs::components::EntityId;
 use engine_gas::{
     AbilityDef, AbilitySystemComp, AttributeClamp, DurationPolicy, GameplayCueEvent,
@@ -130,7 +133,16 @@ pub fn sync_elemental_to_gas(asc: &mut AbilitySystemComp, elem: &ElementalComp) 
         100.0
     };
     asc.attributes.set_base(ATTR_ELEMENT_INTEGRITY, integrity);
-    asc.attributes.sync_current_to_base();
+    if asc.active_effects.is_empty() {
+        asc.attributes.sync_current_to_base();
+    } else {
+        if let Some(v) = asc.attributes.attributes.get_mut(ATTR_BURN_LEVEL) {
+            v.current = v.base;
+        }
+        if let Some(v) = asc.attributes.attributes.get_mut(ATTR_ELEMENT_INTEGRITY) {
+            v.current = v.base;
+        }
+    }
 }
 
 /// Ensure brush attributes (`BrushCharge`, `MaxBrushCharge`) and starter abilities exist on the holder's ASC,
@@ -310,6 +322,68 @@ pub fn build_brush_cast_cost_effect(cost: f32) -> GameplayEffectDef {
                 value: -cost.abs(),
             },
         }],
+        ..Default::default()
+    }
+}
+
+/// Build a custom data-driven GAS `GameplayEffectDef` from a `ReactionSpec`.
+pub fn build_reaction_custom_effect(
+    reaction: ReactionKind,
+    spec: &ReactionSpec,
+    duration_mul: f32,
+) -> GameplayEffectDef {
+    let policy = match spec.gas_duration_policy {
+        ReactionEffectDuration::Instant => DurationPolicy::Instant,
+        ReactionEffectDuration::Duration => {
+            DurationPolicy::Duration((spec.gas_duration_sec * duration_mul.max(0.1)).max(0.1))
+        }
+        ReactionEffectDuration::Infinite => DurationPolicy::Infinite,
+    };
+    let period = if matches!(spec.gas_duration_policy, ReactionEffectDuration::Instant)
+        || spec.gas_period_sec <= 1e-3
+    {
+        None
+    } else {
+        Some(spec.gas_period_sec.max(0.05))
+    };
+    let mut modifiers = Vec::new();
+    let attr = spec.gas_attribute.trim();
+    if !attr.is_empty() && (spec.gas_magnitude.abs() > 1e-5 || spec.gas_modifier_op == crate::types::ReactionModifierOp::Override) {
+        modifiers.push(GameplayEffectModifier {
+            attribute: attr.to_string(),
+            op: spec.gas_modifier_op.to_gas_op(),
+            magnitude: ModifierMagnitude::ScalableFloat {
+                value: spec.gas_magnitude,
+            },
+        });
+    }
+    let granted_tags: Vec<GameplayTag> = spec
+        .gas_granted_tags
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(GameplayTag::new)
+        .collect();
+    let cue_tag = if spec.gas_cue_tag.trim().is_empty() {
+        reaction.cue_tag()
+    } else {
+        spec.gas_cue_tag.trim()
+    };
+    GameplayEffectDef {
+        id: format!("GE.Element.Reaction.{}", reaction.as_str()),
+        duration_policy: policy,
+        period,
+        execute_periodic_on_apply: false,
+        stacking: StackingPolicy::AggregateByTarget,
+        max_stacks: spec.gas_max_stacks.max(1),
+        refresh_duration_on_stack: true,
+        modifiers,
+        granted_tags,
+        asset_tags: vec![GameplayTag::new(format!(
+            "Effect.Element.Reaction.{}",
+            reaction.as_str()
+        ))],
+        gameplay_cues: vec![GameplayTag::new(cue_tag)],
         ..Default::default()
     }
 }

@@ -631,6 +631,10 @@ pub fn analyze_project_pack(
             core_roots.push((k.clone(), "root:soundbanks".into()));
         }
     }
+    // Engine-recognized project gameplay data configs (data-driven skill / elemental profiles)
+    if all_files.contains_key("data/element_skills.ron") {
+        core_roots.push(("data/element_skills.ron".into(), "root:element_skills".into()));
+    }
     // Force-include globs (for dynamically constructed paths)
     for rel in all_files.keys() {
         if presets

@@ -262,6 +262,13 @@ pub struct EngineHost {
     pub living_fx: crate::living_fx_bridge::LivingFxRuntime,
     /// Play-mode Elemental Reaction & Elemental Brush simulation state (cleanly cleared on Stop).
     pub element_runtime: engine_element::ElementalRuntimeState,
+    /// Persistent project-level Elemental GAS Reaction & Skill presentation config (`res://data/element_skills.ron`).
+    pub element_skill_config: engine_element::ElementSkillConfig,
+    /// True when `element_skill_config` has unsaved Studio workbench edits.
+    pub element_skill_config_dirty: bool,
+    /// Unified Havok-class Multi-Domain Physics World (RigidBodies, Joints, SoftStrands, Sparks, WaterFlow).
+    pub physics: engine_physics::PhysicsWorld,
+    pub physics_visuals: crate::physics_bridge::PhysicsVisualPools,
     /// Cinemachine-style Virtual Camera Stack Brain runtime.
     pub camera_brain: engine_cinematics::CameraBrainRuntime,
     /// Subframe dt already stepped by CameraBrain on high-FPS intermediate frames (`fixed_ticks == 0`).
@@ -341,7 +348,7 @@ pub struct EngineHost {
     /// UI button node IDs clicked since the previous script tick (mouse or `splax ui click`).
     pub pending_clicked_ui_nodes: Vec<String>,
     /// Active camera shake `(amplitude, remaining_sec, total_duration_sec, frequency_hz)`.
-    camera_shake: Option<(f32, f32, f32, f32)>,
+    pub(crate) camera_shake: Option<(f32, f32, f32, f32)>,
     /// Maps Luau pre-allocated numeric `PlayingId` -> actual `AudioEngine` `PlayingId` so `ctx.audio.stop(id)` stops the exact voice.
     script_playing_id_map: HashMap<u32, engine_audio::PlayingId>,
     /// Saved Edit-mode render settings & camera restored on `stop_play()` so Play-mode `ctx.scene.load()` never corrupts Edit state.
@@ -771,6 +778,10 @@ impl EngineHost {
             vfx_stats: crate::vfx_bridge::VfxDispatchStats::default(),
             living_fx: crate::living_fx_bridge::LivingFxRuntime::default(),
             element_runtime: engine_element::ElementalRuntimeState::new(),
+            element_skill_config: engine_element::ElementSkillConfig::default(),
+            element_skill_config_dirty: false,
+            physics: engine_physics::PhysicsWorld::new(),
+            physics_visuals: crate::physics_bridge::PhysicsVisualPools::default(),
             camera_brain: engine_cinematics::CameraBrainRuntime::default(),
             camera_brain_subframe_dt: 0.0,
             cinematics_events: Vec::new(),
@@ -842,6 +853,7 @@ impl EngineHost {
             cached_world_bounds: None,
         };
         host.load_project_vfx_assets();
+        host.load_project_element_skill_config();
         // Execute initial sync stages ONCE — zero double-baking!
         let _ = host.run_sync_schedule(device, queue, None);
         host
@@ -970,6 +982,7 @@ impl EngineHost {
         self.debug_cvars = load_project_debug_cvars(&project);
         self.cvar_snapshot_dirty = true;
         self.project = project;
+        self.load_project_element_skill_config();
     }
 
     pub(crate) fn last_viewport_size(&self) -> (u32, u32) {
@@ -3184,6 +3197,207 @@ impl EngineHost {
         }
     }
 
+    /// List all entities in the active world that carry a `CharacterControllerComp` (sorted by ID).
+    pub fn character_entities(&self) -> Vec<(EntityId, String)> {
+        let world = self.active_world();
+        let mut out: Vec<(EntityId, String)> = world
+            .ecs
+            .query::<(&EntityId, &Name, &CharacterControllerComp)>()
+            .iter()
+            .map(|(_, (&id, name, _))| (id, name.0.clone()))
+            .collect();
+        out.sort_by_key(|(id, _)| id.0);
+        out
+    }
+
+    /// Resolve the best character entity for the Character 3C Tuner:
+    /// prefers `preferred` if it has a `CharacterControllerComp`, else first `PlayerInputComp` character,
+    /// else first `CharacterControllerComp` entity.
+    pub fn active_character_entity_id(&self, preferred: Option<EntityId>) -> Option<EntityId> {
+        let world = self.active_world();
+        if let Some(pid) = preferred {
+            if let Some(e) = world.hecs_entity(pid) {
+                if world.ecs.get::<&CharacterControllerComp>(e).is_ok() {
+                    return Some(pid);
+                }
+            }
+        }
+        let mut first_player: Option<EntityId> = None;
+        let mut first_any: Option<EntityId> = None;
+        let mut chars: Vec<(EntityId, bool)> = world
+            .ecs
+            .query::<(&EntityId, &CharacterControllerComp)>()
+            .iter()
+            .map(|(e, (&id, _))| {
+                let has_input = world.ecs.get::<&engine_input::PlayerInputComp>(e).is_ok();
+                (id, has_input)
+            })
+            .collect();
+        chars.sort_by_key(|(id, _)| id.0);
+        for (id, has_input) in chars {
+            if has_input && first_player.is_none() {
+                first_player = Some(id);
+            }
+            if first_any.is_none() {
+                first_any = Some(id);
+            }
+        }
+        first_player.or(first_any)
+    }
+
+    /// Clone a character's `CharacterControllerComp` from the active world (Play or Edit).
+    pub fn character_controller_comp(&self, id: EntityId) -> Option<CharacterControllerComp> {
+        let world = self.active_world();
+        let e = world.hecs_entity(id)?;
+        let cc = (*world.ecs.get::<&CharacterControllerComp>(e).ok()?).clone();
+        Some(cc)
+    }
+
+    /// Return a character's current world position, yaw (deg), and spawn/Edit position.
+    pub fn character_pos_yaw(&self, id: EntityId) -> Option<([f32; 3], f32, [f32; 3])> {
+        let world = self.active_world();
+        let e = world.hecs_entity(id)?;
+        let tr = *world.ecs.get::<&Transform>(e).ok()?;
+        let edit_pos = self
+            .state
+            .world
+            .hecs_entity(id)
+            .and_then(|ee| self.state.world.ecs.get::<&Transform>(ee).ok().map(|t| t.pos))
+            .unwrap_or(tr.pos);
+        Some((tr.pos, tr.rot_deg[1], edit_pos))
+    }
+
+    /// Live-tune a `CharacterControllerComp` in `play_world` (preserving live velocity/grounded runtime!)
+    /// and optionally persist into `state.world` so Edit/Play tuning is retained on Stop.
+    pub fn patch_live_character_controller(
+        &mut self,
+        id: EntityId,
+        mut cc: CharacterControllerComp,
+        persist_to_edit_world: bool,
+    ) {
+        cc.sanitize();
+        if let Some(ref mut pw) = self.play_world {
+            if let Some(e) = pw.hecs_entity(id) {
+                if let Ok(mut comp) = pw.ecs.get::<&mut CharacterControllerComp>(e) {
+                    let preserved_runtime = comp.runtime.clone();
+                    *comp = cc.clone();
+                    comp.runtime = preserved_runtime;
+                }
+            }
+        }
+        if persist_to_edit_world || !self.mode.is_playing() {
+            if let Some(e) = self.state.world.hecs_entity(id) {
+                if let Ok(mut comp) = self.state.world.ecs.get::<&mut CharacterControllerComp>(e) {
+                    let preserved_runtime = comp.runtime.clone();
+                    *comp = cc;
+                    comp.runtime = preserved_runtime;
+                }
+            }
+        }
+    }
+
+    /// Clear measured Play-mode jump height / span / peak speed metrics on a character.
+    pub fn reset_live_character_metrics(&mut self, id: EntityId) {
+        if let Some(ref mut pw) = self.play_world {
+            if let Some(e) = pw.hecs_entity(id) {
+                if let Ok(mut comp) = pw.ecs.get::<&mut CharacterControllerComp>(e) {
+                    comp.reset_metrics();
+                }
+            }
+        }
+        if let Some(e) = self.state.world.hecs_entity(id) {
+            if let Ok(mut comp) = self.state.world.ecs.get::<&mut CharacterControllerComp>(e) {
+                comp.reset_metrics();
+            }
+        }
+    }
+
+    /// Clone a character's `ElementBrushComp` from the active world (if attached).
+    pub fn element_brush_comp(&self, id: EntityId) -> Option<engine_element::ElementBrushComp> {
+        let world = self.active_world();
+        let e = world.hecs_entity(id)?;
+        let brush = (*world.ecs.get::<&engine_element::ElementBrushComp>(e).ok()?).clone();
+        Some(brush)
+    }
+
+    /// Live-tune an `ElementBrushComp` in `play_world` and optionally persist into `state.world`.
+    pub fn patch_live_element_brush(
+        &mut self,
+        id: EntityId,
+        mut brush: engine_element::ElementBrushComp,
+        persist_to_edit_world: bool,
+    ) {
+        brush.sanitize();
+        if let Some(ref mut pw) = self.play_world {
+            if let Some(e) = pw.hecs_entity(id) {
+                if let Ok(mut comp) = pw.ecs.get::<&mut engine_element::ElementBrushComp>(e) {
+                    *comp = brush.clone();
+                }
+            }
+        }
+        if persist_to_edit_world || !self.mode.is_playing() {
+            if let Some(e) = self.state.world.hecs_entity(id) {
+                if let Ok(mut comp) = self.state.world.ecs.get::<&mut engine_element::ElementBrushComp>(e) {
+                    *comp = brush;
+                }
+            }
+        }
+    }
+
+    /// Teleport a character cleanly in Play mode (resets velocity & jump metrics and refreshes GPU instances).
+    pub fn teleport_character_live(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: EntityId,
+        pos: [f32; 3],
+    ) {
+        if self.mode.is_playing() {
+            let _ = self.handle_char_teleport(device, queue, id, pos);
+            self.reset_live_character_metrics(id);
+        }
+    }
+
+    /// Find the best `VirtualCameraComp` targeting `character_id` (falling back to the active VirtualCamera).
+    pub fn virtual_camera_for_character(
+        &self,
+        character_id: EntityId,
+    ) -> Option<(EntityId, String, engine_cinematics::VirtualCameraComp)> {
+        let world = self.active_world();
+        let mut targeted: Option<(i32, EntityId, String, engine_cinematics::VirtualCameraComp)> = None;
+        for (_, (&id, name, vc)) in world
+            .ecs
+            .query::<(&EntityId, &Name, &engine_cinematics::VirtualCameraComp)>()
+            .iter()
+        {
+            let matches_char = match vc.body {
+                engine_cinematics::CameraBodyMode::ThirdPersonOrbit { target_entity, .. }
+                | engine_cinematics::CameraBodyMode::FollowTarget { target_entity, .. } => {
+                    target_entity == character_id.0
+                }
+                _ => false,
+            };
+            if matches_char {
+                let better = match &targeted {
+                    None => true,
+                    Some((bp, bid, _, _)) => vc.priority > *bp || (vc.priority == *bp && id.0 < bid.0),
+                };
+                if better {
+                    targeted = Some((vc.priority, id, name.0.clone(), vc.clone()));
+                }
+            }
+        }
+        if let Some((_, id, name, vc)) = targeted {
+            return Some((id, name, vc));
+        }
+        let (id, vc) = self.active_virtual_camera_comp()?;
+        let name = world
+            .entity_summary(id)
+            .map(|s| s.name)
+            .unwrap_or_else(|| format!("Camera #{}", id.0));
+        Some((id, name, vc))
+    }
+
     /// Live Cinemachine / *A Short Hike* debug telemetry (Play-mode live or Edit-mode preview).
     pub fn active_camera_telemetry(&self) -> Option<engine_cinematics::CameraDebugTelemetry> {
         if let Some(ref tele) = self.camera_brain.last_telemetry {
@@ -3239,6 +3453,15 @@ impl EngineHost {
         self.audio.reset_play_session();
         sync_audio_bank_for_play(&mut pw, &mut self.audio);
         engine_element::init_elemental_world_for_play(&mut pw, &mut self.element_runtime);
+        self.element_runtime.skill_config = self.element_skill_config.clone();
+        crate::physics_bridge::init_physics_world_for_play(
+            &mut pw,
+            &mut self.physics,
+            &mut self.physics_visuals,
+        );
+        let spawned_physics_pools = !self.physics_visuals.spark_entities.is_empty()
+            || !self.physics_visuals.water_tile_entities.is_empty()
+            || !self.physics_visuals.ribbon_seg_entities.is_empty();
         self.enhanced_input.reset_play_state();
         self.sync_player_input_components_for_play(&pw);
         sync_play_baked_materials_baseline_fields(
@@ -3253,8 +3476,8 @@ impl EngineHost {
         self.living_fx.reset();
         self.input.clear_all();
         self.enhanced_input.raw.clear_all();
-        self.play_world_visuals_dirty = had_edit_preview;
-        self.play_world_structure_dirty = false;
+        self.play_world_visuals_dirty = had_edit_preview || spawned_physics_pools;
+        self.play_world_structure_dirty = spawned_physics_pools;
         self.edit_anim_preview_active = false;
         self.edit_anim_preview_bones.clear();
         self.prev_kinematic_collider_pos.clear();
@@ -3325,9 +3548,9 @@ impl EngineHost {
             wind_dir,
             &mut elem_out,
         );
-        self.play_world = Some(pw);
         let mut script_out = ScriptStepOutput::default();
-        crate::element_bridge::merge_elemental_output_into_script_output(elem_out, &mut script_out);
+        self.dispatch_elemental_output(&mut pw, elem_out, &mut script_out);
+        self.play_world = Some(pw);
         self.apply_play_world_script_output(device, queue, &script_out);
         reaction
     }
@@ -3371,11 +3594,221 @@ impl EngineHost {
             false,
             &mut elem_out,
         );
-        self.play_world = Some(pw);
         let mut script_out = ScriptStepOutput::default();
-        crate::element_bridge::merge_elemental_output_into_script_output(elem_out, &mut script_out);
+        self.dispatch_elemental_output(&mut pw, elem_out, &mut script_out);
+        self.play_world = Some(pw);
         self.apply_play_world_script_output(device, queue, &script_out);
         spawned
+    }
+
+    /// Snapshot live physics colliders, contacts, joints, strands, sparks & shallow-water flow cells
+    /// for Studio's Physics Workbench and Runtime GM `showPhysicsGzimos` overlay.
+    pub fn physics_debug_snapshot(&self) -> engine_physics::PhysicsDebugSnapshot {
+        self.physics.build_debug_snapshot()
+    }
+
+    /// Spawn a live test dynamic rigid body (wood crate, heavy boulder, bouncy sphere, ice block)
+    /// into Play mode from Studio's Physics Workbench or GM `spawnRigid`.
+    pub fn physics_spawn_test_rigid(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        kind: &str,
+        pos: Vec3,
+    ) -> Option<EntityId> {
+        let Some(mut pw) = self.play_world.take() else {
+            return None;
+        };
+        let (name, shape_sdf, mat, rb, elem_opt) = match kind.to_ascii_lowercase().as_str() {
+            "rock" | "boulder" | "stone" => (
+                "__PhysTestRock",
+                engine_splat::sdf::SdfShape::Sphere { radius: 0.44 },
+                engine_splat::PixelMaterialComp {
+                    color: [148, 134, 118],
+                    color_alt: Some([112, 102, 92]),
+                    color_noise: 0.14,
+                    roughness: 0.88,
+                    ..Default::default()
+                },
+                engine_physics::RigidBodyComp::heavy_rock(0.44),
+                Some(engine_element::ElementalComp::preset(engine_element::ElementType::Earth)),
+            ),
+            "ball" | "sphere" => (
+                "__PhysTestBall",
+                engine_splat::sdf::SdfShape::Sphere { radius: 0.36 },
+                engine_splat::PixelMaterialComp {
+                    color: [242, 112, 76],
+                    roughness: 0.24,
+                    clear_coat: 0.65,
+                    ..Default::default()
+                },
+                engine_physics::RigidBodyComp::bouncy_ball(0.36),
+                None,
+            ),
+            "ice" => (
+                "__PhysTestIce",
+                engine_splat::sdf::SdfShape::RoundBox {
+                    half_extents: [0.42, 0.42, 0.42],
+                    radius: 0.05,
+                },
+                engine_splat::PixelMaterialComp {
+                    color: [162, 236, 255],
+                    roughness: 0.09,
+                    clear_coat: 0.92,
+                    emissive_color: [0.45, 0.85, 1.0],
+                    emissive_intensity: 0.28,
+                    ..Default::default()
+                },
+                engine_physics::RigidBodyComp::ice_block([0.42, 0.42, 0.42]),
+                Some(engine_element::ElementalComp::preset(engine_element::ElementType::Ice)),
+            ),
+            _ => (
+                "__PhysTestCrate",
+                engine_splat::sdf::SdfShape::RoundBox {
+                    half_extents: [0.40, 0.40, 0.40],
+                    radius: 0.04,
+                },
+                engine_splat::PixelMaterialComp {
+                    color: [186, 132, 76],
+                    color_alt: Some([152, 102, 54]),
+                    color_noise: 0.10,
+                    roughness: 0.78,
+                    ..Default::default()
+                },
+                engine_physics::RigidBodyComp::wood_crate([0.40, 0.40, 0.40]),
+                Some({
+                    let mut e = engine_element::ElementalComp::preset(engine_element::ElementType::Default);
+                    e.combustible = true;
+                    e
+                }),
+            ),
+        };
+        let init_rot = glam::Quat::from_euler(glam::EulerRot::YXZ, 0.35, 0.42, 0.28);
+        let (ry, rx, rz) = init_rot.to_euler(glam::EulerRot::YXZ);
+        let mut bp = engine_ecs::world::EntityBlueprint {
+            name: name.into(),
+            active: true,
+            tags: vec!["physics_test".into(), "transient".into()],
+            transform: Transform {
+                pos: pos.to_array(),
+                rot_deg: [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
+                scale: [1.0; 3],
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &engine_splat::ProceduralSdfComp {
+                shape: shape_sdf,
+                res_override: Some(0.065),
+                ..Default::default()
+            },
+        )
+        .with_comp("material", &mat)
+        .with_comp("rigid_body", &rb);
+        if let Some(el) = elem_opt {
+            bp = bp.with_comp("elemental", &el);
+        }
+        let eid = pw.spawn_blueprint(bp);
+        pw.rebuild_children_and_transforms();
+        self.physics.add_body(eid, rb, pos, init_rot, Vec3::ONE, None);
+        self.play_world = Some(pw);
+        let mut out = ScriptStepOutput::default();
+        out.structure_changed = true;
+        self.apply_play_world_script_output(device, queue, &out);
+        Some(eid)
+    }
+
+    /// Trigger a live radial physics explosion blast + embers + wind shockwave!
+    pub fn physics_trigger_blast(&mut self, center: Vec3, radius: f32, strength: f32) {
+        self.physics.apply_blast_impulse(center, radius, strength);
+        self.physics.particles.spawn_fire_embers(center, 14, 2, None);
+        self.wind_state
+            .add_transient_impulse(center, Vec3::Y, strength * 1.2, radius * 1.5, 0.65);
+        self.mpm
+            .queue_impulse(center.to_array(), [0.0, strength, 0.0], radius);
+    }
+
+    /// Pour dynamic flowing water directly into the 2.5D Shallow-Water solver at `pos`.
+    pub fn physics_pour_water(&mut self, pos: Vec3, radius: f32, depth: f32, push_xz: [f32; 2]) {
+        self.physics.water_flow.pour_water(pos, radius, depth, push_xz);
+        self.physics
+            .particles
+            .spawn_water_splashes(pos, 10, Vec3::new(push_xz[0], 1.5, push_xz[1]), None);
+    }
+
+    /// Live-tune the scene's ambient 3D Wind Field (updates both runtime `WindFieldState` and active `WindFieldComp`).
+    pub fn physics_set_ambient_wind(&mut self, dir: [f32; 3], speed: f32, gust: f32) {
+        let d = Vec3::from_array(dir);
+        let norm = if d.length_squared() > 1e-4 {
+            d.normalize().to_array()
+        } else {
+            [1.0, 0.0, 0.25]
+        };
+        let spd = speed.clamp(0.0, 30.0);
+        let g = gust.clamp(0.0, 20.0);
+        self.wind_state.config.enabled = true;
+        self.wind_state.config.global_direction = norm;
+        self.wind_state.config.global_speed = spd;
+        self.wind_state.config.gust_strength = g;
+        for w in [&mut self.state.world].into_iter().chain(self.play_world.iter_mut()) {
+            let ids = w.entity_ids().to_vec();
+            for id in ids {
+                if let Some(mut wf) = w.get_comp_mut::<engine_wind::WindFieldComp>(id) {
+                    wf.enabled = true;
+                    wf.global_direction = norm;
+                    wf.global_speed = spd;
+                    wf.gust_strength = g;
+                }
+            }
+        }
+    }
+
+    /// 1-click attach a physics component preset to an entity (in Edit world, and Play world if running).
+    pub fn physics_attach_preset_to_entity(&mut self, id: EntityId, preset: &str) {
+        for w in [&mut self.state.world].into_iter().chain(self.play_world.iter_mut()) {
+            if w.hecs_entity(id).is_none() {
+                continue;
+            }
+            match preset {
+                "wood_crate" => {
+                    w.insert_comp(id, engine_physics::RigidBodyComp::wood_crate([0.4, 0.4, 0.4]));
+                }
+                "heavy_rock" => {
+                    w.insert_comp(id, engine_physics::RigidBodyComp::heavy_rock(0.45));
+                }
+                "bouncy_ball" => {
+                    w.insert_comp(id, engine_physics::RigidBodyComp::bouncy_ball(0.36));
+                }
+                "ice_block" => {
+                    w.insert_comp(id, engine_physics::RigidBodyComp::ice_block([0.42, 0.42, 0.42]));
+                }
+                "wind_bell" => {
+                    w.insert_comp(id, engine_physics::RigidBodyComp::wind_bell_pendulum(0.24));
+                    w.insert_comp(id, engine_physics::PhysicsJointComp::default());
+                    w.insert_comp(
+                        id,
+                        engine_element::ElementalComp::preset(engine_element::ElementType::Wind)
+                            .with_wind_carrier(true),
+                    );
+                }
+                "silk_ribbon" => {
+                    w.insert_comp(id, engine_physics::SoftStrandComp::silk_ribbon());
+                    w.insert_comp(
+                        id,
+                        engine_element::ElementalComp::preset(engine_element::ElementType::Wind)
+                            .with_wind_carrier(true),
+                    );
+                }
+                "flexible_grass" => {
+                    w.insert_comp(id, engine_physics::SoftStrandComp::flexible_grass());
+                }
+                "water_spring" => {
+                    w.insert_comp(id, engine_physics::WaterFlowSourceComp::default());
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn pause_play(&mut self) {
@@ -3404,6 +3837,9 @@ impl EngineHost {
         self.scripts.reset_for_play();
         self.living_fx.reset();
         self.element_runtime.clear();
+        self.element_runtime.skill_config = self.element_skill_config.clone();
+        self.physics.clear();
+        self.physics_visuals.clear();
         self.input.clear_all();
         self.enhanced_input.raw.clear_all();
         self.enhanced_input.reset_play_state();
@@ -4455,22 +4891,39 @@ impl EngineHost {
                 }
                 if !merged_out.element_actions.is_empty() {
                     let eacts = std::mem::take(&mut merged_out.element_actions);
-                    crate::element_bridge::apply_script_element_actions(
+                    let eout = crate::element_bridge::apply_script_element_actions(
                         &mut pw,
                         &mut self.state.assets,
                         &mut self.element_runtime,
                         &eacts,
-                        &mut merged_out,
                     );
+                    self.dispatch_elemental_output(&mut pw, eout, &mut merged_out);
                 }
-                crate::element_bridge::step_play_element_system(
+                let strand_ids = self.physics_visuals.strand_entity_ids();
+                let elem_tick_out = crate::element_bridge::step_play_element_system(
                     &mut pw,
                     &mut self.state.assets,
                     &mut self.element_runtime,
+                    &strand_ids,
                     &self.wind_state,
+                    tick_dt,
+                );
+                self.dispatch_elemental_output(&mut pw, elem_tick_out, &mut merged_out);
+                let t_phys = engine_core::time::Instant::now();
+                let phys_elem_out = crate::physics_bridge::step_play_physics_system(
+                    &mut pw,
+                    &mut self.physics,
+                    &mut self.physics_visuals,
+                    &self.wind_state,
+                    &self.water_query,
+                    &mut self.element_runtime,
+                    step_time,
                     tick_dt,
                     &mut merged_out,
                 );
+                self.dispatch_elemental_output(&mut pw, phys_elem_out, &mut merged_out);
+                self.profiler
+                    .record_scope_us("Physics", "physics", t_phys.elapsed().as_micros() as u64);
 
                 // Apply third-person mouse orbit / scroll zoom / Genshin lateral auto-align BEFORE KCC
                 // so WASD steering immediately matches the freshly turned camera with zero 1-frame lag!
@@ -4592,6 +5045,9 @@ impl EngineHost {
         }
         for &(entity_opt, pos, radius, power) in &out.destruct_blasts {
             let _ = self.handle_destruct_blast(device, queue, entity_opt, pos, radius, power);
+        }
+        if !out.vfx_actions.is_empty() {
+            self.apply_script_vfx_actions(&out.vfx_actions);
         }
         if !out.audio_actions.is_empty() {
             let w = self.play_world.as_ref().unwrap_or(&self.state.world);
@@ -9248,22 +9704,36 @@ impl EngineHost {
                         self.step_play_water_ecosystem(&mut pw, &eff_cam, tick_dt, step_time);
                         if !out.element_actions.is_empty() {
                             let eacts = std::mem::take(&mut out.element_actions);
-                            crate::element_bridge::apply_script_element_actions(
+                            let eout = crate::element_bridge::apply_script_element_actions(
                                 &mut pw,
                                 &mut self.state.assets,
                                 &mut self.element_runtime,
                                 &eacts,
-                                &mut out,
                             );
+                            self.dispatch_elemental_output(&mut pw, eout, &mut out);
                         }
-                        crate::element_bridge::step_play_element_system(
+                        let strand_ids = self.physics_visuals.strand_entity_ids();
+                        let elem_tick_out = crate::element_bridge::step_play_element_system(
                             &mut pw,
                             &mut self.state.assets,
                             &mut self.element_runtime,
+                            &strand_ids,
                             &self.wind_state,
+                            tick_dt,
+                        );
+                        self.dispatch_elemental_output(&mut pw, elem_tick_out, &mut out);
+                        let phys_elem_out = crate::physics_bridge::step_play_physics_system(
+                            &mut pw,
+                            &mut self.physics,
+                            &mut self.physics_visuals,
+                            &self.wind_state,
+                            &self.water_query,
+                            &mut self.element_runtime,
+                            step_time,
                             tick_dt,
                             &mut out,
                         );
+                        self.dispatch_elemental_output(&mut pw, phys_elem_out, &mut out);
                         engine_ecs::plugin::NativeExtensionHost::tick_all(
                             &mut self.native_plugins,
                             tick_dt,

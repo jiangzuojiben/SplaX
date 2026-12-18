@@ -2333,6 +2333,10 @@ fn build_stateless_ctx_prototype(lua: &Lua) -> LuaResult<Table> {
             t.set("ground_entity", snap.ground_entity)?;
             t.set("coyote_timer", snap.coyote_timer)?;
             t.set("jump_buffer_timer", snap.jump_buffer_timer)?;
+            t.set("last_jump_height", snap.last_jump_height)?;
+            t.set("last_jump_distance", snap.last_jump_distance)?;
+            t.set("last_air_time", snap.last_air_time)?;
+            t.set("peak_speed", snap.peak_horizontal_speed)?;
             Ok(Value::Table(t))
         })?,
     )?;

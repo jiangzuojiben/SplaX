@@ -99,6 +99,15 @@ pub struct CharacterRuntimeState {
     /// Keeps programmatic jumps at full height while ascending (`vel.y > 0`) without short-hop trim.
     pub scripted_jump_rising: bool,
     pub step_count: u64,
+    /// Live 3C Metrics tracking (takeoff origin, current air apex, last measured jump height/distance/airtime, peak speed).
+    pub air_tracking_active: bool,
+    pub air_start_pos: [f32; 3],
+    pub air_peak_y: f32,
+    pub cur_air_time: f32,
+    pub last_jump_height: f32,
+    pub last_jump_distance: f32,
+    pub last_air_time: f32,
+    pub peak_horizontal_speed: f32,
 }
 
 impl Default for CharacterRuntimeState {
@@ -115,11 +124,19 @@ impl Default for CharacterRuntimeState {
             scripted_sprint: false,
             scripted_jump_rising: false,
             step_count: 0,
+            air_tracking_active: false,
+            air_start_pos: [0.0; 3],
+            air_peak_y: 0.0,
+            cur_air_time: 0.0,
+            last_jump_height: 0.0,
+            last_jump_distance: 0.0,
+            last_air_time: 0.0,
+            peak_horizontal_speed: 0.0,
         }
     }
 }
 
-/// Read-only diagnostics snapshot for Inspector / CLI / Luau (`ctx:char_state`).
+/// Read-only diagnostics snapshot for Inspector / CLI / Luau (`ctx.char.state`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct CharacterInspectSnapshot {
     pub velocity: [f32; 3],
@@ -129,6 +146,14 @@ pub struct CharacterInspectSnapshot {
     pub ground_entity: Option<u64>,
     pub coyote_timer: f32,
     pub jump_buffer_timer: f32,
+    #[serde(default)]
+    pub last_jump_height: f32,
+    #[serde(default)]
+    pub last_jump_distance: f32,
+    #[serde(default)]
+    pub last_air_time: f32,
+    #[serde(default)]
+    pub peak_horizontal_speed: f32,
 }
 
 /// ECS Component #27: Standard Kinematic Character Controller (KCC).
@@ -228,6 +253,15 @@ impl CharacterControllerComp {
         self.runtime = CharacterRuntimeState::default();
     }
 
+    pub fn reset_metrics(&mut self) {
+        self.runtime.air_tracking_active = false;
+        self.runtime.last_jump_height = 0.0;
+        self.runtime.last_jump_distance = 0.0;
+        self.runtime.last_air_time = 0.0;
+        self.runtime.cur_air_time = 0.0;
+        self.runtime.peak_horizontal_speed = 0.0;
+    }
+
     pub fn inspect_snapshot(&self) -> CharacterInspectSnapshot {
         let v = self.runtime.velocity;
         CharacterInspectSnapshot {
@@ -238,6 +272,10 @@ impl CharacterControllerComp {
             ground_entity: self.runtime.ground_entity,
             coyote_timer: self.runtime.coyote_timer,
             jump_buffer_timer: self.runtime.jump_buffer_timer,
+            last_jump_height: self.runtime.last_jump_height,
+            last_jump_distance: self.runtime.last_jump_distance,
+            last_air_time: self.runtime.last_air_time,
+            peak_horizontal_speed: self.runtime.peak_horizontal_speed,
         }
     }
 }
@@ -728,6 +766,31 @@ pub fn step_character_controller(
     } else {
         None
     };
+
+    // Track live 3C jump height, horizontal jump distance, airtime & peak speed telemetry.
+    comp.runtime.peak_horizontal_speed = comp.runtime.peak_horizontal_speed.max(horiz_speed);
+    if jumped_this_tick || (was_grounded && !grounded) {
+        comp.runtime.air_tracking_active = true;
+        comp.runtime.air_start_pos = start_pos.to_array();
+        comp.runtime.air_peak_y = pos.y.max(start_pos.y);
+        comp.runtime.cur_air_time = dt;
+        comp.runtime.last_jump_height = (comp.runtime.air_peak_y - start_pos.y).max(0.0);
+        comp.runtime.last_jump_distance =
+            (pos.x - start_pos.x).hypot(pos.z - start_pos.z);
+        comp.runtime.last_air_time = dt;
+    } else if comp.runtime.air_tracking_active {
+        comp.runtime.air_peak_y = comp.runtime.air_peak_y.max(pos.y);
+        comp.runtime.cur_air_time += dt;
+        let sx = comp.runtime.air_start_pos[0];
+        let sy = comp.runtime.air_start_pos[1];
+        let sz = comp.runtime.air_start_pos[2];
+        comp.runtime.last_jump_height = (comp.runtime.air_peak_y - sy).max(0.0);
+        comp.runtime.last_jump_distance = (pos.x - sx).hypot(pos.z - sz);
+        comp.runtime.last_air_time = comp.runtime.cur_air_time;
+        if grounded {
+            comp.runtime.air_tracking_active = false;
+        }
+    }
 
     comp.runtime.velocity = vel.to_array();
     comp.runtime.grounded = grounded;

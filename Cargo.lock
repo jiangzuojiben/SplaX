@@ -1322,6 +1322,7 @@ dependencies = [
  "engine-gpu",
  "engine-input",
  "engine-pcg",
+ "engine-physics",
  "engine-physics-mpm",
  "engine-pipeline",
  "engine-render",
@@ -1356,6 +1357,7 @@ dependencies = [
  "engine-gas",
  "engine-splat",
  "glam 0.29.3",
+ "ron",
  "schemars",
  "serde",
  "serde_json",
@@ -1425,6 +1427,17 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "engine-physics"
+version = "0.7.5"
+dependencies = [
+ "engine-core",
+ "engine-ecs",
+ "glam 0.29.3",
+ "schemars",
+ "serde",
 ]
 
 [[package]]
@@ -1503,6 +1516,7 @@ dependencies = [
  "engine-gpu",
  "engine-input",
  "engine-pcg",
+ "engine-physics",
  "engine-physics-mpm",
  "engine-pipeline",
  "engine-render",
@@ -1579,6 +1593,7 @@ dependencies = [
  "engine-gas",
  "engine-input",
  "engine-pcg",
+ "engine-physics",
  "engine-splat",
  "engine-terrain",
  "engine-ui",

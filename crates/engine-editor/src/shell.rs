@@ -2,6 +2,9 @@ use crate::asset_preview::{
     ActiveAudition, AssetPreviewActions, AssetPreviewCache, draw_asset_preview,
 };
 use crate::audio_panel::{AudioMixerUiState, draw_audio_mixer_panel};
+use crate::character_3c_panel::{
+    Character3CActions, Character3CPanelState, draw_character_3c_panel,
+};
 use crate::content_browser::{
     ContentBrowserActions, ContentBrowserState, draw_content_browser, save_entity_as_prefab,
 };
@@ -14,6 +17,12 @@ use crate::element_debug_panel::{
 };
 use crate::environment_panel::{EnvironmentPanelState, draw_environment_panel};
 use crate::gizmos::{GizmoMode, GizmoSpace, GizmoSystem, GizmoVisibility};
+use crate::gm_console::{
+    GmCommandActions, GmConsoleState, draw_gm_console_overlay, draw_runtime_gm_gizmos,
+};
+use crate::physics_panel::{
+    PhysicsPanelActions, PhysicsPanelState, draw_physics_debug_overlay, draw_physics_panel,
+};
 use crate::i18n::{t, tf};
 use crate::icons::{self, IconKind};
 use crate::input_panel::{InputPanelUiState, draw_input_panel};
@@ -235,6 +244,11 @@ pub struct EditorFrameOutput {
     pub cancel_paint_preview: bool,
     pub launch_external_harness: bool,
     pub element_actions: ElementDebugActions,
+    pub character_3c_actions: Character3CActions,
+    pub open_character_3c_tab: bool,
+    pub physics_actions: PhysicsPanelActions,
+    pub open_physics_tab: bool,
+    pub gm_actions: GmCommandActions,
 }
 
 pub struct EditorShell {
@@ -269,6 +283,9 @@ pub struct EditorShell {
     pub audio_mixer_ui: AudioMixerUiState,
     pub input_panel_ui: InputPanelUiState,
     pub element_debug: ElementDebugPanelState,
+    pub character_3c: Character3CPanelState,
+    pub physics_panel: PhysicsPanelState,
+    pub gm_console: GmConsoleState,
     pub debug_panel_ui: DebugPanelUiState,
     pub env_panel_ui: EnvironmentPanelState,
     pub post_panel_ui: PostProcessPanelState,
@@ -324,6 +341,9 @@ impl EditorShell {
             audio_mixer_ui: AudioMixerUiState::default(),
             input_panel_ui: InputPanelUiState::default(),
             element_debug: ElementDebugPanelState::default(),
+            character_3c: Character3CPanelState::default(),
+            physics_panel: PhysicsPanelState::default(),
+            gm_console: GmConsoleState::default(),
             debug_panel_ui: DebugPanelUiState::default(),
             env_panel_ui: EnvironmentPanelState::default(),
             post_panel_ui: PostProcessPanelState::default(),
@@ -1338,6 +1358,7 @@ impl EditorShell {
         if (host.mode.is_playing() || listening_rebind)
             && !ctx.wants_keyboard_input()
             && !self.command_palette_open
+            && !self.gm_console.open
         {
             sync_egui_keys_to_input(ctx, &mut host.input);
             if listening_rebind && !host.mode.is_playing() {
@@ -1557,6 +1578,9 @@ impl EditorShell {
             audio_mixer_ui: &mut self.audio_mixer_ui,
             input_panel_ui: &mut self.input_panel_ui,
             element_debug: &mut self.element_debug,
+            character_3c: &mut self.character_3c,
+            physics_panel: &mut self.physics_panel,
+            gm_console: &mut self.gm_console,
             debug_panel_ui: &mut self.debug_panel_ui,
             env_panel_ui: &mut self.env_panel_ui,
             post_panel_ui: &mut self.post_panel_ui,
@@ -1582,6 +1606,25 @@ impl EditorShell {
 
         // ── 5. Floating UE5 Content Drawer (`Ctrl+Space`) ──
         let screen_rect = ctx.screen_rect();
+        if !host.mode.is_playing() && self.gm_console.open {
+            self.gm_console.close();
+        } else if self.gm_console.open && !out.runtime_viewport_visible {
+            self.character_3c.ensure_project_config_loaded(host);
+            let bookmarks = self.character_3c.active_bookmarks(host);
+            let spawn_pos = host
+                .active_character_entity_id(self.selected_entity)
+                .and_then(|cid| host.character_pos_yaw(cid))
+                .map(|(_, _, sp)| sp)
+                .unwrap_or([0.0, 0.08, 0.0]);
+            draw_gm_console_overlay(
+                ctx,
+                screen_rect,
+                &mut self.gm_console,
+                &bookmarks,
+                spawn_pos,
+                &mut out.gm_actions,
+            );
+        }
         if self.content_drawer_open {
             let drawer_h = (screen_rect.height() * 0.40).clamp(260.0, 440.0);
             let mut drawer_actions = ContentBrowserActions::default();
@@ -1728,6 +1771,12 @@ impl EditorShell {
             &mut menu_actions,
         );
         draw_shortcuts_modal(ctx, &mut self.show_shortcuts_modal);
+        crate::element_preview::draw_element_preview_floating_window(
+            ctx,
+            host,
+            &mut self.element_debug,
+            &mut out.element_actions,
+        );
         draw_project_settings_modal(ctx, host, &mut self.project_ui);
         draw_scene_lifecycle_modals(ctx, host, &mut self.scene_list, &mut out.scene_list_actions);
 
@@ -2560,15 +2609,251 @@ impl EditorShell {
             host.clear_edit_animation_preview(device, queue);
         }
 
-        // Dispatch Element Debugger & Viewport Element Test Brush actions
+        if out.open_character_3c_tab {
+            focus_or_open_tab(&mut self.dock_state, EditorTab::Character3CTool);
+        }
+        if out.open_physics_tab {
+            focus_or_open_tab(&mut self.dock_state, EditorTab::PhysicsWorkbench);
+        }
+
+        // Dispatch Physics Workbench actions
+        let pa = out.physics_actions;
+        if pa.start_play && !host.mode.is_playing() {
+            host.enter_play();
+        }
+        if let Some(cfg) = pa.apply_config {
+            let grav_changed = host.physics.config.gravity != cfg.gravity;
+            host.physics.config = cfg;
+            if grav_changed {
+                host.physics.wake_all();
+            }
+        }
+        if pa.single_step {
+            host.physics.request_single_step();
+        }
+        if pa.wake_all {
+            host.physics.wake_all();
+        }
+        if let Some((dir, spd, gust)) = pa.set_wind {
+            host.physics_set_ambient_wind(dir, spd, gust);
+        }
+        if let Some((eid, preset)) = pa.attach_preset {
+            host.physics_attach_preset_to_entity(eid, &preset);
+        }
+        // Resolve a clean drop/action point right in front of the active character (or camera target)
+        let phys_focus = host
+            .active_character_entity_id(self.selected_entity)
+            .and_then(|cid| host.character_pos_yaw(cid))
+            .map(|(p, yaw_deg, _)| {
+                let rad = yaw_deg.to_radians();
+                let fwd = glam::Vec3::new(rad.sin(), 0.0, rad.cos());
+                glam::Vec3::from_array(p) + fwd * 2.4 + glam::Vec3::new(0.0, 2.2, 0.0)
+            })
+            .unwrap_or_else(|| host.state.camera.target + glam::Vec3::new(0.0, 2.2, 0.0));
+        if let Some(kind) = pa.spawn_rigid {
+            let _ = host.physics_spawn_test_rigid(device, queue, &kind, phys_focus);
+        }
+        if let Some((radius, strength)) = pa.trigger_blast {
+            host.physics_trigger_blast(phys_focus - glam::Vec3::new(0.0, 1.5, 0.0), radius, strength);
+        }
+        if pa.pour_water {
+            host.physics_pour_water(
+                phys_focus - glam::Vec3::new(0.0, 1.6, 0.0),
+                1.2,
+                0.38,
+                [0.8, 0.4],
+            );
+        }
+        if pa.spawn_embers {
+            host.physics
+                .particles
+                .spawn_fire_embers(phys_focus - glam::Vec3::new(0.0, 1.5, 0.0), 12, 2, None);
+        }
+
+        // Dispatch Character 3C Tuner live actions
+        if let Some(sel_id) = out.character_3c_actions.select_entity {
+            self.selected_entity = Some(sel_id);
+        }
+        if out.character_3c_actions.start_play && !host.mode.is_playing() {
+            host.enter_play();
+        }
+        if out.character_3c_actions.clear_camera_trail {
+            host.camera_brain.recent_eye_trail.clear();
+        }
+        if let Some((cid, cc, persist)) = out.character_3c_actions.patch_cc {
+            host.patch_live_character_controller(cid, cc, persist);
+        }
+        if let Some((cam_id, vc, persist)) = out.character_3c_actions.patch_vcam {
+            host.patch_live_virtual_camera(cam_id, vc, persist);
+        }
+        if let Some((cid, brush, persist)) = out.character_3c_actions.patch_brush {
+            host.patch_live_element_brush(cid, brush, persist);
+        }
+        if let Some(cid) = out.character_3c_actions.reset_metrics {
+            host.reset_live_character_metrics(cid);
+        }
+        if let Some((cid, pos)) = out.character_3c_actions.teleport {
+            host.teleport_character_live(device, queue, cid, pos);
+        }
+
+        // Dispatch Runtime GM Console commands (~)
+        let gm_act = out.gm_actions;
+        if let Some(ts) = gm_act.set_time_scale {
+            let _ = host
+                .debug_cvars
+                .set("time.scale", engine_debug::CVarValue::Float(ts));
+        }
+        if gm_act.reload_play {
+            if host.mode.is_playing() {
+                host.stop_play();
+            }
+            host.enter_play();
+        }
+        if let Some(kind) = gm_act.spawn_rigid {
+            let _ = host.physics_spawn_test_rigid(device, queue, &kind, phys_focus);
+        }
+        if let Some(power) = gm_act.blast_strength {
+            host.physics_trigger_blast(phys_focus - glam::Vec3::new(0.0, 1.5, 0.0), 6.5, power);
+        }
+        if let Some((spd, dir_opt)) = gm_act.set_wind {
+            let dir = dir_opt.unwrap_or(host.wind_state.config.global_direction);
+            host.physics_set_ambient_wind(dir, spd, (spd * 0.45).clamp(0.0, 12.0));
+        }
+        if gm_act.pour_water {
+            host.physics_pour_water(
+                phys_focus - glam::Vec3::new(0.0, 1.6, 0.0),
+                1.2,
+                0.38,
+                [0.8, 0.4],
+            );
+        }
+        if let Some(cid) = host.active_character_entity_id(self.selected_entity) {
+            if gm_act.reset_metrics {
+                host.reset_live_character_metrics(cid);
+            }
+            if let Some(pos) = gm_act.teleport_pos {
+                host.teleport_character_live(device, queue, cid, pos);
+            }
+            if gm_act.set_speed.is_some()
+                || gm_act.set_jump.is_some()
+                || gm_act.set_gravity.is_some()
+            {
+                if let Some(mut cc) = host.character_controller_comp(cid) {
+                    if let Some(s) = gm_act.set_speed {
+                        cc.move_speed = s;
+                    }
+                    if let Some(j) = gm_act.set_jump {
+                        cc.jump_speed = j;
+                    }
+                    if let Some(g) = gm_act.set_gravity {
+                        cc.gravity = g;
+                    }
+                    host.patch_live_character_controller(cid, cc, false);
+                }
+            }
+            if gm_act.set_element.is_some() || gm_act.refill_brush {
+                if let Some(mut brush) = host.element_brush_comp(cid) {
+                    if let Some(elem) = gm_act.set_element {
+                        brush.dipped_element = elem;
+                        brush.charge = if elem == engine_element::ElementType::Default {
+                            0.0
+                        } else {
+                            brush.max_charge
+                        };
+                    }
+                    if gm_act.refill_brush {
+                        brush.charge = brush.max_charge;
+                    }
+                    host.patch_live_element_brush(cid, brush, false);
+                }
+            }
+        }
+
+        // Dispatch Element Debugger (GAS Reaction & Presentation Workbench) & Viewport Test Brush actions
         if let Some(sel_id) = out.element_actions.select_entity {
             self.selected_entity = Some(sel_id);
         }
+        if let Some(cfg) = out.element_actions.update_skill_config {
+            host.set_element_skill_config(cfg);
+        }
+        if out.element_actions.save_skill_config {
+            match host.save_element_skill_config() {
+                Ok(path) => {
+                    host.status_message = format!("Saved Element GAS Config: {}", path.display());
+                }
+                Err(err) => {
+                    host.status_message = format!("Failed to save Element GAS Config: {err}");
+                }
+            }
+        }
+        if out.element_actions.reload_skill_config {
+            host.load_project_element_skill_config();
+            host.status_message = "Reloaded res://data/element_skills.ron".into();
+        }
+        if out.element_actions.reset_skill_config {
+            host.reset_element_skill_config();
+            host.status_message = "Reset Element GAS & FX specs to engine defaults".into();
+        }
+        if let Some((eid, comp, persist_edit)) = out.element_actions.patch_entity_elemental {
+            host.patch_live_elemental_comp(device, queue, eid, comp, persist_edit);
+        }
         if out.element_actions.clear_log {
             host.element_runtime.reaction_log.clear();
+            host.element_runtime.reaction_counts.clear();
         }
         if out.element_actions.start_play && !host.mode.is_playing() {
             host.enter_play();
+        }
+        if let Some((reaction, target_opt)) = out.element_actions.preview_reaction {
+            if host.mode.is_playing() {
+                let r = host.debug_trigger_reaction_preview(device, queue, reaction, target_opt);
+                host.status_message = format!(
+                    "Element GAS Preview: {}",
+                    crate::element_debug_panel::reaction_short_label(r)
+                );
+            }
+        }
+        if let Some(elem) = out.element_actions.preview_spray_element {
+            if host.mode.is_playing() {
+                let cam = host.effective_camera();
+                let eye = cam.eye_position();
+                let fwd = (cam.target - eye).normalize_or_zero();
+                let n = host.debug_spray_element(
+                    device,
+                    queue,
+                    elem,
+                    eye + fwd * 0.85,
+                    fwd,
+                );
+                host.status_message = format!(
+                    "Cast {} ({} Gaussian droplets)",
+                    crate::element_debug_panel::elem_short_label(elem),
+                    n
+                );
+            }
+        }
+        if let Some((event_name, file_uri, vol)) = out.element_actions.audition_audio {
+            if !event_name.trim().is_empty() {
+                let _ = host.audio.post_event(event_name.trim(), None, None);
+            }
+            if !file_uri.trim().is_empty() {
+                let vol_db = if vol <= 1e-4 {
+                    engine_audio::SILENCE_DB
+                } else {
+                    20.0 * vol.log10()
+                };
+                let req = engine_audio::PlayVoiceRequest {
+                    entity_id: None,
+                    label: file_uri.clone(),
+                    source: engine_audio::AudioStreamSource::File { uri: file_uri },
+                    bus: "SFX".to_string(),
+                    volume_db: vol_db,
+                    pitch_scale: 1.0,
+                    looping: false,
+                    spatial: engine_audio::VoiceSpatialParams::default(),
+                };
+                let _ = host.audio.play_native(req);
+            }
         }
         if let Some((target_id, applied)) = out.element_actions.apply_to_entity {
             if host.mode.is_playing() {
@@ -3818,6 +4103,9 @@ struct StudioTabViewer<'a> {
     audio_mixer_ui: &'a mut AudioMixerUiState,
     input_panel_ui: &'a mut InputPanelUiState,
     element_debug: &'a mut ElementDebugPanelState,
+    character_3c: &'a mut Character3CPanelState,
+    physics_panel: &'a mut PhysicsPanelState,
+    gm_console: &'a mut GmConsoleState,
     debug_panel_ui: &'a mut DebugPanelUiState,
     env_panel_ui: &'a mut EnvironmentPanelState,
     post_panel_ui: &'a mut PostProcessPanelState,
@@ -3928,6 +4216,25 @@ impl TabViewer for StudioTabViewer<'_> {
                     self.element_debug,
                     *self.selected_entity,
                     &mut self.out.element_actions,
+                );
+            }
+            EditorTab::Character3CTool => {
+                draw_character_3c_panel(
+                    ui,
+                    self.host,
+                    self.character_3c,
+                    *self.selected_entity,
+                    &mut self.runtime_ui.show_camera_debug,
+                    &mut self.out.character_3c_actions,
+                );
+            }
+            EditorTab::PhysicsWorkbench => {
+                draw_physics_panel(
+                    ui,
+                    self.host,
+                    self.physics_panel,
+                    *self.selected_entity,
+                    &mut self.out.physics_actions,
                 );
             }
             EditorTab::ContentBrowser => self.ui_content_browser(ui),
@@ -4105,6 +4412,37 @@ impl StudioTabViewer<'_> {
             )
             .on_hover_text(t("shell.runtime.cam_tuner_tip") /* Open live Cinemachine & A Short Hike camera tuning drawer (live in Edit & Play) */);
 
+            // Quick open dockable Character 3C Tuner Tool
+            if ui
+                .button(t("shell.runtime.char_3c_tool") /* 3C Tool */)
+                .on_hover_text(t("shell.runtime.char_3c_tool_tip") /* Open the dockable Character 3C Tuner window (Locomotion, Jump Metrics, Camera, Brush) */)
+                .clicked()
+            {
+                self.out.open_character_3c_tab = true;
+            }
+
+            // Quick open dockable Physics Workbench
+            if ui
+                .button(t("shell.runtime.physics_tool") /* Physics */)
+                .on_hover_text(t("shell.runtime.physics_tool_tip") /* Open the dockable Physics Workbench (Solver, Forces, Water Flow, 3D Wind, Collision Matrix) */)
+                .clicked()
+            {
+                self.out.open_physics_tab = true;
+            }
+
+            // Quick toggle Runtime GM Console (~)
+            if ui
+                .toggle_value(
+                    &mut self.gm_console.open,
+                    t("shell.runtime.gm_console") /* GM (~) */,
+                )
+                .on_hover_text(t("shell.runtime.gm_console_tip") /* Toggle Runtime GM Command Console (~) with autocomplete & showGzimos / showElementGzimos */)
+                .changed()
+                && self.gm_console.open
+            {
+                self.gm_console.focus_input_next_frame = true;
+            }
+
             // Active Game Camera readout (right-aligned)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let cam_label = match self.host.active_game_camera_name() {
@@ -4190,6 +4528,7 @@ impl StudioTabViewer<'_> {
                 && self.runtime_ui.focused
                 && self.runtime_ui.cursor_captured
                 && !alt_down
+                && !self.gm_console.open
                 && !ui.ctx().wants_keyboard_input();
             self.out.want_runtime_cursor_lock = active_lock;
             self.host.input.cursor_locked = active_lock;
@@ -4199,8 +4538,10 @@ impl StudioTabViewer<'_> {
                 // MouseInput, and MouseWheel directly to `host.input`. Keep `mouse_pos` centered for crosshair aiming!
                 self.host.input.mouse_pos = [phys_w as f32 * 0.5, phys_h as f32 * 0.5];
                 if !was_captured {
-                    // Consume the lock-acquisition click cleanly without misfiring an attack on frame 0
+                    // Consume the lock-acquisition click cleanly without misfiring a cast or dip on frame 0
                     self.host.input.set_mouse_button(0, false);
+                    self.host.input.set_mouse_button(1, false);
+                    self.host.input.mouse_just_pressed = [false; 3];
                 }
             } else {
                 let pointer_active = resp.hovered()
@@ -4307,6 +4648,54 @@ impl StudioTabViewer<'_> {
                     &tele,
                 );
             }
+        }
+
+        // ── Runtime GM 3D Gizmos (`showGzimos` all gizmos / `showElementGzimos` element-only gizmos / `showPhysicsGzimos` physics gizmos) ──
+        if self.gm_console.show_all_gizmos || self.gm_console.show_element_gizmos {
+            let game_cam = self.host.game_camera();
+            draw_runtime_gm_gizmos(
+                ui,
+                display_rect,
+                self.host,
+                &game_cam,
+                self.gizmos,
+                self.gm_console,
+                *self.selected_entity,
+            );
+        }
+        if self.physics_panel.show_overlay
+            || self.gm_console.show_physics_gizmos
+            || self.gm_console.show_all_gizmos
+        {
+            let game_cam = self.host.game_camera();
+            draw_physics_debug_overlay(
+                ui,
+                display_rect,
+                self.host,
+                &game_cam,
+                self.physics_panel,
+                self.gm_console.show_physics_gizmos || self.gm_console.show_all_gizmos,
+            );
+        }
+
+        // ── Runtime GM Command Console Overlay (`~` toggle, IDE-style autocomplete) ──
+        if self.gm_console.open {
+            self.character_3c.ensure_project_config_loaded(self.host);
+            let bookmarks = self.character_3c.active_bookmarks(self.host);
+            let spawn_pos = self
+                .host
+                .active_character_entity_id(*self.selected_entity)
+                .and_then(|cid| self.host.character_pos_yaw(cid))
+                .map(|(_, _, sp)| sp)
+                .unwrap_or([0.0, 0.08, 0.0]);
+            draw_gm_console_overlay(
+                ui.ctx(),
+                display_rect,
+                self.gm_console,
+                &bookmarks,
+                spawn_pos,
+                &mut self.out.gm_actions,
+            );
         }
 
         // ── Optional Live Cinemachine / A Short Hike Camera Tuner Panel (Works LIVE in Edit & Play!) ──

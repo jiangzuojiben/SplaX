@@ -82,15 +82,15 @@ fn compute_view_proj(eye: [f32; 3], target: [f32; 3], fov_deg: f32, vw: u32, vh:
 fn parse_mouse_button(v: Value) -> Option<usize> {
     match v {
         Value::Integer(i) => match i {
-            0 | 1 => Some(0),
-            2 => Some(1),
-            3 => Some(2),
+            0 => Some(0),
+            1 => Some(1),
+            2 => Some(2),
             _ => None,
         },
         Value::Number(n) => match n as i32 {
-            0 | 1 => Some(0),
-            2 => Some(1),
-            3 => Some(2),
+            0 => Some(0),
+            1 => Some(1),
+            2 => Some(2),
             _ => None,
         },
         Value::String(s) => match s.to_str().ok()?.to_ascii_lowercase().as_str() {
@@ -2094,6 +2094,10 @@ fn attach_element_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
                 tbl.set("wind_dir", vec3_to_table(lua, el.wind_dir)?)?;
                 tbl.set("wind_strength", el.wind_strength)?;
                 tbl.set("wind_radius", el.wind_radius)?;
+                tbl.set("dip_absorbable", el.dip_absorbable)?;
+                tbl.set("wind_carrier", el.wind_carrier)?;
+                let dip_el = el.element_for_dip(None);
+                tbl.set("can_dip", dip_el != ElementType::Default && el.can_dip_element(dip_el))?;
                 tbl.set("consumed", el.consumed)?;
                 let rgb = el.primary.color_rgb();
                 let c = lua.create_table()?;
@@ -2117,6 +2121,9 @@ fn attach_element_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
                 tbl.set("wind_dir", vec3_to_table(lua, [1.0, 0.0, 0.0])?)?;
                 tbl.set("wind_strength", 0.0)?;
                 tbl.set("wind_radius", 0.0)?;
+                tbl.set("dip_absorbable", false)?;
+                tbl.set("wind_carrier", false)?;
+                tbl.set("can_dip", false)?;
                 tbl.set("consumed", false)?;
             }
             Ok(tbl)
@@ -2212,12 +2219,16 @@ fn attach_element_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
                         if !br.active.get(&id).copied().unwrap_or(true) {
                             continue;
                         }
+                        let dip_el = el.element_for_dip(None);
+                        if dip_el == ElementType::Default || !el.can_dip_element(dip_el) {
+                            continue;
+                        }
                         let Some(&epos) = br.positions.get(&id) else {
                             continue;
                         };
                         let d = Vec3::from_array(epos).distance(o);
                         if d <= radius && best.map(|b| d < b.1).unwrap_or(true) {
-                            best = Some((id, d, el.element_for_dip(None)));
+                            best = Some((id, d, dip_el));
                         }
                     }
                 }
@@ -3939,4 +3950,33 @@ fn attach_render_ext_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
     ctx.set("splat", splat_api)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod mouse_button_tests {
+    use super::parse_mouse_button;
+    use mlua::{Lua, Value};
+
+    #[test]
+    fn mouse_buttons_map_0_left_1_right_2_middle_distinctly() {
+        let lua = Lua::new();
+        assert_eq!(parse_mouse_button(Value::Integer(0)), Some(0));
+        assert_eq!(parse_mouse_button(Value::Integer(1)), Some(1));
+        assert_eq!(parse_mouse_button(Value::Integer(2)), Some(2));
+        assert_eq!(parse_mouse_button(Value::Number(0.0)), Some(0));
+        assert_eq!(parse_mouse_button(Value::Number(1.0)), Some(1));
+        assert_eq!(parse_mouse_button(Value::Number(2.0)), Some(2));
+        assert_eq!(
+            parse_mouse_button(Value::String(lua.create_string("left").unwrap())),
+            Some(0)
+        );
+        assert_eq!(
+            parse_mouse_button(Value::String(lua.create_string("right").unwrap())),
+            Some(1)
+        );
+        assert_eq!(
+            parse_mouse_button(Value::String(lua.create_string("middle").unwrap())),
+            Some(2)
+        );
+    }
 }

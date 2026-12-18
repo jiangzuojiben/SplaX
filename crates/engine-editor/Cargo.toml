@@ -33,6 +33,7 @@ engine-assets.workspace = true
 engine-command.workspace = true
 engine-script.workspace = true
 engine-gpu.workspace = true
+engine-physics.workspace = true
 engine-physics-mpm.workspace = true
 engine-render.workspace = true
 engine-runtime.workspace = true

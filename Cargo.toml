@@ -30,6 +30,7 @@ members = [
     "crates/engine-command",
     "crates/engine-script",
     "crates/engine-gpu",
+    "crates/engine-physics",
     "crates/engine-physics-mpm",
     "crates/engine-render",
     "crates/engine-runtime",
@@ -133,6 +134,7 @@ engine-assets = { path = "crates/engine-assets" }
 engine-command = { path = "crates/engine-command" }
 engine-script = { path = "crates/engine-script" }
 engine-gpu = { path = "crates/engine-gpu" }
+engine-physics = { path = "crates/engine-physics" }
 engine-physics-mpm = { path = "crates/engine-physics-mpm" }
 engine-render = { path = "crates/engine-render" }
 engine-runtime = { path = "crates/engine-runtime" }

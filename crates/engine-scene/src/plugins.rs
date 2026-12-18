@@ -11,6 +11,7 @@ use engine_ecs::registry::{
     ComponentRegistry, TypedComponent, global_component_registry, register_global_component_arc,
 };
 use engine_gameplay::{CharacterControllerComp, NavAgentComp, NavGridComp, TriggerVolumeComp};
+use engine_physics::{PhysicsJointComp, RigidBodyComp, SoftStrandComp, WaterFlowSourceComp};
 use engine_gas::AbilitySystemComp;
 use engine_pcg::PcgWorldComp;
 use engine_splat::components::{
@@ -560,6 +561,38 @@ impl EnginePlugin for ElementPlugin {
     }
 }
 
+pub struct PhysicsPlugin;
+impl EnginePlugin for PhysicsPlugin {
+    fn name(&self) -> &'static str {
+        "physics"
+    }
+    fn register_components(&self, reg: &mut ComponentRegistry) {
+        reg.register(
+            TypedComponent::<RigidBodyComp>::new("rigid_body", "RigidBody", "Physics", "⚙")
+                .with_sanitize(RigidBodyComp::sanitize)
+                .with_reset_runtime(RigidBodyComp::reset_runtime),
+        );
+        reg.register(
+            TypedComponent::<PhysicsJointComp>::new("physics_joint", "PhysicsJoint", "Physics", "🔗")
+                .with_sanitize(PhysicsJointComp::sanitize)
+                .with_reset_runtime(PhysicsJointComp::reset_runtime),
+        );
+        reg.register(
+            TypedComponent::<SoftStrandComp>::new("soft_strand", "SoftStrand", "Physics", "〰")
+                .with_sanitize(SoftStrandComp::sanitize),
+        );
+        reg.register(
+            TypedComponent::<WaterFlowSourceComp>::new(
+                "water_flow_source",
+                "WaterFlowSource",
+                "Physics",
+                "💧",
+            )
+            .with_sanitize(WaterFlowSourceComp::sanitize),
+        );
+    }
+}
+
 /// Build the default `PluginRegistry` containing all standard SplaX engine domain plugins.
 pub fn standard_plugin_registry() -> PluginRegistry {
     let mut reg = PluginRegistry::new();
@@ -577,6 +610,7 @@ pub fn standard_plugin_registry() -> PluginRegistry {
     reg.add_plugin(WindPlugin);
     reg.add_plugin(DestructPlugin);
     reg.add_plugin(GameplayPlugin);
+    reg.add_plugin(PhysicsPlugin);
     reg.add_plugin(AudioPlugin);
     reg.add_plugin(VolumePlugin);
     reg.add_plugin(UiPlugin);

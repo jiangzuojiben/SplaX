@@ -178,6 +178,33 @@ impl StudioState {
     }
 
     fn handle_event(&mut self, event: &WindowEvent) -> bool {
+        // Global Play-mode `~` (Backquote) toggle for the Runtime GM Command Console.
+        // Uses PhysicalKey::Code(KeyCode::Backquote) so it works identically under both English & Chinese IME,
+        // and whether free-look cursor lock is currently engaged or released!
+        if let WindowEvent::KeyboardInput {
+            event:
+                KeyEvent {
+                    physical_key: PhysicalKey::Code(KeyCode::Backquote),
+                    state: ElementState::Pressed,
+                    repeat: false,
+                    ..
+                },
+            ..
+        } = event
+        {
+            if self.host.mode.is_playing()
+                && (self.editor.gm_console.open || !self.egui_ctx.wants_keyboard_input())
+            {
+                self.editor.gm_console.toggle();
+                if self.editor.gm_console.open {
+                    self.sync_cursor_lock(false);
+                    self.editor.runtime_ui.cursor_captured = false;
+                    self.host.input.clear_all();
+                }
+                return false;
+            }
+        }
+
         // When Play-mode free-look cursor lock is active, route mouse buttons & scroll wheel directly
         // to `host.input` and suppress pointer events to egui so in-game clicks never hit Studio chrome!
         if self.cursor_locked {

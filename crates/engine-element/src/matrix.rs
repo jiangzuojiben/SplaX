@@ -1,4 +1,4 @@
-use crate::types::{ElementType, ReactionKind, ReactionSlot};
+use crate::types::{ElementSkillConfig, ElementType, ReactionKind, ReactionSlot};
 
 /// Exact ordered elemental reaction lookup: `(target / 被反应元素, applied / 加上去的元素) -> ReactionKind`.
 ///
@@ -77,6 +77,31 @@ pub fn resolve_dual_reaction(
         }
     }
     let r = resolve_reaction(primary, applied);
+    if !r.is_none() {
+        return Some((ReactionSlot::Primary, primary, r));
+    }
+    None
+}
+
+/// Dual-element resolution honoring custom `ElementSkillConfig::matrix_overrides`.
+pub fn resolve_dual_reaction_with_config(
+    primary: ElementType,
+    secondary: Option<ElementType>,
+    applied: ElementType,
+    config: &ElementSkillConfig,
+) -> Option<(ReactionSlot, ElementType, ReactionKind)> {
+    if applied == ElementType::Default {
+        return None;
+    }
+    if let Some(sec) = secondary {
+        if sec != ElementType::Default {
+            let r = config.resolve_matrix(sec, applied);
+            if !r.is_none() {
+                return Some((ReactionSlot::Secondary, sec, r));
+            }
+        }
+    }
+    let r = config.resolve_matrix(primary, applied);
     if !r.is_none() {
         return Some((ReactionSlot::Primary, primary, r));
     }

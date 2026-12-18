@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Every scene object and every Gaussian splat carries an `ElementType`
 /// (`Default` when unassigned).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ElementType {
     /// Neutral / non-reactive element (e.g. default whitebox geometry, steam produced by evaporation).
@@ -214,7 +214,7 @@ impl WeightClass {
 }
 
 /// Exact reaction outcomes defined by the ordered elemental reaction matrix.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReactionKind {
     #[default]
@@ -248,6 +248,41 @@ pub enum ReactionKind {
 }
 
 impl ReactionKind {
+    /// All 13 active (non-None) reactions in canonical authoring order.
+    pub const ACTIVE: [ReactionKind; 13] = [
+        ReactionKind::Explode,
+        ReactionKind::BurnLevel1,
+        ReactionKind::BurnLevel2,
+        ReactionKind::Diffuse,
+        ReactionKind::Conduct,
+        ReactionKind::Evaporate,
+        ReactionKind::Extinguish,
+        ReactionKind::Frost,
+        ReactionKind::Freeze,
+        ReactionKind::Liquefy,
+        ReactionKind::LiquefyAndExtinguish,
+        ReactionKind::Flourish,
+        ReactionKind::Sow,
+    ];
+
+    /// All 14 reaction outcomes including `None`.
+    pub const ALL: [ReactionKind; 14] = [
+        ReactionKind::None,
+        ReactionKind::Explode,
+        ReactionKind::BurnLevel1,
+        ReactionKind::BurnLevel2,
+        ReactionKind::Diffuse,
+        ReactionKind::Conduct,
+        ReactionKind::Evaporate,
+        ReactionKind::Extinguish,
+        ReactionKind::Frost,
+        ReactionKind::Freeze,
+        ReactionKind::Liquefy,
+        ReactionKind::LiquefyAndExtinguish,
+        ReactionKind::Flourish,
+        ReactionKind::Sow,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             ReactionKind::None => "none",
@@ -448,7 +483,7 @@ fn default_max_sown() -> u32 {
     12
 }
 fn default_spread_radius() -> f32 {
-    2.2
+    1.15
 }
 fn default_explosion_radius() -> f32 {
     3.6
@@ -537,6 +572,14 @@ pub struct ElementalComp {
     /// Amount of brush charge restored when the player dips this object.
     #[serde(default = "default_dip_grant")]
     pub dip_grant_amount: f32,
+    /// Whether the player's brush can directly dip this object's element.
+    /// Defaults to `true` for tangible elements and `false` for pure ambient `Wind` volumes.
+    #[serde(default = "default_true")]
+    pub dip_absorbable: bool,
+    /// Marks tangible physical Wind-Carrying objects (e.g. fluttering silk ribbons, wind chimes/bells, flags).
+    /// Ambient wind in empty air cannot be dipped directly — dipping `Wind` requires `wind_carrier == true`!
+    #[serde(default)]
+    pub wind_carrier: bool,
     /// Cap on how many grass sprouts `Sow` can grow on this Earth object.
     #[serde(default = "default_max_sown")]
     pub max_sown_sprouts: u32,
@@ -599,6 +642,8 @@ impl ElementalComp {
             flourish_duration_sec: default_flourish_duration(),
             explosion_radius: default_explosion_radius(),
             dip_grant_amount: default_dip_grant(),
+            dip_absorbable: primary != ElementType::Wind,
+            wind_carrier: false,
             max_sown_sprouts: default_max_sown(),
             splat_zones: Vec::new(),
             flourishing_remaining_sec: 0.0,
@@ -638,6 +683,27 @@ impl ElementalComp {
         self
     }
 
+    pub fn with_wind_carrier(mut self, carrier: bool) -> Self {
+        self.wind_carrier = carrier;
+        if carrier {
+            self.dip_absorbable = true;
+        }
+        self
+    }
+
+    /// Whether a player's brush is allowed to absorb `elem` from this entity.
+    /// Ambient air / raw `Wind` emitters cannot be dipped directly — `Wind` requires a tangible
+    /// `wind_carrier` object (such as a fluttering silk ribbon or ringing wind chime/bell).
+    pub fn can_dip_element(&self, elem: ElementType) -> bool {
+        if !self.dip_absorbable {
+            return false;
+        }
+        if elem == ElementType::Wind {
+            return self.wind_carrier;
+        }
+        true
+    }
+
     /// Re-apply canonical defaults when changing `primary` in the Editor Inspector.
     pub fn set_primary_with_defaults(&mut self, primary: ElementType) {
         self.primary = primary;
@@ -645,6 +711,11 @@ impl ElementalComp {
         self.combustible = primary.default_combustible();
         self.conductive = primary.default_conductive();
         self.burn_level = primary.native_burn_level();
+        if primary == ElementType::Wind && !self.wind_carrier {
+            self.dip_absorbable = false;
+        } else {
+            self.dip_absorbable = true;
+        }
         if self.burn_level > 0 {
             self.burn_remaining_sec = self.burn_duration_sec;
         }
@@ -919,6 +990,883 @@ pub struct ElementProjectile {
     pub wind_dir: Option<Vec3>,
     /// When true, this projectile was spawned by a Wind `Diffuse` leap (ignites combustibles across gaps).
     pub is_diffuse_ember: bool,
+    /// Visual silhouette variant index (drives distinct shards/flames/rocks/leaves per burst).
+    #[serde(default)]
+    pub variant: u8,
+    /// Deterministic phase seed for in-flight spin, flutter, flicker, or crackle animation.
+    #[serde(default)]
+    pub spin_phase: f32,
+    /// Normalized tumble rotation axis for spinning rocks, leaves, and shards.
+    #[serde(default = "default_tumble_axis")]
+    pub tumble_axis: Vec3,
+}
+
+fn default_tumble_axis() -> Vec3 {
+    Vec3::Y
+}
+
+/// Generic SDF projectile silhouette archetype evaluated by `engine-element` from project skill data.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectileShapeKind {
+    #[default]
+    Sphere,
+    FlameTongue,
+    HydroRibbon,
+    HexCrystal,
+    FacetedRock,
+    CrescentBlade,
+    ZigZagBolt,
+    LeafBlade,
+}
+
+impl ProjectileShapeKind {
+    pub const ALL: [ProjectileShapeKind; 8] = [
+        ProjectileShapeKind::Sphere,
+        ProjectileShapeKind::FlameTongue,
+        ProjectileShapeKind::HydroRibbon,
+        ProjectileShapeKind::HexCrystal,
+        ProjectileShapeKind::FacetedRock,
+        ProjectileShapeKind::CrescentBlade,
+        ProjectileShapeKind::ZigZagBolt,
+        ProjectileShapeKind::LeafBlade,
+    ];
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            ProjectileShapeKind::Sphere => "Sphere",
+            ProjectileShapeKind::FlameTongue => "Flame Tongue",
+            ProjectileShapeKind::HydroRibbon => "Hydro Ribbon",
+            ProjectileShapeKind::HexCrystal => "Hex Crystal",
+            ProjectileShapeKind::FacetedRock => "Faceted Rock",
+            ProjectileShapeKind::CrescentBlade => "Crescent Blade",
+            ProjectileShapeKind::ZigZagBolt => "Zig-Zag Bolt",
+            ProjectileShapeKind::LeafBlade => "Leaf Blade",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            ProjectileShapeKind::Sphere => "球体",
+            ProjectileShapeKind::FlameTongue => "火舌",
+            ProjectileShapeKind::HydroRibbon => "水流缎带",
+            ProjectileShapeKind::HexCrystal => "六棱冰晶",
+            ProjectileShapeKind::FacetedRock => "多面岩块",
+            ProjectileShapeKind::CrescentBlade => "月牙风刃",
+            ProjectileShapeKind::ZigZagBolt => "折线雷矢",
+            ProjectileShapeKind::LeafBlade => "叶刃",
+        }
+    }
+}
+
+/// Generic in-flight procedural motion style driven by project skill data.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectileMotionStyle {
+    #[default]
+    Ballistic,
+    FlameFlicker,
+    HydroStreak,
+    RifledSpin,
+    RockTumble,
+    WindSwirl,
+    ElectricCrackle,
+    LeafFlutter,
+}
+
+impl ProjectileMotionStyle {
+    pub const ALL: [ProjectileMotionStyle; 8] = [
+        ProjectileMotionStyle::Ballistic,
+        ProjectileMotionStyle::FlameFlicker,
+        ProjectileMotionStyle::HydroStreak,
+        ProjectileMotionStyle::RifledSpin,
+        ProjectileMotionStyle::RockTumble,
+        ProjectileMotionStyle::WindSwirl,
+        ProjectileMotionStyle::ElectricCrackle,
+        ProjectileMotionStyle::LeafFlutter,
+    ];
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            ProjectileMotionStyle::Ballistic => "Ballistic",
+            ProjectileMotionStyle::FlameFlicker => "Flame Flicker",
+            ProjectileMotionStyle::HydroStreak => "Hydro Streak",
+            ProjectileMotionStyle::RifledSpin => "Rifled Spin",
+            ProjectileMotionStyle::RockTumble => "Rock Tumble",
+            ProjectileMotionStyle::WindSwirl => "Wind Swirl",
+            ProjectileMotionStyle::ElectricCrackle => "Electric Crackle",
+            ProjectileMotionStyle::LeafFlutter => "Leaf Flutter",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            ProjectileMotionStyle::Ballistic => "标准抛物线",
+            ProjectileMotionStyle::FlameFlicker => "火焰摇曳",
+            ProjectileMotionStyle::HydroStreak => "水束拉伸",
+            ProjectileMotionStyle::RifledSpin => "螺旋自转",
+            ProjectileMotionStyle::RockTumble => "碎岩翻滚",
+            ProjectileMotionStyle::WindSwirl => "旋风盘旋",
+            ProjectileMotionStyle::ElectricCrackle => "雷电闪跃",
+            ProjectileMotionStyle::LeafFlutter => "落叶飘摆",
+        }
+    }
+}
+
+/// Generic multi-droplet spread pattern driven by project skill data.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectileSpreadPattern {
+    #[default]
+    Cone,
+    HorizontalFan,
+    WideArc,
+    TightBeam,
+}
+
+impl ProjectileSpreadPattern {
+    pub const ALL: [ProjectileSpreadPattern; 4] = [
+        ProjectileSpreadPattern::Cone,
+        ProjectileSpreadPattern::HorizontalFan,
+        ProjectileSpreadPattern::WideArc,
+        ProjectileSpreadPattern::TightBeam,
+    ];
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            ProjectileSpreadPattern::Cone => "Cone",
+            ProjectileSpreadPattern::HorizontalFan => "Horizontal Fan",
+            ProjectileSpreadPattern::WideArc => "Wide Arc",
+            ProjectileSpreadPattern::TightBeam => "Tight Beam",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            ProjectileSpreadPattern::Cone => "锥形散射",
+            ProjectileSpreadPattern::HorizontalFan => "水平扇面",
+            ProjectileSpreadPattern::WideArc => "宽弧泼洒",
+            ProjectileSpreadPattern::TightBeam => "集束射线",
+        }
+    }
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+fn default_proj_lifetime() -> f32 {
+    3.0
+}
+fn default_proj_emissive() -> f32 {
+    0.45
+}
+fn default_proj_roughness() -> f32 {
+    0.62
+}
+fn default_proj_opacity() -> f32 {
+    0.96
+}
+fn default_proj_res() -> f32 {
+    0.070
+}
+fn default_proj_splat_scale() -> f32 {
+    1.05
+}
+fn default_dip_orb_count() -> u8 {
+    5
+}
+fn default_dip_orb_duration() -> f32 {
+    0.26
+}
+fn default_dip_orb_radius() -> f32 {
+    0.075
+}
+fn default_dip_orb_emissive() -> f32 {
+    1.75
+}
+
+/// Data-driven projectile skill profile authored in a game project's `res://data/element_skills.ron`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ElementProjectileProfile {
+    #[serde(default)]
+    pub shape: ProjectileShapeKind,
+    #[serde(default)]
+    pub motion: ProjectileMotionStyle,
+    #[serde(default)]
+    pub spread_pattern: ProjectileSpreadPattern,
+    #[serde(default = "default_one_f32")]
+    pub speed_mul: f32,
+    #[serde(default = "default_one_f32")]
+    pub gravity_mul: f32,
+    #[serde(default = "default_one_f32")]
+    pub spread_mul: f32,
+    #[serde(default = "default_proj_lifetime")]
+    pub lifetime_sec: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_alt: Option<[u8; 3]>,
+    #[serde(default)]
+    pub color_noise: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive_color: Option<[f32; 3]>,
+    #[serde(default = "default_proj_emissive")]
+    pub emissive_intensity: f32,
+    #[serde(default = "default_proj_roughness")]
+    pub roughness: f32,
+    #[serde(default)]
+    pub clear_coat: f32,
+    #[serde(default = "default_proj_opacity")]
+    pub opacity: f32,
+    /// Optional splat footprint name (`soft_gaussian`, `hard_disc`, `star`, `diamond`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footprint: Option<String>,
+    #[serde(default = "default_proj_res")]
+    pub res_override: f32,
+    #[serde(default = "default_proj_splat_scale")]
+    pub splat_scale: f32,
+}
+
+impl Default for ElementProjectileProfile {
+    fn default() -> Self {
+        Self {
+            shape: ProjectileShapeKind::Sphere,
+            motion: ProjectileMotionStyle::Ballistic,
+            spread_pattern: ProjectileSpreadPattern::Cone,
+            speed_mul: 1.0,
+            gravity_mul: 1.0,
+            spread_mul: 1.0,
+            lifetime_sec: default_proj_lifetime(),
+            color: None,
+            color_alt: None,
+            color_noise: 0.0,
+            emissive_color: None,
+            emissive_intensity: default_proj_emissive(),
+            roughness: default_proj_roughness(),
+            clear_coat: 0.0,
+            opacity: default_proj_opacity(),
+            footprint: None,
+            res_override: default_proj_res(),
+            splat_scale: default_proj_splat_scale(),
+        }
+    }
+}
+
+/// Data-driven dip absorption visual feedback config (authored in `res://data/element_skills.ron`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DipFeedbackConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_dip_orb_count")]
+    pub orb_count: u8,
+    #[serde(default = "default_dip_orb_duration")]
+    pub duration_sec: f32,
+    #[serde(default = "default_dip_orb_radius")]
+    pub orb_radius: f32,
+    #[serde(default = "default_dip_orb_emissive")]
+    pub emissive_intensity: f32,
+}
+
+impl Default for DipFeedbackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            orb_count: default_dip_orb_count(),
+            duration_sec: default_dip_orb_duration(),
+            orb_radius: default_dip_orb_radius(),
+            emissive_intensity: default_dip_orb_emissive(),
+        }
+    }
+}
+
+/// Duration policy for a GAS `GameplayEffect` triggered by an elemental reaction.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReactionEffectDuration {
+    #[default]
+    Instant,
+    Duration,
+    Infinite,
+}
+
+impl ReactionEffectDuration {
+    pub const ALL: [ReactionEffectDuration; 3] = [
+        ReactionEffectDuration::Instant,
+        ReactionEffectDuration::Duration,
+        ReactionEffectDuration::Infinite,
+    ];
+}
+
+/// Attribute modifier operation for a GAS `GameplayEffect` triggered by an elemental reaction.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReactionModifierOp {
+    #[default]
+    Add,
+    Multiply,
+    Divide,
+    Override,
+}
+
+impl ReactionModifierOp {
+    pub const ALL: [ReactionModifierOp; 4] = [
+        ReactionModifierOp::Add,
+        ReactionModifierOp::Multiply,
+        ReactionModifierOp::Divide,
+        ReactionModifierOp::Override,
+    ];
+
+    pub const fn to_gas_op(self) -> engine_gas::ModifierOp {
+        match self {
+            ReactionModifierOp::Add => engine_gas::ModifierOp::Add,
+            ReactionModifierOp::Multiply => engine_gas::ModifierOp::Multiply,
+            ReactionModifierOp::Divide => engine_gas::ModifierOp::Divide,
+            ReactionModifierOp::Override => engine_gas::ModifierOp::Override,
+        }
+    }
+
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            ReactionModifierOp::Add => "+",
+            ReactionModifierOp::Multiply => "×",
+            ReactionModifierOp::Divide => "÷",
+            ReactionModifierOp::Override => "=",
+        }
+    }
+}
+
+/// Data-driven override entry for a single ordered `(target, applied)` cell in the 7×7 reaction matrix.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MatrixOverrideRule {
+    pub target: ElementType,
+    pub applied: ElementType,
+    pub reaction: ReactionKind,
+}
+
+fn default_gas_duration() -> f32 {
+    4.0
+}
+fn default_one_u32() -> u32 {
+    1
+}
+fn default_gas_attr() -> String {
+    "Health".to_string()
+}
+fn default_gas_aoe_radius() -> f32 {
+    3.0
+}
+fn default_flash_tint() -> [u8; 3] {
+    [255, 220, 160]
+}
+fn default_flash_emissive() -> f32 {
+    0.85
+}
+fn default_wind_impulse_radius() -> f32 {
+    4.0
+}
+fn default_shake_dur() -> f32 {
+    0.22
+}
+fn default_shake_freq() -> f32 {
+    24.0
+}
+fn default_rumble_dur() -> f32 {
+    0.18
+}
+
+/// GAS-style unified reaction gameplay effect + multi-modal presentation spec for a `ReactionKind`.
+/// Authored inside `res://data/element_skills.ron` via Studio's Elemental GAS Workbench.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReactionSpec {
+    // ── 1. GAS Trigger & Core Reaction Rules ──
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Per-entity anti-reentry cooldown (seconds; 0 uses built-in guard where applicable).
+    #[serde(default)]
+    pub cooldown_sec: f32,
+    /// Scales explosion radius, conduct link radius, diffuse leap distance, flourish & burn spread radius.
+    #[serde(default = "default_one_f32")]
+    pub radius_mul: f32,
+    /// Scales status coating / burn / frost / conduct / flourish / temporary patch durations.
+    #[serde(default = "default_one_f32")]
+    pub duration_mul: f32,
+    /// Whether non-solidified targets can be consumed/extinguished by destructive reactions.
+    #[serde(default = "default_true")]
+    pub consume_target: bool,
+    /// Whether chain propagation (Conduct chain, Diffuse embers, Explosion chain, Burn spread) is active.
+    #[serde(default = "default_true")]
+    pub chain_enabled: bool,
+    /// Whether reactions may spawn secondary entities (Steam cloud, Sown grass, Water/Ice patches).
+    #[serde(default = "default_true")]
+    pub spawn_secondary_entity: bool,
+    /// Override lifetime (seconds) for spawned temporary entities (`0.0` = built-in default).
+    #[serde(default)]
+    pub secondary_lifetime_sec: f32,
+    /// GAS target gate: if target has an ASC, it must carry ALL of these tags for the reaction to trigger.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_tags: Vec<String>,
+    /// GAS target gate: if target has an ASC carrying ANY of these tags, the reaction is blocked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_tags: Vec<String>,
+
+    // ── 2. GAS GameplayEffect, Attributes & Tags ──
+    #[serde(default)]
+    pub gas_effect_enabled: bool,
+    #[serde(default)]
+    pub gas_duration_policy: ReactionEffectDuration,
+    #[serde(default = "default_gas_duration")]
+    pub gas_duration_sec: f32,
+    /// Periodic tick interval in seconds (`0.0` = continuous modifier, `> 0.0` = periodic DoT/HoT).
+    #[serde(default)]
+    pub gas_period_sec: f32,
+    #[serde(default = "default_one_u32")]
+    pub gas_max_stacks: u32,
+    /// Target GAS attribute modified (e.g. `Health`, `ElementIntegrity`, `MoveSpeed`, `Mana`, `Armor`).
+    #[serde(default = "default_gas_attr")]
+    pub gas_attribute: String,
+    #[serde(default)]
+    pub gas_modifier_op: ReactionModifierOp,
+    #[serde(default)]
+    pub gas_magnitude: f32,
+    /// Whether to also apply this GAS GameplayEffect to nearby entities with `AbilitySystemComp`.
+    #[serde(default)]
+    pub gas_apply_aoe: bool,
+    #[serde(default = "default_gas_aoe_radius")]
+    pub gas_aoe_radius: f32,
+    /// Additional GameplayTags granted while the custom reaction GameplayEffect is active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gas_granted_tags: Vec<String>,
+    /// GameplayCue tag emitted to Luau cue handlers and Audio cue routing (empty = canonical `Cue.Element.Reaction.*`).
+    #[serde(default)]
+    pub gas_cue_tag: String,
+    /// GameplayEvent tag emitted to Luau `on_event` / `AbilityTask.wait_event` (empty = `Event.Element.Reaction`).
+    #[serde(default)]
+    pub gas_event_tag: String,
+
+    // ── 3. Visual Presentation (VFX / Lightning / Debris / Material) ──
+    #[serde(default = "default_true")]
+    pub vfx_enabled: bool,
+    /// Built-in `engine-vfx` recipe name (e.g. `blast_fireball`, `chem_steam_burst`) or `res://vfx/*.vfx.ron`.
+    #[serde(default)]
+    pub vfx_recipe: String,
+    #[serde(default = "default_one_f32")]
+    pub vfx_scale: f32,
+    #[serde(default)]
+    pub vfx_offset_y: f32,
+    /// Spawn procedural 3D jagged lightning bolts (`VfxSimulator::spawn_lightning_bolt`).
+    #[serde(default)]
+    pub spawn_lightning_arcs: bool,
+    /// Spawn physical bouncing voxel micro-debris chunks (`VfxSimulator::spawn_micro_debris`).
+    #[serde(default)]
+    pub debris_count: u8,
+    /// Override/boost target entity `PixelMaterialComp` tint & emissive glow on reaction.
+    #[serde(default)]
+    pub material_flash_enabled: bool,
+    #[serde(default = "default_flash_tint")]
+    pub material_tint: [u8; 3],
+    #[serde(default = "default_flash_emissive")]
+    pub material_emissive_intensity: f32,
+
+    // ── 4. Physics / Audio / Camera Shake / Haptics / Script Hook ──
+    /// Radial physics & MPM blast impulse strength (`0.0` = none).
+    #[serde(default)]
+    pub blast_strength: f32,
+    #[serde(default = "default_explosion_radius")]
+    pub blast_radius: f32,
+    /// Physical bouncing ember sparks spawned into `PhysicsWorld::particles`.
+    #[serde(default)]
+    pub spark_count: u8,
+    /// Shallow flowing water volume poured into `PhysicsWorld::water_flow` (`0.0` = none).
+    #[serde(default)]
+    pub water_splash_volume: f32,
+    /// Transient 3D wind field burst injected into `WindFieldState` (`0.0` = none).
+    #[serde(default)]
+    pub wind_impulse_strength: f32,
+    #[serde(default = "default_wind_impulse_radius")]
+    pub wind_impulse_radius: f32,
+    /// Spatial audio event posted via `AudioEngine::post_event` (Wwise / Native SoundBank).
+    #[serde(default)]
+    pub audio_event: String,
+    /// Direct spatial audio file URI played via `AudioEngine::play_file` (e.g. `res://audio/sfx/boom.wav`).
+    #[serde(default)]
+    pub audio_file: String,
+    #[serde(default = "default_one_f32")]
+    pub audio_volume: f32,
+    /// Camera shake trauma amplitude (`0.0` = disabled).
+    #[serde(default)]
+    pub camera_shake_amp: f32,
+    #[serde(default = "default_shake_dur")]
+    pub camera_shake_dur: f32,
+    #[serde(default = "default_shake_freq")]
+    pub camera_shake_freq: f32,
+    /// Gamepad dual-motor rumble (`0.0..=1.0`).
+    #[serde(default)]
+    pub rumble_low: f32,
+    #[serde(default)]
+    pub rumble_high: f32,
+    #[serde(default = "default_rumble_dur")]
+    pub rumble_dur: f32,
+    /// Optional custom script callback hook tag forwarded inside `GameplayCueEvent` & `GameplayEvent` payloads.
+    #[serde(default)]
+    pub script_hook_tag: String,
+}
+
+impl Default for ReactionSpec {
+    fn default() -> Self {
+        Self::default_for(ReactionKind::None)
+    }
+}
+
+impl ReactionSpec {
+    /// Built-in canonical reaction effect & presentation spec for each `ReactionKind`.
+    pub fn default_for(kind: ReactionKind) -> Self {
+        let mut s = Self {
+            enabled: true,
+            cooldown_sec: 0.0,
+            radius_mul: 1.0,
+            duration_mul: 1.0,
+            consume_target: true,
+            chain_enabled: true,
+            spawn_secondary_entity: true,
+            secondary_lifetime_sec: 0.0,
+            required_tags: Vec::new(),
+            blocked_tags: Vec::new(),
+            gas_effect_enabled: false,
+            gas_duration_policy: ReactionEffectDuration::Instant,
+            gas_duration_sec: 4.0,
+            gas_period_sec: 0.0,
+            gas_max_stacks: 1,
+            gas_attribute: "Health".into(),
+            gas_modifier_op: ReactionModifierOp::Add,
+            gas_magnitude: 0.0,
+            gas_apply_aoe: false,
+            gas_aoe_radius: 3.0,
+            gas_granted_tags: Vec::new(),
+            gas_cue_tag: kind.cue_tag().into(),
+            gas_event_tag: "Event.Element.Reaction".into(),
+            vfx_enabled: !kind.is_none(),
+            vfx_recipe: String::new(),
+            vfx_scale: 1.0,
+            vfx_offset_y: 0.12,
+            spawn_lightning_arcs: false,
+            debris_count: 0,
+            material_flash_enabled: false,
+            material_tint: kind.color_rgb(),
+            material_emissive_intensity: 0.9,
+            blast_strength: 0.0,
+            blast_radius: 3.6,
+            spark_count: 0,
+            water_splash_volume: 0.0,
+            wind_impulse_strength: 0.0,
+            wind_impulse_radius: 4.0,
+            audio_event: String::new(),
+            audio_file: String::new(),
+            audio_volume: 1.0,
+            camera_shake_amp: 0.0,
+            camera_shake_dur: 0.22,
+            camera_shake_freq: 24.0,
+            rumble_low: 0.0,
+            rumble_high: 0.0,
+            rumble_dur: 0.18,
+            script_hook_tag: String::new(),
+        };
+
+        match kind {
+            ReactionKind::None => {
+                s.vfx_enabled = false;
+            }
+            ReactionKind::Explode => {
+                s.cooldown_sec = 0.35;
+                s.gas_effect_enabled = true;
+                s.gas_duration_policy = ReactionEffectDuration::Instant;
+                s.gas_attribute = "Health".into();
+                s.gas_modifier_op = ReactionModifierOp::Add;
+                s.gas_magnitude = -35.0;
+                s.gas_apply_aoe = true;
+                s.gas_aoe_radius = 3.6;
+                s.vfx_recipe = "blast_fireball".into();
+                s.vfx_scale = 1.65;
+                s.spawn_lightning_arcs = true;
+                s.debris_count = 14;
+                s.blast_strength = 12.0;
+                s.blast_radius = 3.6;
+                s.spark_count = 12;
+                s.wind_impulse_strength = 10.5;
+                s.wind_impulse_radius = 5.2;
+                s.camera_shake_amp = 0.24;
+                s.camera_shake_dur = 0.28;
+                s.camera_shake_freq = 28.0;
+                s.rumble_low = 0.85;
+                s.rumble_high = 0.55;
+                s.rumble_dur = 0.24;
+            }
+            ReactionKind::BurnLevel1 => {
+                s.gas_effect_enabled = true;
+                s.gas_duration_policy = ReactionEffectDuration::Duration;
+                s.gas_duration_sec = 6.0;
+                s.gas_period_sec = 0.5;
+                s.gas_attribute = "Health".into();
+                s.gas_modifier_op = ReactionModifierOp::Add;
+                s.gas_magnitude = -4.0;
+                s.gas_granted_tags = vec!["State.Debuff.Burn".into()];
+                s.vfx_recipe = "fire_ember".into();
+                s.vfx_scale = 0.95;
+                s.spark_count = 4;
+            }
+            ReactionKind::BurnLevel2 => {
+                s.gas_effect_enabled = true;
+                s.gas_duration_policy = ReactionEffectDuration::Duration;
+                s.gas_duration_sec = 6.0;
+                s.gas_period_sec = 0.5;
+                s.gas_attribute = "Health".into();
+                s.gas_modifier_op = ReactionModifierOp::Add;
+                s.gas_magnitude = -9.0;
+                s.gas_granted_tags = vec!["State.Debuff.Burn".into()];
+                s.vfx_recipe = "chem_flame_plume".into();
+                s.vfx_scale = 1.35;
+                s.spark_count = 8;
+                s.wind_impulse_strength = 2.8;
+                s.wind_impulse_radius = 3.0;
+                s.camera_shake_amp = 0.06;
+                s.camera_shake_dur = 0.14;
+            }
+            ReactionKind::Diffuse => {
+                s.cooldown_sec = 0.45;
+                s.vfx_recipe = "chem_flame_plume".into();
+                s.vfx_scale = 1.3;
+                s.spark_count = 8;
+                s.wind_impulse_strength = 6.5;
+                s.wind_impulse_radius = 5.0;
+                s.camera_shake_amp = 0.05;
+                s.camera_shake_dur = 0.16;
+            }
+            ReactionKind::Conduct => {
+                s.cooldown_sec = 0.60;
+                s.gas_effect_enabled = true;
+                s.gas_duration_policy = ReactionEffectDuration::Duration;
+                s.gas_duration_sec = 3.5;
+                s.gas_period_sec = 0.5;
+                s.gas_attribute = "Health".into();
+                s.gas_modifier_op = ReactionModifierOp::Add;
+                s.gas_magnitude = -6.0;
+                s.gas_granted_tags = vec!["State.Debuff.Shocked".into()];
+                s.vfx_recipe = "chem_electric_burst".into();
+                s.vfx_scale = 1.15;
+                s.spawn_lightning_arcs = true;
+                s.camera_shake_amp = 0.05;
+                s.camera_shake_dur = 0.14;
+                s.rumble_low = 0.25;
+                s.rumble_high = 0.65;
+                s.rumble_dur = 0.14;
+            }
+            ReactionKind::Evaporate => {
+                s.secondary_lifetime_sec = 4.2;
+                s.vfx_recipe = "chem_steam_burst".into();
+                s.vfx_scale = 1.15;
+                s.wind_impulse_strength = 2.6;
+                s.wind_impulse_radius = 2.8;
+            }
+            ReactionKind::Extinguish => {
+                s.vfx_recipe = "dust_puff".into();
+                s.vfx_scale = 1.0;
+                s.wind_impulse_strength = 1.6;
+                s.wind_impulse_radius = 2.4;
+            }
+            ReactionKind::Frost => {
+                s.gas_effect_enabled = true;
+                s.gas_duration_policy = ReactionEffectDuration::Duration;
+                s.gas_duration_sec = 7.0;
+                s.gas_attribute = "MoveSpeed".into();
+                s.gas_modifier_op = ReactionModifierOp::Multiply;
+                s.gas_magnitude = 0.65;
+                s.gas_granted_tags = vec!["State.Debuff.Frosted".into()];
+                s.vfx_recipe = "chem_frost_shatter".into();
+                s.vfx_scale = 0.95;
+                s.debris_count = 4;
+            }
+            ReactionKind::Freeze => {
+                s.secondary_lifetime_sec = 16.0;
+                s.gas_effect_enabled = true;
+                s.gas_duration_policy = ReactionEffectDuration::Duration;
+                s.gas_duration_sec = 4.5;
+                s.gas_attribute = "MoveSpeed".into();
+                s.gas_modifier_op = ReactionModifierOp::Multiply;
+                s.gas_magnitude = 0.15;
+                s.gas_granted_tags = vec!["State.Debuff.Frozen".into()];
+                s.vfx_recipe = "chem_frost_shatter".into();
+                s.vfx_scale = 1.25;
+                s.debris_count = 8;
+                s.camera_shake_amp = 0.04;
+                s.camera_shake_dur = 0.12;
+            }
+            ReactionKind::Liquefy => {
+                s.secondary_lifetime_sec = 8.0;
+                s.vfx_recipe = "water_splash".into();
+                s.vfx_scale = 1.05;
+                s.water_splash_volume = 0.24;
+            }
+            ReactionKind::LiquefyAndExtinguish => {
+                s.secondary_lifetime_sec = 12.0;
+                s.vfx_recipe = "chem_steam_burst".into();
+                s.vfx_scale = 1.1;
+                s.water_splash_volume = 0.18;
+            }
+            ReactionKind::Flourish => {
+                s.gas_effect_enabled = true;
+                s.gas_duration_policy = ReactionEffectDuration::Duration;
+                s.gas_duration_sec = 6.0;
+                s.gas_period_sec = 1.0;
+                s.gas_attribute = "Health".into();
+                s.gas_modifier_op = ReactionModifierOp::Add;
+                s.gas_magnitude = 5.0;
+                s.gas_granted_tags = vec!["State.Buff.Flourishing".into()];
+                s.vfx_recipe = "wind_leaves".into();
+                s.vfx_scale = 1.1;
+                s.material_emissive_intensity = 1.1;
+            }
+            ReactionKind::Sow => {
+                s.vfx_recipe = "wind_leaves".into();
+                s.vfx_scale = 0.85;
+                s.debris_count = 4;
+            }
+        }
+        s
+    }
+
+    pub fn sanitize(&mut self) {
+        self.cooldown_sec = self.cooldown_sec.clamp(0.0, 30.0);
+        self.radius_mul = self.radius_mul.clamp(0.1, 5.0);
+        self.duration_mul = self.duration_mul.clamp(0.1, 10.0);
+        self.secondary_lifetime_sec = self.secondary_lifetime_sec.clamp(0.0, 120.0);
+        self.gas_duration_sec = self.gas_duration_sec.clamp(0.1, 300.0);
+        self.gas_period_sec = self.gas_period_sec.clamp(0.0, 60.0);
+        self.gas_max_stacks = self.gas_max_stacks.clamp(1, 99);
+        self.gas_aoe_radius = self.gas_aoe_radius.clamp(0.2, 40.0);
+        self.vfx_scale = self.vfx_scale.clamp(0.1, 6.0);
+        self.vfx_offset_y = self.vfx_offset_y.clamp(-5.0, 10.0);
+        self.debris_count = self.debris_count.min(48);
+        self.material_emissive_intensity = self.material_emissive_intensity.clamp(0.0, 5.0);
+        self.blast_strength = self.blast_strength.clamp(0.0, 80.0);
+        self.blast_radius = self.blast_radius.clamp(0.3, 30.0);
+        self.spark_count = self.spark_count.min(48);
+        self.water_splash_volume = self.water_splash_volume.clamp(0.0, 2.0);
+        self.wind_impulse_strength = self.wind_impulse_strength.clamp(0.0, 40.0);
+        self.wind_impulse_radius = self.wind_impulse_radius.clamp(0.3, 30.0);
+        self.audio_volume = self.audio_volume.clamp(0.0, 2.0);
+        self.camera_shake_amp = self.camera_shake_amp.clamp(0.0, 2.0);
+        self.camera_shake_dur = self.camera_shake_dur.clamp(0.0, 5.0);
+        self.camera_shake_freq = self.camera_shake_freq.clamp(1.0, 60.0);
+        self.rumble_low = self.rumble_low.clamp(0.0, 1.0);
+        self.rumble_high = self.rumble_high.clamp(0.0, 1.0);
+        self.rumble_dur = self.rumble_dur.clamp(0.0, 3.0);
+    }
+}
+
+/// Project-supplied elemental skill, projectile & GAS reaction configuration loaded from
+/// `res://data/element_skills.ron`.
+/// When a project supplies no config file, `engine-element` falls back to canonical defaults.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ElementSkillConfig {
+    #[serde(default)]
+    pub projectiles: std::collections::HashMap<ElementType, ElementProjectileProfile>,
+    #[serde(default)]
+    pub dip_feedback: DipFeedbackConfig,
+    /// Per-reaction GAS GameplayEffect & multi-modal presentation overrides.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reactions: std::collections::BTreeMap<ReactionKind, ReactionSpec>,
+    /// Optional custom overrides for `(target, applied) -> ReactionKind` in the 7×7 reaction matrix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matrix_overrides: Vec<MatrixOverrideRule>,
+}
+
+impl ElementSkillConfig {
+    pub fn from_ron_str(src: &str) -> Result<Self, String> {
+        let mut cfg = ron::from_str::<Self>(src)
+            .map_err(|e| format!("Failed to parse element_skills.ron: {e}"))?;
+        for spec in cfg.reactions.values_mut() {
+            spec.sanitize();
+        }
+        Ok(cfg)
+    }
+
+    pub fn to_ron_pretty(&self) -> Result<String, String> {
+        let pretty = ron::ser::PrettyConfig::new()
+            .depth_limit(6)
+            .separate_tuple_members(true)
+            .enumerate_arrays(false);
+        ron::ser::to_string_pretty(self, pretty)
+            .map_err(|e| format!("Failed to serialize element_skills.ron: {e}"))
+    }
+
+    pub fn profile_for(&self, elem: ElementType) -> ElementProjectileProfile {
+        self.projectiles.get(&elem).cloned().unwrap_or_default()
+    }
+
+    /// Resolve effective `ReactionSpec` for `kind` (authored override or built-in default).
+    pub fn reaction_spec(&self, kind: ReactionKind) -> ReactionSpec {
+        self.reactions
+            .get(&kind)
+            .cloned()
+            .unwrap_or_else(|| ReactionSpec::default_for(kind))
+    }
+
+    /// Get a mutable `ReactionSpec` for editing (inserts canonical default if not yet customized).
+    pub fn reaction_spec_mut(&mut self, kind: ReactionKind) -> &mut ReactionSpec {
+        self.reactions
+            .entry(kind)
+            .or_insert_with(|| ReactionSpec::default_for(kind))
+    }
+
+    /// Reset a single reaction's spec back to canonical built-in defaults.
+    pub fn reset_reaction_spec(&mut self, kind: ReactionKind) {
+        self.reactions.remove(&kind);
+    }
+
+    /// True if `kind` has an explicit authored override differing from `ReactionSpec::default_for`.
+    pub fn is_reaction_customized(&self, kind: ReactionKind) -> bool {
+        self.reactions
+            .get(&kind)
+            .map(|s| *s != ReactionSpec::default_for(kind))
+            .unwrap_or(false)
+    }
+
+    /// Resolve `(target, applied) -> ReactionKind` honoring any user `matrix_overrides`.
+    pub fn resolve_matrix(&self, target: ElementType, applied: ElementType) -> ReactionKind {
+        if let Some(rule) = self
+            .matrix_overrides
+            .iter()
+            .find(|r| r.target == target && r.applied == applied)
+        {
+            return rule.reaction;
+        }
+        crate::matrix::resolve_reaction(target, applied)
+    }
+
+    /// Override a single `(target, applied)` matrix rule (clears override if matching canonical default).
+    pub fn set_matrix_override(
+        &mut self,
+        target: ElementType,
+        applied: ElementType,
+        reaction: ReactionKind,
+    ) {
+        let canonical = crate::matrix::resolve_reaction(target, applied);
+        self.matrix_overrides
+            .retain(|r| !(r.target == target && r.applied == applied));
+        if reaction != canonical {
+            self.matrix_overrides.push(MatrixOverrideRule {
+                target,
+                applied,
+                reaction,
+            });
+        }
+    }
+
+    /// True if `(target, applied)` differs from the canonical built-in 7×7 matrix.
+    pub fn is_matrix_overridden(&self, target: ElementType, applied: ElementType) -> bool {
+        self.matrix_overrides
+            .iter()
+            .any(|r| r.target == target && r.applied == applied)
+    }
 }
 
 /// Structured audit record of a triggered elemental reaction (displayed in Studio's Element Debugger & Luau HUD).
@@ -936,6 +1884,9 @@ pub struct ReactionEventRecord {
     pub world_pos: [f32; 3],
     pub target_solidified: bool,
     pub detail: String,
+    /// Compact trace of dispatched GAS & multi-modal presentation hooks (VFX, GAS GE, Blast, Audio, Shake, etc.).
+    #[serde(default)]
+    pub presentation_summary: String,
 }
 
 /// Cached rest transform captured at Play start so procedural Wind sway on `Light` objects

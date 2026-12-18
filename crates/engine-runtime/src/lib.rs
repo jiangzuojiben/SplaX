@@ -10,6 +10,7 @@ pub mod lighting_harness;
 pub mod living_fx_bridge;
 pub mod mpm_builder;
 pub mod native_plugins;
+pub mod physics_bridge;
 pub mod recorder;
 pub mod rpc;
 pub mod schedule;
