@@ -39,10 +39,28 @@ use engine_runtime::host::EngineHost;
 use engine_splat::sdf::SdfShape;
 use engine_splat::types::unpack_rgb_ramp;
 use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+use engine_vfs::Vfs;
 use engine_vfx::VfxSimulator;
 use glam::Vec3;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Lightweight non-GPU view borrowed from `EngineHost` so the preview sandbox can be
+/// rendered and tested identically with or without a live GPU device.
+#[derive(Copy, Clone)]
+pub struct ElementPreviewHostView<'a> {
+    pub vfx: &'a VfxSimulator,
+    pub vfs: Option<&'a dyn Vfs>,
+}
+
+impl<'a> ElementPreviewHostView<'a> {
+    pub fn from_host(host: &'a EngineHost) -> Self {
+        Self {
+            vfx: &host.vfx,
+            vfs: Some(host.project.vfs.as_ref()),
+        }
+    }
+}
 
 const DEFAULT_LOOP_INTERVAL_SEC: f32 = 3.2;
 
@@ -190,13 +208,39 @@ impl ElementReactionPreview {
         cfg: &ElementSkillConfig,
         actions: &mut ElementDebugActions,
     ) {
-        self.setup_and_fire(host, cfg, actions);
+        self.replay_with_view(ElementPreviewHostView::from_host(host), cfg, actions);
+    }
+
+    pub fn replay_with_view(
+        &mut self,
+        view: ElementPreviewHostView<'_>,
+        cfg: &ElementSkillConfig,
+        actions: &mut ElementDebugActions,
+    ) {
+        self.setup_and_fire(view, cfg, actions);
     }
 
     /// Synchronize sandbox subject & config, advance simulation by `dt`, and trigger auto-loop.
     pub fn sync_and_step(
         &mut self,
         host: &EngineHost,
+        cfg: &ElementSkillConfig,
+        desired_subject: PreviewSubject,
+        dt: f32,
+        actions: &mut ElementDebugActions,
+    ) {
+        self.sync_and_step_with_view(
+            ElementPreviewHostView::from_host(host),
+            cfg,
+            desired_subject,
+            dt,
+            actions,
+        );
+    }
+
+    pub fn sync_and_step_with_view(
+        &mut self,
+        view: ElementPreviewHostView<'_>,
         cfg: &ElementSkillConfig,
         desired_subject: PreviewSubject,
         dt: f32,
@@ -211,7 +255,7 @@ impl ElementReactionPreview {
         if needs_rebuild {
             self.last_config_hash = cfg_hash;
             self.last_subject = Some(desired_subject);
-            self.setup_and_fire(host, cfg, actions);
+            self.setup_and_fire(view, cfg, actions);
             return;
         }
 
@@ -252,7 +296,7 @@ impl ElementReactionPreview {
             global_wind,
             sandbox_raycast,
         );
-        self.consume_elemental_output(host, elem_out, actions);
+        self.consume_elemental_output(view, elem_out, actions);
 
         // Advance GAS ticks on every entity with AbilitySystemComp (DoT / HoT / duration expiry!)
         let ids: Vec<EntityId> = self.world.entity_ids().to_vec();
@@ -295,13 +339,13 @@ impl ElementReactionPreview {
             _ => DEFAULT_LOOP_INTERVAL_SEC,
         };
         if self.auto_loop && self.elapsed_cycle >= cycle_len {
-            self.setup_and_fire(host, cfg, actions);
+            self.setup_and_fire(view, cfg, actions);
         }
     }
 
     fn setup_and_fire(
         &mut self,
-        host: &EngineHost,
+        view: ElementPreviewHostView<'_>,
         cfg: &ElementSkillConfig,
         actions: &mut ElementDebugActions,
     ) {
@@ -322,12 +366,12 @@ impl ElementReactionPreview {
         self.initialized = true;
 
         // Preload any custom VFX recipes already registered on the main host
-        for (name, rec) in &host.vfx.recipes {
+        for (name, rec) in &view.vfx.recipes {
             if !self.vfx.recipes.contains_key(name) {
                 self.vfx.recipes.insert(name.clone(), rec.clone());
             }
         }
-        for (name, sys) in &host.vfx.systems {
+        for (name, sys) in &view.vfx.systems {
             if !self.vfx.systems.contains_key(name) {
                 self.vfx.systems.insert(name.clone(), sys.clone());
             }
@@ -361,8 +405,7 @@ impl ElementReactionPreview {
             }
         }
 
-        self.snapshot_initial_hp();
-        self.consume_elemental_output(host, out, actions);
+        self.consume_elemental_output(view, out, actions);
         self.detect_hp_popups();
     }
 
@@ -628,6 +671,8 @@ impl ElementReactionPreview {
 
         init_elemental_world_for_play(&mut self.world, &mut self.elem_state);
         self.elem_state.skill_config = cfg.clone();
+        // Snapshot initial HP *before* triggering the reaction so instant damage/heal popups fire immediately!
+        self.snapshot_initial_hp();
 
         if let Some((target, applied, src, wind)) = trigger_pair {
             let fired = apply_element_to_entity(
@@ -727,6 +772,7 @@ impl ElementReactionPreview {
 
         init_elemental_world_for_play(&mut self.world, &mut self.elem_state);
         self.elem_state.skill_config = cfg.clone();
+        self.snapshot_initial_hp();
 
         // Trigger dip absorption orbs into the caster
         let _ = brush_dip(&mut self.world, &mut self.elem_state, caster, dip_src, None, out);
@@ -830,7 +876,7 @@ impl ElementReactionPreview {
 
     fn consume_elemental_output(
         &mut self,
-        host: &EngineHost,
+        view: ElementPreviewHostView<'_>,
         elem_out: ElementalStepOutput,
         actions: &mut ElementDebugActions,
     ) {
@@ -847,11 +893,13 @@ impl ElementReactionPreview {
                 continue;
             }
             if self.vfx.resolve_recipe(recipe).is_none() && !self.vfx.systems.contains_key(recipe) {
-                if let Ok(src) = host.project.vfs.read_res_string(recipe) {
-                    if let Ok(parsed) = engine_vfx::VfxRecipeAsset::from_ron(&src) {
-                        self.vfx.recipes.insert(recipe.to_string(), parsed);
-                    } else if let Ok(sys) = engine_vfx::VfxSystemAsset::from_ron(&src) {
-                        self.vfx.systems.insert(recipe.to_string(), sys);
+                if let Some(vfs) = view.vfs {
+                    if let Ok(src) = vfs.read_res_string(recipe) {
+                        if let Ok(parsed) = engine_vfx::VfxRecipeAsset::from_ron(&src) {
+                            self.vfx.recipes.insert(recipe.to_string(), parsed);
+                        } else if let Ok(sys) = engine_vfx::VfxSystemAsset::from_ron(&src) {
+                            self.vfx.systems.insert(recipe.to_string(), sys);
+                        }
                     }
                 }
             }
@@ -994,18 +1042,41 @@ impl ElementReactionPreview {
     }
 
     /// Draw the interactive 3D preview toolbar + viewport canvas (works both embedded and popped out!).
+    /// Pass `Some(h)` for a fixed-height embedded viewport, or `None` inside a resizable window to
+    /// fill the exact remaining height after the toolbar with zero layout drift.
     pub fn draw_viewport(
         &mut self,
         ui: &mut egui::Ui,
         host: &EngineHost,
         cfg: &ElementSkillConfig,
         desired_subject: PreviewSubject,
-        height: f32,
+        height: Option<f32>,
+        is_popout: bool,
+        actions: &mut ElementDebugActions,
+    ) {
+        self.draw_viewport_with_view(
+            ui,
+            ElementPreviewHostView::from_host(host),
+            cfg,
+            desired_subject,
+            height,
+            is_popout,
+            actions,
+        );
+    }
+
+    pub fn draw_viewport_with_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: ElementPreviewHostView<'_>,
+        cfg: &ElementSkillConfig,
+        desired_subject: PreviewSubject,
+        height: Option<f32>,
         is_popout: bool,
         actions: &mut ElementDebugActions,
     ) {
         let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.05);
-        self.sync_and_step(host, cfg, desired_subject, dt, actions);
+        self.sync_and_step_with_view(view, cfg, desired_subject, dt, actions);
         if !self.paused {
             ui.ctx().request_repaint();
         }
@@ -1017,7 +1088,7 @@ impl ElementReactionPreview {
                 .small_button(t("elem_debug.preview.replay") /* ↻ Replay */)
                 .clicked()
             {
-                self.replay(host, cfg, actions);
+                self.replay_with_view(view, cfg, actions);
             }
             if ui
                 .small_button(if self.paused {
@@ -1066,26 +1137,26 @@ impl ElementReactionPreview {
                 self.reset_camera();
             }
 
-            if !is_popout {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button(t("elem_debug.preview.popout") /* 🗗 Pop-Out Window */)
-                        .on_hover_text(
-                            t("elem_debug.preview.popout_tip") /* Open a dedicated resizable floating Reaction Preview Window */,
-                        )
-                        .clicked()
-                    {
-                        self.popout_open = true;
-                    }
-                });
+            if !is_popout
+                && ui
+                    .small_button(t("elem_debug.preview.popout") /* 🗗 Pop-Out Window */)
+                    .on_hover_text(
+                        t("elem_debug.preview.popout_tip") /* Open a dedicated resizable floating Reaction Preview Window */,
+                    )
+                    .clicked()
+            {
+                self.popout_open = true;
             }
         });
 
         ui.add_space(3.0);
 
         // ── 3D Interactive Viewport Canvas ──
-        let w = ui.available_width().max(200.0);
-        let h = height.max(150.0);
+        let w = ui.available_width().clamp(160.0, 2400.0);
+        let h = match height {
+            Some(fixed) => fixed.max(140.0),
+            None => ui.available_height().clamp(160.0, 2000.0),
+        };
         let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
 
         // Interactive Orbit / Pan / Zoom camera controls
@@ -1107,7 +1178,7 @@ impl ElementReactionPreview {
             }
         }
         if resp.double_clicked() {
-            self.replay(host, cfg, actions);
+            self.replay_with_view(view, cfg, actions);
         }
 
         self.paint_sandbox_3d(ui, rect);
@@ -1758,6 +1829,22 @@ pub fn draw_element_preview_floating_window(
     state: &mut ElementDebugPanelState,
     actions: &mut ElementDebugActions,
 ) {
+    draw_element_preview_floating_window_with_view(
+        ctx,
+        ElementPreviewHostView::from_host(host),
+        &host.element_skill_config,
+        state,
+        actions,
+    );
+}
+
+pub fn draw_element_preview_floating_window_with_view(
+    ctx: &egui::Context,
+    view: ElementPreviewHostView<'_>,
+    cfg: &ElementSkillConfig,
+    state: &mut ElementDebugPanelState,
+    actions: &mut ElementDebugActions,
+) {
     if !state.preview.popout_open {
         return;
     }
@@ -1775,6 +1862,7 @@ pub fn draw_element_preview_floating_window(
     .open(&mut open)
     .resizable(true)
     .collapsible(true)
+    .default_pos(pos2(120.0, 90.0))
     .default_size(vec2(540.0, 420.0))
     .min_size(vec2(340.0, 260.0))
     .show(ctx, |ui| {
@@ -1802,9 +1890,25 @@ pub fn draw_element_preview_floating_window(
             }
             ui.separator();
             if !is_proj_mode {
+                if ui.small_button("◀").clicked() {
+                    let idx = ReactionKind::ACTIVE
+                        .iter()
+                        .position(|&r| r == state.selected_reaction)
+                        .unwrap_or(0);
+                    let prev = (idx + ReactionKind::ACTIVE.len() - 1) % ReactionKind::ACTIVE.len();
+                    state.selected_reaction = ReactionKind::ACTIVE[prev];
+                }
+                if ui.small_button("▶").clicked() {
+                    let idx = ReactionKind::ACTIVE
+                        .iter()
+                        .position(|&r| r == state.selected_reaction)
+                        .unwrap_or(0);
+                    let next = (idx + 1) % ReactionKind::ACTIVE.len();
+                    state.selected_reaction = ReactionKind::ACTIVE[next];
+                }
                 egui::ComboBox::from_id_salt("elem_preview_win_reaction_pick")
                     .selected_text(reaction_short_label(state.selected_reaction))
-                    .width(120.0)
+                    .width(142.0)
                     .show_ui(ui, |ui| {
                         for &rk in &ReactionKind::ACTIVE {
                             ui.selectable_value(
@@ -1815,6 +1919,22 @@ pub fn draw_element_preview_floating_window(
                         }
                     });
             } else {
+                if ui.small_button("◀").clicked() {
+                    let idx = ElementType::ACTIVE
+                        .iter()
+                        .position(|&e| e == state.selected_skill_element)
+                        .unwrap_or(0);
+                    let prev = (idx + ElementType::ACTIVE.len() - 1) % ElementType::ACTIVE.len();
+                    state.selected_skill_element = ElementType::ACTIVE[prev];
+                }
+                if ui.small_button("▶").clicked() {
+                    let idx = ElementType::ACTIVE
+                        .iter()
+                        .position(|&e| e == state.selected_skill_element)
+                        .unwrap_or(0);
+                    let next = (idx + 1) % ElementType::ACTIVE.len();
+                    state.selected_skill_element = ElementType::ACTIVE[next];
+                }
                 egui::ComboBox::from_id_salt("elem_preview_win_elem_pick")
                     .selected_text(elem_short_label(state.selected_skill_element))
                     .width(96.0)
@@ -1835,13 +1955,12 @@ pub fn draw_element_preview_floating_window(
             ElementDebugSubTab::Skills => PreviewSubject::Projectile(state.selected_skill_element),
             _ => PreviewSubject::Reaction(state.selected_reaction),
         };
-        let avail_h = (ui.available_height() - 32.0).max(200.0);
-        state.preview.draw_viewport(
+        state.preview.draw_viewport_with_view(
             ui,
-            host,
-            &host.element_skill_config,
+            view,
+            cfg,
             cur_subject,
-            avail_h,
+            None,
             true,
             actions,
         );
@@ -1947,11 +2066,26 @@ fn sandbox_raycast(
     best
 }
 
+/// Deterministic configuration fingerprint independent of `HashMap` iteration order.
 fn hash_skill_config(cfg: &ElementSkillConfig) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    if let Ok(s) = ron::to_string(cfg) {
+    if let Ok(s) = ron::to_string(&cfg.dip_feedback) {
         s.hash(&mut h);
+    }
+    if let Ok(s) = ron::to_string(&cfg.reactions) {
+        s.hash(&mut h);
+    }
+    if let Ok(s) = ron::to_string(&cfg.matrix_overrides) {
+        s.hash(&mut h);
+    }
+    for &elem in &ElementType::ALL {
+        if let Some(prof) = cfg.projectiles.get(&elem) {
+            elem.hash(&mut h);
+            if let Ok(s) = ron::to_string(prof) {
+                s.hash(&mut h);
+            }
+        }
     }
     h.finish()
 }

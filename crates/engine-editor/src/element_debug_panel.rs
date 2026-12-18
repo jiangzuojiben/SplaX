@@ -14,7 +14,7 @@
 //!    an entity's `ElementalComp` traits in both Edit and Play modes.
 //! 5. **Reaction Audit Log (`Log`)**: live event stream with dispatched GAS & presentation trace pills.
 
-use crate::element_preview::{ElementReactionPreview, PreviewSubject};
+use crate::element_preview::{ElementPreviewHostView, ElementReactionPreview, PreviewSubject};
 use crate::gizmos::Projector;
 use crate::i18n::{UiLanguage, current_language, t, tf};
 use crate::theme;
@@ -23,14 +23,59 @@ use engine_core::camera::OrbitCamera;
 use engine_ecs::components::{EffectiveActive, EntityId, Name, Parent};
 use engine_ecs::world::GameWorld;
 use engine_element::{
-    ElementBrushComp, ElementSkillConfig, ElementType, ElementalComp, ProjectileMotionStyle,
-    ProjectileShapeKind, ProjectileSpreadPattern, ReactionEffectDuration, ReactionKind,
-    ReactionModifierOp, WeightClass, entity_world_pos,
+    ElementBrushComp, ElementSkillConfig, ElementType, ElementalComp, ElementalRuntimeState,
+    ProjectileMotionStyle, ProjectileShapeKind, ProjectileSpreadPattern, ReactionEffectDuration,
+    ReactionKind, ReactionModifierOp, WeightClass, entity_world_pos,
 };
 use engine_gas::AbilitySystemComp;
 use engine_runtime::host::EngineHost;
+use engine_vfs::Vfs;
+use engine_vfx::VfxSimulator;
 use glam::Vec3;
 use std::collections::HashMap;
+
+/// Non-GPU read-only host snapshot borrowed from `EngineHost`, enabling identical rendering
+/// inside Studio and inside headless `egui` + `egui_dock` UI interaction tests.
+#[derive(Copy, Clone)]
+pub struct ElementDebugHostView<'a> {
+    pub is_playing: bool,
+    pub world: &'a GameWorld,
+    pub skill_config: &'a ElementSkillConfig,
+    pub skill_config_dirty: bool,
+    pub element_runtime: &'a ElementalRuntimeState,
+    pub vfx: &'a VfxSimulator,
+    pub vfs: Option<&'a dyn Vfs>,
+}
+
+impl<'a> ElementDebugHostView<'a> {
+    pub fn from_host(host: &'a EngineHost) -> Self {
+        Self {
+            is_playing: host.mode.is_playing(),
+            world: host.active_world(),
+            skill_config: &host.element_skill_config,
+            skill_config_dirty: host.element_skill_config_dirty,
+            element_runtime: &host.element_runtime,
+            vfx: &host.vfx,
+            vfs: Some(host.project.vfs.as_ref()),
+        }
+    }
+
+    pub fn preview_view(&self) -> ElementPreviewHostView<'a> {
+        ElementPreviewHostView {
+            vfx: self.vfx,
+            vfs: self.vfs,
+        }
+    }
+}
+
+fn select_reaction(state: &mut ElementDebugPanelState, kind: ReactionKind) {
+    if state.selected_reaction != kind {
+        state.selected_reaction = kind;
+        state.req_tag_draft.clear();
+        state.blk_tag_draft.clear();
+        state.grant_tag_draft.clear();
+    }
+}
 
 const BUILTIN_VFX_RECIPES: &[&str] = &[
     "",
@@ -220,9 +265,25 @@ pub fn draw_element_debugger_panel(
     selected_entity: Option<EntityId>,
     actions: &mut ElementDebugActions,
 ) {
-    let is_playing = host.mode.is_playing();
-    let world = host.active_world();
-    let mut cfg = host.element_skill_config.clone();
+    draw_element_debugger_panel_with_view(
+        ui,
+        ElementDebugHostView::from_host(host),
+        state,
+        selected_entity,
+        actions,
+    );
+}
+
+pub fn draw_element_debugger_panel_with_view(
+    ui: &mut egui::Ui,
+    host: ElementDebugHostView<'_>,
+    state: &mut ElementDebugPanelState,
+    selected_entity: Option<EntityId>,
+    actions: &mut ElementDebugActions,
+) {
+    let is_playing = host.is_playing;
+    let world = host.world;
+    let mut cfg = host.skill_config.clone();
     let mut cfg_dirty = false;
 
     // ── Header Control Strip ──
@@ -285,7 +346,7 @@ pub fn draw_element_debugger_panel(
         }
 
         ui.separator();
-        if host.element_skill_config_dirty {
+        if host.skill_config_dirty {
             ui.label(
                 RichText::new(t("elem_debug.config.unsaved") /* ● Unsaved */)
                     .size(10.5)
@@ -369,7 +430,7 @@ pub fn draw_element_debugger_panel(
             )
             .fill(if active { col } else { theme::BG_CARD })
             .stroke(Stroke::new(
-                1.0,
+                1.0_f32,
                 col.linear_multiply(if active { 1.0 } else { 0.45 }),
             ));
             if ui.add(btn).clicked() {
@@ -478,7 +539,7 @@ pub fn draw_element_debugger_panel(
 
 fn draw_reaction_orchestrator_tab(
     ui: &mut egui::Ui,
-    host: &EngineHost,
+    host: ElementDebugHostView<'_>,
     cfg: &mut ElementSkillConfig,
     is_playing: bool,
     state: &mut ElementDebugPanelState,
@@ -486,235 +547,440 @@ fn draw_reaction_orchestrator_tab(
     actions: &mut ElementDebugActions,
 ) -> bool {
     let mut changed = false;
-    let avail_w = ui.available_width();
-    let list_w = (avail_w * 0.28).clamp(138.0, 200.0);
+    let avail_w = ui.available_width().max(240.0);
+    let avail_h = ui.available_height().max(160.0);
 
-    ui.horizontal_top(|ui| {
-        // ── Left Sidebar: All 13 Active Reactions ──
-        ui.vertical(|ui| {
-            ui.set_width(list_w);
-            ui.label(
-                RichText::new(t("elem_debug.orch.list_title") /* Reactions (13) */)
-                    .size(11.0)
-                    .strong()
-                    .color(theme::TEXT_MUTED),
+    // Responsive split:
+    // - Wide dock (`>= 560px`): dedicated bounded two-column layout (left 13-reaction list + right inspector).
+    // - Narrow dock (`< 560px`, e.g. right-side Inspector pane): full-width 13-reaction quick-select strip
+    //   on top + full-width inspector below so the reaction list is NEVER clipped or pushed off-screen.
+    if avail_w >= 560.0 {
+        let list_w = (avail_w * 0.27).clamp(184.0, 236.0);
+        let right_w = (avail_w - list_w - 14.0).max(260.0);
+
+        ui.horizontal_top(|ui| {
+            // ── Left Sidebar: All 13 Active Reactions (bounded width + height) ──
+            ui.allocate_ui_with_layout(
+                Vec2::new(list_w, avail_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                    ui.label(
+                        RichText::new(t("elem_debug.orch.list_title") /* Reactions (13) */)
+                            .size(11.0)
+                            .strong()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(3.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("elem_orch_reaction_list")
+                        .auto_shrink([false, false])
+                        .drag_to_scroll(false)
+                        .show(ui, |ui| {
+                            for &kind in &ReactionKind::ACTIVE {
+                                changed |= draw_reaction_list_row(ui, host, cfg, state, kind);
+                                ui.add_space(3.0);
+                            }
+                        });
+                },
             );
-            ui.add_space(3.0);
-            egui::ScrollArea::vertical()
-                .id_salt("elem_orch_reaction_list")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
+
+            ui.separator();
+
+            // ── Right Inspector: GAS & Multi-Modal Presentation Authoring (bounded) ──
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, avail_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                    changed |= draw_reaction_inspector_column(
+                        ui,
+                        host,
+                        cfg,
+                        is_playing,
+                        state,
+                        selected_entity,
+                        actions,
+                    );
+                },
+            );
+        });
+    } else {
+        // ── Narrow Mode: Compact Top Reaction Selector (Prev/Combo/Next + 13 Clickable Pills) ──
+        egui::Frame::NONE
+            .fill(theme::BG_CARD)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::symmetric(6, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("elem_debug.orch.list_title") /* Reactions (13) */)
+                            .size(10.5)
+                            .strong()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    if ui.small_button("◀").clicked() {
+                        let idx = ReactionKind::ACTIVE
+                            .iter()
+                            .position(|&r| r == state.selected_reaction)
+                            .unwrap_or(0);
+                        let prev = (idx + ReactionKind::ACTIVE.len() - 1) % ReactionKind::ACTIVE.len();
+                        select_reaction(state, ReactionKind::ACTIVE[prev]);
+                    }
+                    if ui.small_button("▶").clicked() {
+                        let idx = ReactionKind::ACTIVE
+                            .iter()
+                            .position(|&r| r == state.selected_reaction)
+                            .unwrap_or(0);
+                        let next = (idx + 1) % ReactionKind::ACTIVE.len();
+                        select_reaction(state, ReactionKind::ACTIVE[next]);
+                    }
+                    let mut picked = state.selected_reaction;
+                    egui::ComboBox::from_id_salt("elem_orch_compact_reaction_pick")
+                        .selected_text(reaction_short_label(picked))
+                        .width((ui.available_width() - 8.0).clamp(96.0, 170.0))
+                        .show_ui(ui, |ui| {
+                            for &rk in &ReactionKind::ACTIVE {
+                                if ui
+                                    .selectable_value(&mut picked, rk, reaction_short_label(rk))
+                                    .changed()
+                                {
+                                    select_reaction(state, picked);
+                                }
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                     for &kind in &ReactionKind::ACTIVE {
                         let spec_ro = cfg.reaction_spec(kind);
                         let is_sel = state.selected_reaction == kind;
                         let [r, g, b] = kind.color_rgb();
                         let col = Color32::from_rgb(r, g, b);
                         let custom = cfg.is_reaction_customized(kind);
-                        let count = host
-                            .element_runtime
-                            .reaction_counts
-                            .get(&kind)
-                            .copied()
-                            .unwrap_or(0);
-
+                        let label_txt = if custom {
+                            format!("{} ●", reaction_short_label(kind))
+                        } else {
+                            reaction_short_label(kind).to_string()
+                        };
+                        let text_col = if !spec_ro.enabled {
+                            theme::TEXT_MUTED
+                        } else if is_sel {
+                            Color32::from_rgb(14, 16, 20)
+                        } else {
+                            col
+                        };
                         let fill = if is_sel {
-                            Color32::from_rgba_unmultiplied(r, g, b, 52)
+                            col
                         } else if !spec_ro.enabled {
                             Color32::from_rgba_unmultiplied(30, 32, 38, 120)
                         } else {
-                            theme::BG_CARD
+                            Color32::from_rgba_unmultiplied(r, g, b, 24)
                         };
-                        let stroke = if is_sel {
-                            Stroke::new(1.5, col)
-                        } else {
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 55))
-                        };
-
-                        egui::Frame::NONE
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(4.0)
-                            .inner_margin(egui::Margin::symmetric(6, 4))
-                            .show(ui, |ui| {
-                                ui.set_min_width(list_w - 18.0);
-                                ui.horizontal(|ui| {
-                                    let mut en = spec_ro.enabled;
-                                    if ui.checkbox(&mut en, "").changed() {
-                                        cfg.reaction_spec_mut(kind).enabled = en;
-                                        changed = true;
-                                    }
-                                    let title_col = if !spec_ro.enabled {
-                                        theme::TEXT_MUTED
-                                    } else if is_sel {
-                                        Color32::WHITE
-                                    } else {
-                                        col
-                                    };
-                                    let resp = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(reaction_short_label(kind))
-                                                .size(11.5)
-                                                .strong()
-                                                .color(title_col),
-                                        )
-                                        .sense(egui::Sense::click()),
-                                    );
-                                    if resp.clicked() {
-                                        state.selected_reaction = kind;
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if count > 0 {
-                                                draw_small_tag(
-                                                    ui,
-                                                    &format!("×{count}"),
-                                                    theme::PLAY_GREEN,
-                                                );
-                                            }
-                                            if custom {
-                                                ui.label(
-                                                    RichText::new("●")
-                                                        .size(9.0)
-                                                        .color(Color32::from_rgb(245, 190, 72)),
-                                                );
-                                            }
-                                        },
-                                    );
-                                });
-                                // Compact active-channel indicator strip
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
-                                    if spec_ro.gas_effect_enabled {
-                                        draw_small_tag(
-                                            ui,
-                                            "GAS",
-                                            Color32::from_rgb(112, 232, 152),
-                                        );
-                                    }
-                                    if spec_ro.vfx_enabled && !spec_ro.vfx_recipe.is_empty() {
-                                        draw_small_tag(
-                                            ui,
-                                            "VFX",
-                                            Color32::from_rgb(116, 196, 255),
-                                        );
-                                    }
-                                    if spec_ro.blast_strength > 1e-3
-                                        || spec_ro.wind_impulse_strength > 1e-3
-                                    {
-                                        draw_small_tag(
-                                            ui,
-                                            "PHY",
-                                            Color32::from_rgb(255, 174, 86),
-                                        );
-                                    }
-                                    if !spec_ro.audio_event.is_empty()
-                                        || !spec_ro.audio_file.is_empty()
-                                    {
-                                        draw_small_tag(
-                                            ui,
-                                            "SFX",
-                                            Color32::from_rgb(218, 156, 255),
-                                        );
-                                    }
-                                    if spec_ro.camera_shake_amp > 1e-4 {
-                                        draw_small_tag(
-                                            ui,
-                                            "CAM",
-                                            Color32::from_rgb(255, 126, 146),
-                                        );
-                                    }
-                                });
-                            });
-                        ui.add_space(3.0);
+                        let btn = egui::Button::new(
+                            RichText::new(label_txt).size(10.5).strong().color(text_col),
+                        )
+                        .fill(fill)
+                        .stroke(Stroke::new(
+                            if is_sel { 1.4_f32 } else { 1.0_f32 },
+                            col.linear_multiply(if is_sel { 1.0 } else { 0.55 }),
+                        ));
+                        let resp = ui
+                            .add(btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(reaction_description(kind));
+                        if resp.clicked() {
+                            select_reaction(state, kind);
+                        }
                     }
                 });
-        });
+            });
 
-        ui.separator();
+        ui.add_space(4.0);
+        let rem_h = ui.available_height().max(140.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(avail_w, rem_h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                changed |= draw_reaction_inspector_column(
+                    ui,
+                    host,
+                    cfg,
+                    is_playing,
+                    state,
+                    selected_entity,
+                    actions,
+                );
+            },
+        );
+    }
 
-        // ── Right Inspector: GAS & Multi-Modal Presentation Authoring ──
-        ui.vertical(|ui| {
-            let kind = state.selected_reaction;
-            let [r, g, b] = kind.color_rgb();
-            let accent = Color32::from_rgb(r, g, b);
-            let mut spec = cfg.reaction_spec(kind);
-            let mut spec_changed = false;
+    changed
+}
 
-            // Header Banner
-            egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(r, g, b, 28))
-                .stroke(Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(r, g, b, 110),
-                ))
+/// Render a single row in the 13-reaction sidebar:
+/// - Left: non-overlapping `[✓]` enable/disable checkbox.
+/// - Right: 100%-area clickable card with instant hover feedback, pointing-hand cursor,
+///   selected accent stripe, and active channel pills (`GAS`/`VFX`/`PHY`/`SFX`/`CAM`).
+fn draw_reaction_list_row(
+    ui: &mut egui::Ui,
+    host: ElementDebugHostView<'_>,
+    cfg: &mut ElementSkillConfig,
+    state: &mut ElementDebugPanelState,
+    kind: ReactionKind,
+) -> bool {
+    let mut changed = false;
+    let spec_ro = cfg.reaction_spec(kind);
+    let is_sel = state.selected_reaction == kind;
+    let [r, g, b] = kind.color_rgb();
+    let col = Color32::from_rgb(r, g, b);
+    let custom = cfg.is_reaction_customized(kind);
+    let count = host
+        .element_runtime
+        .reaction_counts
+        .get(&kind)
+        .copied()
+        .unwrap_or(0);
+
+    ui.push_id(kind, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            // Non-overlapping enable/disable toggle on the left, aligned with the card title row
+            let mut en = spec_ro.enabled;
+            ui.vertical(|ui| {
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(&mut en, "")
+                    .on_hover_text(t("elem_debug.orch.enable_reaction") /* Enabled */)
+                    .changed()
+                {
+                    cfg.reaction_spec_mut(kind).enabled = en;
+                    changed = true;
+                }
+            });
+
+            // Full-width clickable reaction card on the right (ZERO inner interactive widgets!)
+            let card_w = (ui.available_width() - 2.0).max(96.0);
+            let card_id = ui.make_persistent_id(("elem_reaction_card", kind));
+
+            let mut prepared = egui::Frame::NONE
                 .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(reaction_short_label(kind))
-                                .size(14.0)
-                                .strong()
-                                .color(accent),
-                        );
-                        ui.label(
-                            RichText::new(format!("({})", kind.as_str()))
-                                .size(10.5)
-                                .color(theme::TEXT_MUTED),
-                        );
-                        spec_changed |= ui
-                            .checkbox(
-                                &mut spec.enabled,
-                                t("elem_debug.orch.enable_reaction") /* Enabled */,
-                            )
-                            .changed();
+                .inner_margin(egui::Margin {
+                    left: 8,
+                    right: 6,
+                    top: 4,
+                    bottom: 4,
+                })
+                .begin(ui);
+            {
+                let cui = &mut prepared.content_ui;
+                let inner_w = (card_w - 14.0).max(76.0);
+                cui.set_min_width(inner_w);
+                cui.set_max_width(inner_w);
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button(t("elem_debug.orch.reset_one") /* Reset Default */)
-                                .clicked()
-                            {
-                                cfg.reset_reaction_spec(kind);
-                                changed = true;
-                            }
-                            let preview_btn = egui::Button::new(
-                                RichText::new(
-                                    t("elem_debug.orch.preview_btn") /* ▶ Preview FX & GAS */,
-                                )
+                let title_col = if !spec_ro.enabled {
+                    theme::TEXT_MUTED
+                } else if is_sel {
+                    Color32::WHITE
+                } else {
+                    col
+                };
+
+                cui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(reaction_short_label(kind))
                                 .size(11.5)
                                 .strong()
-                                .color(Color32::from_rgb(14, 18, 22)),
-                            )
-                            .fill(if is_playing {
-                                accent
-                            } else {
-                                Color32::from_rgb(100, 108, 120)
-                            });
-                            if ui
-                                .add(preview_btn)
-                                .on_hover_text(
-                                    t("elem_debug.orch.preview_tip") /* Immediately fires this reaction's full GAS effect, VFX, lightning arcs, micro-debris, blast, wind, audio & camera shake in Play mode (on selected entity or in front of the camera). */,
-                                )
-                                .clicked()
-                            {
-                                if is_playing {
-                                    actions.preview_reaction = Some((kind, selected_entity));
-                                } else {
-                                    actions.start_play = true;
-                                }
-                            }
-                        });
-                    });
-                    ui.label(
-                        RichText::new(reaction_description(kind))
-                            .size(11.0)
-                            .color(theme::TEXT_SECONDARY),
+                                .color(title_col),
+                        )
+                        .selectable(false),
                     );
+                    if count > 0 {
+                        draw_small_tag(ui, &format!("×{count}"), theme::PLAY_GREEN);
+                    }
+                    if custom {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("●")
+                                    .size(9.0)
+                                    .color(Color32::from_rgb(245, 190, 72)),
+                            )
+                            .selectable(false),
+                        );
+                    }
                 });
 
-            ui.add_space(4.0);
+                // Compact active-channel indicator strip (non-interactive pills so entire card clicks cleanly)
+                cui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+                    if spec_ro.gas_effect_enabled {
+                        draw_small_tag(ui, "GAS", Color32::from_rgb(112, 232, 152));
+                    }
+                    if spec_ro.vfx_enabled && !spec_ro.vfx_recipe.is_empty() {
+                        draw_small_tag(ui, "VFX", Color32::from_rgb(116, 196, 255));
+                    }
+                    if spec_ro.blast_strength > 1e-3 || spec_ro.wind_impulse_strength > 1e-3 {
+                        draw_small_tag(ui, "PHY", Color32::from_rgb(255, 174, 86));
+                    }
+                    if !spec_ro.audio_event.is_empty() || !spec_ro.audio_file.is_empty() {
+                        draw_small_tag(ui, "SFX", Color32::from_rgb(218, 156, 255));
+                    }
+                    if spec_ro.camera_shake_amp > 1e-4 {
+                        draw_small_tag(ui, "CAM", Color32::from_rgb(255, 126, 146));
+                    }
+                });
+            }
 
+            let space_resp = prepared.allocate_space(ui);
+            let card_rect = space_resp.rect;
+            let card_resp = ui
+                .interact(card_rect, card_id, egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(reaction_description(kind));
+
+            let hovered = card_resp.hovered();
+            let pressed = card_resp.is_pointer_button_down_on();
+
+            prepared.frame.fill = if is_sel {
+                Color32::from_rgba_unmultiplied(r, g, b, if hovered { 68 } else { 54 })
+            } else if pressed {
+                Color32::from_rgba_unmultiplied(r, g, b, 46)
+            } else if hovered {
+                Color32::from_rgba_unmultiplied(r, g, b, 30)
+            } else if !spec_ro.enabled {
+                Color32::from_rgba_unmultiplied(30, 32, 38, 120)
+            } else {
+                theme::BG_CARD
+            };
+            prepared.frame.stroke = if is_sel {
+                Stroke::new(1.5_f32, col)
+            } else if hovered {
+                Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(r, g, b, 170))
+            } else {
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(r, g, b, 55))
+            };
+            prepared.paint(ui);
+
+            if is_sel {
+                let stripe = Rect::from_min_max(
+                    Pos2::new(card_rect.left() + 1.0, card_rect.top() + 3.0),
+                    Pos2::new(card_rect.left() + 4.0, card_rect.bottom() - 3.0),
+                );
+                ui.painter().rect_filled(stripe, 1.5, col);
+            }
+
+            if card_resp.clicked() {
+                select_reaction(state, kind);
+            }
+        });
+    });
+
+    changed
+}
+
+fn draw_reaction_inspector_column(
+    ui: &mut egui::Ui,
+    host: ElementDebugHostView<'_>,
+    cfg: &mut ElementSkillConfig,
+    is_playing: bool,
+    state: &mut ElementDebugPanelState,
+    selected_entity: Option<EntityId>,
+    actions: &mut ElementDebugActions,
+) -> bool {
+    let mut changed = false;
+    let kind = state.selected_reaction;
+    let [r, g, b] = kind.color_rgb();
+    let accent = Color32::from_rgb(r, g, b);
+    let mut spec = cfg.reaction_spec(kind);
+    let mut spec_changed = false;
+
+    // Header Banner (pinned cleanly at top of inspector column)
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(r, g, b, 28))
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(r, g, b, 110),
+        ))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.label(
+                    RichText::new(reaction_short_label(kind))
+                        .size(14.0)
+                        .strong()
+                        .color(accent),
+                );
+                ui.label(
+                    RichText::new(format!("({})", kind.as_str()))
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                spec_changed |= ui
+                    .checkbox(
+                        &mut spec.enabled,
+                        t("elem_debug.orch.enable_reaction") /* Enabled */,
+                    )
+                    .changed();
+
+                let preview_btn = egui::Button::new(
+                    RichText::new(
+                        t("elem_debug.orch.preview_btn") /* ▶ Preview FX & GAS */,
+                    )
+                    .size(11.5)
+                    .strong()
+                    .color(Color32::from_rgb(14, 18, 22)),
+                )
+                .fill(if is_playing {
+                    accent
+                } else {
+                    Color32::from_rgb(100, 108, 120)
+                });
+                if ui
+                    .add(preview_btn)
+                    .on_hover_text(
+                        t("elem_debug.orch.preview_tip") /* Immediately fires this reaction's full GAS effect, VFX, lightning arcs, micro-debris, blast, wind, audio & camera shake in Play mode (on selected entity or in front of the camera). */,
+                    )
+                    .clicked()
+                {
+                    if is_playing {
+                        actions.preview_reaction = Some((kind, selected_entity));
+                    } else {
+                        actions.start_play = true;
+                    }
+                }
+                if ui
+                    .small_button(t("elem_debug.orch.reset_one") /* Reset Default */)
+                    .clicked()
+                {
+                    cfg.reset_reaction_spec(kind);
+                    spec = cfg.reaction_spec(kind);
+                    spec_changed = false;
+                    changed = true;
+                }
+            });
+            ui.label(
+                RichText::new(reaction_description(kind))
+                    .size(11.0)
+                    .color(theme::TEXT_SECONDARY),
+            );
+        });
+
+    ui.add_space(4.0);
+
+    // Scrollable right-inspector body (Embedded 3D Preview + all 4 GAS/VFX/Physics/Audio cards)
+    // Putting the preview inside this ScrollArea guarantees short bottom docks NEVER squish the
+    // GAS/VFX/Physics/Audio controls to 0px height!
+    egui::ScrollArea::vertical()
+        .id_salt("elem_orch_inspector_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
             // Embedded Live 3D Reaction Preview Viewport (or dock-back strip if popped out!)
             draw_embedded_preview_section(
                 ui,
@@ -722,26 +988,25 @@ fn draw_reaction_orchestrator_tab(
                 cfg,
                 state,
                 PreviewSubject::Reaction(kind),
-                205.0,
+                200.0,
                 actions,
             );
             ui.add_space(4.0);
 
-            egui::ScrollArea::vertical()
-                .id_salt("elem_orch_inspector_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    // ── Card 1: Trigger Gate & Core Reaction Rules ──
-                    egui::CollapsingHeader::new(
-                        RichText::new(
-                            t("elem_debug.orch.sec_rules") /* 1. Trigger Gate & Core Rules */,
-                        )
-                        .strong(),
-                    )
-                    .id_salt("elem_gas_sec_rules")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        egui::Grid::new("elem_orch_rules_grid")
+            let field_w = (ui.available_width() * 0.48).clamp(110.0, 220.0);
+
+            // ── Card 1: Trigger Gate & Core Reaction Rules ──
+            egui::CollapsingHeader::new(
+                RichText::new(
+                    t("elem_debug.orch.sec_rules") /* 1. Trigger Gate & Core Rules */,
+                )
+                .strong(),
+            )
+            .id_salt("elem_gas_sec_rules")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.push_id(kind, |ui| {
+                    egui::Grid::new("elem_orch_rules_grid")
                             .num_columns(2)
                             .spacing([10.0, 4.0])
                             .show(ui, |ui| {
@@ -828,6 +1093,7 @@ fn draw_reaction_orchestrator_tab(
                             Color32::from_rgb(245, 118, 118),
                         );
                     });
+                    });
 
                     ui.add_space(4.0);
 
@@ -841,6 +1107,7 @@ fn draw_reaction_orchestrator_tab(
                     .id_salt("elem_gas_sec_effect")
                     .default_open(true)
                     .show(ui, |ui| {
+                        ui.push_id(kind, |ui| {
                         spec_changed |= ui
                             .checkbox(
                                 &mut spec.gas_effect_enabled,
@@ -1039,7 +1306,7 @@ fn draw_reaction_orchestrator_tab(
                                     .add(
                                         egui::TextEdit::singleline(&mut spec.gas_cue_tag)
                                             .hint_text(kind.cue_tag())
-                                            .desired_width(220.0),
+                                            .desired_width(field_w),
                                     )
                                     .changed();
                                 ui.end_row();
@@ -1049,7 +1316,7 @@ fn draw_reaction_orchestrator_tab(
                                     .add(
                                         egui::TextEdit::singleline(&mut spec.gas_event_tag)
                                             .hint_text("Event.Element.Reaction")
-                                            .desired_width(220.0),
+                                            .desired_width(field_w),
                                     )
                                     .changed();
                                 ui.end_row();
@@ -1061,7 +1328,7 @@ fn draw_reaction_orchestrator_tab(
                                     .add(
                                         egui::TextEdit::singleline(&mut spec.script_hook_tag)
                                             .hint_text("e.g. Hook.BossExplode")
-                                            .desired_width(220.0),
+                                            .desired_width(field_w),
                                     )
                                     .on_hover_text(
                                         t("elem_debug.gas.script_hook_tip") /* Forwarded inside payload.script_hook to Luau on_cue(ctx, cue) and on_event(ctx, tag, mag, payload) */,
@@ -1069,6 +1336,7 @@ fn draw_reaction_orchestrator_tab(
                                     .changed();
                                 ui.end_row();
                             });
+                        });
                     });
 
                     ui.add_space(4.0);
@@ -1083,6 +1351,7 @@ fn draw_reaction_orchestrator_tab(
                     .id_salt("elem_gas_sec_visual")
                     .default_open(true)
                     .show(ui, |ui| {
+                        ui.push_id(kind, |ui| {
                         egui::Grid::new("elem_orch_vfx_grid")
                             .num_columns(2)
                             .spacing([10.0, 4.0])
@@ -1214,6 +1483,7 @@ fn draw_reaction_orchestrator_tab(
                                 });
                                 ui.end_row();
                             });
+                        });
                     });
 
                     ui.add_space(4.0);
@@ -1228,6 +1498,7 @@ fn draw_reaction_orchestrator_tab(
                     .id_salt("elem_gas_sec_juice")
                     .default_open(true)
                     .show(ui, |ui| {
+                        ui.push_id(kind, |ui| {
                         egui::Grid::new("elem_orch_juice_grid")
                             .num_columns(2)
                             .spacing([10.0, 4.0])
@@ -1303,7 +1574,7 @@ fn draw_reaction_orchestrator_tab(
                                     .add(
                                         egui::TextEdit::singleline(&mut spec.audio_event)
                                             .hint_text("Play_Element_Explode")
-                                            .desired_width(210.0),
+                                            .desired_width(field_w),
                                     )
                                     .changed();
                                 ui.end_row();
@@ -1314,7 +1585,7 @@ fn draw_reaction_orchestrator_tab(
                                         .add(
                                             egui::TextEdit::singleline(&mut spec.audio_file)
                                                 .hint_text("res://audio/sfx/boom.wav")
-                                                .desired_width(175.0),
+                                                .desired_width((field_w - 48.0).max(90.0)),
                                         )
                                         .changed();
                                     spec_changed |= ui
@@ -1386,23 +1657,22 @@ fn draw_reaction_orchestrator_tab(
                                 });
                                 ui.end_row();
                             });
+                        });
                     });
                 });
 
-            if spec_changed {
-                spec.sanitize();
-                *cfg.reaction_spec_mut(kind) = spec;
-                changed = true;
-            }
-        });
-    });
+    if spec_changed {
+        spec.sanitize();
+        *cfg.reaction_spec_mut(kind) = spec;
+        changed = true;
+    }
 
     changed
 }
 
 fn draw_embedded_preview_section(
     ui: &mut egui::Ui,
-    host: &EngineHost,
+    host: ElementDebugHostView<'_>,
     cfg: &ElementSkillConfig,
     state: &mut ElementDebugPanelState,
     subject: PreviewSubject,
@@ -1416,7 +1686,7 @@ fn draw_embedded_preview_section(
             .corner_radius(4.0)
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(
                             t("elem_debug.preview.popout_active_banner") /* ● Dedicated Preview Window is open */,
@@ -1424,14 +1694,12 @@ fn draw_embedded_preview_section(
                         .size(11.0)
                         .color(Color32::from_rgb(132, 212, 255)),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button(t("elem_debug.preview.dock_back") /* Dock Back */)
-                            .clicked()
-                        {
-                            state.preview.popout_open = false;
-                        }
-                    });
+                    if ui
+                        .small_button(t("elem_debug.preview.dock_back") /* Dock Back */)
+                        .clicked()
+                    {
+                        state.preview.popout_open = false;
+                    }
                 });
             });
         return;
@@ -1443,7 +1711,7 @@ fn draw_embedded_preview_section(
         .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(6, 5))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let arrow = if state.preview.embedded_open { "▾" } else { "▸" };
                 if ui
                     .small_button(format!(
@@ -1454,21 +1722,25 @@ fn draw_embedded_preview_section(
                 {
                     state.preview.embedded_open = !state.preview.embedded_open;
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !state.preview.embedded_open
-                        && ui
-                            .small_button(t("elem_debug.preview.popout") /* 🗗 Pop-Out Window */)
-                            .clicked()
-                    {
-                        state.preview.popout_open = true;
-                    }
-                });
+                if !state.preview.embedded_open
+                    && ui
+                        .small_button(t("elem_debug.preview.popout") /* 🗗 Pop-Out Window */)
+                        .clicked()
+                {
+                    state.preview.popout_open = true;
+                }
             });
             if state.preview.embedded_open {
                 ui.add_space(3.0);
-                state
-                    .preview
-                    .draw_viewport(ui, host, cfg, subject, height, false, actions);
+                state.preview.draw_viewport_with_view(
+                    ui,
+                    host.preview_view(),
+                    cfg,
+                    subject,
+                    Some(height),
+                    false,
+                    actions,
+                );
             }
         });
 }
@@ -1546,7 +1818,7 @@ fn draw_reaction_matrix_tab(
     let cur_reaction = cfg.resolve_matrix(sel_target, sel_applied);
     egui::Frame::NONE
         .fill(theme::BG_CARD)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
         .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
@@ -1584,7 +1856,7 @@ fn draw_reaction_matrix_tab(
                         )
                         .clicked()
                 {
-                    state.selected_reaction = chosen;
+                    select_reaction(state, chosen);
                     state.sub_tab = ElementDebugSubTab::Orchestrator;
                 }
 
@@ -1665,9 +1937,9 @@ fn draw_reaction_matrix_tab(
                                 base_txt.to_string()
                             };
                             let stroke = if is_sel {
-                                Stroke::new(1.6, Color32::WHITE)
+                                Stroke::new(1.6_f32, Color32::WHITE)
                             } else if overridden {
-                                Stroke::new(1.2, Color32::from_rgb(245, 190, 72))
+                                Stroke::new(1.2_f32, Color32::from_rgb(245, 190, 72))
                             } else {
                                 Stroke::NONE
                             };
@@ -1675,22 +1947,25 @@ fn draw_reaction_matrix_tab(
                                 .fill(bg)
                                 .stroke(stroke)
                                 .min_size(Vec2::new(68.0, 22.0));
-                            let resp = ui.add(btn).on_hover_text(format!(
-                                "{} + {} → {}\n{}",
-                                elem_short_label(target),
-                                elem_short_label(applied),
-                                reaction_short_label(reaction),
-                                reaction_description(reaction)
-                            ));
+                            let resp = ui
+                                .add(btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "{} + {} → {}\n{}",
+                                    elem_short_label(target),
+                                    elem_short_label(applied),
+                                    reaction_short_label(reaction),
+                                    reaction_description(reaction)
+                                ));
                             if resp.clicked() {
                                 state.selected_matrix_cell = (target, applied);
                                 state.active_test_element = applied;
                                 if !reaction.is_none() {
-                                    state.selected_reaction = reaction;
+                                    select_reaction(state, reaction);
                                 }
                             }
                             if resp.double_clicked() && !reaction.is_none() {
-                                state.selected_reaction = reaction;
+                                select_reaction(state, reaction);
                                 state.sub_tab = ElementDebugSubTab::Orchestrator;
                             }
                         }
@@ -1708,7 +1983,7 @@ fn draw_reaction_matrix_tab(
 
 fn draw_skills_presentation_tab(
     ui: &mut egui::Ui,
-    host: &EngineHost,
+    host: ElementDebugHostView<'_>,
     cfg: &mut ElementSkillConfig,
     is_playing: bool,
     state: &mut ElementDebugPanelState,
@@ -1736,7 +2011,10 @@ fn draw_skills_presentation_tab(
                     }),
             )
             .fill(if active { col } else { theme::BG_CARD })
-            .stroke(Stroke::new(1.0, col.linear_multiply(if active { 1.0 } else { 0.45 })));
+            .stroke(Stroke::new(
+                1.0_f32,
+                col.linear_multiply(if active { 1.0 } else { 0.45 }),
+            ));
             if ui.add(btn).clicked() {
                 state.selected_skill_element = elem;
                 state.active_test_element = elem;
@@ -1762,17 +2040,6 @@ fn draw_skills_presentation_tab(
     ui.add_space(4.0);
 
     let elem = state.selected_skill_element;
-    draw_embedded_preview_section(
-        ui,
-        host,
-        cfg,
-        state,
-        PreviewSubject::Projectile(elem),
-        195.0,
-        actions,
-    );
-    ui.add_space(4.0);
-
     let mut prof = cfg.profile_for(elem);
     let mut prof_changed = false;
 
@@ -1780,6 +2047,17 @@ fn draw_skills_presentation_tab(
         .id_salt("elem_skills_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            draw_embedded_preview_section(
+                ui,
+                host,
+                cfg,
+                state,
+                PreviewSubject::Projectile(elem),
+                195.0,
+                actions,
+            );
+            ui.add_space(4.0);
+
             egui::CollapsingHeader::new(
                 RichText::new(t("elem_debug.skills.sec_projectile") /* Projectile Geometry, Motion & PBR Material */)
                     .strong(),
@@ -1787,6 +2065,7 @@ fn draw_skills_presentation_tab(
             .id_salt("elem_skills_sec_proj")
             .default_open(true)
             .show(ui, |ui| {
+                ui.push_id(elem, |ui| {
                 egui::Grid::new("elem_skills_proj_grid")
                     .num_columns(2)
                     .spacing([10.0, 4.0])
@@ -1984,6 +2263,7 @@ fn draw_skills_presentation_tab(
                         });
                         ui.end_row();
                     });
+                });
             });
 
             if prof_changed {
@@ -2137,10 +2417,11 @@ fn draw_scene_elements_tab(
                 .unwrap_or_else(|| format!("Entity#{}", sel_id.0));
             egui::Frame::NONE
                 .fill(theme::BG_CARD)
-                .stroke(Stroke::new(1.0, theme::ACCENT_BLUE))
+                .stroke(Stroke::new(1.0_f32, theme::ACCENT_BLUE))
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(8, 5))
                 .show(ui, |ui| {
+                    ui.push_id(sel_id, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(tf(
@@ -2282,6 +2563,7 @@ fn draw_scene_elements_tab(
                             }
                         });
                     }
+                    });
                 });
             ui.add_space(4.0);
         }
@@ -2398,6 +2680,7 @@ fn draw_scene_elements_tab(
                                     )
                                     .sense(egui::Sense::click()),
                                 )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
                                 actions.select_entity = Some(id);
@@ -2490,7 +2773,7 @@ fn draw_scene_elements_tab(
 
 fn draw_reaction_log_tab(
     ui: &mut egui::Ui,
-    host: &EngineHost,
+    host: ElementDebugHostView<'_>,
     state: &mut ElementDebugPanelState,
     actions: &mut ElementDebugActions,
 ) {
@@ -2528,7 +2811,7 @@ fn draw_reaction_log_tab(
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(r, g, b, 20))
                     .stroke(Stroke::new(
-                        1.0,
+                        1.0_f32,
                         Color32::from_rgba_unmultiplied(r, g, b, 64),
                     ))
                     .corner_radius(3.0)
@@ -2551,6 +2834,7 @@ fn draw_reaction_log_tab(
                                         )
                                         .sense(egui::Sense::click()),
                                     )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                             {
                                 actions.select_entity = Some(rec.target_entity);
@@ -2570,22 +2854,27 @@ fn draw_reaction_log_tab(
                                 draw_element_pill(ui, rec.applied_element);
                             }
                             ui.label(RichText::new("→").size(10.5).color(theme::TEXT_MUTED));
+                            let reaction_btn = egui::Button::new(
+                                RichText::new(reaction_short_label(rec.reaction))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(rcol),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(r, g, b, 34))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(r, g, b, 130),
+                            ))
+                            .small();
                             if ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(reaction_short_label(rec.reaction))
-                                            .size(11.5)
-                                            .strong()
-                                            .color(rcol),
-                                    )
-                                    .sense(egui::Sense::click()),
-                                )
+                                .add(reaction_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(
                                     t("elem_debug.log.click_edit") /* Click to open this reaction in GAS & FX Orchestrator */,
                                 )
                                 .clicked()
                             {
-                                state.selected_reaction = rec.reaction;
+                                select_reaction(state, rec.reaction);
                                 state.sub_tab = ElementDebugSubTab::Orchestrator;
                             }
                             if rec.target_solidified {
@@ -2621,17 +2910,20 @@ fn draw_element_pill(ui: &mut egui::Ui, elem: ElementType) {
     egui::Frame::NONE
         .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 38))
         .stroke(Stroke::new(
-            1.0,
+            1.0_f32,
             Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 140),
         ))
         .corner_radius(3.0)
         .inner_margin(egui::Margin::symmetric(5, 1))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(elem_short_label(elem))
-                    .size(10.5)
-                    .strong()
-                    .color(col),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(elem_short_label(elem))
+                        .size(10.5)
+                        .strong()
+                        .color(col),
+                )
+                .selectable(false),
             );
         });
 }
@@ -2642,7 +2934,7 @@ fn draw_small_tag(ui: &mut egui::Ui, text: &str, col: Color32) {
         .corner_radius(2.0)
         .inner_margin(egui::Margin::symmetric(4, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(9.5).color(col));
+            ui.add(egui::Label::new(RichText::new(text).size(9.5).color(col)).selectable(false));
         });
 }
 
@@ -2692,13 +2984,13 @@ pub fn draw_element_viewport_overlay(
             let tip = start + dir * arrow_len;
             let wind_col = elem_color32(ElementType::Wind);
             if let (Some(p0), Some(p1)) = (proj.project(start), proj.project(tip)) {
-                painter.line_segment([p0, p1], Stroke::new(2.4, wind_col));
+                painter.line_segment([p0, p1], Stroke::new(2.4_f32, wind_col));
                 let d2 = (p1 - p0).normalized();
                 let n2 = Vec2::new(-d2.y, d2.x);
                 let head_a = p1 - d2 * 9.0 + n2 * 5.0;
                 let head_b = p1 - d2 * 9.0 - n2 * 5.0;
-                painter.line_segment([p1, head_a], Stroke::new(2.2, wind_col));
-                painter.line_segment([p1, head_b], Stroke::new(2.2, wind_col));
+                painter.line_segment([p1, head_a], Stroke::new(2.2_f32, wind_col));
+                painter.line_segment([p1, head_b], Stroke::new(2.2_f32, wind_col));
             }
             let segs = 24;
             let ring_col = Color32::from_rgba_unmultiplied(
@@ -2714,7 +3006,7 @@ pub fn draw_element_viewport_overlay(
                     pos + Vec3::new(ang.cos() * elem.wind_radius, 0.08, ang.sin() * elem.wind_radius);
                 let cur = proj.project(pt);
                 if let (Some(a), Some(b)) = (prev, cur) {
-                    painter.line_segment([a, b], Stroke::new(1.1, ring_col));
+                    painter.line_segment([a, b], Stroke::new(1.1_f32, ring_col));
                 }
                 prev = cur;
             }
@@ -2759,7 +3051,7 @@ pub fn draw_element_viewport_overlay(
                     bg_rect,
                     3.0,
                     Stroke::new(
-                        if is_sel { 1.5 } else { 1.0 },
+                        if is_sel { 1.5_f32 } else { 1.0_f32 },
                         Color32::from_rgba_unmultiplied(
                             col.r(),
                             col.g(),
@@ -2791,7 +3083,7 @@ pub fn draw_element_viewport_overlay(
         let center = Pos2::new(viewport_rect.center().x, viewport_rect.bottom() - 24.0);
         let bg = Rect::from_center_size(center, galley.size() + Vec2::new(16.0, 8.0));
         painter.rect_filled(bg, 4.0, Color32::from_rgba_unmultiplied(18, 22, 30, 225));
-        painter.rect_stroke(bg, 4.0, Stroke::new(1.5, col), egui::StrokeKind::Inside);
+        painter.rect_stroke(bg, 4.0, Stroke::new(1.5_f32, col), egui::StrokeKind::Inside);
         painter.galley(bg.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
     }
 }
@@ -2829,4 +3121,363 @@ pub fn viewport_screen_ray(
         return None;
     }
     Some((near_w.to_array(), dir.to_array()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element_preview::draw_element_preview_floating_window_with_view;
+    use egui_dock::{DockArea, DockState, TabViewer};
+    use engine_ecs::world::{GameWorld, SceneMeta};
+    use engine_element::ElementalRuntimeState;
+    use engine_vfx::VfxSimulator;
+    use std::sync::Arc;
+
+    struct DockElementViewer {
+        world: GameWorld,
+        cfg: ElementSkillConfig,
+        runtime: ElementalRuntimeState,
+        vfx: VfxSimulator,
+        state: ElementDebugPanelState,
+        actions: ElementDebugActions,
+    }
+
+    impl DockElementViewer {
+        fn new() -> Self {
+            let reg = Arc::new(engine_ecs::registry::ComponentRegistry::with_core_components());
+            Self {
+                world: GameWorld::with_registry(SceneMeta::default(), reg),
+                cfg: ElementSkillConfig::default(),
+                runtime: ElementalRuntimeState::new(),
+                vfx: VfxSimulator::default(),
+                state: ElementDebugPanelState::default(),
+                actions: ElementDebugActions::default(),
+            }
+        }
+    }
+
+    impl TabViewer for DockElementViewer {
+        type Tab = usize;
+
+        fn title(&mut self, _tab: &mut Self::Tab) -> egui::WidgetText {
+            "ElementDebugger".into()
+        }
+
+        fn ui(&mut self, ui: &mut egui::Ui, _tab: &mut Self::Tab) {
+            let view = ElementDebugHostView {
+                is_playing: false,
+                world: &self.world,
+                skill_config: &self.cfg,
+                skill_config_dirty: false,
+                element_runtime: &self.runtime,
+                vfx: &self.vfx,
+                vfs: None,
+            };
+            let mut actions = ElementDebugActions::default();
+            draw_element_debugger_panel_with_view(ui, view, &mut self.state, None, &mut actions);
+            if let Some(next_cfg) = actions.update_skill_config.take() {
+                self.cfg = next_cfg;
+            }
+            self.actions = actions;
+        }
+
+        fn scroll_bars(&self, _tab: &Self::Tab) -> [bool; 2] {
+            [false, false]
+        }
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        dock: &mut DockState<usize>,
+        viewer: &mut DockElementViewer,
+        screen: Rect,
+        events: Vec<egui::Event>,
+    ) {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            DockArea::new(dock).show(ctx, viewer);
+            let pview = ElementPreviewHostView {
+                vfx: &viewer.vfx,
+                vfs: None,
+            };
+            let cfg_snap = viewer.cfg.clone();
+            let mut win_actions = ElementDebugActions::default();
+            draw_element_preview_floating_window_with_view(
+                ctx,
+                pview,
+                &cfg_snap,
+                &mut viewer.state,
+                &mut win_actions,
+            );
+        });
+    }
+
+    fn click_pos(
+        ctx: &egui::Context,
+        dock: &mut DockState<usize>,
+        viewer: &mut DockElementViewer,
+        screen: Rect,
+        pos: Pos2,
+    ) {
+        run_frame(ctx, dock, viewer, screen, vec![egui::Event::PointerMoved(pos)]);
+        run_frame(
+            ctx,
+            dock,
+            viewer,
+            screen,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(
+            ctx,
+            dock,
+            viewer,
+            screen,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        // One extra settle frame so preview syncs immediately to the newly selected subject
+        run_frame(ctx, dock, viewer, screen, vec![egui::Event::PointerMoved(pos)]);
+    }
+
+    fn find_widget_rect_by_text(
+        ctx: &egui::Context,
+        dock: &mut DockState<usize>,
+        viewer: &mut DockElementViewer,
+        screen: Rect,
+        needle: &str,
+    ) -> Option<Rect> {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            DockArea::new(dock).show(ctx, viewer);
+            let pview = ElementPreviewHostView {
+                vfx: &viewer.vfx,
+                vfs: None,
+            };
+            let cfg_snap = viewer.cfg.clone();
+            let mut win_actions = ElementDebugActions::default();
+            draw_element_preview_floating_window_with_view(
+                ctx,
+                pview,
+                &cfg_snap,
+                &mut viewer.state,
+                &mut win_actions,
+            );
+        });
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(ts) = &clipped.shape {
+                if ts.galley.text() == needle {
+                    return Some(Rect::from_min_size(ts.pos, ts.galley.size()));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn wide_dock_clicking_card_body_and_tags_switches_reactions_and_preview() {
+        let ctx = egui::Context::default();
+        let mut dock = DockState::new(vec![0usize]);
+        let mut viewer = DockElementViewer::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1040.0, 760.0));
+
+        for _ in 0..3 {
+            run_frame(&ctx, &mut dock, &mut viewer, screen, Vec::new());
+        }
+        assert_eq!(viewer.state.selected_reaction, ReactionKind::Explode);
+
+        // Click FAR TO THE RIGHT of the label AND lower on the tag strip inside each visible reaction card!
+        // Previously, clicking outside the tiny 24x14 text glyph failed completely.
+        for &target_kind in &[
+            ReactionKind::BurnLevel1,
+            ReactionKind::BurnLevel2,
+            ReactionKind::Diffuse,
+            ReactionKind::Conduct,
+            ReactionKind::Evaporate,
+            ReactionKind::Extinguish,
+            ReactionKind::Frost,
+            ReactionKind::Freeze,
+            ReactionKind::Liquefy,
+        ] {
+            let lbl_rect = find_widget_rect_by_text(
+                &ctx,
+                &mut dock,
+                &mut viewer,
+                screen,
+                reaction_short_label(target_kind),
+            )
+            .unwrap_or_else(|| panic!("label for {target_kind:?} must be visible in wide dock"));
+
+            // Offset +75px right (empty card area) and +16px down (over the GAS/VFX tag row!)
+            let card_body_pt = Pos2::new(lbl_rect.left() + 75.0, lbl_rect.top() + 16.0);
+            viewer.state.req_tag_draft = "Stale.Draft".into();
+            click_pos(&ctx, &mut dock, &mut viewer, screen, card_body_pt);
+
+            assert_eq!(
+                viewer.state.selected_reaction, target_kind,
+                "Clicking card body/tags at {card_body_pt:?} must select {target_kind:?}"
+            );
+            assert_eq!(
+                viewer.state.preview.subject,
+                PreviewSubject::Reaction(target_kind),
+                "Embedded 3D preview must immediately sync to {target_kind:?}"
+            );
+            assert!(
+                viewer.state.req_tag_draft.is_empty(),
+                "Switching reactions must clear stale tag drafts"
+            );
+        }
+
+        // Also verify clicking the non-overlapping checkbox on the left toggles `enabled`
+        // WITHOUT breaking selection!
+        let conduct_lbl = find_widget_rect_by_text(
+            &ctx,
+            &mut dock,
+            &mut viewer,
+            screen,
+            reaction_short_label(ReactionKind::Conduct),
+        )
+        .expect("Conduct label visible");
+        let cb_pt = Pos2::new((conduct_lbl.left() - 20.0).max(12.0), conduct_lbl.center().y);
+        assert!(viewer.cfg.reaction_spec(ReactionKind::Conduct).enabled);
+        click_pos(&ctx, &mut dock, &mut viewer, screen, cb_pt);
+        assert!(
+            !viewer.cfg.reaction_spec(ReactionKind::Conduct).enabled,
+            "Clicking checkbox at {cb_pt:?} must toggle reaction enabled state"
+        );
+    }
+
+    #[test]
+    fn narrow_inspector_dock_switches_all_13_reactions_via_pills_and_arrows() {
+        let ctx = egui::Context::default();
+        let mut dock = DockState::new(vec![0usize]);
+        let mut viewer = DockElementViewer::new();
+        // Default right-side Inspector pane width (~360px)
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 720.0));
+
+        for _ in 0..3 {
+            run_frame(&ctx, &mut dock, &mut viewer, screen, Vec::new());
+        }
+        assert_eq!(viewer.state.selected_reaction, ReactionKind::Explode);
+
+        // Click compact pills across the full 13-reaction list!
+        for &target_kind in &[
+            ReactionKind::Conduct,
+            ReactionKind::Evaporate,
+            ReactionKind::Frost,
+            ReactionKind::LiquefyAndExtinguish,
+            ReactionKind::Flourish,
+            ReactionKind::Sow,
+            ReactionKind::Diffuse,
+        ] {
+            let pill_rect = find_widget_rect_by_text(
+                &ctx,
+                &mut dock,
+                &mut viewer,
+                screen,
+                reaction_short_label(target_kind),
+            )
+            .unwrap_or_else(|| panic!("compact pill for {target_kind:?} must be visible in narrow dock"));
+            assert!(
+                pill_rect.max.x <= screen.max.x,
+                "compact pill for {target_kind:?} must not overflow narrow dock right edge: {pill_rect:?}"
+            );
+            click_pos(&ctx, &mut dock, &mut viewer, screen, pill_rect.center());
+            assert_eq!(viewer.state.selected_reaction, target_kind);
+            assert_eq!(
+                viewer.state.preview.subject,
+                PreviewSubject::Reaction(target_kind)
+            );
+        }
+
+        // Click `▶` arrow button to advance cleanly from Diffuse -> Conduct
+        let next_rect = find_widget_rect_by_text(&ctx, &mut dock, &mut viewer, screen, "▶")
+            .expect("next reaction button visible in narrow dock");
+        click_pos(&ctx, &mut dock, &mut viewer, screen, next_rect.center());
+        assert_eq!(viewer.state.selected_reaction, ReactionKind::Conduct);
+    }
+
+    #[test]
+    fn floating_preview_window_cycles_all_13_reactions_cleanly() {
+        let ctx = egui::Context::default();
+        let mut dock = DockState::new(vec![0usize]);
+        let mut viewer = DockElementViewer::new();
+        viewer.state.preview.popout_open = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0));
+
+        for _ in 0..3 {
+            run_frame(&ctx, &mut dock, &mut viewer, screen, Vec::new());
+        }
+
+        let mut seen = Vec::new();
+        seen.push(viewer.state.selected_reaction);
+        // `▶` is placed BEFORE the ComboBox so rapid clicking NEVER shifts under the cursor!
+        let fixed_next_rect = find_widget_rect_by_text(&ctx, &mut dock, &mut viewer, screen, "▶")
+            .expect("floating preview window next button must be visible");
+        for step in 1..ReactionKind::ACTIVE.len() {
+            let before = viewer.state.selected_reaction;
+            click_pos(&ctx, &mut dock, &mut viewer, screen, fixed_next_rect.center());
+            let cur_next_rect = find_widget_rect_by_text(&ctx, &mut dock, &mut viewer, screen, "▶");
+            assert_eq!(
+                cur_next_rect,
+                Some(fixed_next_rect),
+                "step {step}: next button shifted from {fixed_next_rect:?} to {cur_next_rect:?}"
+            );
+            assert_ne!(
+                viewer.state.selected_reaction, before,
+                "step {step} stayed stuck on {before:?} while clicking fixed next button at {fixed_next_rect:?}"
+            );
+            seen.push(viewer.state.selected_reaction);
+            assert_eq!(
+                viewer.state.preview.subject,
+                PreviewSubject::Reaction(viewer.state.selected_reaction)
+            );
+        }
+        assert_eq!(seen.as_slice(), &ReactionKind::ACTIVE);
+    }
+
+    #[test]
+    fn matrix_tab_click_switches_selected_reaction() {
+        let ctx = egui::Context::default();
+        let mut dock = DockState::new(vec![0usize]);
+        let mut viewer = DockElementViewer::new();
+        viewer.state.sub_tab = ElementDebugSubTab::Matrix;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 620.0));
+
+        for _ in 0..3 {
+            run_frame(&ctx, &mut dock, &mut viewer, screen, Vec::new());
+        }
+
+        let cell_rect = find_widget_rect_by_text(
+            &ctx,
+            &mut dock,
+            &mut viewer,
+            screen,
+            reaction_short_label(ReactionKind::Conduct),
+        )
+        .expect("Conduct cell must be visible in Matrix tab");
+        click_pos(&ctx, &mut dock, &mut viewer, screen, cell_rect.center());
+        assert_eq!(viewer.state.selected_reaction, ReactionKind::Conduct);
+    }
 }

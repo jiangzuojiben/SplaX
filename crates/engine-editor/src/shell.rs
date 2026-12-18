@@ -4244,6 +4244,15 @@ impl TabViewer for StudioTabViewer<'_> {
     fn closeable(&mut self, tab: &mut Self::Tab) -> bool {
         tab.closeable()
     }
+
+    fn scroll_bars(&self, tab: &Self::Tab) -> [bool; 2] {
+        match tab {
+            // ElementDebugger manages its own pinned header + responsive internal ScrollAreas
+            // so outer dock scrollbars never fight clicks, scroll wheel, or split-column layout.
+            EditorTab::ElementDebugger => [false, false],
+            _ => [true, true],
+        }
+    }
 }
 
 impl StudioTabViewer<'_> {
