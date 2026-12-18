@@ -1,0 +1,86 @@
+name: Pull request checks
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # Never give a skipped draft job the required check's name on the same SHA.
+    name: ${{ github.event.pull_request.draft && 'Draft (CI deferred)' || 'PR CI' }}
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Test change classification
+        run: node --test tools/ci/pr-scope.test.mjs
+
+      - name: Select checks for the entire PR
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node tools/ci/pr-scope.mjs
+
+      - name: Validate selected checks
+        env:
+          CORE: ${{ steps.scope.outputs.core }}
+          SCENES: ${{ steps.scope.outputs.scenes }}
+          EDITOR: ${{ steps.scope.outputs.editor }}
+          RUST: ${{ steps.scope.outputs.rust }}
+        run: |
+          for flag in "$CORE" "$SCENES" "$EDITOR" "$RUST"; do
+            [[ "$flag" == true || "$flag" == false ]] || exit 1
+          done
+          if [[ "$CORE" == true || "$SCENES" == true || "$EDITOR" == true ]]; then
+            [[ "$RUST" == true ]]
+          else
+            [[ "$RUST" == false ]]
+          fi
+
+      - name: Prepare Rust and Linux dependencies
+        if: steps.scope.outputs.rust == 'true'
+        run: |
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxi-dev libxrandr-dev libxkbcommon-dev libvulkan-dev
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.scope.outputs.rust == 'true'
+
+      - name: Check workspace and runtime without scripting
+        if: steps.scope.outputs.core == 'true'
+        run: |
+          cargo check --locked --workspace
+          cargo check --locked -p engine-runtime --no-default-features
+
+      - name: Test core, ECS and Luau
+        if: steps.scope.outputs.core == 'true'
+        run: cargo test --locked --lib -p engine-core -p engine-ecs -p engine-script -- --test-threads=1
+
+      - name: Verify architecture, SDK and selected regression tests
+        if: steps.scope.outputs.rust == 'true'
+        env:
+          CORE: ${{ steps.scope.outputs.core }}
+          SCENES: ${{ steps.scope.outputs.scenes }}
+          EDITOR: ${{ steps.scope.outputs.editor }}
+        run: bash tools/ci/pr-tests.sh
