@@ -8,7 +8,7 @@ use egui::Color32;
 use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
 use engine_chemistry::EnvironmentFieldComp;
 use engine_cinematics::{CameraBodyMode, SequencerComp, SpringArmConfig, VirtualCameraComp};
-use engine_core::render_settings::FootprintShape;
+use engine_render_config::render_settings::FootprintShape;
 use engine_curve::SplineComp;
 use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
 use engine_ecs::components::{
@@ -1081,7 +1081,7 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
                 .with_comp(
                     "splat_asset",
                     &SplatAssetRefComp {
-                        asset: engine_core::render_settings::AssetId(0),
+                        asset: engine_render_config::render_settings::AssetId(0),
                         source_uri: Some("gaussian://cvol_fit:cumulus_cloud?count=280&seed=42".into()),
                         ..Default::default()
                     },

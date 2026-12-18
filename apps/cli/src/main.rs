@@ -23,7 +23,7 @@ use engine_assets::codecs::{
 use engine_assets::loader::save_ink_raw_buffer;
 use engine_audio::{
     AudioBackendKind, AudioBankComp, AudioBusLayout, AudioDriverMode, AudioEngine,
-    AudioSourceComp, SPLAX_WWISE_ABI_VERSION, VoiceSpatialParams, WaapiClient,
+    AudioSourceComp, SPLAX_WWISE_ABI_VERSION, VoiceSpatialParams,
     WwiseDynamicBridge, WwiseManifest, linear_to_db, measure_energy,
     render_waveform_spectrum_rgba8, write_wav_file, wwise_fnv1_hash,
 };
@@ -49,7 +49,7 @@ use engine_splat::paint::{
 use engine_splat::sdf::{SdfAxis, SdfModifier};
 use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
 use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
-use engine_core::render_settings::FootprintShape;
+use engine_render_config::render_settings::FootprintShape;
 use engine_pcg::{
     PcgWorldRecipe, TEMP_MAX_C, TEMP_MIN_C, WhittakerBiomeKind, default_whittaker_palette,
     hash_world_recipe, temp01_to_celsius,
@@ -5650,8 +5650,8 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     None => None,
                 };
                 let parsed_nspace = match normal_space.trim().to_ascii_lowercase().as_str() {
-                    "tangent" | "tangent_space" => engine_core::render_settings::NormalMapSpace::TangentSpace,
-                    _ => engine_core::render_settings::NormalMapSpace::ObjectSpace,
+                    "tangent" | "tangent_space" => engine_render_config::render_settings::NormalMapSpace::TangentSpace,
+                    _ => engine_render_config::render_settings::NormalMapSpace::ObjectSpace,
                 };
                 let stride = if *max_dim > 0 {
                     image::image_dimensions(rgb)
@@ -5986,9 +5986,9 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                             color: [255, 255, 255],
                             ramp_id: 0,
                             footprint: if is_stylized_mesh {
-                                engine_core::render_settings::FootprintShape::HardDisc
+                                engine_render_config::render_settings::FootprintShape::HardDisc
                             } else {
-                                engine_core::render_settings::FootprintShape::SoftGaussian
+                                engine_render_config::render_settings::FootprintShape::SoftGaussian
                             },
                             opacity: 1.0,
                             outline_group_id: 1,
@@ -7004,15 +7004,15 @@ fn dispatch_offline_part2(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                         let mut vcfg = state.settings.volume.clone();
                         vcfg.vol_splat_blend_mode = match bm.to_ascii_lowercase().as_str() {
                             "sorted" | "sorted_alpha" => {
-                                engine_core::render_settings::VolSplatBlendMode::SortedAlpha
+                                engine_render_config::render_settings::VolSplatBlendMode::SortedAlpha
                             }
                             "stoch1" | "stochastic1" | "stochastic_1spp" => {
-                                engine_core::render_settings::VolSplatBlendMode::Stochastic1Spp
+                                engine_render_config::render_settings::VolSplatBlendMode::Stochastic1Spp
                             }
                             "stoch4" | "stochastic4" | "stochastic_4spp" => {
-                                engine_core::render_settings::VolSplatBlendMode::Stochastic4Spp
+                                engine_render_config::render_settings::VolSplatBlendMode::Stochastic4Spp
                             }
-                            _ => engine_core::render_settings::VolSplatBlendMode::Auto,
+                            _ => engine_render_config::render_settings::VolSplatBlendMode::Auto,
                         };
                         vcfg
                     });
@@ -7103,14 +7103,14 @@ fn dispatch_offline_part2(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                         });
                         let view = dummy.create_view(&Default::default());
                         let warm_frames = if eff_settings.lighting.gi_tier
-                            != engine_core::render_settings::GiTier::SkyShOnly
+                            != engine_render_config::render_settings::GiTier::SkyShOnly
                         {
                             8
                         } else {
                             2
                         };
                         let mut warm_settings = eff_settings.clone();
-                        warm_settings.debug_view = engine_core::render_settings::DebugView::Final;
+                        warm_settings.debug_view = engine_render_config::render_settings::DebugView::Final;
                         for fi in 0..warm_frames {
                             host.state.settings = if fi + 1 < warm_frames {
                                 warm_settings.clone()
@@ -7207,13 +7207,13 @@ fn dispatch_offline_part2(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     // Warm frames so auto-exposure, Surfel Clipmap multi-bounce, World 3D RC temporal history, and 3D FluidSim plumes converge
                     let warm_frames = if has_dynamic_sim {
                         ((*time * 30.0).ceil() as u32).clamp(32, 90)
-                    } else if eff_settings.lighting.gi_tier != engine_core::render_settings::GiTier::SkyShOnly {
+                    } else if eff_settings.lighting.gi_tier != engine_render_config::render_settings::GiTier::SkyShOnly {
                         8
                     } else {
                         2
                     };
                     let mut warm_settings = eff_settings.clone();
-                    warm_settings.debug_view = engine_core::render_settings::DebugView::Final;
+                    warm_settings.debug_view = engine_render_config::render_settings::DebugView::Final;
                     for fi in 0..warm_frames {
                         let sim_t = if has_dynamic_sim {
                             (fi as f32 + 1.0) * (1.0 / 30.0)
@@ -7401,11 +7401,11 @@ fn dispatch_offline_part2(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                         *time,
                         eff_settings.volume.use_mip1,
                     ));
-                    if eff_settings.lighting.gi_tier != engine_core::render_settings::GiTier::SkyShOnly {
+                    if eff_settings.lighting.gi_tier != engine_render_config::render_settings::GiTier::SkyShOnly {
                         let mut warm_settings = eff_settings.clone();
-                        warm_settings.debug_view = engine_core::render_settings::DebugView::Final;
+                        warm_settings.debug_view = engine_render_config::render_settings::DebugView::Final;
                         warm_settings.debug_config.compare_mode =
-                            engine_core::render_settings::DebugCompareMode::Single;
+                            engine_render_config::render_settings::DebugCompareMode::Single;
                         for _ in 0..7 {
                             let _ = renderer.render_frame_to_rgba8(
                                 &gpu.device,
@@ -13841,7 +13841,7 @@ return T
 
     #[test]
     fn v03_m3_doctor_strict_and_offline_bake_splats_and_bake_script() {
-        use engine_core::render_ext::{
+        use engine_render_config::render_ext::{
             CustomBindingRef, CustomBufDesc, CustomBufKind, CustomPassDesc, CustomPassKind,
             CustomRenderGraphSpec, CustomRenderHook,
         };
@@ -14377,10 +14377,25 @@ fn run_cli_waapi(
             "--args-json must be a JSON object (e.g. '{\"from\": ...}')",
         ));
     }
-    let client = WaapiClient::new(endpoint.trim());
-    client
-        .call(uri.trim(), args, serde_json::json!({}))
-        .map_err(CliErr::internal)
+    let endpoint = endpoint.trim();
+    let uri = uri.trim();
+    let payload = serde_json::json!({
+        "uri": uri,
+        "args": args,
+        "options": serde_json::json!({}),
+    });
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_millis(600))
+        .build();
+    let resp = agent
+        .post(endpoint)
+        .set("Content-Type", "application/json")
+        .send_json(payload)
+        .map_err(|e| {
+            CliErr::internal(format!("WAAPI request to '{endpoint}' ({uri}) failed: {e}"))
+        })?;
+    resp.into_json::<serde_json::Value>()
+        .map_err(|e| CliErr::internal(format!("Failed to parse WAAPI JSON response: {e}")))
 }
 
 fn is_missing_entity_or_component_err(msg: &str) -> bool {

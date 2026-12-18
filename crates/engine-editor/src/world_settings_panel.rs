@@ -5,7 +5,7 @@
 
 use crate::i18n::{sort_mode_label, t, tf};
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_core::render_settings::SortMode;
+use engine_render_config::render_settings::SortMode;
 use engine_runtime::host::EngineHost;
 use std::path::PathBuf;
 

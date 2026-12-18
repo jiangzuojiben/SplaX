@@ -1,5 +1,5 @@
 use engine_core::lighting::AreaLightShape;
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     ShadowFilterMode, StylizationPipelineMode, UpscalerMode,
 };
 use engine_ecs::components::{Parent, PointLightComp, RectLightComp, SpotLightComp, Transform};

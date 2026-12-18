@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     ColorManagementSettings, CustomLutDomain, GlyphAsciiSettings, PainterlyMedium,
     PainterlyReliefLightMode, PainterlySettings, PostProcessSettings, RenderSettings,
 };
@@ -762,7 +762,7 @@ impl DofUniform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::render_settings::TonemapperKind;
+    use engine_render_config::render_settings::TonemapperKind;
 
     #[test]
     fn postfx_uniforms_match_wgsl_alignment() {

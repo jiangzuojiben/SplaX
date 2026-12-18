@@ -3,7 +3,7 @@ use engine_anim::SkeletonComp;
 use engine_assets::asset_server::AssetServer;
 use engine_chemistry::EnvironmentFieldComp;
 use engine_core::camera::OrbitCamera;
-use engine_core::render_settings::{AnimMode, AssetId, FootprintShape, RenderSettings};
+use engine_render_config::render_settings::{AnimMode, AssetId, FootprintShape, RenderSettings};
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
     CameraComp, ClothSheetComp, CsgGroupComp, DirectionalLightComp, EntityId, GlobalTransform,
@@ -77,7 +77,7 @@ pub struct SceneDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor_camera: Option<OrbitCamera>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub volumetric_fog: Option<engine_core::render_settings::VolumetricFogSettings>,
+    pub volumetric_fog: Option<engine_render_config::render_settings::VolumetricFogSettings>,
     pub entities: Vec<EntityBlueprint>,
 }
 
@@ -511,7 +511,7 @@ pub fn import_options_from_asset_ref(
 
 /// Construct a persistent `SplatAssetRefComp` storing all non-default `AssetImportOptions`.
 pub fn splat_asset_ref_from_import_options(
-    asset: engine_core::render_settings::AssetId,
+    asset: engine_render_config::render_settings::AssetId,
     source_uri: Option<String>,
     opts: &engine_assets::codecs::AssetImportOptions,
 ) -> SplatAssetRefComp {

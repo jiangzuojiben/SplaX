@@ -434,7 +434,7 @@ pub fn render_spxlite_data_js(bake: &SpxLiteBakeOutput) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::render_settings::{AnimMode, FootprintShape};
+    use engine_render_config::render_settings::{AnimMode, FootprintShape};
 
     #[test]
     fn spxl_v1_encodes_header_and_decimates_deterministically() {

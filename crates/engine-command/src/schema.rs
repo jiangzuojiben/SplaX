@@ -3,7 +3,7 @@ use engine_anim::{AnimPlayerComp, SkeletonComp};
 use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
 use engine_chemistry::EnvironmentFieldComp;
 use engine_core::camera::OrbitCamera;
-use engine_core::render_settings::{RenderSettings, VolumeSettings, VolumetricFogSettings};
+use engine_render_config::render_settings::{RenderSettings, VolumeSettings, VolumetricFogSettings};
 use engine_curve::{
     ColorGradient, ControlPoint, Curve1D, Easing, Spline3D, SplineComp, SplineFollowerComp,
     SplineSweepComp, SweepProfile,

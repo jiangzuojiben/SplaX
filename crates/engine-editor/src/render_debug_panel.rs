@@ -3,7 +3,7 @@
 use crate::i18n::{debug_quad_preset_label, debug_quad_quadrant_labels, debug_view_category_label, debug_view_label, debug_view_short_label, t, tf};
 use crate::theme;
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     DebugCompareMode, DebugQuadPreset, DebugView, DebugViewCategory, RenderDebugConfig,
     RenderSettings, RenderShowFlags,
 };

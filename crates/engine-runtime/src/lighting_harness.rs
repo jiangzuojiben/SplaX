@@ -10,7 +10,7 @@ use engine_command::LOOKDEV_PROBE_TAG;
 use engine_command::command::{CommandSource, EngineCommand};
 use engine_command::{is_lighting_entity_in_world, is_lookdev_probe_in_world};
 use engine_core::camera::OrbitCamera;
-use engine_core::render_settings::DebugView;
+use engine_render_config::render_settings::DebugView;
 use engine_ecs::components::{
     DirectionalLightComp, EntityId, GlobalTransform, Name, PointLightComp, RectLightComp,
     SkyLightComp, SpotLightComp, Transform,

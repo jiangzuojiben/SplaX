@@ -13,7 +13,7 @@ pub use engine_core::i18n::{
 use engine_command::command::CameraPreset;
 use engine_core::camera::ProjectionMode;
 use engine_core::platform::RenderQualityTier;
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     BloomFftSize, BloomSpace, ChromaticAberrationMode, CustomLutDomain, DebugQuadPreset, DebugView,
     DebugViewCategory, DitherMode, DofMode, DofStage, EdgeSupersampleMode, ExposureMode,
     FootprintShape, GiTier, GlyphCharsetMode, GlyphColorMode, LitEdgeMode, MaterialDitherRule,

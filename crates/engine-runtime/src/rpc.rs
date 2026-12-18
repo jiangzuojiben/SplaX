@@ -2726,7 +2726,7 @@ impl EngineHost {
                         let domain = params
                             .get("domain")
                             .and_then(|v| v.as_str())
-                            .and_then(engine_core::render_settings::CustomLutDomain::parse_str)
+                            .and_then(engine_render_config::render_settings::CustomLutDomain::parse_str)
                             .unwrap_or(self.state.settings.color.custom_lut_domain);
 
                         let mut color = self.state.settings.color.clone();
@@ -3618,7 +3618,7 @@ impl EngineHost {
                     .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
                 let neutral_color = Self::neutral_di_baseline_color();
                 let mut post = self.state.settings.post.clone();
-                post.exposure_mode = engine_core::render_settings::ExposureMode::Manual;
+                post.exposure_mode = engine_render_config::render_settings::ExposureMode::Manual;
                 let policy = self.active_execution_policy(false, false);
                 let _ = self
                     .execute_command_with_policy(
@@ -3704,9 +3704,9 @@ impl EngineHost {
                     .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
                 // 1. Lock Manual EV100 Exposure + UE 5.9 ACES Filmic tonemapper
                 let mut color = self.state.settings.color.clone();
-                color.tonemapper = engine_core::render_settings::TonemapperKind::AcesFilmic;
+                color.tonemapper = engine_render_config::render_settings::TonemapperKind::AcesFilmic;
                 let mut post = self.state.settings.post.clone();
-                post.exposure_mode = engine_core::render_settings::ExposureMode::Manual;
+                post.exposure_mode = engine_render_config::render_settings::ExposureMode::Manual;
                 let policy = self.active_execution_policy(false, false);
                 let _ = self
                     .execute_command_with_policy(
@@ -4198,7 +4198,7 @@ return M"#,
         assert_eq!(ptc_grade_ok["return_value"]["ok"], true);
         assert_eq!(
             host.state.settings.color.working_space,
-            engine_core::render_settings::WorkingColorSpace::AcesCg
+            engine_render_config::render_settings::WorkingColorSpace::AcesCg
         );
 
         let tmp_di = std::env::temp_dir().join("splax_rpc_color_grading_test");

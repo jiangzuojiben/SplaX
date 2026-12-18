@@ -1,5 +1,5 @@
 use engine_core::camera::{OrbitCamera, ProjectionMode};
-use engine_core::render_settings::AnimMode;
+use engine_render_config::render_settings::AnimMode;
 use engine_ecs::components::{
     CameraComp, CsgGroupComp, DirectionalLightComp, EntityId, ParticleVolumeComp,
     ProceduralAnimComp, Transform,

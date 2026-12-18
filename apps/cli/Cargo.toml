@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 engine-core.workspace = true
+engine-render-config.workspace = true
 engine-curve.workspace = true
 engine-vfx.workspace = true
 engine-cinematics.workspace = true
@@ -24,7 +25,7 @@ engine-pcg.workspace = true
 engine-chemistry.workspace = true
 engine-destruct.workspace = true
 engine-gameplay.workspace = true
-engine-audio = { workspace = true, features = ["waapi"] }
+engine-audio.workspace = true
 engine-ui.workspace = true
 engine-input.workspace = true
 engine-debug.workspace = true

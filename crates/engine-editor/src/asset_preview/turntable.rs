@@ -468,7 +468,7 @@ fn draw_3d_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::render_settings::{AnimMode, FootprintShape};
+    use engine_render_config::render_settings::{AnimMode, FootprintShape};
     use engine_splat::types::SplatGpu;
 
     #[test]

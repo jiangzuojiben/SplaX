@@ -1,5 +1,5 @@
 use crate::graph::PhysicalId;
-use engine_core::render_ext::DynamicTextureFormat;
+use engine_render_config::render_ext::DynamicTextureFormat;
 use std::collections::HashMap;
 
 pub const MAX_DYNAMIC_TEXTURES: usize = 64;

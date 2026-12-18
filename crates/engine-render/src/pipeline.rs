@@ -14,7 +14,7 @@ use crate::graph::{
     RenderGraphBuilder, RgBufferDesc, RgBufferId, RgPassFlags, RgTextureDesc, RgTextureId,
     TransientPoolStats, TransientResourcePool,
 };
-use engine_core::render_ext::{CustomRenderGraphSpec, CustomRenderHook, DynamicTextureFormat};
+use engine_render_config::render_ext::{CustomRenderGraphSpec, CustomRenderHook, DynamicTextureFormat};
 use crate::lighting::{
     CLUSTER_TOTAL, CLUSTER_X, CLUSTER_Y, CachedSceneFarBounds, GpuAreaLight, GpuLight,
     LightingUniform, MAX_LIGHTS_PER_CLUSTER,
@@ -55,7 +55,7 @@ use engine_core::lighting::{
 use engine_core::palette::{
     PALETTE_SHORTLIST_DIM, PalettePreset, PaletteUniform, generate_blue_noise_64,
 };
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     BloomSpace, DofMode, DofStage, PainterlyMedium, StylizationPipelineMode, UpscalerMode,
     VolSplatBlendMode,
 };
@@ -7275,7 +7275,7 @@ impl SplatRenderer {
             dynamic_shadow_ver
         };
         let is_crisp_shadow = settings.lighting.shadow_filter
-            == engine_core::render_settings::ShadowFilterMode::CrispPixelSnapped;
+            == engine_render_config::render_settings::ShadowFilterMode::CrispPixelSnapped;
         self.shadow_bvh
             .ensure_trace_res(device, render_w, render_h, is_crisp_shadow);
         let needs_gi_bvh = settings.lighting.gi_tier != GiTier::SkyShOnly
@@ -7317,7 +7317,7 @@ impl SplatRenderer {
             .clamp(0.0, 2.0);
         let is_deterministic_hard = is_crisp_shadow || sun_pcss_size <= 1e-5;
         let is_pcss_shadow = settings.lighting.shadow_filter
-            == engine_core::render_settings::ShadowFilterMode::Pcss;
+            == engine_render_config::render_settings::ShadowFilterMode::Pcss;
         let sun_tan_scale = if is_pcss_shadow { 0.45 } else { 0.14 };
         let sun_tan_half = if is_deterministic_hard {
             0.0
@@ -8197,7 +8197,7 @@ impl SplatRenderer {
         }
 
         let exposure_manual =
-            settings.post.exposure_mode == engine_core::render_settings::ExposureMode::Manual;
+            settings.post.exposure_mode == engine_render_config::render_settings::ExposureMode::Manual;
         let vol_splat_ranges = if vol_splats_active {
             pool.vol_splat_ranges().to_vec()
         } else {
@@ -19669,7 +19669,7 @@ mod tests {
     fn phase3_froxel_local_lights_shadows_ao_and_gi_tiers_verify_on_gpu() {
         use engine_core::camera::ProjectionMode;
         use engine_core::lighting::{LocalLightKind, SceneLocalLight};
-        use engine_core::render_settings::ShadowFilterMode;
+        use engine_render_config::render_settings::ShadowFilterMode;
 
         let gpu = match GpuContext::new_headless() {
             Ok(g) => g,
@@ -19881,7 +19881,7 @@ mod tests {
 
     #[test]
     fn phase4_color_lut_exposure_bloom_and_two_mode_pixel_fusion() {
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             BloomSpace, ExposureMode, TonemapperKind, WorkingColorSpace,
         };
 
@@ -20146,7 +20146,7 @@ mod tests {
         use crate::volume::{
             SceneVolumeInput, SceneVolumeItem, VOL_SOURCE_PROCEDURAL, VOL_SOURCE_SPARSE_BRICK,
         };
-        use engine_core::render_settings::VolumeStylizeMode;
+        use engine_render_config::render_settings::VolumeStylizeMode;
         use engine_volume::{VolumeBakeConfig, VolumePresetKind, bake_preset_volume};
         use std::sync::Arc;
 
@@ -20356,7 +20356,7 @@ mod tests {
             SceneVolumeInput, SceneVolumeItem, VOL_SOURCE_SPARSE_BRICK, prepare_vol_shadow_slots,
         };
         use engine_core::lighting::{LocalLightKind, SceneLightingInput, SceneLocalLight};
-        use engine_core::render_settings::VolumeStylizeMode;
+        use engine_render_config::render_settings::VolumeStylizeMode;
         use engine_gpu::context::GpuContext;
         use engine_splat::baker::{bake_scene_script, preset_floating_island};
         use engine_volume::{VolumeBakeConfig, VolumePresetKind, bake_preset_volume};
@@ -20688,7 +20688,7 @@ mod tests {
     fn phase5_realtime_fluid_sim_and_mpm_injection_60_frames_stable() {
         use crate::volume::{SceneVolumeInput, SceneVolumeItem, VOL_SOURCE_DYNAMIC_SIM};
         use crate::volume_sim::SceneVolumeForce;
-        use engine_core::render_settings::VolumeStylizeMode;
+        use engine_render_config::render_settings::VolumeStylizeMode;
         use engine_gpu::context::GpuContext;
         use engine_splat::baker::{bake_scene_script, preset_floating_island};
 
@@ -20942,7 +20942,7 @@ mod tests {
             0.1,
             [255, 255, 255],
             0.0,
-            engine_core::render_settings::FootprintShape::SoftGaussian,
+            engine_render_config::render_settings::FootprintShape::SoftGaussian,
             0,
             20,
             0,
@@ -20965,7 +20965,7 @@ mod tests {
             0.1,
             [255, 255, 255],
             0.0,
-            engine_core::render_settings::FootprintShape::SoftGaussian,
+            engine_render_config::render_settings::FootprintShape::SoftGaussian,
             0,
             21,
             0,
@@ -21138,7 +21138,7 @@ mod tests {
                     [220, 224, 232],
                     0,
                     1,
-                    engine_core::render_settings::FootprintShape::HardDisc,
+                    engine_render_config::render_settings::FootprintShape::HardDisc,
                     0,
                     glam::Vec3::Y,
                     AnimMode::Static,
@@ -21193,7 +21193,7 @@ mod tests {
             0.1,
             [255, 255, 255],
             0.0,
-            engine_core::render_settings::FootprintShape::SoftGaussian,
+            engine_render_config::render_settings::FootprintShape::SoftGaussian,
             0,
             25,
             0,
@@ -21592,7 +21592,7 @@ mod tests {
         src_h: u32,
         scene_rgba: &[[f32; 4]],
         kernel: &BloomKernelData,
-        post: &engine_core::render_settings::PostProcessSettings,
+        post: &engine_render_config::render_settings::PostProcessSettings,
     ) -> (u32, u32, Vec<[f32; 4]>) {
         let (bloom_u, roi) = ConvolutionBloomUniform::from_settings(
             post,
@@ -21845,7 +21845,7 @@ mod tests {
     #[test]
     fn fft_convolution_bloom_math_energy_impulse_and_anti_wrap() {
         use crate::bloom_kernel::{BuiltinKernelKind, resolve_builtin_kernel};
-        use engine_core::render_settings::{BloomFftSize, PostProcessSettings};
+        use engine_render_config::render_settings::{BloomFftSize, PostProcessSettings};
 
         let gpu = match GpuContext::new_headless() {
             Ok(g) => g,
@@ -21990,7 +21990,7 @@ mod tests {
     #[test]
     fn fft_convolution_bloom_dirty_cache_kernel_swap_and_all_tiers() {
         use crate::bloom_kernel::{BuiltinKernelKind, resolve_builtin_kernel};
-        use engine_core::render_settings::BloomFftSize;
+        use engine_render_config::render_settings::BloomFftSize;
 
         let gpu = match GpuContext::new_headless() {
             Ok(g) => g,
@@ -22136,7 +22136,7 @@ mod tests {
     fn white_furnace_energy_conservation_across_roughness_and_metal() {
         use engine_core::camera::ProjectionMode;
         use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
             StylizationPipelineMode, TonemapperKind,
         };
@@ -22282,7 +22282,7 @@ mod tests {
     #[test]
     fn zero_sky_floor_leaves_dark_unlit_volume_and_fog() {
         use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
             StylizationPipelineMode, TonemapperKind,
         };
@@ -22423,7 +22423,7 @@ mod tests {
     fn rc_m1_anisotropic_clipmap_thin_wall_isolation_and_enclosed_bounce() {
         use engine_core::camera::ProjectionMode;
         use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
             StylizationPipelineMode, TonemapperKind,
         };
@@ -22728,7 +22728,7 @@ mod tests {
     fn rc_m2_world_rc_static_zero_shimmer_and_contact_ao_grounding() {
         use engine_core::camera::ProjectionMode;
         use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
             StylizationPipelineMode, TonemapperKind,
         };
@@ -22982,7 +22982,7 @@ mod tests {
     fn rc_m3_60_frame_energy_stability_glossy_ssr_and_clearcoat_conservation() {
         use engine_core::camera::ProjectionMode;
         use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
             StylizationPipelineMode, TonemapperKind,
         };
@@ -23318,7 +23318,7 @@ mod tests {
     fn world_rc_offscreen_bounce_and_thin_wall_isolation() {
         use engine_core::camera::ProjectionMode;
         use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
             StylizationPipelineMode, TonemapperKind,
         };
@@ -23752,7 +23752,7 @@ mod tests {
     fn gpu_driven_cluster_frustum_hiz_and_shadow_cull_zero_false_cull_and_zero_shimmer() {
         use engine_core::camera::ProjectionMode;
         use engine_core::palette::builtin_palettes;
-        use engine_core::render_settings::{AnimMode, FootprintShape};
+        use engine_render_config::render_settings::{AnimMode, FootprintShape};
         use engine_gpu::context::GpuContext;
         use engine_gpu::splat_pool::GpuSplatPool;
         use engine_splat::types::{GpuInstance, MaterialGpu, SplatGpu};
@@ -23913,7 +23913,7 @@ mod tests {
         use engine_core::camera::ProjectionMode;
         use engine_core::lighting::SceneSkyLight;
         use engine_core::palette::builtin_palettes;
-        use engine_core::render_settings::{AnimMode, FootprintShape};
+        use engine_render_config::render_settings::{AnimMode, FootprintShape};
         use engine_gpu::context::GpuContext;
         use engine_gpu::splat_pool::GpuSplatPool;
         use engine_splat::types::{MaterialGpu, SplatGpu};
@@ -24148,7 +24148,7 @@ mod tests {
     fn debug_view_normals_exact_srgb_byte_encoding_no_double_gamma() {
         use engine_core::camera::ProjectionMode;
         use engine_core::palette::builtin_palettes;
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, DebugView, DitherMode, ExposureMode, FootprintShape,
             StylizationPipelineMode, TonemapperKind,
         };
@@ -24269,7 +24269,7 @@ mod tests {
     fn elongated_gaussian_analytic_cell_coverage_preserves_thin_diagonal_lines() {
         use engine_core::camera::ProjectionMode;
         use engine_core::palette::builtin_palettes;
-        use engine_core::render_settings::{AnimMode, FootprintShape};
+        use engine_render_config::render_settings::{AnimMode, FootprintShape};
         use engine_gpu::context::GpuContext;
         use engine_gpu::splat_pool::GpuSplatPool;
         use engine_splat::types::{MaterialGpu, SplatGpu};
@@ -24387,7 +24387,7 @@ mod tests {
     fn edge_only_supersampling_majority_vote_executes_and_is_zero_shimmer() {
         use engine_core::camera::ProjectionMode;
         use engine_core::palette::builtin_palettes;
-        use engine_core::render_settings::{AnimMode, EdgeSupersampleMode, FootprintShape};
+        use engine_render_config::render_settings::{AnimMode, EdgeSupersampleMode, FootprintShape};
         use engine_gpu::context::GpuContext;
         use engine_gpu::splat_pool::GpuSplatPool;
         use engine_splat::types::{MaterialGpu, SplatGpu};
@@ -24485,7 +24485,7 @@ mod tests {
     fn pipeline_mode_none_bypasses_stylization_and_edge_ssaa_on_gpu() {
         use engine_core::camera::ProjectionMode;
         use engine_core::palette::builtin_palettes;
-        use engine_core::render_settings::{AnimMode, EdgeSupersampleMode, FootprintShape};
+        use engine_render_config::render_settings::{AnimMode, EdgeSupersampleMode, FootprintShape};
         use engine_gpu::context::GpuContext;
         use engine_gpu::splat_pool::GpuSplatPool;
         use engine_splat::types::{MaterialGpu, SplatGpu};
@@ -24613,7 +24613,7 @@ mod tests {
     fn taa_and_fsr_stability_on_high_contrast_3dgs() {
         use engine_core::camera::ProjectionMode;
         use engine_core::palette::builtin_palettes;
-        use engine_core::render_settings::{AnimMode, FootprintShape, UpscalerMode};
+        use engine_render_config::render_settings::{AnimMode, FootprintShape, UpscalerMode};
         use engine_gpu::context::GpuContext;
         use engine_gpu::splat_pool::GpuSplatPool;
         use engine_splat::types::{MaterialGpu, SplatGpu};
@@ -24850,7 +24850,7 @@ mod tests {
     fn stylized_bilateral_lighting_upscale_preserves_crisp_outlines() {
         use engine_core::camera::ProjectionMode;
         use engine_core::palette::builtin_palettes;
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             AnimMode, EdgeSupersampleMode, FootprintShape, UpscalerMode,
         };
         use engine_gpu::context::GpuContext;
@@ -24968,7 +24968,7 @@ mod tests {
     fn sub_camera_preserves_main_temporal_history() {
         use engine_core::camera::ProjectionMode;
         use engine_core::palette::builtin_palettes;
-        use engine_core::render_settings::{AnimMode, FootprintShape, UpscalerMode};
+        use engine_render_config::render_settings::{AnimMode, FootprintShape, UpscalerMode};
         use engine_gpu::context::GpuContext;
         use engine_gpu::splat_pool::GpuSplatPool;
         use engine_splat::types::{MaterialGpu, SplatGpu};
@@ -25071,7 +25071,7 @@ mod tests {
     fn painterly3_cluster_cull_earlyz_and_3layer_seeder_passes() {
         use engine_core::camera::ProjectionMode;
         use engine_core::palette::builtin_palettes;
-        use engine_core::render_settings::{AnimMode, FootprintShape, GiTier, SortMode};
+        use engine_render_config::render_settings::{AnimMode, FootprintShape, GiTier, SortMode};
         use engine_gpu::context::GpuContext;
         use engine_gpu::splat_pool::GpuSplatPool;
         use engine_splat::types::{MaterialGpu, SplatGpu};
@@ -25294,7 +25294,7 @@ mod tests {
     fn painterly3_depth_guard_blocks_occluded_backface_and_limits_overhang() {
         use engine_core::camera::ProjectionMode;
         use engine_core::palette::builtin_palettes;
-        use engine_core::render_settings::{AnimMode, FootprintShape, GiTier};
+        use engine_render_config::render_settings::{AnimMode, FootprintShape, GiTier};
         use engine_gpu::context::GpuContext;
         use engine_gpu::splat_pool::GpuSplatPool;
         use engine_splat::types::{MaterialGpu, SplatGpu};
@@ -26178,10 +26178,10 @@ mod tests {
                     [165, 148, 122],
                     0,
                     1,
-                    engine_core::render_settings::FootprintShape::Square,
+                    engine_render_config::render_settings::FootprintShape::Square,
                     0,
                     glam::Vec3::Y,
-                    engine_core::render_settings::AnimMode::Static,
+                    engine_render_config::render_settings::AnimMode::Static,
                     0.0,
                     0.0,
                     0.0,
@@ -26221,7 +26221,7 @@ mod tests {
                 0.04,
                 [0; 3],
                 0.0,
-                engine_core::render_settings::FootprintShape::SoftGaussian,
+                engine_render_config::render_settings::FootprintShape::SoftGaussian,
                 0,
                 0,
                 0,
@@ -26436,10 +26436,10 @@ mod tests {
             [128, 128, 128], // neutral flat fallback color
             0,
             1,
-            engine_core::render_settings::FootprintShape::SoftGaussian,
+            engine_render_config::render_settings::FootprintShape::SoftGaussian,
             0,
             n,
-            engine_core::render_settings::AnimMode::Static,
+            engine_render_config::render_settings::AnimMode::Static,
             0.0,
             0.0,
             0.0,
@@ -26453,10 +26453,10 @@ mod tests {
             [40, 230, 80],
             0,
             1,
-            engine_core::render_settings::FootprintShape::SoftGaussian,
+            engine_render_config::render_settings::FootprintShape::SoftGaussian,
             0,
             n,
-            engine_core::render_settings::AnimMode::Static,
+            engine_render_config::render_settings::AnimMode::Static,
             0.0,
             0.0,
             0.0,
@@ -26619,10 +26619,10 @@ mod tests {
                     [220, 220, 225],
                     0,
                     0,
-                    engine_core::render_settings::FootprintShape::HardDisc,
+                    engine_render_config::render_settings::FootprintShape::HardDisc,
                     0,
                     glam::Vec3::Y,
-                    engine_core::render_settings::AnimMode::Static,
+                    engine_render_config::render_settings::AnimMode::Static,
                     0.0,
                     0.0,
                     0.0,
@@ -26641,10 +26641,10 @@ mod tests {
                     [255, 25, 20],
                     0,
                     0,
-                    engine_core::render_settings::FootprintShape::HardDisc,
+                    engine_render_config::render_settings::FootprintShape::HardDisc,
                     0,
                     -glam::Vec3::Y,
-                    engine_core::render_settings::AnimMode::Static,
+                    engine_render_config::render_settings::AnimMode::Static,
                     0.0,
                     0.0,
                     0.0,
@@ -26672,7 +26672,7 @@ mod tests {
                 0.1,
                 [0; 3],
                 0.0,
-                engine_core::render_settings::FootprintShape::HardDisc,
+                engine_render_config::render_settings::FootprintShape::HardDisc,
                 0,
                 0,
                 0,
@@ -26694,7 +26694,7 @@ mod tests {
                 0.1,
                 [0; 3],
                 0.0,
-                engine_core::render_settings::FootprintShape::HardDisc,
+                engine_render_config::render_settings::FootprintShape::HardDisc,
                 0,
                 0,
                 0,
@@ -26842,7 +26842,7 @@ mod tests {
 
     #[test]
     fn rt_dir_shadow_params_grazing_coarse_plane_and_temporal_stability() {
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             AnimMode, FootprintShape, ShadowFilterMode, StylizationPipelineMode,
         };
         use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool};
@@ -27296,7 +27296,7 @@ mod tests {
 
     #[test]
     fn rt_dir_shadow_adversarial_edge_cases() {
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             AnimMode, FootprintShape, ShadowFilterMode, StylizationPipelineMode, UpscalerMode,
         };
         use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool};
@@ -27839,7 +27839,7 @@ mod tests {
         settings.sun_intensity = 0.0;
         settings.lighting.sky_intensity = 0.0;
         settings.lighting.surfel_gi_intensity = 1.5;
-        settings.lighting.gi_tier = engine_core::render_settings::GiTier::WorldRcVctSsr;
+        settings.lighting.gi_tier = engine_render_config::render_settings::GiTier::WorldRcVctSsr;
         settings.debug_view = DebugView::IndirectGi;
 
         let palettes = engine_core::palette::builtin_palettes();
@@ -28055,7 +28055,7 @@ mod tests {
         settings.sun_elevation_deg = 45.0;
         settings.sun_azimuth_deg = 25.0;
         settings.lighting.sky_intensity = 0.6;
-        settings.lighting.gi_tier = engine_core::render_settings::GiTier::WorldRcVctSsr;
+        settings.lighting.gi_tier = engine_render_config::render_settings::GiTier::WorldRcVctSsr;
         settings.debug_view = DebugView::IndirectGi;
 
         let palettes = engine_core::palette::builtin_palettes();
@@ -28137,7 +28137,7 @@ mod tests {
     fn option2b_kd_split_shadow_parity_gpu() {
         use engine_core::camera::{OrbitCamera, ProjectionMode};
         use engine_core::palette::builtin_palettes;
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             AnimMode, DebugView, FootprintShape, GiTier, RenderSettings, ShadowFilterMode,
             StylizationPipelineMode,
         };
@@ -28504,7 +28504,7 @@ mod tests {
     fn option2b_ssilvb_temporal_determinism_gpu() {
         use engine_core::camera::ProjectionMode;
         use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
             StylizationPipelineMode, TonemapperKind,
         };
@@ -28985,7 +28985,7 @@ mod tests {
     fn option2b_ssilvb_energy_and_thin_wall_gpu() {
         use engine_core::camera::ProjectionMode;
         use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
             StylizationPipelineMode, TonemapperKind,
         };
@@ -29408,7 +29408,7 @@ mod tests {
     fn option2b_clipmap_scroll_and_bvh_probe_gpu() {
         use engine_core::camera::ProjectionMode;
         use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
             StylizationPipelineMode, TonemapperKind,
         };
@@ -29964,7 +29964,7 @@ mod tests {
         use engine_core::lighting::{
             LocalLightKind, SceneLightingInput, SceneLocalLight, SceneSkyLight,
         };
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, ExposureMode, FootprintShape, StylizationPipelineMode,
             TonemapperKind,
         };
@@ -30391,7 +30391,7 @@ mod tests {
     fn option2b_vol_splat_bvh_shadow_parity_gpu() {
         use engine_core::camera::ProjectionMode;
         use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
             StylizationPipelineMode, TonemapperKind,
         };
@@ -30674,7 +30674,7 @@ mod tests {
             AreaLightShape, LocalLightKind, SceneAreaLight, SceneLightingInput, SceneLocalLight,
             SceneSkyLight,
         };
-        use engine_core::render_settings::{
+        use engine_render_config::render_settings::{
             ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
             StylizationPipelineMode, TonemapperKind,
         };
@@ -30700,7 +30700,7 @@ mod tests {
                         glam::Vec3::new(gx as f32 * 0.6, 0.0, gz as f32 * 0.6),
                         0.99, floor_cov, [240, 240, 245], 0, 0,
                         FootprintShape::HardDisc, 0, glam::Vec3::Y,
-                        engine_core::render_settings::AnimMode::Static, 0.0, 0.0, 0.0,
+                        engine_render_config::render_settings::AnimMode::Static, 0.0, 0.0, 0.0,
                     ));
                     inst_ids.push(0u32);
                 }
@@ -30712,7 +30712,7 @@ mod tests {
                         glam::Vec3::new(gx as f32 * 0.8, 2.6, gz as f32 * 0.8),
                         0.99, ceil_cov, ceil_rgb, 0, 0,
                         FootprintShape::HardDisc, 0, -glam::Vec3::Y,
-                        engine_core::render_settings::AnimMode::Static, 0.0, 0.0, 0.0,
+                        engine_render_config::render_settings::AnimMode::Static, 0.0, 0.0, 0.0,
                     );
                     if (ceil_flags & INSTANCE_FLAG_PER_SPLAT_MAT) != 0 {
                         let lo = ceil_mat_slot & 0x1F;

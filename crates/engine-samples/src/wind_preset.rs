@@ -2,7 +2,7 @@ use crate::blueprint::{SampleBlueprint, spawn_sample};
 use engine_audio::{AudioBankComp, AudioSourceComp, AudioStreamSource, SynthPreset};
 use engine_chemistry::{EnvironmentFieldComp, EnvironmentFieldConfig};
 use engine_core::camera::ProjectionMode;
-use engine_core::render_settings::FootprintShape;
+use engine_render_config::render_settings::FootprintShape;
 use engine_ecs::components::{
     CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, MpmBodyComp, MpmMaterialKind,
     ParticleVolumeComp, PointLightComp, SkyLightComp, Transform,

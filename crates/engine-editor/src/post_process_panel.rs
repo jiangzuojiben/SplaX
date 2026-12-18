@@ -7,7 +7,7 @@
 
 use crate::i18n::{bloom_fft_size_label, bloom_kernel_preset_label, bloom_space_label, ca_mode_label, custom_lut_domain_label, dof_mode_label, dof_stage_label, exposure_mode_label, tonemapper_label, upscaler_mode_label, working_space_label, t};
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     BUILTIN_BLOOM_KERNELS, BloomFftSize, BloomSpace, ChromaticAberrationMode, ColorGradingBand,
     CustomLutDomain, DEFAULT_BLOOM_KERNEL_ASSET, DofMode, DofStage, ExposureMode,
     StylizationPipelineMode, TonemapperKind, UpscalerMode, WorkingColorSpace,

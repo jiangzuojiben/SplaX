@@ -329,9 +329,10 @@ fn workspace_engine_script_boundary_and_stub_sync_gate() {
         out
     }
 
-    // 1. All 25 lower engine crates MUST NOT depend on `engine-script` or `mlua`
+    // 1. All lower engine crates MUST NOT depend on `engine-script` or `mlua`
     let lower_engine_crates = [
         "engine-core",
+        "engine-render-config",
         "engine-curve",
         "engine-vfx",
         "engine-cinematics",

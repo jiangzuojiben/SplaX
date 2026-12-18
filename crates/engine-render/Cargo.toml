@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 engine-core.workspace = true
+engine-render-config.workspace = true
 engine-splat.workspace = true
 engine-volume.workspace = true
 engine-water.workspace = true

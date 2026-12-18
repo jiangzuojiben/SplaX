@@ -13,7 +13,7 @@
 use crate::host::EngineHost;
 use engine_chemistry::{ElementKind, EnvironmentFieldComp};
 use engine_core::camera::OrbitCamera;
-use engine_core::render_settings::RenderSettings;
+use engine_render_config::render_settings::RenderSettings;
 use engine_ecs::components::{EffectiveActive, EntityId, GlobalTransform, Transform};
 use engine_splat::PixelMaterialComp;
 use engine_ecs::world::GameWorld;

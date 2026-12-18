@@ -649,7 +649,7 @@ mod tests {
             components: lcomps,
             ..Default::default()
         });
-        let settings = engine_core::render_settings::RenderSettings::default();
+        let settings = engine_render_config::render_settings::RenderSettings::default();
         let rig = extract_light_rig_from_world(&world, &settings, "dusk_master", "Dusk Master", "Warm key + cool sky", vec!["dusk".into()]);
         assert_eq!(rig.lights.len(), 1);
         save_light_rig(&tmp, &rig).expect("save light rig");
@@ -788,8 +788,8 @@ mod tests {
         assert!(wf.remove_tool_card("primary_balance").is_err());
 
         // ShowLookPreset save/load/list + GradingAuthor command validation
-        let mut settings = engine_core::render_settings::RenderSettings::default();
-        settings.color.tonemapper = engine_core::render_settings::TonemapperKind::AcesFilmic;
+        let mut settings = engine_render_config::render_settings::RenderSettings::default();
+        settings.color.tonemapper = engine_render_config::render_settings::TonemapperKind::AcesFilmic;
         settings.color.custom_lut_uri = "res://assets/luts/film2383.cube".into();
         let look = extract_color_look_from_settings(
             &settings,

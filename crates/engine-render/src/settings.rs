@@ -1,1 +1,1 @@
-pub use engine_core::render_settings::*;
+pub use engine_render_config::render_settings::*;

@@ -5,7 +5,7 @@ use crate::graph::{
 };
 use crate::targets::VirtualTargets;
 use bytemuck::{Pod, Zeroable};
-use engine_core::render_ext::{
+use engine_render_config::render_ext::{
     CustomBindingRef, CustomBufKind, CustomPassKind, CustomRenderGraphSpec, CustomRenderHook,
     CustomTexSize, CustomWorkgroupMode,
 };

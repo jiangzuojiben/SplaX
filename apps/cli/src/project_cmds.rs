@@ -456,10 +456,10 @@ pub fn run_doctor_with_opts(
                         match std::fs::read_to_string(&p) {
                             Ok(src) => {
                                 match ron::from_str::<
-                                    engine_core::render_ext::CustomRenderGraphSpec,
+                                    engine_render_config::render_ext::CustomRenderGraphSpec,
                                 >(&src)
                                 .map_err(|e| {
-                                    engine_core::render_ext::explain_custom_render_graph_ron_error(
+                                    engine_render_config::render_ext::explain_custom_render_graph_ron_error(
                                         &src, e,
                                     )
                                 }) {

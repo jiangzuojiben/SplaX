@@ -5,7 +5,7 @@
 
 use crate::i18n::{dither_mode_label, edge_supersample_label, footprint_shape_label, glyph_charset_label, glyph_color_label, painterly_medium_label, painterly_relief_light_label, pipeline_mode_label, t, tf};
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     DitherMode, EdgeSupersampleMode, FootprintShape, GlyphCharsetMode, GlyphColorMode,
     PainterlyMedium, PainterlyReliefLightMode, StylizationPipelineMode,
 };

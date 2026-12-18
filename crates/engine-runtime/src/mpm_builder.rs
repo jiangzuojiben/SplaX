@@ -697,7 +697,7 @@ pub fn build_mpm_world_with_assets(
                     0.0,
                     0.0,
                     0.25,
-                    engine_core::render_settings::AnimMode::Static,
+                    engine_render_config::render_settings::AnimMode::Static,
                 );
             }
             let splat_idx = splats.len() as u32;

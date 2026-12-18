@@ -6,7 +6,7 @@
 //! - Client Screening review package generator (2x2 Scopes PNG + `Before (Ungraded) | After (Graded) | Diff` triptych)
 
 use crate::host::EngineHost;
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     ColorGradingBand, ColorManagementSettings, CustomLutDomain, DebugView, ExposureMode,
     TonemapperKind, WorkingColorSpace,
 };
@@ -71,7 +71,7 @@ impl EngineHost {
     pub fn sync_external_cube_lut_from_settings(
         &mut self,
         queue: &wgpu::Queue,
-        settings: &engine_core::render_settings::RenderSettings,
+        settings: &engine_render_config::render_settings::RenderSettings,
     ) {
         let desired = settings.color.custom_lut_uri.trim();
         if desired == self.renderer.loaded_external_cube_lut_uri() {
@@ -138,7 +138,7 @@ impl EngineHost {
         let mut eff_settings = self.effective_render_settings();
         eff_settings.debug_view = DebugView::Final;
         eff_settings.debug_config.compare_mode =
-            engine_core::render_settings::DebugCompareMode::Single;
+            engine_render_config::render_settings::DebugCompareMode::Single;
         self.sync_scene_lighting(&eff_settings);
         self.sync_external_cube_lut_from_settings(queue, &eff_settings);
 
@@ -172,7 +172,7 @@ impl EngineHost {
         let mut eff_settings = self.effective_render_settings();
         eff_settings.debug_view = DebugView::Final;
         eff_settings.debug_config.compare_mode =
-            engine_core::render_settings::DebugCompareMode::Single;
+            engine_render_config::render_settings::DebugCompareMode::Single;
         self.sync_scene_lighting(&eff_settings);
         self.sync_external_cube_lut_from_settings(queue, &eff_settings);
 
@@ -255,7 +255,7 @@ impl EngineHost {
         let mut eff_settings = self.effective_render_settings();
         eff_settings.debug_view = DebugView::Final;
         eff_settings.debug_config.compare_mode =
-            engine_core::render_settings::DebugCompareMode::Single;
+            engine_render_config::render_settings::DebugCompareMode::Single;
         self.sync_scene_lighting(&eff_settings);
         self.sync_external_cube_lut_from_settings(queue, &eff_settings);
 

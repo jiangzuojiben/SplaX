@@ -3,7 +3,7 @@ use engine_audio::{AudioSourceComp, AudioStreamSource, SynthPreset};
 use engine_chemistry::{EnvironmentFieldComp, EnvironmentFieldConfig};
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_core::lighting::{AreaLightShape, AreaLightShadowMode};
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     BloomFftSize, BloomSpace, ColorManagementSettings, DebugView, ExposureMode, FootprintShape,
     GiTier, LightingSettings, PostProcessSettings, RenderSettings, ShadowFilterMode,
     StylizationPipelineMode, TonemapperKind, VolumetricFogSettings,

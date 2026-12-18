@@ -27,7 +27,7 @@ use engine_cinematics::{
     VirtualCameraComp,
 };
 use engine_core::camera::{OrbitCamera, ProjectionMode};
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     FootprintShape, RenderSettings, StylizationPipelineMode, TonemapperKind,
 };
 use engine_ecs::components::{

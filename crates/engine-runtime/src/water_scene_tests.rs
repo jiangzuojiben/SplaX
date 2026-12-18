@@ -10,7 +10,7 @@
 
 use crate::host::EngineHost;
 use engine_command::command::{CommandSource, EngineCommand};
-use engine_core::render_settings::{DebugView, StylizationPipelineMode};
+use engine_render_config::render_settings::{DebugView, StylizationPipelineMode};
 use engine_gpu::context::GpuContext;
 use engine_scene::scene_doc::SceneDoc;
 use std::path::PathBuf;

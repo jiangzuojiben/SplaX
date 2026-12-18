@@ -38,7 +38,7 @@ use engine_core::camera::OrbitCamera;
 use engine_core::clock::FixedTimestep;
 use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_core::input::InputState;
-use engine_core::render_settings::RenderSettings;
+use engine_render_config::render_settings::RenderSettings;
 use engine_destruct::{BlastResult, DestructibleVoxelComp};
 use engine_ecs::components::{
     CsgGroupComp, DirectionalLightComp, EffectiveActive, EntityId, GlobalTransform, MpmBodyComp,
@@ -425,8 +425,8 @@ fn load_project_input_engine(project: &ProjectContext) -> engine_input::Enhanced
     eng
 }
 
-fn parse_debug_view_token(s: &str) -> Option<engine_core::render_settings::DebugView> {
-    engine_core::render_settings::DebugView::from_name(s)
+fn parse_debug_view_token(s: &str) -> Option<engine_render_config::render_settings::DebugView> {
+    engine_render_config::render_settings::DebugView::from_name(s)
 }
 
 fn load_project_debug_cvars(project: &ProjectContext) -> engine_debug::CVarRegistry {
@@ -3718,9 +3718,9 @@ impl EngineHost {
                 color: [255, 255, 255],
                 ramp_id: 0,
                 footprint: if is_stylized_mesh {
-                    engine_core::render_settings::FootprintShape::HardDisc
+                    engine_render_config::render_settings::FootprintShape::HardDisc
                 } else {
-                    engine_core::render_settings::FootprintShape::SoftGaussian
+                    engine_render_config::render_settings::FootprintShape::SoftGaussian
                 },
                 opacity: 1.0,
                 outline_group_id: 1,
@@ -4538,7 +4538,7 @@ impl EngineHost {
         out: &ScriptStepOutput,
     ) {
         use crate::script_shim::{ScriptRenderExtCmd, ScriptTextureCmd};
-        use engine_core::render_ext::DynamicTextureFormat;
+        use engine_render_config::render_ext::DynamicTextureFormat;
         use engine_splat::types::{AnimMode, FootprintShape, SplatGpu};
 
         for cmd in &out.render_cmds {
@@ -4566,13 +4566,13 @@ impl EngineHost {
                 ScriptRenderExtCmd::ApplyLightingPreset { uri_or_json } => {
                     let trimmed = uri_or_json.trim();
                     let parsed = if trimmed.starts_with('{') {
-                        serde_json::from_str::<engine_core::render_settings::LightingAtmospherePreset>(
+                        serde_json::from_str::<engine_render_config::render_settings::LightingAtmospherePreset>(
                             trimmed,
                         )
                         .map_err(|e| format!("Invalid lighting preset JSON table: {e}"))
                     } else {
                         self.project.vfs.read_res_string(trimmed).and_then(|text| {
-                            ron::from_str::<engine_core::render_settings::LightingAtmospherePreset>(
+                            ron::from_str::<engine_render_config::render_settings::LightingAtmospherePreset>(
                                 &text,
                             )
                             .or_else(|_| serde_json::from_str(&text))
@@ -4612,23 +4612,23 @@ impl EngineHost {
                 } => {
                     let pixels = (*width as usize).saturating_mul(*height as usize);
                     let next_total = frame_upload_pixels.saturating_add(pixels);
-                    if next_total > engine_core::render_ext::SCRIPT_TEX_UPLOAD_MAX_PIXELS {
+                    if next_total > engine_render_config::render_ext::SCRIPT_TEX_UPLOAD_MAX_PIXELS {
                         log::warn!(
                             "[script-tex] Rejected ctx.texture.upload_rgba8('{name}', {width}x{height}): \
                              per-frame upload budget ({next_total} > {} pixels) exceeded. \
                              Avoid CPU soft-rasterizing into dynamic textures; render 3D scenes via 3DGS splats/meshes.",
-                            engine_core::render_ext::SCRIPT_TEX_UPLOAD_MAX_PIXELS
+                            engine_render_config::render_ext::SCRIPT_TEX_UPLOAD_MAX_PIXELS
                         );
                         continue;
                     }
                     frame_upload_pixels = next_total;
                     if !upload_budget_warned
-                        && frame_upload_pixels > engine_core::render_ext::SCRIPT_TEX_UPLOAD_WARN_PIXELS
+                        && frame_upload_pixels > engine_render_config::render_ext::SCRIPT_TEX_UPLOAD_WARN_PIXELS
                     {
                         upload_budget_warned = true;
                         log::warn!(
                             "[script-tex] High per-frame texture upload ({frame_upload_pixels} > {} pixels) on slot '{name}'",
-                            engine_core::render_ext::SCRIPT_TEX_UPLOAD_WARN_PIXELS
+                            engine_render_config::render_ext::SCRIPT_TEX_UPLOAD_WARN_PIXELS
                         );
                     }
                     let _ = self.renderer.dynamic_textures_mut().upload_rgba8(
@@ -9459,7 +9459,7 @@ impl EngineHost {
     ) {
         let raw_uri = settings.post.bloom_kernel_asset.trim();
         let target_uri = if raw_uri.is_empty() {
-            engine_core::render_settings::DEFAULT_BLOOM_KERNEL_ASSET
+            engine_render_config::render_settings::DEFAULT_BLOOM_KERNEL_ASSET
         } else {
             raw_uri
         };
@@ -9617,7 +9617,7 @@ impl EngineHost {
     }
 
     pub fn active_web_video_targets(&self) -> Vec<(String, String)> {
-        use engine_core::render_ext::VideoSourceKind;
+        use engine_render_config::render_ext::VideoSourceKind;
         use engine_ecs::components::VideoSourceComp;
         let world = self.active_world();
         let mut out = Vec::new();
@@ -9649,11 +9649,11 @@ impl EngineHost {
         let bytes = self.state.assets.read_raw_uri_bytes(trimmed)?;
         let ron_text = String::from_utf8(bytes)
             .map_err(|e| format!("Custom RenderGraph '{trimmed}' is not valid UTF-8: {e}"))?;
-        let spec: engine_core::render_ext::CustomRenderGraphSpec = ron::from_str(&ron_text)
+        let spec: engine_render_config::render_ext::CustomRenderGraphSpec = ron::from_str(&ron_text)
             .map_err(|e| {
                 format!(
                     "Failed to parse Custom RenderGraph '{trimmed}': {}",
-                    engine_core::render_ext::explain_custom_render_graph_ron_error(&ron_text, e)
+                    engine_render_config::render_ext::explain_custom_render_graph_ron_error(&ron_text, e)
                 )
             })?;
         let name = spec.name.clone();
@@ -9667,7 +9667,7 @@ impl EngineHost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        spec: engine_core::render_ext::CustomRenderGraphSpec,
+        spec: engine_render_config::render_ext::CustomRenderGraphSpec,
     ) -> Result<(), String> {
         let mut shaders = HashMap::new();
         for pass in &spec.passes {
@@ -9743,9 +9743,9 @@ impl EngineHost {
         for cmd in crate::native_plugins::drain_render_ext_cmds() {
             match cmd {
                 NativeRenderExtCmd::RegisterRenderGraph { ron_spec } => {
-                    match ron::from_str::<engine_core::render_ext::CustomRenderGraphSpec>(&ron_spec)
+                    match ron::from_str::<engine_render_config::render_ext::CustomRenderGraphSpec>(&ron_spec)
                         .map_err(|e| {
-                            engine_core::render_ext::explain_custom_render_graph_ron_error(
+                            engine_render_config::render_ext::explain_custom_render_graph_ron_error(
                                 &ron_spec, e,
                             )
                         }) {
@@ -12576,7 +12576,7 @@ transform: Transform {
 
     #[test]
     fn gpu_instancing_edge_cases_inactive_csg_small_scale_normals_and_batch_rollback() {
-        use engine_core::render_settings::{AnimMode, FootprintShape};
+        use engine_render_config::render_settings::{AnimMode, FootprintShape};
         use engine_ecs::components::{CsgGroupComp, SplatAssetRefComp, Transform};
         use engine_ecs::world::{EntityBlueprint, EntityPatch, SceneMeta};
         use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
@@ -12997,7 +12997,7 @@ transform: Transform {
 
     #[test]
     fn stage_c_external_ply_splat_asset_with_mpm_elastic_falls_30_frames() {
-        use engine_core::render_settings::{AnimMode, FootprintShape};
+        use engine_render_config::render_settings::{AnimMode, FootprintShape};
         use engine_ecs::components::{MpmBodyComp, MpmMaterialKind, SplatAssetRefComp, Transform};
         use engine_ecs::world::{EntityBlueprint, SceneMeta};
         use engine_splat::PixelMaterialComp;
@@ -13111,7 +13111,7 @@ transform: Transform {
 
     #[test]
     fn stage_c_standalone_frame_camera_and_failed_batch_preserve_exact_bounds() {
-        use engine_core::render_settings::{AnimMode, FootprintShape};
+        use engine_render_config::render_settings::{AnimMode, FootprintShape};
         use engine_ecs::components::{SplatAssetRefComp, Transform};
         use engine_ecs::world::{EntityBlueprint, EntityPatch, SceneMeta};
 
@@ -14312,7 +14312,7 @@ transform: Transform {
 
     #[test]
     fn phase2_pbr_material_zero_rebake_and_all_shading_models_render() {
-        use engine_core::render_settings::FootprintShape;
+        use engine_render_config::render_settings::FootprintShape;
         use engine_ecs::components::Transform;
         use engine_ecs::world::{EntityBlueprint, EntityPatch, SceneMeta};
         use engine_gpu::context::GpuContext;
@@ -14474,7 +14474,7 @@ transform: Transform::default(),
     #[test]
     fn phase5_pbr_lighting_showcase_ron_loads_renders_all_presets_and_lights() {
         use engine_command::command::RenderSettingsPatch;
-        use engine_core::render_settings::{StylizationPipelineMode, TonemapperKind};
+        use engine_render_config::render_settings::{StylizationPipelineMode, TonemapperKind};
 
         let gpu = match GpuContext::new_headless() {
             Ok(g) => g,
@@ -14600,7 +14600,7 @@ transform: Transform::default(),
     #[test]
     fn painterly_impasto_showcase_renders_all_presets() {
         use engine_command::command::RenderSettingsPatch;
-        use engine_core::render_settings::StylizationPipelineMode;
+        use engine_render_config::render_settings::StylizationPipelineMode;
 
         let gpu = match GpuContext::new_headless() {
             Ok(g) => g,
