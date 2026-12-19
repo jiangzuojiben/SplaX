@@ -968,7 +968,7 @@ impl DestructibleVoxelComp {
         let max_islands = self.max_spawned_islands;
 
         self.ensure_volume();
-        let vol = self.cached_volume.as_mut().unwrap();
+        let vol = std::sync::Arc::make_mut(self.cached_volume.as_mut().unwrap());
 
         let mut dirty = BTreeSet::new();
         let mut removed_count = 0usize;
@@ -1089,7 +1089,7 @@ impl DestructibleVoxelComp {
         let max_islands = self.max_spawned_islands;
 
         self.ensure_volume();
-        let vol = self.cached_volume.as_mut().unwrap();
+        let vol = std::sync::Arc::make_mut(self.cached_volume.as_mut().unwrap());
 
         let (v_min, v_max) = vol.local_bounds();
         if vol.dims[0] == 0
@@ -1236,7 +1236,7 @@ impl DestructibleVoxelComp {
         let max_islands = self.max_spawned_islands;
 
         self.ensure_volume();
-        let vol = self.cached_volume.as_mut().unwrap();
+        let vol = std::sync::Arc::make_mut(self.cached_volume.as_mut().unwrap());
 
         let mut dirty = BTreeSet::new();
         let mut removed_count = 0usize;
@@ -1352,7 +1352,7 @@ impl DestructibleVoxelComp {
         let max_islands = self.max_spawned_islands;
 
         self.ensure_volume();
-        let vol = self.cached_volume.as_mut().unwrap();
+        let vol = std::sync::Arc::make_mut(self.cached_volume.as_mut().unwrap());
 
         let mut dirty = BTreeSet::new();
         let mut removed_count = 0usize;
@@ -1432,7 +1432,7 @@ impl DestructibleVoxelComp {
         let max_islands = self.max_spawned_islands;
 
         self.ensure_volume();
-        let vol = self.cached_volume.as_mut().unwrap();
+        let vol = std::sync::Arc::make_mut(self.cached_volume.as_mut().unwrap());
 
         let any_melt_req = spheres.iter().any(|s| s.3);
         let has_flam = vol.has_flammable();

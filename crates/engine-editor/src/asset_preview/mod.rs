@@ -19,6 +19,7 @@ use engine_cinematics::SequenceAsset;
 use engine_core::time::Instant;
 use engine_ecs::components::EntityId;
 use engine_ecs::world::EntityBlueprint;
+use engine_element::{ElementType, ElementalComp};
 use engine_input::InputConfigAsset;
 use engine_runtime::host::EngineHost;
 use engine_scene::scene_doc::SceneDoc;
@@ -161,11 +162,24 @@ impl Mesh3DPreviewData {
 
 pub struct PrefabPreviewData {
     pub blueprint: EntityBlueprint,
+    pub parts: Vec<(String, Option<ElementType>)>,
     pub turntable: Option<Mesh3DPreviewData>,
     pub raw_text: String,
     pub show_raw: bool,
     pub editing: bool,
     pub edit_draft: String,
+}
+
+pub(crate) fn draw_prefab_parts(ui: &mut Ui, parts: &[(String, Option<ElementType>)]) {
+    use crate::element_debug_panel::{elem_color32, elem_short_label};
+    for (name, element) in parts {
+        ui.horizontal(|ui| {
+            if let Some(element) = element {
+                ui.colored_label(elem_color32(*element), elem_short_label(*element));
+            }
+            ui.label(name);
+        });
+    }
 }
 
 pub struct ScenePreviewData {
@@ -291,6 +305,7 @@ pub enum PreviewPayload {
 /// Lightweight Grid Card live thumbnail (`4A`).
 pub enum GridThumb {
     Texture(TextureHandle),
+    Prefab(TextureHandle, Vec<(String, Option<ElementType>)>),
     AudioWaveform(Vec<(f32, f32)>),
     None,
 }
@@ -366,6 +381,10 @@ impl AssetPreviewCache {
         self.entries.clear();
         self.thumbs.clear();
         self.markdown_cache.clear_scrollable();
+    }
+
+    pub(crate) fn invalidate_prefab_thumbnails(&mut self) {
+        self.thumbs.retain(|path, _| classify_asset_path(path) != AssetKind::Prefab);
     }
 
     fn ensure_loaded(&mut self, vfs: &dyn Vfs, rel_path: &str, size_bytes: u64) {
@@ -592,7 +611,7 @@ pub fn decode_payload_for_path(vfs: &dyn Vfs, rel_path: &str, size_bytes: u64) -
     match kind {
         AssetKind::Image => decode_image_payload(&bytes, rel_path),
         AssetKind::Mesh3D => decode_mesh3d_payload(vfs, &bytes, rel_path),
-        AssetKind::Prefab => decode_prefab_payload(&bytes, rel_path),
+        AssetKind::Prefab => decode_prefab_payload(vfs, &bytes, rel_path),
         AssetKind::Scene => decode_scene_payload(&bytes, rel_path),
         AssetKind::Script => match String::from_utf8(bytes) {
             Ok(raw_text) => PreviewPayload::Script(ScriptPreviewData {
@@ -704,22 +723,32 @@ fn decode_mesh3d_payload(vfs: &dyn Vfs, bytes: &[u8], rel_path: &str) -> Preview
     }
 }
 
-fn decode_prefab_payload(bytes: &[u8], rel_path: &str) -> PreviewPayload {
+fn decode_prefab_payload(vfs: &dyn Vfs, bytes: &[u8], rel_path: &str) -> PreviewPayload {
     let Ok(raw_text) = String::from_utf8(bytes.to_vec()) else {
         return PreviewPayload::Error(
             t("preview.prefab_file_not_valid_utf") /* Prefab file is not valid UTF-8 */.into(),
         );
     };
-    let bp_res: Result<EntityBlueprint, String> = if rel_path.to_ascii_lowercase().ends_with(".json") {
-        serde_json::from_str(&raw_text).map_err(|e| e.to_string())
-    } else {
-        ron::from_str(&raw_text).map_err(|e| e.to_string())
-    };
-    match bp_res {
-        Ok(bp) => {
-            let turntable = TurntableModel::from_blueprint(&bp).map(Mesh3DPreviewData::new);
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let mut world = engine_ecs::world::GameWorld::default();
+    match crate::prefab_library::prepare_world(&mut world, vfs, rel_path, &raw_text, None) {
+        Ok(()) => {
+            let bp = world.export_blueprint(EntityId(1)).unwrap_or_default();
+            let parts = world.entity_ids().iter().skip(1).map(|&id| {
+                let name = world.get_comp::<engine_ecs::components::Name>(id)
+                    .map(|n| n.0.clone()).unwrap_or_default();
+                let elem = world.get_comp::<ElementalComp>(id).map(|e| e.primary);
+                (name, elem)
+            }).collect();
+            let turntable = TurntableModel::from_prefab(&mut world, vfs).map(|model| {
+                let cam = TurntableCamera::prefab_thumbnail(&model);
+                let mut preview = Mesh3DPreviewData::new(model);
+                preview.cam = cam;
+                preview
+            });
             PreviewPayload::Prefab(PrefabPreviewData {
                 blueprint: bp,
+                parts,
                 turntable,
                 edit_draft: raw_text.clone(),
                 raw_text,
@@ -1083,16 +1112,16 @@ fn decode_grid_thumb(
             GridThumb::None
         }
         AssetKind::Prefab => {
-            if let PreviewPayload::Prefab(p) = decode_prefab_payload(&bytes, rel_path) {
+            if let PreviewPayload::Prefab(p) = decode_prefab_payload(vfs, &bytes, rel_path) {
                 if let Some(m) = p.turntable {
                     let color_img =
-                        rasterize_turntable(&m.model, &TurntableCamera::thumbnail_default(), 88, 88);
+                        rasterize_turntable(&m.model, &m.cam, 152, 152);
                     let handle = ctx.load_texture(
                         format!("thumb_prefab:{rel_path}"),
                         color_img,
-                        TextureOptions::NEAREST,
+                        TextureOptions::LINEAR,
                     );
-                    return GridThumb::Texture(handle);
+                    return GridThumb::Prefab(handle, p.parts);
                 }
             }
             GridThumb::None

@@ -372,6 +372,10 @@ mod null_backend {
         ) -> ScriptStepOutput {
             ScriptStepOutput::default()
         }
+        pub fn has_any_frame_scripts(&mut self, _world: &GameWorld) -> bool {
+            false
+        }
+
         pub fn step_frame(
             &mut self,
             _world: &mut GameWorld,

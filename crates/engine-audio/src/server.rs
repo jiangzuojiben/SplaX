@@ -169,6 +169,14 @@ impl AudioServerCore {
         self.file_cache.insert(uri, buffer);
     }
 
+    /// Evict all decoded audio file buffers so edited `.wav`/`.ogg`/`.mp3`/`.flac` files
+    /// re-decode from disk on next playback (already-playing voices keep their `Arc<AudioBuffer>`).
+    pub fn clear_file_cache(&mut self) -> usize {
+        let count = self.file_cache.len();
+        self.file_cache.clear();
+        count
+    }
+
     fn next_rand_unit(&mut self) -> f32 {
         self.rng_state = self
             .rng_state

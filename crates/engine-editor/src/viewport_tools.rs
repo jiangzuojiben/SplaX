@@ -62,8 +62,8 @@ pub struct LevelToolsState {
     pub random_tilt_deg: f32,
     /// Automatically apply random yaw/scale variation on each `RayStamp` click.
     pub stamp_randomize: bool,
-    /// Optional `Place Actors` template ID bound as the active `RayStamp` brush.
-    pub active_place_template_id: Option<&'static str>,
+    /// Built-in template ID or project prefab URI bound as the active `RayStamp` brush.
+    pub active_place_template_id: Option<String>,
     /// Active drag-and-drop `Place Actors` template ID currently dragged toward the 3D viewport.
     pub dragging_actor_template_id: Option<&'static str>,
     /// Internal deterministic xorshift64 PRNG state for natural variation.
@@ -121,8 +121,8 @@ impl LevelToolsState {
         self.dragging_actor_template_id = None;
     }
 
-    pub fn set_stamp_template(&mut self, template_id: &'static str) {
-        self.active_place_template_id = Some(template_id);
+    pub fn set_stamp_template(&mut self, template_id: impl Into<String>) {
+        self.active_place_template_id = Some(template_id.into());
         self.active_mode = LevelToolMode::RayStamp;
     }
 }
@@ -130,6 +130,7 @@ impl LevelToolsState {
 /// Output returned by the viewport level-design rail & interactive raycast preview each frame.
 #[derive(Default)]
 pub struct LevelToolsFrameOut {
+    pub spawn_prefab_at: Option<(String, Transform)>,
     /// True if pointer hovered/interacted with the floating rail, drawer, or an active ray mode.
     pub consumed_pointer: bool,
     /// True if an LMB click was consumed by `RayPlace`, `RayStamp`, or rail controls.
@@ -549,9 +550,33 @@ pub fn spawn_actor_template_at_hit(
     let entity_count = host.active_world().entity_count();
     let mut bp = (template.build)(entity_count, selected_entity);
     let base_clearance = estimate_blueprint_bottom_clearance(&bp);
+    bp.transform = placement_at_hit(hit, state, gizmos, apply_random, bp.transform, base_clearance);
 
+    let spawned_name = bp.name.clone();
+    commands_out.push((EngineCommand::SpawnEntity { blueprint: bp }, None));
+
+    tf(
+        "level_tools.status_placed_actor",
+        &[
+            ("name", &spawned_name),
+            ("x", &format!("{:.2}", hit.pos.x)),
+            ("y", &format!("{:.2}", hit.pos.y)),
+            ("z", &format!("{:.2}", hit.pos.z)),
+        ],
+    ) /* Placed '{name}' at ({x}, {y}, {z}) */
+}
+
+/// Project bundles are authored relative to their ground pivot, so use zero clearance.
+pub(crate) fn placement_at_hit(
+    hit: SurfaceHit,
+    state: &mut LevelToolsState,
+    gizmos: &GizmoSystem,
+    apply_random: bool,
+    base: Transform,
+    base_clearance: f32,
+) -> Transform {
     let mut scale_mul = 1.0f32;
-    let mut yaw_deg = bp.transform.rot_deg[1];
+    let mut yaw_deg = base.rot_deg[1];
     let mut pitch_jitter = 0.0f32;
     let mut roll_jitter = 0.0f32;
 
@@ -569,9 +594,9 @@ pub fn spawn_actor_template_at_hit(
     }
 
     let next_scale = [
-        (bp.transform.scale[0] * scale_mul).clamp(0.02, 100.0),
-        (bp.transform.scale[1] * scale_mul).clamp(0.02, 100.0),
-        (bp.transform.scale[2] * scale_mul).clamp(0.02, 100.0),
+        (base.scale[0] * scale_mul).clamp(0.02, 100.0),
+        (base.scale[1] * scale_mul).clamp(0.02, 100.0),
+        (base.scale[2] * scale_mul).clamp(0.02, 100.0),
     ];
     let clearance = base_clearance * scale_mul;
 
@@ -596,22 +621,25 @@ pub fn spawn_actor_template_at_hit(
         roll_jitter,
     );
 
-    bp.transform.pos = target_pos.to_array();
-    bp.transform.rot_deg = rot_deg_from_quat(target_rot);
-    bp.transform.scale = next_scale;
+    Transform {
+        pos: target_pos.to_array(),
+        rot_deg: rot_deg_from_quat(target_rot),
+        scale: next_scale,
+    }
+}
 
-    let spawned_name = bp.name.clone();
-    commands_out.push((EngineCommand::SpawnEntity { blueprint: bp }, None));
-
-    tf(
-        "level_tools.status_placed_actor",
-        &[
-            ("name", &spawned_name),
-            ("x", &format!("{:.2}", hit.pos.x)),
-            ("y", &format!("{:.2}", hit.pos.y)),
-            ("z", &format!("{:.2}", hit.pos.z)),
-        ],
-    ) /* Placed '{name}' at ({x}, {y}, {z}) */
+pub(crate) fn focus_surface(host: &mut EngineHost) -> SurfaceHit {
+    let tgt = host.state.camera.target;
+    let ray_origin = Vec3::new(tgt.x, tgt.y + 40.0, tgt.z);
+    let rhit = host.raycast_edit_world(ray_origin, Vec3::NEG_Y, 120.0);
+    let n = Vec3::from(rhit.normal).normalize_or_zero();
+    SurfaceHit {
+        pos: if rhit.hit { Vec3::from(rhit.position) } else { Vec3::new(tgt.x, tgt.y.max(0.0), tgt.z) },
+        normal: if rhit.hit && n.length_squared() > 0.25 { n } else { Vec3::Y },
+        distance: rhit.distance,
+        hit_entity: rhit.entity_id,
+        is_ground_fallback: !rhit.hit,
+    }
 }
 
 /// Spawn a `Place Actors` template smartly grounded near the active camera focus target
@@ -651,18 +679,8 @@ pub fn spawn_actor_template_smart(
     let spawned_name = bp.name.clone();
 
     if !keep_default_pos {
-        let tgt = host.state.camera.target;
-        let ray_origin = Vec3::new(tgt.x, tgt.y + 40.0, tgt.z);
-        let rhit = host.raycast_edit_world(ray_origin, Vec3::NEG_Y, 120.0);
-        let (mut surf_pos, surf_n) = if rhit.hit {
-            let n = Vec3::from(rhit.normal).normalize_or_zero();
-            (
-                Vec3::from(rhit.position),
-                if n.length_squared() > 0.25 { n } else { Vec3::Y },
-            )
-        } else {
-            (Vec3::new(tgt.x, tgt.y.max(0.0), tgt.z), Vec3::Y)
-        };
+        let hit = focus_surface(host);
+        let (mut surf_pos, surf_n) = (hit.pos, hit.normal);
         if gizmos.snap.enabled {
             surf_pos.x = snap_val(surf_pos.x, gizmos.snap.grid_step);
             surf_pos.z = snap_val(surf_pos.z, gizmos.snap.grid_step);
@@ -1543,11 +1561,11 @@ pub fn draw_and_interact_level_tools(
                     ui.separator();
 
                     // Active Stamp Template Banner (if bound from Place Actors)
-                    if let Some(tid) = state.active_place_template_id {
+                    if let Some(tid) = state.active_place_template_id.as_deref() {
                         let tname = find_actor_template(tid)
                             .map(|tmpl| tmpl.display_label())
-                            .unwrap_or(tid);
-                        ui.horizontal(|ui| {
+                            .unwrap_or_else(|| crate::prefab_library::prefab_name(tid));
+                        let clear = ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(tf(
                                     "level_tools.brush_template",
@@ -1556,13 +1574,13 @@ pub fn draw_and_interact_level_tools(
                                 .size(11.0)
                                 .color(Color32::from_rgb(82, 224, 152)),
                             );
-                            if ui
+                            ui
                                 .small_button(t("level_tools.clear_brush") /* Clear */)
                                 .clicked()
-                            {
-                                state.active_place_template_id = None;
-                            }
-                        });
+                        }).inner;
+                        if clear {
+                            state.active_place_template_id = None;
+                        }
                         ui.add_space(2.0);
                     }
 
@@ -1999,7 +2017,7 @@ pub fn draw_and_interact_level_tools(
                         }
                         LevelToolMode::RayStamp => {
                             let apply_rand = state.stamp_randomize;
-                            if let Some(tid) = state.active_place_template_id {
+                            if let Some(tid) = state.active_place_template_id.as_deref() {
                                 if let Some(tmpl) = find_actor_template(tid) {
                                     out.status_message = Some(spawn_actor_template_at_hit(
                                         host,
@@ -2010,6 +2028,11 @@ pub fn draw_and_interact_level_tools(
                                         gizmos,
                                         apply_rand,
                                         commands_out,
+                                    ));
+                                } else if tid.starts_with("res://") {
+                                    out.spawn_prefab_at = Some((
+                                        tid.to_owned(),
+                                        placement_at_hit(hit, state, gizmos, apply_rand, Transform::default(), 0.0),
                                     ));
                                 }
                             } else if let Some(eid) = selected_entity {
@@ -2392,7 +2415,7 @@ mod tests {
         st.set_stamp_template("sdf_box");
         assert!(st.is_modal_active());
         assert_eq!(st.active_mode, LevelToolMode::RayStamp);
-        assert_eq!(st.active_place_template_id, Some("sdf_box"));
+        assert_eq!(st.active_place_template_id.as_deref(), Some("sdf_box"));
         for _ in 0..32 {
             let v = st.next_rand_01();
             assert!((0.0..=1.0).contains(&v));

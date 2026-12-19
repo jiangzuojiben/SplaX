@@ -77,6 +77,27 @@ impl TurntableCamera {
         }
     }
 
+    /// Keep the +Z front visible while fitting both tall towers and wide prop assemblies.
+    pub(crate) fn prefab_thumbnail(model: &TurntableModel) -> Self {
+        let mut cam = Self { yaw: 1.08, pitch: 0.28, ..Self::thumbnail_default() };
+        let toward_eye = Vec3::new(
+            cam.yaw.cos() * cam.pitch.cos(), cam.pitch.sin(), cam.yaw.sin() * cam.pitch.cos(),
+        );
+        let right = Vec3::Y.cross(toward_eye).normalize();
+        let up = toward_eye.cross(right);
+        let center = model.center();
+        let tangent = 21.0_f32.to_radians().tan() * 0.87;
+        let mut distance = 0.01_f32;
+        for p in &model.points {
+            let delta = p.pos - center;
+            let extent = delta.dot(right).abs().max(delta.dot(up).abs()) + p.radius;
+            distance = distance.max(delta.dot(toward_eye) + extent / tangent);
+        }
+        let radius = (model.bounds_size().length() * 0.5).max(0.25);
+        cam.zoom = (radius * 2.55 / distance).clamp(0.25, 4.0);
+        cam
+    }
+
     pub fn quantize_key(&self) -> (i32, i32, i32, bool, bool, u8) {
         (
             (self.yaw * 100.0).round() as i32,
@@ -170,6 +191,56 @@ impl TurntableModel {
             return None;
         }
         Some(Self::from_world_buffer(&wb, "Prefab Baked Splats"))
+    }
+
+    /// Resolve the preview's own copy of each asset, keeping the live scene cache untouched.
+    /// The local asset ID takes precedence over a collision SDF on the same entity.
+    pub(super) fn from_prefab(world: &mut GameWorld, vfs: &dyn engine_vfs::Vfs) -> Option<Self> {
+        use engine_assets::asset_server::AssetServer;
+        use engine_assets::codecs::{AssetFormat, import_splats_from_bytes};
+        use engine_ecs::components::SplatAssetRefComp;
+        use engine_scene::scene_doc::{bake_world_with_assets, import_options_from_asset_ref};
+
+        let mut assets = AssetServer::new();
+        let mut loaded = std::collections::HashMap::new();
+        let mut bytes_left = super::MAX_PREVIEW_FILE_BYTES;
+        let mut points_left = super::MAX_PREVIEW_FILE_BYTES / std::mem::size_of::<engine_splat::types::SplatGpu>();
+        for id in world.entity_ids().to_vec() {
+            let Some(mut reference) = world.get_comp_mut::<SplatAssetRefComp>(id) else {
+                continue;
+            };
+            let uri = reference.source_uri.take()?;
+            let mut opts = import_options_from_asset_ref(&reference);
+            let key = (uri.clone(), opts.cache_hash());
+            let (asset, count) = if let Some(&cached) = loaded.get(&key) {
+                cached
+            } else {
+                let format = AssetFormat::from_path(std::path::Path::new(&uri))?;
+                let bytes = vfs.read_res_bytes(&uri).ok()?;
+                bytes_left = bytes_left.checked_sub(bytes.len())?;
+                opts.max_splats = opts.max_splats.min(points_left as u32);
+                opts.base_dir = vfs.resolve_native_path(&uri)
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+                let (wb, _) = import_splats_from_bytes(&uri, &bytes, format, &opts).ok()?;
+                let count = wb.splats.len();
+                let asset = assets.insert_world_buffer(wb, None);
+                loaded.insert(key, (asset, count));
+                (asset, count)
+            };
+            points_left = points_left.checked_sub(count)?;
+            reference.asset = asset;
+        }
+        let wb = bake_world_with_assets(world, &mut assets, Some(0.08));
+        if wb.splats.is_empty() {
+            return None;
+        }
+        let mut model = Self::from_world_buffer(&wb, "Prefab Baked Splats");
+        // This CPU rasterizer draws hard discs. Include part of the Gaussian falloff at
+        // seams, especially on thin roofs and walls viewed from oblique angles.
+        for point in &mut model.points {
+            point.radius *= 1.35;
+        }
+        Some(model)
     }
 
     /// Decode a `.cvol` sparse brick volume asset into density/temperature preview points.

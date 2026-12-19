@@ -609,6 +609,9 @@ pub(crate) fn attach_sdk_apis(
                                 let rad = 0.65 * sc[0].abs().max(sc[1].abs()).max(sc[2].abs()).max(0.15);
                                 let oc = orig - Vec3::from(pos);
                                 let b_dot = oc.dot(dir);
+                                if b_dot > rad || -b_dot - rad >= best_t {
+                                    continue;
+                                }
                                 let c_val = oc.dot(oc) - rad * rad;
                                 let disc = b_dot * b_dot - c_val;
                                 if disc >= 0.0 {

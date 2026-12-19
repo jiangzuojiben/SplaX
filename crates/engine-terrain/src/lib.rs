@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 #[inline]
@@ -97,19 +98,19 @@ pub struct TerrainComp {
     // ── Transient runtime caches (stripped on serde, isolated across Edit/Play snapshots) ──
     #[serde(skip)]
     #[schemars(skip)]
-    pub cached_grid: Option<HeightfieldGrid>,
+    pub cached_grid: Option<Arc<HeightfieldGrid>>,
     #[serde(skip)]
     #[schemars(skip)]
     cached_fingerprint: u64,
     #[serde(skip)]
     #[schemars(skip)]
-    base_heights: Option<Vec<f32>>,
+    base_heights: Option<Arc<Vec<f32>>>,
     #[serde(skip)]
     #[schemars(skip)]
-    base_biomes: Option<Vec<u8>>,
+    base_biomes: Option<Arc<Vec<u8>>>,
     #[serde(skip)]
     #[schemars(skip)]
-    base_flow: Option<Vec<[f32; 2]>>,
+    base_flow: Option<Arc<Vec<[f32; 2]>>>,
     #[serde(skip)]
     #[schemars(skip)]
     pub active_trails: Vec<TerrainTrailContact>,
@@ -306,7 +307,8 @@ impl TerrainComp {
         } else {
             &self.biomes
         };
-        if let Some(ref mut grid) = self.cached_grid {
+        if let Some(ref mut grid_arc) = self.cached_grid {
+            let grid = Arc::make_mut(grid_arc);
             classify_biomes(grid, biomes);
             if let Some(ref base_b) = self.base_biomes {
                 for (i, (&cur, &base)) in grid.biomes.iter().zip(base_b.iter()).enumerate() {
@@ -319,12 +321,24 @@ impl TerrainComp {
         self.cached_fingerprint = self.grid_fingerprint();
     }
 
+    /// Share `cached_grid` via O(1) `Arc::clone` when synchronized, or build a fresh grid otherwise.
+    pub fn grid_arc(&self) -> Arc<HeightfieldGrid> {
+        let fp = self.grid_fingerprint();
+        if let Some(ref g) = self.cached_grid {
+            if self.cached_fingerprint == fp {
+                return Arc::clone(g);
+            }
+        }
+        let (grid, _, _, _) = self.build_base_and_apply_deltas();
+        Arc::new(grid)
+    }
+
     /// Borrow `cached_grid` with zero allocation/clone when synchronized, or build a fresh grid otherwise.
     pub fn grid_cow(&self) -> std::borrow::Cow<'_, HeightfieldGrid> {
         let fp = self.grid_fingerprint();
         if let Some(ref g) = self.cached_grid {
             if self.cached_fingerprint == fp {
-                return std::borrow::Cow::Borrowed(g);
+                return std::borrow::Cow::Borrowed(g.as_ref());
             }
         }
         let (grid, _, _, _) = self.build_base_and_apply_deltas();
@@ -344,13 +358,15 @@ impl TerrainComp {
             || self.cached_fingerprint != fp;
         if needs_rebuild {
             let (grid, bh, bb, bf) = self.build_base_and_apply_deltas();
-            self.cached_grid = Some(grid);
-            self.base_heights = Some(bh);
-            self.base_biomes = Some(bb);
-            self.base_flow = Some(bf);
+            self.cached_grid = Some(Arc::new(grid));
+            self.base_heights = Some(Arc::new(bh));
+            self.base_biomes = Some(Arc::new(bb));
+            self.base_flow = Some(Arc::new(bf));
             self.cached_fingerprint = fp;
         }
-        self.cached_grid.as_ref().expect("terrain grid materialized")
+        self.cached_grid
+            .as_deref()
+            .expect("terrain grid materialized")
     }
 
     fn build_base_and_apply_deltas(
@@ -435,7 +451,7 @@ impl TerrainComp {
         self.ensure_grid();
         let max_b = self.effective_biomes_slice().len().saturating_sub(1) as u8;
         let res = {
-            let grid = self.cached_grid.as_mut().expect("cached grid");
+            let grid = Arc::make_mut(self.cached_grid.as_mut().expect("cached grid"));
             apply_brush_to_grid(grid, op, max_b)
         };
         if let (Some(grid), Some(bh), Some(bb), Some(bf)) = (

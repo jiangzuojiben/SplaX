@@ -63,6 +63,11 @@ fn pattern_matches_event(pattern: &str, event: &str) -> bool {
     event.eq_ignore_ascii_case(p)
 }
 
+/// Optional VFS-backed byte loader for virtual audio URIs (`res://...`, `user://...`),
+/// returning `(raw_file_bytes, optional_lowercase_extension_hint)`.
+pub type AudioUriLoader =
+    Arc<dyn Fn(&str) -> Result<(Vec<u8>, Option<String>), String> + Send + Sync>;
+
 /// Startup output driver mode for `AudioEngine`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AudioDriverMode {
@@ -95,6 +100,7 @@ pub struct AudioEngine {
     pub active_rooms: HashSet<u64>,
     pub active_portals: HashSet<u64>,
     pub primary_listener_id: u64,
+    uri_loader: Option<AudioUriLoader>,
     telemetry_log: VecDeque<AudioEventLogEntry>,
     next_log_seq: u64,
 }
@@ -155,6 +161,7 @@ impl AudioEngine {
             active_rooms: HashSet::new(),
             active_portals: HashSet::new(),
             primary_listener_id: 1,
+            uri_loader: None,
             telemetry_log: VecDeque::with_capacity(MAX_TELEMETRY_EVENTS),
             next_log_seq: 1,
         };
@@ -523,6 +530,16 @@ impl AudioEngine {
         }
     }
 
+    /// Attach a VFS-backed byte loader so `AudioStreamSource::File { uri: "res://..." }`
+    /// decodes project audio assets seamlessly in both loose-folder and `.splaxpak` builds.
+    pub fn set_uri_loader(&mut self, loader: Option<AudioUriLoader>) {
+        self.uri_loader = loader;
+    }
+
+    pub fn uri_loader(&self) -> Option<AudioUriLoader> {
+        self.uri_loader.clone()
+    }
+
     /// Pre-decode any uncached `AudioStreamSource::File` assets on the caller thread
     /// BEFORE acquiring `self.core.lock()`, avoiding disk I/O contention with the real-time `cpal` thread.
     fn predecode_files_unlocked(
@@ -550,10 +567,22 @@ impl AudioEngine {
                     (guard.has_cached_file(uri), guard.mix_rate)
                 };
                 if !already_cached {
-                    let buf = Arc::new(crate::codec::decode_audio_file(
-                        std::path::Path::new(uri),
-                        rate,
-                    )?);
+                    let is_virtual = uri.starts_with("res://") || uri.starts_with("user://");
+                    let decoded = if is_virtual {
+                        let loader = self.uri_loader.as_ref().ok_or_else(|| {
+                            format!("Cannot resolve virtual audio URI '{uri}' without a VFS loader")
+                        })?;
+                        let (bytes, ext) = loader(uri)?;
+                        crate::codec::decode_audio_bytes(&bytes, ext.as_deref(), rate)?
+                    } else if std::path::Path::new(uri).is_file() {
+                        crate::codec::decode_audio_file(std::path::Path::new(uri), rate)?
+                    } else if let Some(ref loader) = self.uri_loader {
+                        let (bytes, ext) = loader(uri)?;
+                        crate::codec::decode_audio_bytes(&bytes, ext.as_deref(), rate)?
+                    } else {
+                        crate::codec::decode_audio_file(std::path::Path::new(uri), rate)?
+                    };
+                    let buf = Arc::new(decoded);
                     let mut guard = self
                         .core
                         .lock()
@@ -733,6 +762,24 @@ impl AudioEngine {
             guard.stop_all_immediate();
         }
         self.push_log("stop_all", "All", None, "Stopped all active audio voices");
+    }
+
+    /// Evict cached decoded audio files so externally updated audio assets reload cleanly on `Ctrl+R`.
+    pub fn clear_file_cache(&mut self) -> usize {
+        let cleared = self
+            .core
+            .lock()
+            .map(|mut guard| guard.clear_file_cache())
+            .unwrap_or(0);
+        if cleared > 0 {
+            self.push_log(
+                "refresh",
+                "AudioFileCache",
+                None,
+                format!("Cleared {cleared} cached audio file(s)"),
+            );
+        }
+        cleared
     }
 
     pub fn set_rtpc(&mut self, name: &str, value: f32, entity_id: Option<u64>) -> Result<(), String> {

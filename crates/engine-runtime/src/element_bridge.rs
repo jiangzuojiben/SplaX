@@ -526,7 +526,7 @@ impl EngineHost {
             }
         }
 
-        // 3. Spatial Audio (Event + Direct File)
+        // 3. Spatial Audio (Event -> Procedural Fallback + Direct File)
         for ac in &elem_out.audio_cues {
             let spatial = engine_audio::VoiceSpatialParams {
                 is_3d: true,
@@ -536,38 +536,13 @@ impl EngineHost {
                 },
                 ..Default::default()
             };
-            if !ac.event.is_empty() {
-                let _ = self
-                    .audio
-                    .post_event(&ac.event, ac.entity.map(|e| e.0), Some(spatial.clone()));
-                self.vfx_stats.audio_events_dispatched =
-                    self.vfx_stats.audio_events_dispatched.saturating_add(1);
-                self.vfx_stats.last_audio_event = Some(ac.event.clone());
-            }
-            if !ac.file.is_empty() {
-                let vol_db = if ac.volume <= 1e-4 {
-                    engine_audio::SILENCE_DB
-                } else {
-                    20.0 * ac.volume.log10()
-                };
-                let req = engine_audio::PlayVoiceRequest {
-                    entity_id: ac.entity.map(|e| e.0),
-                    label: ac.file.clone(),
-                    source: engine_audio::AudioStreamSource::File {
-                        uri: ac.file.clone(),
-                    },
-                    bus: "SFX".to_string(),
-                    volume_db: vol_db,
-                    pitch_scale: 1.0,
-                    looping: false,
-                    spatial,
-                };
-                if self.audio.play_native(req).is_ok() {
-                    self.vfx_stats.audio_events_dispatched =
-                        self.vfx_stats.audio_events_dispatched.saturating_add(1);
-                    self.vfx_stats.last_audio_event = Some(ac.file.clone());
-                }
-            }
+            self.play_element_audio_cue(
+                &ac.event,
+                &ac.file,
+                ac.volume,
+                ac.entity.map(|e| e.0),
+                spatial,
+            );
         }
 
         // 4. Camera Shake (stack taking strongest amplitude)
@@ -606,6 +581,61 @@ impl EngineHost {
         }
 
         merge_elemental_output_into_script_output(elem_out, script_out);
+    }
+
+    /// Dispatch a single elemental audio cue via project-configured Wwise/AudioBank event
+    /// and/or project audio file URI (`res://audio/...`).
+    pub fn play_element_audio_cue(
+        &mut self,
+        event_name: &str,
+        file_uri: &str,
+        volume: f32,
+        entity_id: Option<u64>,
+        spatial: engine_audio::VoiceSpatialParams,
+    ) {
+        let vol = volume.clamp(0.0, 2.0);
+        let vol_db = if vol <= 1e-4 {
+            engine_audio::SILENCE_DB
+        } else {
+            20.0 * vol.log10()
+        };
+        let ev = event_name.trim();
+        if !ev.is_empty() && self.audio.post_event(ev, entity_id, Some(spatial.clone())).is_ok() {
+            self.vfx_stats.audio_events_dispatched =
+                self.vfx_stats.audio_events_dispatched.saturating_add(1);
+            self.vfx_stats.last_audio_event = Some(ev.to_string());
+        }
+        let uri = file_uri.trim();
+        if !uri.is_empty() {
+            let req = engine_audio::PlayVoiceRequest {
+                entity_id,
+                label: uri.to_string(),
+                source: engine_audio::AudioStreamSource::File {
+                    uri: uri.to_string(),
+                },
+                bus: "SFX".to_string(),
+                volume_db: vol_db,
+                pitch_scale: 1.0,
+                looping: false,
+                spatial,
+            };
+            if self.audio.play_native(req).is_ok() {
+                self.vfx_stats.audio_events_dispatched =
+                    self.vfx_stats.audio_events_dispatched.saturating_add(1);
+                self.vfx_stats.last_audio_event = Some(uri.to_string());
+            }
+        }
+    }
+
+    /// Studio Element Workbench 2D audition helper (works in BOTH Edit and Play mode).
+    pub fn audition_element_audio(&mut self, event_name: &str, file_uri: &str, volume: f32) {
+        self.play_element_audio_cue(
+            event_name,
+            file_uri,
+            volume,
+            None,
+            engine_audio::VoiceSpatialParams::default(),
+        );
     }
 
     /// Studio 1-click GAS Reaction & Presentation live preview in Play mode.

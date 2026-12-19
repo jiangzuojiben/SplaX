@@ -521,7 +521,7 @@ fn draw_prefab_viewer(
                 actions.spawn_prefab_uri = Some(format!("res://{rel_path}"));
             }
         });
-        ui.toggle_value(&mut data.show_raw, t("preview.viewer.raw_ron") /* Raw RON */);
+        ui.toggle_value(&mut data.show_raw, t("preview.viewer.raw_source") /* Raw Source */);
     });
     ui.add_space(4.0);
 
@@ -533,7 +533,7 @@ fn draw_prefab_viewer(
             &mut data.editing,
             &mut data.edit_draft,
             writable,
-            CodeSyntax::Ron,
+            if rel_path.ends_with(".json") { CodeSyntax::Json } else { CodeSyntax::Ron },
             compact,
             actions,
         );
@@ -546,6 +546,13 @@ fn draw_prefab_viewer(
     }
 
     let bp = &data.blueprint;
+    if !data.parts.is_empty() {
+        ui.strong(&bp.name);
+        super::draw_prefab_parts(ui, &data.parts);
+        if bp.components.is_empty() {
+            return;
+        }
+    }
     draw_meta_grid(ui, ("prefab_meta", rel_path), &[
         (t("preview.viewer.name") /* Name */, bp.name.clone()),
         (

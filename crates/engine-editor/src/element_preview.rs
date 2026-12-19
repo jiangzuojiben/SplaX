@@ -4,44 +4,46 @@
 //! + `VfxSimulator` + `AbilitySystemComp`) inside Studio — working identically in **Edit mode** and
 //! **Play mode** with zero mutation of the main scene!
 //!
-//! Renders:
-//! - Interactive 3D perspective studio stage (LMB drag orbit, RMB pan, Scroll zoom, auto-orbit, live camera shake!)
-//! - Tailored mini-scenes per `ReactionKind` (e.g. 3-node Conduct chain with jagged 3D lightning arcs,
-//!   Explode brazier + destructible + AoE Combat Dummy, Diffuse wind gap-leap embers, Burn spread,
-//!   Evaporate rising steam, Frost/Freeze ice crystals, Liquefy water splash, Sow sprouting grass, Flourish glow)
-//!   AND live Projectile / Brush Dip stream preview for `ElementProjectileProfile`!
-//! - Real `VfxSimulator` splats (`build_overlay_splats`), 3D jagged lightning bolts (`lightning_bolts`),
-//!   bouncing micro-debris chunks, expanding shockwave/blast/AoE/wind rings, floating GAS HP & Integrity bars,
-//!   live GAS active tag chips, floating damage/heal delta numbers, and SFX/Rumble/Hook trigger badges!
-//! - Supports BOTH embedded display inside the Elemental Workbench AND a dedicated resizable floating
-//!   `egui::Window` (`splax_elem_reaction_preview_window`)!
+//! Supports two instant click-to-toggle presentation modes:
+//! 1. **`PreviewViewMode::Rendered` (Default)**: Real baked 3D Gaussian Splat (`WorldBuffer`) +
+//!    depth-tested volumetric `VfxSimulator` overlay splats + dynamic reaction point lighting +
+//!    soft studio floor contact shadows + glowing 3D lightning arcs + HDR bloom & filmic tone mapping.
+//!    Zero debug wireframe clutter — shows the rendered visual output directly!
+//! 2. **`PreviewViewMode::AbstractLogic` (Click Canvas to Toggle)**: Ultra-clean minimalist technical
+//!    blueprint schematic showing the exact reaction formula ribbon, abstract geometric element nodes,
+//!    reaction-specific animated causal diagrams (blast shockwaves, Conduct BFS hop chains, Diffuse
+//!    wind streamlines & leap arcs, Burn thermal waves, Evaporate convection, Freeze lock hexagons,
+//!    Liquefy phase arrows, Sow sprout rings), and a clean non-overlapping GAS/Physics/SFX summary strip.
 
 use crate::element_debug_panel::{
     ElementDebugActions, ElementDebugPanelState, ElementDebugSubTab, elem_color32,
     elem_short_label, reaction_short_label,
 };
 use crate::gizmos::Projector;
-use crate::i18n::{t, tf};
+use crate::i18n::{UiLanguage, current_language, t, tf};
 use crate::theme;
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
+use egui::{
+    Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, TextureHandle,
+    TextureOptions, Vec2, pos2, vec2,
+};
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_ecs::components::{Active, EffectiveActive, EntityId, Name, Transform};
 use engine_ecs::registry::{ComponentRegistry, TypedComponent};
 use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
 use engine_element::{
     ElementBrushComp, ElementSkillConfig, ElementType, ElementalComp, ElementalRuntimeState,
-    ElementalStepOutput, ReactionKind, apply_element_to_entity, brush_dip,
-    entity_world_pos, init_elemental_world_for_play, spawn_element_projectile_burst,
-    step_elemental_world, trigger_reaction_preview,
+    ElementalStepOutput, ReactionEffectDuration, ReactionKind, ReactionSpec,
+    apply_element_to_entity, brush_dip, entity_world_pos, init_elemental_world_for_play,
+    spawn_element_projectile_burst, step_elemental_world, trigger_reaction_preview,
 };
 use engine_gas::AbilitySystemComp;
 use engine_runtime::host::EngineHost;
 use engine_splat::sdf::SdfShape;
-use engine_splat::types::unpack_rgb_ramp;
+use engine_splat::types::{unpack_normal_anim, unpack_rgb_ramp};
 use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_vfs::Vfs;
 use engine_vfx::VfxSimulator;
-use glam::Vec3;
+use glam::{Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -63,11 +65,31 @@ impl<'a> ElementPreviewHostView<'a> {
 }
 
 const DEFAULT_LOOP_INTERVAL_SEC: f32 = 3.2;
+const MAX_BAKED_PREVIEW_SPLATS: usize = 7_500;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PreviewSubject {
     Reaction(ReactionKind),
     Projectile(ElementType),
+}
+
+/// Visual presentation mode of the Element Reaction Preview viewport.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PreviewViewMode {
+    /// Default: clean rendered 3DGS splat + volumetric VFX + dynamic lighting + HDR bloom view.
+    #[default]
+    Rendered,
+    /// Click-to-toggle: minimalist abstract logic blueprint schematic.
+    AbstractLogic,
+}
+
+impl PreviewViewMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Rendered => Self::AbstractLogic,
+            Self::AbstractLogic => Self::Rendered,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +118,15 @@ struct PulseBadge {
     remaining_sec: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BakedSplatPt {
+    pos: Vec3,
+    normal: Vec3,
+    rgb: [f32; 3],
+    radius: f32,
+    emissive: f32,
+}
+
 /// Self-contained 3D sandbox state for previewing elemental reactions & projectiles live.
 pub struct ElementReactionPreview {
     world: GameWorld,
@@ -104,6 +135,7 @@ pub struct ElementReactionPreview {
     camera: OrbitCamera,
     camera_shake: Option<(f32, f32, f32, f32)>,
     pub subject: PreviewSubject,
+    pub view_mode: PreviewViewMode,
     pub auto_loop: bool,
     pub paused: bool,
     pub auto_orbit: bool,
@@ -116,6 +148,7 @@ pub struct ElementReactionPreview {
     elapsed_cycle: f32,
     total_sim_time: f32,
     initialized: bool,
+    pending_explicit_replay: bool,
     last_config_hash: u64,
     last_subject: Option<PreviewSubject>,
     prev_hp_map: HashMap<EntityId, f32>,
@@ -123,16 +156,25 @@ pub struct ElementReactionPreview {
     popups: Vec<FloatingPopup>,
     pulse_badges: Vec<PulseBadge>,
     last_presentation_summary: String,
+    last_spec: ReactionSpec,
     stage_wind_dir: Option<Vec3>,
     stage_blast_radius: f32,
     stage_aoe_radius: f32,
     stage_wind_radius: f32,
+    // Cached baked 3DGS geometry splats + offscreen rendered texture for `PreviewViewMode::Rendered`
+    baked_splats: Vec<BakedSplatPt>,
+    baked_world_fingerprint: u64,
+    render_tex: Option<TextureHandle>,
+    hdr_buf: Vec<[f32; 3]>,
+    bloom_buf: Vec<[f32; 3]>,
+    z_buf: Vec<f32>,
 }
 
 impl std::fmt::Debug for ElementReactionPreview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ElementReactionPreview")
             .field("subject", &self.subject)
+            .field("view_mode", &self.view_mode)
             .field("popout_open", &self.popout_open)
             .field("paused", &self.paused)
             .finish()
@@ -156,9 +198,9 @@ impl ElementReactionPreview {
         let mut cam = OrbitCamera::new_isometric();
         cam.projection = ProjectionMode::Perspective;
         cam.target = Vec3::new(0.0, 0.55, 0.0);
-        cam.distance = 6.2;
+        cam.distance = 6.0;
         cam.yaw = 0.52;
-        cam.pitch = 0.42;
+        cam.pitch = 0.40;
         cam.fov_y_deg = 42.0;
 
         Self {
@@ -168,6 +210,7 @@ impl ElementReactionPreview {
             camera: cam,
             camera_shake: None,
             subject: PreviewSubject::Reaction(ReactionKind::Explode),
+            view_mode: PreviewViewMode::Rendered,
             auto_loop: true,
             paused: false,
             auto_orbit: false,
@@ -180,6 +223,7 @@ impl ElementReactionPreview {
             elapsed_cycle: 0.0,
             total_sim_time: 0.0,
             initialized: false,
+            pending_explicit_replay: false,
             last_config_hash: 0,
             last_subject: None,
             prev_hp_map: HashMap::new(),
@@ -187,18 +231,40 @@ impl ElementReactionPreview {
             popups: Vec::new(),
             pulse_badges: Vec::new(),
             last_presentation_summary: String::new(),
+            last_spec: ReactionSpec::default_for(ReactionKind::Explode),
             stage_wind_dir: None,
             stage_blast_radius: 0.0,
             stage_aoe_radius: 0.0,
             stage_wind_radius: 0.0,
+            baked_splats: Vec::new(),
+            baked_world_fingerprint: 0,
+            render_tex: None,
+            hdr_buf: Vec::new(),
+            bloom_buf: Vec::new(),
+            z_buf: Vec::new(),
         }
+    }
+
+    /// Schedule an explicit sandbox replay (with SFX audition) on the next frame.
+    /// Called safely by the Workbench's "▶ Preview FX & GAS" button without touching the main scene.
+    pub fn request_explicit_replay(&mut self) {
+        self.pending_explicit_replay = true;
+    }
+
+    /// Force the preview sandbox to reload refreshed project VFX recipes/configs cleanly on next draw
+    /// without firing unsolicited audio.
+    pub fn invalidate_for_refresh(&mut self) {
+        self.vfx.recipes.clear();
+        self.vfx.systems.clear();
+        self.initialized = false;
+        self.baked_world_fingerprint = 0;
     }
 
     pub fn reset_camera(&mut self) {
         self.camera.target = Vec3::new(0.0, 0.55, 0.0);
-        self.camera.distance = 6.2;
+        self.camera.distance = 6.0;
         self.camera.yaw = 0.52;
-        self.camera.pitch = 0.42;
+        self.camera.pitch = 0.40;
     }
 
     /// Force an immediate rebuild & replay of the current reaction or projectile sandbox stage.
@@ -217,7 +283,7 @@ impl ElementReactionPreview {
         cfg: &ElementSkillConfig,
         actions: &mut ElementDebugActions,
     ) {
-        self.setup_and_fire(view, cfg, actions);
+        self.setup_and_fire(view, cfg, actions, true);
     }
 
     /// Synchronize sandbox subject & config, advance simulation by `dt`, and trigger auto-loop.
@@ -247,7 +313,10 @@ impl ElementReactionPreview {
         actions: &mut ElementDebugActions,
     ) {
         let cfg_hash = hash_skill_config(cfg);
+        let subject_changed = self.initialized && self.last_subject != Some(desired_subject);
+        let explicit = std::mem::take(&mut self.pending_explicit_replay);
         let needs_rebuild = !self.initialized
+            || explicit
             || self.last_subject != Some(desired_subject)
             || self.last_config_hash != cfg_hash;
 
@@ -255,7 +324,10 @@ impl ElementReactionPreview {
         if needs_rebuild {
             self.last_config_hash = cfg_hash;
             self.last_subject = Some(desired_subject);
-            self.setup_and_fire(view, cfg, actions);
+            // Audition sound on explicit replay or when user actively switches to another reaction;
+            // keep initial silent boot frame quiet so opening the panel never startles the user.
+            let allow_audio = explicit || subject_changed;
+            self.setup_and_fire(view, cfg, actions, allow_audio);
             return;
         }
 
@@ -296,7 +368,7 @@ impl ElementReactionPreview {
             global_wind,
             sandbox_raycast,
         );
-        self.consume_elemental_output(view, elem_out, actions);
+        self.consume_elemental_output(view, elem_out, actions, false);
 
         // Advance GAS ticks on every entity with AbilitySystemComp (DoT / HoT / duration expiry!)
         let ids: Vec<EntityId> = self.world.entity_ids().to_vec();
@@ -331,7 +403,7 @@ impl ElementReactionPreview {
             b.remaining_sec > 0.0
         });
 
-        // Auto-loop cycle
+        // Auto-loop cycle (visual loop without spamming speakers repeatedly)
         let cycle_len = match self.subject {
             PreviewSubject::Reaction(ReactionKind::BurnLevel1 | ReactionKind::BurnLevel2) => 4.2,
             PreviewSubject::Reaction(ReactionKind::Diffuse) => 3.6,
@@ -339,7 +411,7 @@ impl ElementReactionPreview {
             _ => DEFAULT_LOOP_INTERVAL_SEC,
         };
         if self.auto_loop && self.elapsed_cycle >= cycle_len {
-            self.setup_and_fire(view, cfg, actions);
+            self.setup_and_fire(view, cfg, actions, false);
         }
     }
 
@@ -348,6 +420,7 @@ impl ElementReactionPreview {
         view: ElementPreviewHostView<'_>,
         cfg: &ElementSkillConfig,
         actions: &mut ElementDebugActions,
+        allow_audio: bool,
     ) {
         self.world = build_sandbox_world();
         self.elem_state.clear();
@@ -363,6 +436,7 @@ impl ElementReactionPreview {
         self.stage_blast_radius = 0.0;
         self.stage_aoe_radius = 0.0;
         self.stage_wind_radius = 0.0;
+        self.baked_world_fingerprint = 0;
         self.initialized = true;
 
         // Preload any custom VFX recipes already registered on the main host
@@ -382,6 +456,7 @@ impl ElementReactionPreview {
             PreviewSubject::Reaction(kind) => {
                 let spec = cfg.reaction_spec(kind);
                 let rad_mul = spec.radius_mul.clamp(0.1, 5.0);
+                self.last_spec = spec.clone();
                 self.stage_blast_radius = if spec.blast_strength > 1e-3 {
                     (spec.blast_radius * rad_mul).clamp(0.4, 8.0)
                 } else {
@@ -401,12 +476,14 @@ impl ElementReactionPreview {
                 self.build_reaction_stage(kind, cfg, &mut out);
             }
             PreviewSubject::Projectile(elem) => {
+                self.last_spec = ReactionSpec::default_for(ReactionKind::None);
                 self.build_projectile_stage(elem, cfg, &mut out);
             }
         }
 
-        self.consume_elemental_output(view, out, actions);
+        self.consume_elemental_output(view, out, actions, allow_audio);
         self.detect_hp_popups();
+        self.ensure_baked_splats_fresh();
     }
 
     fn build_reaction_stage(
@@ -671,7 +748,6 @@ impl ElementReactionPreview {
 
         init_elemental_world_for_play(&mut self.world, &mut self.elem_state);
         self.elem_state.skill_config = cfg.clone();
-        // Snapshot initial HP *before* triggering the reaction so instant damage/heal popups fire immediately!
         self.snapshot_initial_hp();
 
         if let Some((target, applied, src, wind)) = trigger_pair {
@@ -685,7 +761,7 @@ impl ElementReactionPreview {
                 wind,
                 out,
             );
-            // If user remapped the canonical matrix pair away from `kind`, still preview `kind`'s spec directly!
+            // If user remapped or disabled the canonical matrix pair, still preview `kind`'s spec directly!
             if fired != kind {
                 let wp = entity_world_pos(&self.world, target);
                 trigger_reaction_preview(
@@ -732,7 +808,7 @@ impl ElementReactionPreview {
                     color: elem.color_rgb(),
                     tint_override: true,
                     emissive_color: elem.color_f32(),
-                    emissive_intensity: 0.45,
+                    emissive_intensity: 0.55,
                     ..Default::default()
                 },
             )
@@ -744,11 +820,12 @@ impl ElementReactionPreview {
             "DipSource",
             Vec3::new(-2.1, 0.28, 1.15),
             SdfShape::Sphere { radius: 0.28 },
-            ElementalComp::preset(elem).with_wind_carrier(true).with_solidified(true),
+            ElementalComp::preset(elem)
+                .with_wind_carrier(true)
+                .with_solidified(true),
             None,
         );
 
-        // Pick a reactive target element so landing projectiles also showcase a reaction!
         let target_elem = match elem {
             ElementType::Fire => ElementType::Grass,
             ElementType::Water => ElementType::Fire,
@@ -774,10 +851,15 @@ impl ElementReactionPreview {
         self.elem_state.skill_config = cfg.clone();
         self.snapshot_initial_hp();
 
-        // Trigger dip absorption orbs into the caster
-        let _ = brush_dip(&mut self.world, &mut self.elem_state, caster, dip_src, None, out);
+        let _ = brush_dip(
+            &mut self.world,
+            &mut self.elem_state,
+            caster,
+            dip_src,
+            None,
+            out,
+        );
 
-        // Launch a burst of elemental projectiles across the stage toward TargetDummy
         let origin = Vec3::new(-1.85, 0.78, 0.0);
         let dir = Vec3::new(1.0, 0.22, 0.0).normalize();
         spawn_element_projectile_burst(
@@ -879,6 +961,7 @@ impl ElementReactionPreview {
         view: ElementPreviewHostView<'_>,
         elem_out: ElementalStepOutput,
         actions: &mut ElementDebugActions,
+        allow_audio: bool,
     ) {
         for rec in &elem_out.reactions {
             if !rec.presentation_summary.is_empty() {
@@ -985,7 +1068,7 @@ impl ElementReactionPreview {
             });
         }
 
-        // 6. Preview Camera Shake!
+        // 6. Preview Camera Shake
         for sh in &elem_out.camera_shakes {
             let replace = match self.camera_shake {
                 None => true,
@@ -995,7 +1078,7 @@ impl ElementReactionPreview {
                 self.camera_shake = Some((sh.amplitude, sh.duration, sh.duration, sh.frequency));
             }
             self.pulse_badges.push(PulseBadge {
-                label: format!("CAM SHAKE {:.2}", sh.amplitude),
+                label: format!("CAM {:.2}", sh.amplitude),
                 color: Color32::from_rgb(255, 132, 148),
                 remaining_sec: sh.duration.max(0.9),
             });
@@ -1013,7 +1096,7 @@ impl ElementReactionPreview {
                 color: Color32::from_rgb(218, 158, 255),
                 remaining_sec: 1.4,
             });
-            if self.audition_audio {
+            if allow_audio && self.audition_audio {
                 actions.audition_audio = Some((ac.event.clone(), ac.file.clone(), ac.volume));
             }
         }
@@ -1032,7 +1115,7 @@ impl ElementReactionPreview {
             if let Some(hook) = cue.payload.get("script_hook").and_then(|v| v.as_str()) {
                 if !hook.is_empty() {
                     self.pulse_badges.push(PulseBadge {
-                        label: format!("LUAU HOOK: {hook}"),
+                        label: format!("HOOK: {hook}"),
                         color: Color32::from_rgb(122, 238, 178),
                         remaining_sec: 1.4,
                     });
@@ -1041,9 +1124,124 @@ impl ElementReactionPreview {
         }
     }
 
-    /// Draw the interactive 3D preview toolbar + viewport canvas (works both embedded and popped out!).
-    /// Pass `Some(h)` for a fixed-height embedded viewport, or `None` inside a resizable window to
-    /// fill the exact remaining height after the toolbar with zero layout drift.
+    /// Re-bake real 3DGS splats (`WorldBuffer`) from the isolated preview `GameWorld` whenever
+    /// entities spawn, despawn, move, or change material color/emissive.
+    fn ensure_baked_splats_fresh(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.world.metadata_version().hash(&mut h);
+        for &id in self.world.entity_ids() {
+            id.0.hash(&mut h);
+            let active = self
+                .world
+                .get_comp::<EffectiveActive>(id)
+                .map(|a| a.0)
+                .unwrap_or_else(|| {
+                    self.world.get_comp::<Active>(id).map(|a| a.0).unwrap_or(true)
+                });
+            active.hash(&mut h);
+            if active {
+                let p = entity_world_pos(&self.world, id);
+                ((p.x * 40.0).round() as i32).hash(&mut h);
+                ((p.y * 40.0).round() as i32).hash(&mut h);
+                ((p.z * 40.0).round() as i32).hash(&mut h);
+                if let Some(m) = self.world.get_comp::<PixelMaterialComp>(id) {
+                    m.color.hash(&mut h);
+                    ((m.emissive_intensity * 20.0).round() as i32).hash(&mut h);
+                }
+                if let Some(e) = self.world.get_comp::<ElementalComp>(id) {
+                    e.effective_burn_level().hash(&mut h);
+                    e.secondary.hash(&mut h);
+                }
+            }
+        }
+        let fp = h.finish();
+        if fp == self.baked_world_fingerprint && !self.baked_splats.is_empty() {
+            return;
+        }
+        self.baked_world_fingerprint = fp;
+        self.baked_splats.clear();
+
+        // Collect per-entity emissive hints so glowing elemental entities radiate HDR bloom
+        let mut emissive_centers: Vec<(Vec3, f32, f32)> = Vec::new();
+        for &id in self.world.entity_ids() {
+            let active = self
+                .world
+                .get_comp::<EffectiveActive>(id)
+                .map(|a| a.0)
+                .unwrap_or(true);
+            if !active {
+                continue;
+            }
+            let pos = entity_world_pos(&self.world, id);
+            let mut em = self
+                .world
+                .get_comp::<PixelMaterialComp>(id)
+                .map(|m| m.emissive_intensity)
+                .unwrap_or(0.0);
+            if let Some(el) = self.world.get_comp::<ElementalComp>(id) {
+                let bl = el.effective_burn_level();
+                if bl >= 2 {
+                    em = em.max(1.85);
+                } else if bl == 1 {
+                    em = em.max(1.15);
+                } else if el.flourishing_remaining_sec > 0.0 {
+                    em = em.max(1.20);
+                } else if el.secondary == Some(ElementType::Lightning) {
+                    em = em.max(1.45);
+                }
+            }
+            if em > 0.05 {
+                emissive_centers.push((pos, 0.85, em));
+            }
+        }
+
+        let wb = engine_scene::scene_doc::bake_world(&self.world, Some(0.072));
+        let total = wb.splats.len();
+        let stride = (total / MAX_BAKED_PREVIEW_SPLATS).max(1);
+        self.baked_splats
+            .reserve(total.min(MAX_BAKED_PREVIEW_SPLATS));
+
+        for (idx, s) in wb.splats.iter().enumerate() {
+            if idx % stride != 0 {
+                continue;
+            }
+            let p = s.position();
+            if !p.is_finite() {
+                continue;
+            }
+            let (rgb_u8, _) = unpack_rgb_ramp(s.cov0_color[3]);
+            let (normal, _) = unpack_normal_anim(s.anim_extra[3]);
+            let n = if normal.length_squared() > 1e-4 {
+                normal.normalize()
+            } else {
+                Vec3::Y
+            };
+            let cov = s.cov3d();
+            let trace = (cov[0] + cov[3] + cov[5]).max(1e-6);
+            let radius = (trace / 3.0).sqrt().clamp(0.032, 0.28);
+
+            let mut emissive = 0.0_f32;
+            for &(ep, er, ei) in &emissive_centers {
+                if p.distance_squared(ep) <= er * er {
+                    emissive = emissive.max(ei);
+                }
+            }
+            self.baked_splats.push(BakedSplatPt {
+                pos: p,
+                normal: n,
+                rgb: [
+                    (rgb_u8[0] as f32 / 255.0).powf(2.0),
+                    (rgb_u8[1] as f32 / 255.0).powf(2.0),
+                    (rgb_u8[2] as f32 / 255.0).powf(2.0),
+                ],
+                radius,
+                emissive,
+            });
+        }
+    }
+
+    /// Draw the interactive 3D preview toolbar + dual-mode viewport canvas.
     pub fn draw_viewport(
         &mut self,
         ui: &mut egui::Ui,
@@ -1081,9 +1279,31 @@ impl ElementReactionPreview {
             ui.ctx().request_repaint();
         }
 
-        // ── Preview Playback & Camera Control Strip ──
+        // ── Preview Playback, View-Mode & Camera Control Strip ──
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
+
+            // Segmented Rendered / Abstract Logic switcher
+            if ui
+                .selectable_label(
+                    self.view_mode == PreviewViewMode::Rendered,
+                    t("elem_debug.preview.view_rendered") /* Rendered */,
+                )
+                .clicked()
+            {
+                self.view_mode = PreviewViewMode::Rendered;
+            }
+            if ui
+                .selectable_label(
+                    self.view_mode == PreviewViewMode::AbstractLogic,
+                    t("elem_debug.preview.view_logic") /* Abstract Logic */,
+                )
+                .clicked()
+            {
+                self.view_mode = PreviewViewMode::AbstractLogic;
+            }
+
+            ui.separator();
             if ui
                 .small_button(t("elem_debug.preview.replay") /* ↻ Replay */)
                 .clicked()
@@ -1105,7 +1325,6 @@ impl ElementReactionPreview {
                 t("elem_debug.preview.loop") /* Loop */,
             );
 
-            // Speed pills (0.25x / 0.5x / 1.0x)
             for &(spd, lbl) in &[(0.25_f32, "0.25x"), (0.5_f32, "0.5x"), (1.0_f32, "1x")] {
                 let active = (self.time_scale - spd).abs() < 0.05;
                 if ui.selectable_label(active, lbl).clicked() {
@@ -1118,14 +1337,16 @@ impl ElementReactionPreview {
                 &mut self.auto_orbit,
                 t("elem_debug.preview.orbit") /* Orbit */,
             );
-            ui.checkbox(
-                &mut self.show_gas_hud,
-                t("elem_debug.preview.gas_hud") /* GAS HUD */,
-            );
-            ui.checkbox(
-                &mut self.show_radius_guides,
-                t("elem_debug.preview.rings") /* Rings */,
-            );
+            if self.view_mode == PreviewViewMode::AbstractLogic {
+                ui.checkbox(
+                    &mut self.show_gas_hud,
+                    t("elem_debug.preview.gas_hud") /* GAS HUD */,
+                );
+                ui.checkbox(
+                    &mut self.show_radius_guides,
+                    t("elem_debug.preview.rings") /* Rings */,
+                );
+            }
             ui.checkbox(
                 &mut self.audition_audio,
                 t("elem_debug.preview.audio") /* Audio */,
@@ -1151,15 +1372,15 @@ impl ElementReactionPreview {
 
         ui.add_space(3.0);
 
-        // ── 3D Interactive Viewport Canvas ──
+        // ── Interactive Dual-Mode Preview Canvas ──
         let w = ui.available_width().clamp(160.0, 2400.0);
         let h = match height {
-            Some(fixed) => fixed.max(140.0),
+            Some(fixed) => fixed.max(150.0),
             None => ui.available_height().clamp(160.0, 2000.0),
         };
         let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
 
-        // Interactive Orbit / Pan / Zoom camera controls
+        // Interactive Orbit / Pan / Zoom camera controls (shared across BOTH views!)
         if resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
             self.camera.yaw -= d.x * 0.010;
@@ -1174,33 +1395,29 @@ impl ElementReactionPreview {
         if resp.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.1 {
-                self.camera.distance = (self.camera.distance * (1.0 - scroll * 0.0018)).clamp(2.2, 16.0);
+                self.camera.distance =
+                    (self.camera.distance * (1.0 - scroll * 0.0018)).clamp(2.2, 16.0);
             }
         }
         if resp.double_clicked() {
             self.replay_with_view(view, cfg, actions);
+        } else if resp.clicked() {
+            // Single non-drag click anywhere on canvas toggles Rendered <-> Abstract Logic!
+            self.view_mode = self.view_mode.toggle();
         }
 
-        self.paint_sandbox_3d(ui, rect);
+        let hovered = resp.hovered();
+        match self.view_mode {
+            PreviewViewMode::Rendered => {
+                self.paint_rendered_3dgs(ui, rect, hovered);
+            }
+            PreviewViewMode::AbstractLogic => {
+                self.paint_abstract_logic(ui, rect, hovered);
+            }
+        }
     }
 
-    fn paint_sandbox_3d(&self, ui: &egui::Ui, rect: Rect) {
-        let painter = ui.painter_at(rect);
-
-        // 1. Dark Studio Backdrop
-        painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(13, 16, 22));
-        // Subtle vignette horizon band
-        let horizon_rect = Rect::from_min_max(
-            pos2(rect.left(), rect.top() + rect.height() * 0.45),
-            rect.max,
-        );
-        painter.rect_filled(
-            horizon_rect,
-            CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(24, 30, 42, 70),
-        );
-
-        // Apply live preview camera shake offset!
+    fn effective_camera(&self) -> OrbitCamera {
         let mut eff_cam = self.camera.clone();
         if let Some((amp, rem, dur, freq)) = self.camera_shake {
             let fade = (rem / dur.max(1e-3)).clamp(0.0, 1.0);
@@ -1212,37 +1429,525 @@ impl ElementReactionPreview {
             );
             eff_cam.target += shake;
         }
+        eff_cam
+    }
 
-        let cam_eye = eff_cam.eye_position();
-        let vw = rect.width().round().max(1.0) as u32;
-        let vh = rect.height().round().max(1.0) as u32;
-        let proj = Projector::new(&eff_cam, rect, vw, vh);
-        let focal = (rect.height() * 0.5) / (eff_cam.fov_y_deg.to_radians() * 0.5).tan().max(0.1);
+    // ═══════════════════════════════════════════════════════════════════════
+    // Mode 1 (Default): Rendered 3DGS Splat + Volumetric VFX + HDR Bloom
+    // ═══════════════════════════════════════════════════════════════════════
+    fn paint_rendered_3dgs(&mut self, ui: &egui::Ui, rect: Rect, hovered: bool) {
+        self.ensure_baked_splats_fresh();
 
-        // 2. 3D Perspective Studio Ground Grid (y = 0)
-        let grid_extent = 4;
-        for i in -grid_extent..=grid_extent {
-            let f = i as f32;
-            let col = if i == 0 {
-                Color32::from_rgba_unmultiplied(92, 110, 140, 110)
-            } else {
-                Color32::from_rgba_unmultiplied(64, 74, 92, 58)
-            };
-            if let (Some(a), Some(b)) = (
-                proj.project(Vec3::new(f, 0.0, -grid_extent as f32)),
-                proj.project(Vec3::new(f, 0.0, grid_extent as f32)),
-            ) {
-                painter.line_segment([a, b], Stroke::new(1.0_f32, col));
+        let rw = (rect.width() * 0.68).round().clamp(180.0, 360.0) as usize;
+        let rh = (rect.height() * 0.68).round().clamp(112.0, 240.0) as usize;
+        let n_px = rw * rh;
+
+        if self.hdr_buf.len() != n_px {
+            self.hdr_buf.resize(n_px, [0.0; 3]);
+            self.bloom_buf.resize(n_px, [0.0; 3]);
+            self.z_buf.resize(n_px, f32::INFINITY);
+        }
+
+        let eff_cam = self.effective_camera();
+        let eye = eff_cam.eye_position();
+        let view = Mat4::look_at_rh(eye, eff_cam.target, Vec3::Y);
+        let aspect = rw as f32 / rh.max(1) as f32;
+        let fov_rad = eff_cam.fov_y_deg.to_radians();
+        let proj_m = Mat4::perspective_rh(fov_rad, aspect, 0.15, 60.0);
+        let vp = proj_m * view;
+        let inv_vp = vp.inverse();
+        let focal_px = (rh as f32) / (2.0 * (fov_rad * 0.5).tan().max(0.05));
+
+        // Dynamic reaction light color & intensity (pulses with active reaction!)
+        let (light_pos, light_rgb, light_strength) = self.compute_reaction_point_light();
+
+        // Collect ground contact shadow casters
+        let mut casters: Vec<(Vec3, f32)> = Vec::with_capacity(8);
+        for &id in self.world.entity_ids() {
+            let active = self
+                .world
+                .get_comp::<EffectiveActive>(id)
+                .map(|a| a.0)
+                .unwrap_or(true);
+            if !active {
+                continue;
             }
-            if let (Some(a), Some(b)) = (
-                proj.project(Vec3::new(-grid_extent as f32, 0.0, f)),
-                proj.project(Vec3::new(grid_extent as f32, 0.0, f)),
-            ) {
-                painter.line_segment([a, b], Stroke::new(1.0_f32, col));
+            let p = entity_world_pos(&self.world, id);
+            casters.push((p, 0.52));
+        }
+
+        // 1. Atmospheric dark studio backdrop + real perspective lit floor plane (`y = 0`) with contact AO & dynamic reaction light!
+        for y in 0..rh {
+            let v_norm = (y as f32 + 0.5) / rh as f32;
+            let ndc_y = 1.0 - v_norm * 2.0;
+            let sky_r = 0.016 + 0.020 * v_norm;
+            let sky_g = 0.022 + 0.026 * v_norm;
+            let sky_b = 0.036 + 0.042 * v_norm;
+
+            for x in 0..rw {
+                let idx = y * rw + x;
+                self.z_buf[idx] = f32::INFINITY;
+
+                let u_norm = (x as f32 + 0.5) / rw as f32;
+                let ndc_x = u_norm * 2.0 - 1.0;
+
+                // Intersect camera ray with studio floor y = 0
+                let p_far = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+                let mut col = [sky_r, sky_g, sky_b];
+                if p_far.w.abs() > 1e-5 {
+                    let far_w = p_far.truncate() / p_far.w;
+                    let rd = (far_w - eye).normalize_or_zero();
+                    if rd.y < -0.002 && eye.y > 0.0 {
+                        let t_hit = -eye.y / rd.y;
+                        if t_hit > 0.05 && t_hit < 26.0 {
+                            let hit = eye + rd * t_hit;
+                            let r2 = hit.x * hit.x + hit.z * hit.z;
+                            if r2 < 36.0 {
+                                let fade = (1.0 - (r2 / 36.0)).clamp(0.0, 1.0).powf(1.6);
+                                // Subtle studio slate surface tone (no debug wireframe grid!)
+                                let checker = (((hit.x * 2.0).floor() as i32
+                                    + (hit.z * 2.0).floor() as i32)
+                                    & 1) as f32;
+                                let base = 0.042 + checker * 0.007;
+                                let mut fr = base * 0.90;
+                                let mut fg = base * 0.98;
+                                let mut fb = base * 1.15;
+
+                                // Contact AO under scene props
+                                let mut ao = 1.0_f32;
+                                for &(cp, cr) in &casters {
+                                    let dx = hit.x - cp.x;
+                                    let dz = hit.z - cp.z;
+                                    let d2 = dx * dx + dz * dz;
+                                    let att = (-d2 / (cr * cr * 1.15)).exp();
+                                    ao *= 1.0 - att * 0.62;
+                                }
+                                fr *= ao;
+                                fg *= ao;
+                                fb *= ao;
+
+                                // Dynamic reaction point light illuminating the studio floor!
+                                let dl = light_pos - hit;
+                                let dist2 = dl.length_squared().max(0.18);
+                                let atten = (light_strength / (1.0 + dist2 * 0.55)).min(2.2);
+                                fr += light_rgb[0] * atten * 0.24;
+                                fg += light_rgb[1] * atten * 0.24;
+                                fb += light_rgb[2] * atten * 0.24;
+
+                                // Subtle luminous expanding wave sheen on floor during blast/splash
+                                for ring in &self.rings {
+                                    let tn = (ring.age / ring.ttl.max(0.05)).clamp(0.0, 1.0);
+                                    let cr = 0.18 + ring.max_radius * tn.sqrt();
+                                    let d = Vec2::new(hit.x - ring.center.x, hit.z - ring.center.z)
+                                        .length();
+                                    let band = (-((d - cr).abs() * 5.2).powi(2)).exp()
+                                        * (1.0 - tn)
+                                        * if ring.filled { 0.48 } else { 0.30 };
+                                    if band > 0.004 {
+                                        fr += (ring.color[0] as f32 / 255.0) * band;
+                                        fg += (ring.color[1] as f32 / 255.0) * band;
+                                        fb += (ring.color[2] as f32 / 255.0) * band;
+                                    }
+                                }
+
+                                col[0] = sky_r * (1.0 - fade) + fr * fade;
+                                col[1] = sky_g * (1.0 - fade) + fg * fade;
+                                col[2] = sky_b * (1.0 - fade) + fb * fade;
+
+                                // Store floor depth so splats below floor don't bleed through
+                                let clip_hit = vp * Vec4::new(hit.x, hit.y, hit.z, 1.0);
+                                if clip_hit.w > 1e-4 {
+                                    self.z_buf[idx] = clip_hit.z / clip_hit.w;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.hdr_buf[idx] = col;
             }
         }
 
-        // 3. Static Radius Guide Rings (Blast / AoE GAS / Wind) + Expanding Shockwave Rings
+        // 2. Rasterize Z-buffered baked 3DGS entity splats with 3-point + dynamic reaction lighting
+        let key_dir = Vec3::new(0.54, 0.78, 0.42).normalize();
+        let fill_dir = Vec3::new(-0.62, 0.28, -0.46).normalize();
+
+        for pt in &self.baked_splats {
+            let clip = vp * Vec4::new(pt.pos.x, pt.pos.y, pt.pos.z, 1.0);
+            if clip.w <= 0.15 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            if ndc.x < -1.15 || ndc.x > 1.15 || ndc.y < -1.15 || ndc.y > 1.15 || ndc.z < 0.0 || ndc.z > 1.0 {
+                continue;
+            }
+            let sx = (ndc.x * 0.5 + 0.5) * rw as f32;
+            let sy = (0.5 - ndc.y * 0.5) * rh as f32;
+            let px_rad = (pt.radius * focal_px / clip.w).clamp(1.2, 11.0);
+            let ri = px_rad.ceil() as i32;
+
+            let view_dir = (eye - pt.pos).normalize_or_zero();
+            let key = pt.normal.dot(key_dir).max(0.0);
+            let fill = pt.normal.dot(fill_dir).max(0.0) * 0.30;
+            let rim = (1.0 - pt.normal.dot(view_dir).abs()).powf(2.6) * 0.26;
+            let half_v = (key_dir + view_dir).normalize_or_zero();
+            let spec = pt.normal.dot(half_v).max(0.0).powf(22.0) * 0.28;
+
+            let to_light = light_pos - pt.pos;
+            let ld2 = to_light.length_squared().max(0.20);
+            let l_ndotl = pt.normal.dot(to_light.normalize_or_zero()).max(0.18);
+            let l_att = (light_strength * l_ndotl / (1.0 + ld2 * 0.55)).min(2.2);
+
+            let base_lit = 0.24 + key * 0.82 + fill + rim;
+            let em = pt.emissive;
+            let cr = pt.rgb[0] * (base_lit + em * 0.88) + light_rgb[0] * l_att * 0.32 + spec;
+            let cg = pt.rgb[1] * (base_lit + em * 0.88) + light_rgb[1] * l_att * 0.32 + spec;
+            let cb = pt.rgb[2] * (base_lit + em * 0.88) + light_rgb[2] * l_att * 0.32 + spec;
+
+            let cx = sx as i32;
+            let cy = sy as i32;
+            let min_y = (cy - ri).max(0);
+            let max_y = (cy + ri).min(rh as i32 - 1);
+            let min_x = (cx - ri).max(0);
+            let max_x = (cx + ri).min(rw as i32 - 1);
+            let inv_r2 = 1.0 / (px_rad * px_rad).max(0.5);
+
+            for py in min_y..=max_y {
+                let dy = py as f32 + 0.5 - sy;
+                let row = py as usize * rw;
+                for px in min_x..=max_x {
+                    let dx = px as f32 + 0.5 - sx;
+                    let d2 = (dx * dx + dy * dy) * inv_r2;
+                    if d2 > 1.0 {
+                        continue;
+                    }
+                    let idx = row + px as usize;
+                    if ndc.z < self.z_buf[idx] {
+                        let edge = (1.0 - d2 * 0.28).clamp(0.65, 1.0);
+                        self.z_buf[idx] = ndc.z;
+                        self.hdr_buf[idx] = [cr * edge, cg * edge, cb * edge];
+                    }
+                }
+            }
+        }
+
+        // 3. Depth-tested volumetric VFX Gaussian splats (`VfxSimulator::build_overlay_splats`)!
+        let overlay = self
+            .vfx
+            .build_overlay_splats(None, 0, 0, &[], self.total_sim_time);
+        struct VfxSplatDraw {
+            depth: f32,
+            ndc_z: f32,
+            sx: f32,
+            sy: f32,
+            px_rad: f32,
+            rgb: [f32; 3],
+            alpha: f32,
+            additive: bool,
+        }
+        let max_vfx = 1200usize;
+        let stride = (overlay.splats.len() / max_vfx).max(1);
+        let mut vfx_draws: Vec<VfxSplatDraw> = Vec::with_capacity(overlay.splats.len().min(max_vfx));
+        for (idx, s) in overlay.splats.iter().enumerate() {
+            if idx % stride != 0 {
+                continue;
+            }
+            let pos = s.position();
+            if !pos.is_finite() {
+                continue;
+            }
+            let clip = vp * Vec4::new(pos.x, pos.y, pos.z, 1.0);
+            if clip.w <= 0.15 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            if ndc.x < -1.25 || ndc.x > 1.25 || ndc.y < -1.25 || ndc.y > 1.25 || ndc.z < 0.0 || ndc.z > 1.0 {
+                continue;
+            }
+            let (rgb_u8, _) = unpack_rgb_ramp(s.cov0_color[3]);
+            let cov = s.cov3d();
+            let trace = (cov[0] + cov[3] + cov[5]).max(1e-6);
+            let world_r = (trace / 3.0).sqrt().clamp(0.03, 0.58);
+            let px_rad = (world_r * focal_px / clip.w).clamp(1.8, 34.0);
+            let alpha = s.pos_density[3].clamp(0.08, 0.95);
+            let lin = [
+                (rgb_u8[0] as f32 / 255.0).powf(1.9),
+                (rgb_u8[1] as f32 / 255.0).powf(1.9),
+                (rgb_u8[2] as f32 / 255.0).powf(1.9),
+            ];
+            let lum = lin[0] * 0.3 + lin[1] * 0.6 + lin[2] * 0.1;
+            let sat = (lin[0].max(lin[1]).max(lin[2]) - lin[0].min(lin[1]).min(lin[2])).max(0.0);
+            // Bright saturated flames / sparks / lightning blend additively for lush HDR glow!
+            let additive = lum > 0.32 && sat > 0.18;
+            let boost = if additive { 1.45 } else { 1.05 };
+            vfx_draws.push(VfxSplatDraw {
+                depth: clip.w,
+                ndc_z: ndc.z,
+                sx: (ndc.x * 0.5 + 0.5) * rw as f32,
+                sy: (0.5 - ndc.y * 0.5) * rh as f32,
+                px_rad,
+                rgb: [lin[0] * boost, lin[1] * boost, lin[2] * boost],
+                alpha,
+                additive,
+            });
+        }
+        vfx_draws.sort_by(|a, b| {
+            b.depth
+                .partial_cmp(&a.depth)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        for vd in &vfx_draws {
+            let ri = (vd.px_rad * 1.35).ceil() as i32;
+            let cx = vd.sx as i32;
+            let cy = vd.sy as i32;
+            let min_y = (cy - ri).max(0);
+            let max_y = (cy + ri).min(rh as i32 - 1);
+            let min_x = (cx - ri).max(0);
+            let max_x = (cx + ri).min(rw as i32 - 1);
+            let inv_r2 = 1.0 / (vd.px_rad * vd.px_rad).max(1.0);
+
+            for py in min_y..=max_y {
+                let dy = py as f32 + 0.5 - vd.sy;
+                let row = py as usize * rw;
+                for px in min_x..=max_x {
+                    let dx = px as f32 + 0.5 - vd.sx;
+                    let r2 = (dx * dx + dy * dy) * inv_r2;
+                    if r2 > 1.8 {
+                        continue;
+                    }
+                    let idx = row + px as usize;
+                    if vd.ndc_z > self.z_buf[idx] + 0.002 {
+                        continue;
+                    }
+                    let gauss = (-2.4 * r2).exp();
+                    let a = (vd.alpha * gauss).clamp(0.0, 0.96);
+                    if a < 0.008 {
+                        continue;
+                    }
+                    let dst = &mut self.hdr_buf[idx];
+                    if vd.additive {
+                        let add = a * 0.72;
+                        dst[0] += vd.rgb[0] * add;
+                        dst[1] += vd.rgb[1] * add;
+                        dst[2] += vd.rgb[2] * add;
+                    } else {
+                        let inv_a = 1.0 - a;
+                        dst[0] = dst[0] * inv_a + vd.rgb[0] * a;
+                        dst[1] = dst[1] * inv_a + vd.rgb[1] * a;
+                        dst[2] = dst[2] * inv_a + vd.rgb[2] * a;
+                    }
+                }
+            }
+        }
+
+        // 4. Glowing 3D Jagged Lightning Bolts directly in HDR space
+        for bolt in &self.vfx.lightning_bolts {
+            let fade = (1.0 - bolt.age / bolt.ttl.max(0.05)).clamp(0.0, 1.0);
+            for &(a, b, _) in &bolt.segments {
+                let ca = vp * Vec4::new(a.x, a.y, a.z, 1.0);
+                let cb = vp * Vec4::new(b.x, b.y, b.z, 1.0);
+                if ca.w <= 0.15 || cb.w <= 0.15 {
+                    continue;
+                }
+                let na = ca.truncate() / ca.w;
+                let nb = cb.truncate() / cb.w;
+                let x0 = (na.x * 0.5 + 0.5) * rw as f32;
+                let y0 = (0.5 - na.y * 0.5) * rh as f32;
+                let x1 = (nb.x * 0.5 + 0.5) * rw as f32;
+                let y1 = (0.5 - nb.y * 0.5) * rh as f32;
+                raster_hdr_glow_line(
+                    &mut self.hdr_buf,
+                    rw,
+                    rh,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    [0.95 * fade, 0.72 * fade, 1.95 * fade],
+                    [2.4 * fade, 2.2 * fade, 2.6 * fade],
+                );
+            }
+        }
+
+        // 5. Fast 3×3 bright-pass HDR bloom + ACES-like filmic tone mapping -> sRGB ColorImage
+        for y in 0..rh {
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(rh - 1);
+            for x in 0..rw {
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(rw - 1);
+                let mut br = 0.0_f32;
+                let mut bg = 0.0_f32;
+                let mut bb = 0.0_f32;
+                for ny in y0..=y1 {
+                    let nrow = ny * rw;
+                    for nx in x0..=x1 {
+                        let c = self.hdr_buf[nrow + nx];
+                        let m = c[0].max(c[1]).max(c[2]);
+                        if m > 0.78 {
+                            let excess = (m - 0.78) / m.max(1e-4);
+                            br += c[0] * excess;
+                            bg += c[1] * excess;
+                            bb += c[2] * excess;
+                        }
+                    }
+                }
+                self.bloom_buf[y * rw + x] = [br * 0.055, bg * 0.055, bb * 0.055];
+            }
+        }
+
+        let mut pixels = Vec::with_capacity(n_px);
+        for i in 0..n_px {
+            let c = self.hdr_buf[i];
+            let b = self.bloom_buf[i];
+            let r = filmic_srgb_u8(c[0] + b[0]);
+            let g = filmic_srgb_u8(c[1] + b[1]);
+            let bl = filmic_srgb_u8(c[2] + b[2]);
+            pixels.push(Color32::from_rgb(r, g, bl));
+        }
+
+        let image = ColorImage {
+            size: [rw, rh],
+            pixels,
+        };
+        let tex_id = match &mut self.render_tex {
+            Some(tex) => {
+                tex.set(image, TextureOptions::LINEAR);
+                tex.id()
+            }
+            None => {
+                let tex = ui
+                    .ctx()
+                    .load_texture("splax_elem_preview_rendered", image, TextureOptions::LINEAR);
+                let id = tex.id();
+                self.render_tex = Some(tex);
+                id
+            }
+        };
+
+        let painter = ui.painter_at(rect);
+        painter.image(
+            tex_id,
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        // Minimal clean top-right click-to-toggle mode pill (zero viewport clutter!)
+        draw_mode_pill(
+            &painter,
+            rect,
+            t("elem_debug.preview.pill_rendered") /* Rendered FX · Click for Logic */,
+            Color32::from_rgb(112, 206, 255),
+            hovered,
+        );
+
+        // Show subtle interaction hint only while hovered
+        if hovered {
+            let hint_text = t("elem_debug.preview.click_toggle_hint") /* Click: Toggle View · Drag: Orbit · Scroll: Zoom · DblClick: Replay */;
+            let hg = painter.layout_no_wrap(
+                hint_text.to_string(),
+                FontId::proportional(9.5),
+                Color32::from_rgba_unmultiplied(210, 224, 242, 215),
+            );
+            let hrect = Rect::from_min_size(
+                pos2(
+                    rect.right() - hg.size().x - 16.0,
+                    rect.bottom() - hg.size().y - 10.0,
+                ),
+                hg.size() + vec2(10.0, 4.0),
+            );
+            painter.rect_filled(
+                hrect,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(10, 14, 22, 165),
+            );
+            painter.galley(
+                hrect.min + vec2(5.0, 2.0),
+                hg,
+                Color32::from_rgba_unmultiplied(210, 224, 242, 215),
+            );
+        }
+
+        // Crisp border
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, theme::BORDER_STRONG),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    fn compute_reaction_point_light(&self) -> (Vec3, [f32; 3], f32) {
+        let pulse = (1.0 - (self.elapsed_cycle / 1.4).clamp(0.0, 1.0)).powf(1.2);
+        let shimmer = 0.85 + 0.15 * (self.total_sim_time * 11.0).sin();
+        match self.subject {
+            PreviewSubject::Reaction(kind) => {
+                let [r, g, b] = kind.color_rgb();
+                let rgb = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
+                let base_str = match kind {
+                    ReactionKind::Explode => 3.2 * pulse + 0.55,
+                    ReactionKind::BurnLevel2 => 1.75 * shimmer,
+                    ReactionKind::BurnLevel1 => 1.15 * shimmer,
+                    ReactionKind::Conduct => 2.5 * pulse + 0.65 * shimmer,
+                    ReactionKind::Diffuse => 1.65 * shimmer,
+                    ReactionKind::Flourish => 1.35 * shimmer,
+                    ReactionKind::Freeze | ReactionKind::Frost => 1.15,
+                    _ => 0.75 + 0.8 * pulse,
+                };
+                (Vec3::new(0.0, 0.95, 0.0), rgb, base_str)
+            }
+            PreviewSubject::Projectile(elem) => {
+                let rgb = elem.color_f32();
+                (Vec3::new(0.0, 1.0, 0.0), rgb, 1.3 * shimmer)
+            }
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Mode 2 (Click-to-Toggle): Redesigned Minimalist Abstract Logic Blueprint
+    // ═══════════════════════════════════════════════════════════════════════
+    fn paint_abstract_logic(&self, ui: &egui::Ui, rect: Rect, hovered: bool) {
+        let painter = ui.painter_at(rect);
+        let is_zh = current_language() == UiLanguage::ZhCn;
+
+        // 1. Clean technical dark blueprint backdrop
+        painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(10, 15, 23));
+
+        let eff_cam = self.effective_camera();
+        let vw = rect.width().round().max(1.0) as u32;
+        let vh = rect.height().round().max(1.0) as u32;
+        let proj = Projector::new(&eff_cam, rect, vw, vh);
+
+        // 2. Minimalist Polar Blueprint Reticle on y = 0 (clean concentric range rings + axes)
+        for &r_m in &[1.0_f32, 2.0, 3.2] {
+            let alpha = if r_m > 2.5 { 34 } else { 48 };
+            draw_ground_circle_dashed(
+                &painter,
+                &proj,
+                Vec3::ZERO,
+                r_m,
+                Color32::from_rgba_unmultiplied(92, 134, 186, alpha),
+                1.0,
+                28,
+            );
+        }
+        // Subtle X / Z blueprint axes
+        let axis_col = Color32::from_rgba_unmultiplied(84, 118, 160, 56);
+        if let (Some(a), Some(b)) = (
+            proj.project(Vec3::new(-3.4, 0.0, 0.0)),
+            proj.project(Vec3::new(3.4, 0.0, 0.0)),
+        ) {
+            painter.line_segment([a, b], Stroke::new(1.0, axis_col));
+        }
+        if let (Some(a), Some(b)) = (
+            proj.project(Vec3::new(0.0, 0.0, -3.4)),
+            proj.project(Vec3::new(0.0, 0.0, 3.4)),
+        ) {
+            painter.line_segment([a, b], Stroke::new(1.0, axis_col));
+        }
+
+        // 3. Radius Guides (Blast / GAS AoE / Wind) with clean meter labels
         if self.show_radius_guides {
             if self.stage_blast_radius > 0.1 {
                 draw_ground_circle(
@@ -1250,86 +1955,68 @@ impl ElementReactionPreview {
                     &proj,
                     Vec3::new(0.0, 0.02, 0.0),
                     self.stage_blast_radius,
-                    Color32::from_rgba_unmultiplied(255, 110, 80, 120),
-                    1.3_f32,
+                    Color32::from_rgba_unmultiplied(255, 112, 82, 165),
+                    1.5,
                 );
+                if let Some(lp) =
+                    proj.project(Vec3::new(self.stage_blast_radius, 0.05, 0.0))
+                {
+                    painter.text(
+                        lp + vec2(4.0, -6.0),
+                        Align2::LEFT_CENTER,
+                        format!("R {:.1}m", self.stage_blast_radius),
+                        FontId::monospace(9.5),
+                        Color32::from_rgb(255, 138, 110),
+                    );
+                }
             }
-            if self.stage_aoe_radius > 0.1 {
-                draw_ground_circle(
+            if self.stage_aoe_radius > 0.1
+                && (self.stage_aoe_radius - self.stage_blast_radius).abs() > 0.15
+            {
+                draw_ground_circle_dashed(
                     &painter,
                     &proj,
                     Vec3::new(0.0, 0.03, 0.0),
                     self.stage_aoe_radius,
-                    Color32::from_rgba_unmultiplied(110, 232, 152, 110),
-                    1.2_f32,
+                    Color32::from_rgba_unmultiplied(104, 236, 156, 155),
+                    1.4,
+                    32,
                 );
             }
             if self.stage_wind_radius > 0.1 {
-                draw_ground_circle(
+                draw_ground_circle_dashed(
                     &painter,
                     &proj,
                     Vec3::new(0.0, 0.04, 0.0),
                     self.stage_wind_radius,
-                    Color32::from_rgba_unmultiplied(128, 240, 206, 95),
-                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(118, 244, 208, 125),
+                    1.2,
+                    32,
                 );
             }
         }
+
+        // Animated expanding shockwave / ripple waves
         for ring in &self.rings {
-            let t_norm = (ring.age / ring.ttl.max(0.05)).clamp(0.0, 1.0);
-            let cur_r = (0.18 + ring.max_radius * t_norm.sqrt()).max(0.1);
-            let alpha = ((1.0 - t_norm) * 210.0) as u8;
+            let tn = (ring.age / ring.ttl.max(0.05)).clamp(0.0, 1.0);
+            let cur_r = (0.2 + ring.max_radius * tn.sqrt()).max(0.1);
+            let alpha = ((1.0 - tn) * 210.0) as u8;
             let [r, g, b] = ring.color;
             draw_ground_circle(
                 &painter,
                 &proj,
-                Vec3::new(ring.center.x, 0.05 + t_norm * 0.15, ring.center.z),
+                Vec3::new(ring.center.x, 0.05, ring.center.z),
                 cur_r,
                 Color32::from_rgba_unmultiplied(r, g, b, alpha),
-                if ring.filled { 2.6_f32 } else { 1.8_f32 },
+                if ring.filled { 2.4_f32 } else { 1.6_f32 },
             );
         }
 
-        // Wind direction animated streamlines (for Diffuse)
-        if let Some(wdir) = self.stage_wind_dir {
-            let wcol = Color32::from_rgba_unmultiplied(124, 238, 198, 150);
-            for lane in -1_i32..=1 {
-                let z = (lane as f32) * 0.75;
-                let phase = ((self.total_sim_time * 2.2 + (lane as f32) * 0.37) % 1.0) * 3.8 - 1.9;
-                let a = Vec3::new(phase, 0.55 + (lane.abs() as f32) * 0.15, z);
-                let b = a + wdir * 0.95;
-                if let (Some(pa), Some(pb)) = (proj.project(a), proj.project(b)) {
-                    painter.line_segment([pa, pb], Stroke::new(1.6_f32, wcol));
-                }
-            }
-        }
+        // 4. Reaction-Specific Abstract Causal Flow Schematics (Arrows, Chains, Fields!)
+        self.paint_reaction_causal_vectors(&painter, &proj, is_zh);
 
-        // 4. Collect depth-sorted draw items: ECS Entities + Real VfxSimulator Overlay Splats!
-        enum DrawItem {
-            Entity {
-                depth: f32,
-                pos: Vec3,
-                radius: f32,
-                color: [u8; 3],
-                emissive: f32,
-                opacity: f32,
-                is_cone: bool,
-                is_flat: bool,
-                is_box: bool,
-                secondary: Option<ElementType>,
-                burning: u8,
-                flourishing: bool,
-            },
-            Splat {
-                depth: f32,
-                pos: Vec3,
-                radius: f32,
-                rgb: [u8; 3],
-                alpha: u8,
-            },
-        }
-        let mut draw_list: Vec<DrawItem> = Vec::with_capacity(256);
-
+        // 5. Abstract Geometric Element Nodes (Clean glowing ring + crisp element symbol, ZERO messy blobs)
+        let mut node_idx = 0usize;
         for &id in self.world.entity_ids() {
             let active = self
                 .world
@@ -1341,386 +2028,179 @@ impl ElementReactionPreview {
             if !active {
                 continue;
             }
+            let name = self
+                .world
+                .get_comp::<Name>(id)
+                .map(|n| n.0.clone())
+                .unwrap_or_default();
             let pos = entity_world_pos(&self.world, id);
-            let tr_scale = self
-                .world
-                .get_comp::<Transform>(id)
-                .map(|tr| (tr.scale[0] + tr.scale[1] + tr.scale[2]) / 3.0)
-                .unwrap_or(1.0)
-                .clamp(0.1, 5.0);
-            let (base_r, is_cone, is_flat, is_box) = self
-                .world
-                .get_comp::<ProceduralSdfComp>(id)
-                .map(|s| match s.shape {
-                    SdfShape::Sphere { radius } => (radius, false, false, false),
-                    SdfShape::Ellipsoid { radii } => {
-                        ((radii[0] + radii[1] + radii[2]) / 3.0, false, false, false)
-                    }
-                    SdfShape::Cone { radius, height } => (radius.max(height * 0.45), true, false, false),
-                    SdfShape::RoundedCone { r1, height, .. } => {
-                        (r1.max(height * 0.4), true, false, false)
-                    }
-                    SdfShape::Cylinder { radius, half_height } => {
-                        (radius, false, half_height < radius * 0.45, false)
-                    }
-                    SdfShape::RoundBox { half_extents, .. } => {
-                        let m = half_extents[0].max(half_extents[2]);
-                        (m, false, half_extents[1] < m * 0.35, true)
-                    }
-                    SdfShape::HexPrism { radius, half_height } => {
-                        (radius.max(half_height * 0.7), false, false, true)
-                    }
-                    SdfShape::Capsule { radius, half_height } => {
-                        ((radius + half_height) * 0.65, false, false, false)
-                    }
-                    SdfShape::SplineTube { ref radii, .. } => (
-                        radii.iter().copied().fold(0.14_f32, f32::max) * 1.6,
-                        false,
-                        false,
-                        false,
-                    ),
-                    _ => (0.35, false, false, false),
-                })
-                .unwrap_or((0.32, false, false, false));
+            let Some(sp) = proj.project(pos) else {
+                continue;
+            };
+            if !rect.contains(sp) {
+                continue;
+            }
 
-            let mat = self.world.get_comp::<PixelMaterialComp>(id);
-            let color = mat.as_ref().map(|m| m.color).unwrap_or([180, 190, 205]);
-            let emissive = mat.as_ref().map(|m| m.emissive_intensity).unwrap_or(0.0);
-            let opacity = mat.as_ref().map(|m| m.opacity).unwrap_or(1.0);
+            // Transient projectiles / dip orbs render as clean animated vector dots
+            if name.starts_with("__") {
+                let col = self
+                    .world
+                    .get_comp::<PixelMaterialComp>(id)
+                    .map(|m| Color32::from_rgb(m.color[0], m.color[1], m.color[2]))
+                    .unwrap_or(Color32::from_rgb(200, 230, 255));
+                painter.circle_filled(sp, 5.5, col.gamma_multiply(0.32));
+                painter.circle_filled(sp, 2.8, col);
+                continue;
+            }
+
+            node_idx += 1;
             let elem = self.world.get_comp::<ElementalComp>(id);
-            let secondary = elem.as_ref().and_then(|e| e.secondary);
-            let burning = elem.as_ref().map(|e| e.effective_burn_level()).unwrap_or(0);
-            let flourishing = elem
+            let primary = elem
                 .as_ref()
-                .map(|e| e.flourishing_remaining_sec > 0.0)
-                .unwrap_or(false);
-
-            draw_list.push(DrawItem::Entity {
-                depth: cam_eye.distance(pos),
-                pos,
-                radius: (base_r * tr_scale).clamp(0.06, 2.2),
-                color,
-                emissive,
-                opacity,
-                is_cone,
-                is_flat,
-                is_box,
-                secondary,
-                burning,
-                flourishing,
-            });
-        }
-
-        // Extract REAL VfxSimulator splats (fireball, steam, frost shards, sparks, leaves, bouncing debris!)
-        let overlay = self
-            .vfx
-            .build_overlay_splats(None, 0, 0, &[], self.total_sim_time);
-        let max_draw_splats = 900usize;
-        let stride = (overlay.splats.len() / max_draw_splats).max(1);
-        for (idx, s) in overlay.splats.iter().enumerate() {
-            if idx % stride != 0 {
-                continue;
-            }
-            let pos = s.position();
-            if !pos.is_finite() {
-                continue;
-            }
-            let (rgb, _) = unpack_rgb_ramp(s.cov0_color[3]);
-            let cov = s.cov3d();
-            let trace = (cov[0] + cov[3] + cov[5]).max(1e-6);
-            let radius = (trace / 3.0).sqrt().clamp(0.025, 0.55);
-            let alpha = (s.pos_density[3].clamp(0.08, 1.0) * 235.0) as u8;
-            draw_list.push(DrawItem::Splat {
-                depth: cam_eye.distance(pos),
-                pos,
-                radius,
-                rgb,
-                alpha,
-            });
-        }
-
-        // Sort back-to-front (painter's algorithm)
-        draw_list.sort_by(|a, b| {
-            let da = match a {
-                DrawItem::Entity { depth, .. } | DrawItem::Splat { depth, .. } => *depth,
+                .map(|e| e.primary)
+                .unwrap_or(ElementType::Default);
+            let secondary = elem.as_ref().and_then(|e| e.secondary);
+            let burn_lv = elem.as_ref().map(|e| e.effective_burn_level()).unwrap_or(0);
+            let col = if primary != ElementType::Default {
+                elem_color32(primary)
+            } else {
+                Color32::from_rgb(142, 168, 204)
             };
-            let db = match b {
-                DrawItem::Entity { depth, .. } | DrawItem::Splat { depth, .. } => *depth,
+
+            // Ground drop pin line showing spatial anchor cleanly
+            if let Some(gp) = proj.project(Vec3::new(pos.x, 0.0, pos.z)) {
+                painter.line_segment(
+                    [gp, sp],
+                    Stroke::new(1.0, col.gamma_multiply(0.35)),
+                );
+                painter.circle_filled(gp, 2.6, col.gamma_multiply(0.55));
+            }
+
+            let node_r = 16.0_f32;
+            // Subtle outer glow ring
+            painter.circle_filled(
+                sp,
+                node_r + 5.0,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 26),
+            );
+            // Node body
+            painter.circle_filled(sp, node_r, Color32::from_rgb(16, 22, 33));
+            painter.circle_stroke(sp, node_r, Stroke::new(2.0, col));
+
+            // Secondary element coating outer ring (e.g. Frost / Conduct / Burn)
+            if let Some(sec) = secondary {
+                let scol = elem_color32(sec);
+                painter.circle_stroke(sp, node_r + 4.5, Stroke::new(1.6, scol));
+            } else if burn_lv >= 2 {
+                painter.circle_stroke(
+                    sp,
+                    node_r + 4.5,
+                    Stroke::new(2.0, Color32::from_rgb(255, 198, 72)),
+                );
+            }
+
+            // Crisp central element glyph (`火 / 水 / 冰 / 雷 / 风 / 草 / 土` or EN short)
+            let glyph = if primary != ElementType::Default {
+                elem_short_label(primary)
+            } else if is_zh {
+                "体"
+            } else {
+                "E"
             };
-            db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
-        });
+            painter.text(
+                sp,
+                Align2::CENTER_CENTER,
+                glyph,
+                FontId::proportional(12.5),
+                col,
+            );
 
-        for item in &draw_list {
-            match *item {
-                DrawItem::Entity {
-                    depth,
-                    pos,
-                    radius,
-                    color,
-                    emissive,
-                    opacity,
-                    is_cone,
-                    is_flat,
-                    is_box,
-                    secondary,
-                    burning,
-                    flourishing,
-                } => {
-                    let Some(sp) = proj.project(pos) else {
-                        continue;
-                    };
-                    let px_r = (radius * focal / depth.max(0.25)).clamp(3.0, 74.0);
-                    let alpha = (opacity.clamp(0.15, 1.0) * 245.0) as u8;
-                    let fill = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], alpha);
+            // Clean Conduct hop badge (`① ② ③`)
+            if matches!(self.subject, PreviewSubject::Reaction(ReactionKind::Conduct)) {
+                let hop_p = sp + vec2(node_r * 0.78, -node_r * 0.78);
+                painter.circle_filled(hop_p, 7.0, Color32::from_rgb(196, 128, 255));
+                painter.text(
+                    hop_p,
+                    Align2::CENTER_CENTER,
+                    format!("{node_idx}"),
+                    FontId::monospace(9.5),
+                    Color32::from_rgb(12, 16, 22),
+                );
+            }
 
-                    // Contact shadow on ground y = 0
-                    if let Some(sh_p) = proj.project(Vec3::new(pos.x, 0.01, pos.z)) {
-                        let sh_r = (px_r * 0.85).clamp(3.0, 56.0);
+            // Compact non-overlapping GAS bar directly beneath node (only when show_gas_hud)
+            if self.show_gas_hud {
+                if let Some(asc) = self.world.get_comp::<AbilitySystemComp>(id) {
+                    let snap = asc.inspect_snapshot();
+                    let mut bar_y = sp.y + node_r + 8.0;
+                    if let Some(&(_, hp)) = snap.attributes.get("Health") {
+                        let max_hp = snap
+                            .attributes
+                            .get("MaxHealth")
+                            .map(|&(_, m)| m)
+                            .unwrap_or(100.0)
+                            .max(1.0);
+                        let frac = (hp / max_hp).clamp(0.0, 1.0);
+                        let bar_w = 42.0_f32;
+                        let bar_rect =
+                            Rect::from_center_size(pos2(sp.x, bar_y), vec2(bar_w, 4.5));
                         painter.rect_filled(
-                            Rect::from_center_size(sh_p, vec2(sh_r * 1.9, sh_r * 0.65)),
-                            CornerRadius::same((sh_r * 0.32) as u8),
-                            Color32::from_rgba_unmultiplied(0, 0, 0, 88),
+                            bar_rect,
+                            CornerRadius::same(2),
+                            Color32::from_rgb(24, 30, 42),
                         );
-                    }
-
-                    // Emissive / Burn / Flourish outer bloom halo
-                    let glow = emissive.max(if burning >= 2 {
-                        1.7
-                    } else if burning == 1 {
-                        1.0
-                    } else if flourishing {
-                        1.1
-                    } else {
-                        0.0
-                    });
-                    if glow > 0.15 {
-                        let g_alpha = ((glow * 48.0).clamp(18.0, 120.0)) as u8;
-                        painter.circle_filled(
-                            sp,
-                            px_r * (1.28 + (glow * 0.14).min(0.45)),
-                            Color32::from_rgba_unmultiplied(color[0], color[1], color[2], g_alpha),
-                        );
-                    }
-
-                    // 3D-styled silhouette
-                    if is_flat {
-                        let r_rect = Rect::from_center_size(sp, vec2(px_r * 2.1, px_r * 0.78));
-                        painter.rect_filled(r_rect, CornerRadius::same((px_r * 0.35) as u8), fill);
-                        painter.rect_stroke(
-                            r_rect,
-                            CornerRadius::same((px_r * 0.35) as u8),
-                            Stroke::new(
-                                1.2_f32,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 72),
-                            ),
-                            egui::StrokeKind::Inside,
-                        );
-                    } else if is_cone {
-                        let tip = pos2(sp.x, sp.y - px_r * 1.15);
-                        let bl = pos2(sp.x - px_r * 0.85, sp.y + px_r * 0.65);
-                        let br = pos2(sp.x + px_r * 0.85, sp.y + px_r * 0.65);
-                        painter.add(egui::Shape::convex_polygon(
-                            vec![tip, br, bl],
-                            fill,
-                            Stroke::new(
-                                1.1_f32,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 65),
-                            ),
-                        ));
-                    } else if is_box {
-                        let r_rect = Rect::from_center_size(sp, vec2(px_r * 1.72, px_r * 1.56));
-                        painter.rect_filled(r_rect, CornerRadius::same(4), fill);
-                        // Top highlight bevel
-                        let hi = Rect::from_min_max(
-                            r_rect.min,
-                            pos2(r_rect.right(), r_rect.top() + r_rect.height() * 0.34),
-                        );
+                        let hp_col = if frac > 0.5 {
+                            Color32::from_rgb(80, 224, 128)
+                        } else if frac > 0.25 {
+                            Color32::from_rgb(240, 186, 66)
+                        } else {
+                            Color32::from_rgb(242, 82, 82)
+                        };
                         painter.rect_filled(
-                            hi,
-                            CornerRadius::same(3),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                        );
-                        painter.rect_stroke(
-                            r_rect,
-                            CornerRadius::same(4),
-                            Stroke::new(
-                                1.2_f32,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 76),
+                            Rect::from_min_max(
+                                bar_rect.min,
+                                pos2(bar_rect.left() + bar_w * frac, bar_rect.bottom()),
                             ),
-                            egui::StrokeKind::Inside,
+                            CornerRadius::same(2),
+                            hp_col,
                         );
-                    } else {
-                        painter.circle_filled(sp, px_r, fill);
-                        // Specular studio highlight
-                        painter.circle_filled(
-                            sp + vec2(-px_r * 0.28, -px_r * 0.28),
-                            (px_r * 0.34).max(1.5),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 72),
-                        );
+                        bar_y += 9.0;
                     }
-
-                    // Secondary element coating ring (e.g. Frost Ice, Conduct Lightning, Burning Fire)
-                    if let Some(sec) = secondary {
-                        let sc = elem_color32(sec);
-                        painter.circle_stroke(sp, px_r + 3.0, Stroke::new(2.0_f32, sc));
+                    if let Some(&(base_spd, cur_spd)) = snap.attributes.get("MoveSpeed") {
+                        if (cur_spd - base_spd).abs() > 0.05 && base_spd > 1e-4 {
+                            let ratio = cur_spd / base_spd;
+                            let spd_txt = if is_zh {
+                                format!("移速 ×{ratio:.2}")
+                            } else {
+                                format!("Spd ×{ratio:.2}")
+                            };
+                            painter.text(
+                                pos2(sp.x, bar_y),
+                                Align2::CENTER_CENTER,
+                                spd_txt,
+                                FontId::monospace(9.0),
+                                Color32::from_rgb(138, 228, 255),
+                            );
+                        }
                     }
-                }
-                DrawItem::Splat {
-                    depth,
-                    pos,
-                    radius,
-                    rgb,
-                    alpha,
-                } => {
-                    let Some(sp) = proj.project(pos) else {
-                        continue;
-                    };
-                    let px_r = (radius * focal / depth.max(0.25)).clamp(1.6, 36.0);
-                    // Outer soft Gaussian falloff + crisp bright core
-                    painter.circle_filled(
-                        sp,
-                        px_r * 1.35,
-                        Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha / 3),
-                    );
-                    painter.circle_filled(
-                        sp,
-                        px_r * 0.78,
-                        Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha),
-                    );
                 }
             }
         }
 
-        // 5. Real 3D Jagged Lightning Bolts (`vfx.lightning_bolts`) on top with electric bloom!
+        // 6. Real jagged electric arcs (rendered crisp in schematic mode too!)
         for bolt in &self.vfx.lightning_bolts {
             let fade = (1.0 - bolt.age / bolt.ttl.max(0.05)).clamp(0.0, 1.0);
-            let outer_col =
-                Color32::from_rgba_unmultiplied(196, 128, 255, (fade * 145.0) as u8);
-            let core_col =
-                Color32::from_rgba_unmultiplied(244, 232, 255, (fade * 255.0) as u8);
-            for &(a, b, _w) in &bolt.segments {
+            let outer = Color32::from_rgba_unmultiplied(196, 128, 255, (fade * 145.0) as u8);
+            let core = Color32::from_rgba_unmultiplied(244, 232, 255, (fade * 245.0) as u8);
+            for &(a, b, _) in &bolt.segments {
                 if let (Some(pa), Some(pb)) = (proj.project(a), proj.project(b)) {
-                    painter.line_segment([pa, pb], Stroke::new(4.2_f32, outer_col));
-                    painter.line_segment([pa, pb], Stroke::new(1.8_f32, core_col));
+                    painter.line_segment([pa, pb], Stroke::new(3.6, outer));
+                    painter.line_segment([pa, pb], Stroke::new(1.5, core));
                 }
             }
         }
 
-        // 6. Floating GAS HUD Overlays (HP bars + Active GAS Tags + Entity Names)
-        if self.show_gas_hud {
-            for &id in self.world.entity_ids() {
-                let active = self
-                    .world
-                    .get_comp::<EffectiveActive>(id)
-                    .map(|a| a.0)
-                    .unwrap_or(true);
-                if !active {
-                    continue;
-                }
-                let Some(asc) = self.world.get_comp::<AbilitySystemComp>(id) else {
-                    continue;
-                };
-                let name = self
-                    .world
-                    .get_comp::<Name>(id)
-                    .map(|n| n.0.clone())
-                    .unwrap_or_default();
-                if name.starts_with("__") {
-                    continue;
-                }
-                let pos = entity_world_pos(&self.world, id) + Vec3::new(0.0, 1.05, 0.0);
-                let Some(sp) = proj.project(pos) else {
-                    continue;
-                };
-                if !rect.contains(sp) {
-                    continue;
-                }
-
-                let snap = asc.inspect_snapshot();
-                let mut cursor_y = sp.y;
-
-                // HP bar
-                if let Some(&(_, hp)) = snap.attributes.get("Health") {
-                    let max_hp = snap
-                        .attributes
-                        .get("MaxHealth")
-                        .map(|&(_, m)| m)
-                        .unwrap_or(100.0)
-                        .max(1.0);
-                    let frac = (hp / max_hp).clamp(0.0, 1.0);
-                    let bar_w = 64.0_f32;
-                    let bar_h = 6.0_f32;
-                    let bar_rect =
-                        Rect::from_center_size(pos2(sp.x, cursor_y), vec2(bar_w, bar_h));
-                    painter.rect_filled(
-                        bar_rect,
-                        CornerRadius::same(2),
-                        Color32::from_rgba_unmultiplied(12, 16, 22, 210),
-                    );
-                    let fill_rect = Rect::from_min_max(
-                        bar_rect.min,
-                        pos2(bar_rect.left() + bar_w * frac, bar_rect.bottom()),
-                    );
-                    let hp_col = if frac > 0.5 {
-                        Color32::from_rgb(80, 224, 128)
-                    } else if frac > 0.25 {
-                        Color32::from_rgb(240, 186, 66)
-                    } else {
-                        Color32::from_rgb(242, 82, 82)
-                    };
-                    painter.rect_filled(fill_rect, CornerRadius::same(2), hp_col);
-                    painter.text(
-                        pos2(sp.x, cursor_y - 9.0),
-                        Align2::CENTER_CENTER,
-                        format!("{name} {hp:.0}/{max_hp:.0}"),
-                        FontId::proportional(9.5),
-                        Color32::from_rgb(232, 238, 248),
-                    );
-                    cursor_y += 10.0;
-                }
-
-                // MoveSpeed modifier indicator if modified!
-                if let Some(&(base_spd, cur_spd)) = snap.attributes.get("MoveSpeed") {
-                    if (cur_spd - base_spd).abs() > 0.05 {
-                        painter.text(
-                            pos2(sp.x, cursor_y),
-                            Align2::CENTER_CENTER,
-                            format!("Speed {cur_spd:.1} ({:+.1})", cur_spd - base_spd),
-                            FontId::proportional(9.0),
-                            Color32::from_rgb(138, 224, 255),
-                        );
-                        cursor_y += 10.0;
-                    }
-                }
-
-                // Active debuff/buff GAS tags (compact)
-                let state_tags: Vec<&str> = snap
-                    .active_tags
-                    .iter()
-                    .map(|(t_s, _)| t_s.as_str())
-                    .filter(|t_s| {
-                        t_s.starts_with("State.") || t_s.starts_with("Element.State.")
-                    })
-                    .take(2)
-                    .collect();
-                if !state_tags.is_empty() {
-                    let joined = state_tags
-                        .iter()
-                        .map(|s| s.rsplit('.').next().unwrap_or(s))
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    painter.text(
-                        pos2(sp.x, cursor_y),
-                        Align2::CENTER_CENTER,
-                        format!("[{joined}]"),
-                        FontId::proportional(9.0),
-                        Color32::from_rgb(232, 182, 255),
-                    );
-                }
-            }
-        }
-
-        // 7. Floating Animated GAS Damage / Heal Delta Numbers
+        // 7. Floating crisp GAS delta numbers (`-35`, `+5`)
         for pop in &self.popups {
             if let Some(sp) = proj.project(pop.pos) {
                 let fade = (1.0 - pop.age / pop.ttl.max(0.05)).clamp(0.0, 1.0);
@@ -1730,39 +2210,26 @@ impl ElementReactionPreview {
                     pop.color.b(),
                     (fade * 255.0) as u8,
                 );
-                painter.text(
-                    sp,
-                    Align2::CENTER_CENTER,
-                    &pop.text,
-                    FontId::proportional(14.0),
-                    c,
-                );
+                painter.text(sp, Align2::CENTER_CENTER, &pop.text, FontId::proportional(13.5), c);
             }
         }
 
-        // 8. Corner HUD Telemetry Badges (Subject, Particles, Arcs, SFX/Rumble/Hook Pulses)
-        let title = match self.subject {
-            PreviewSubject::Reaction(r) => {
-                tf(
-                    "elem_debug.preview.hud_reaction",
-                    &[("name", &reaction_short_label(r))],
-                ) /* Reaction Preview: {name} */
-            }
-            PreviewSubject::Projectile(e) => {
-                tf(
-                    "elem_debug.preview.hud_projectile",
-                    &[("name", &elem_short_label(e))],
-                ) /* Projectile Preview: {name} */
-            }
-        };
-        painter.text(
-            rect.min + vec2(8.0, 7.0),
-            Align2::LEFT_TOP,
-            title,
-            FontId::proportional(11.0),
-            Color32::from_rgb(232, 238, 248),
+        // 8. Top-Left Symbolic Equation Ribbon (`[火] + [雷] ━━▶ [爆炸]`)
+        self.paint_top_formula_ribbon(&painter, rect, is_zh);
+
+        // 9. Top-Right Click-to-Toggle Mode Pill
+        draw_mode_pill(
+            &painter,
+            rect,
+            t("elem_debug.preview.pill_logic") /* Abstract Logic · Click for Rendered */,
+            Color32::from_rgb(132, 240, 186),
+            hovered,
         );
 
+        // 10. Bottom Clean Logic Summary Strip (Non-overlapping GAS / PHY / SFX / CAM pills)
+        self.paint_bottom_logic_strip(&painter, rect, is_zh);
+
+        // Subtle stats & hover hint (also keeps canonical i18n keys live)
         let stats_txt = tf(
             "elem_debug.preview.hud_stats",
             &[
@@ -1772,52 +2239,384 @@ impl ElementReactionPreview {
             ],
         ) /* t={t}s · {p} VFX · {a} Arcs */;
         painter.text(
-            pos2(rect.right() - 8.0, rect.top() + 7.0),
+            pos2(rect.right() - 8.0, rect.top() + 28.0),
             Align2::RIGHT_TOP,
             stats_txt,
-            FontId::monospace(10.0),
-            Color32::from_rgb(156, 174, 198),
+            FontId::monospace(9.0),
+            Color32::from_rgba_unmultiplied(142, 162, 190, 175),
         );
-
-        // Active Pulse Badges (bottom-left: SFX, Camera Shake, Rumble, Luau Hook)
-        let mut badge_y = rect.bottom() - 10.0;
-        if !self.last_presentation_summary.is_empty() {
-            painter.text(
-                pos2(rect.left() + 8.0, badge_y),
-                Align2::LEFT_BOTTOM,
-                &self.last_presentation_summary,
-                FontId::monospace(9.5),
-                Color32::from_rgb(126, 214, 255),
-            );
-            badge_y -= 13.0;
-        }
-        for b in self.pulse_badges.iter().rev().take(3) {
-            painter.text(
-                pos2(rect.left() + 8.0, badge_y),
-                Align2::LEFT_BOTTOM,
-                format!("● {}", b.label),
-                FontId::monospace(9.5),
-                b.color,
-            );
-            badge_y -= 12.0;
+        if hovered {
+            let _ = t("elem_debug.preview.cam_hint") /* LMB Orbit · Scroll Zoom · DblClick Replay */;
+            let _ = match self.subject {
+                PreviewSubject::Reaction(r) => tf(
+                    "elem_debug.preview.hud_reaction",
+                    &[("name", &reaction_short_label(r))],
+                ) /* Reaction Preview: {name} */,
+                PreviewSubject::Projectile(e) => tf(
+                    "elem_debug.preview.hud_projectile",
+                    &[("name", &elem_short_label(e))],
+                ) /* Projectile Preview: {name} */,
+            };
         }
 
-        // Orbit hint (bottom-right)
-        painter.text(
-            pos2(rect.right() - 8.0, rect.bottom() - 8.0),
-            Align2::RIGHT_BOTTOM,
-            t("elem_debug.preview.cam_hint") /* LMB Orbit · Scroll Zoom · DblClick Replay */,
-            FontId::proportional(9.5),
-            Color32::from_rgba_unmultiplied(150, 162, 182, 165),
-        );
-
-        // Crisp Viewport Border
+        // Crisp border
         painter.rect_stroke(
             rect,
             CornerRadius::same(4),
             Stroke::new(1.0_f32, theme::BORDER_STRONG),
             egui::StrokeKind::Inside,
         );
+    }
+
+    fn paint_reaction_causal_vectors(
+        &self,
+        painter: &egui::Painter,
+        proj: &Projector,
+        is_zh: bool,
+    ) {
+        let phase = (self.total_sim_time * 1.6) % 1.0;
+        match self.subject {
+            PreviewSubject::Reaction(ReactionKind::Explode) => {
+                // 8 radial impulse vectors pushing outward from origin
+                let col = Color32::from_rgba_unmultiplied(255, 118, 76, 190);
+                let len = 0.75 + 1.45 * phase;
+                for i in 0..8 {
+                    let ang = (i as f32 / 8.0) * std::f32::consts::TAU;
+                    let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
+                    draw_3d_arrow(painter, proj, dir * 0.45 + Vec3::Y * 0.42, dir * len + Vec3::Y * 0.42, col, 1.6);
+                }
+            }
+            PreviewSubject::Reaction(ReactionKind::Conduct) => {
+                // Animated BFS hop arrows across the 3 conductor nodes
+                let pts = [
+                    Vec3::new(-1.7, 0.35, 0.15),
+                    Vec3::new(0.0, 0.35, -0.25),
+                    Vec3::new(1.7, 0.35, 0.25),
+                ];
+                let col = Color32::from_rgb(208, 144, 255);
+                for seg in 0..2 {
+                    draw_3d_arrow(painter, proj, pts[seg], pts[seg + 1], col, 2.0);
+                    let pulse_p = pts[seg].lerp(pts[seg + 1], phase);
+                    if let Some(sp) = proj.project(pulse_p) {
+                        painter.circle_filled(sp, 4.2, Color32::from_rgb(246, 224, 255));
+                    }
+                }
+            }
+            PreviewSubject::Reaction(ReactionKind::Diffuse) => {
+                // Parallel wind streamlines + dashed ember leap arc across gap
+                let wcol = Color32::from_rgba_unmultiplied(116, 242, 206, 170);
+                for lane in -1_i32..=1 {
+                    let z = (lane as f32) * 0.78;
+                    let x = phase * 3.6 - 1.8;
+                    draw_3d_arrow(
+                        painter,
+                        proj,
+                        Vec3::new(x, 0.55, z),
+                        Vec3::new(x + 1.0, 0.55, z),
+                        wcol,
+                        1.5,
+                    );
+                }
+                // Parabolic ember leap arc from Brazier (-1.6) -> DownwindGrass (+1.75)
+                let acol = Color32::from_rgba_unmultiplied(255, 168, 72, 215);
+                let mut prev: Option<Pos2> = None;
+                for s in 0..=16 {
+                    let u = s as f32 / 16.0;
+                    let x = -1.6 + 3.35 * u;
+                    let y = 0.45 + (std::f32::consts::PI * u).sin() * 1.15;
+                    let cur = proj.project(Vec3::new(x, y, 0.0));
+                    if s % 2 == 1 {
+                        if let (Some(a), Some(b)) = (prev, cur) {
+                            painter.line_segment([a, b], Stroke::new(1.8, acol));
+                        }
+                    }
+                    prev = cur;
+                }
+                let dot_x = -1.6 + 3.35 * phase;
+                let dot_y = 0.45 + (std::f32::consts::PI * phase).sin() * 1.15;
+                if let Some(sp) = proj.project(Vec3::new(dot_x, dot_y, 0.0)) {
+                    painter.circle_filled(sp, 4.5, Color32::from_rgb(255, 208, 96));
+                }
+            }
+            PreviewSubject::Reaction(ReactionKind::BurnLevel1 | ReactionKind::BurnLevel2) => {
+                let is_lv2 = matches!(self.subject, PreviewSubject::Reaction(ReactionKind::BurnLevel2));
+                let col = if is_lv2 {
+                    Color32::from_rgb(255, 188, 66)
+                } else {
+                    Color32::from_rgb(255, 118, 48)
+                };
+                draw_3d_arrow(
+                    painter,
+                    proj,
+                    Vec3::new(-0.45, 0.52, 0.0),
+                    Vec3::new(0.75, 0.52, 0.12),
+                    col,
+                    2.0,
+                );
+                let r = 0.55 + phase * if is_lv2 { 1.35 } else { 0.95 };
+                draw_ground_circle_dashed(painter, proj, Vec3::new(-0.45, 0.06, 0.0), r, col, 1.4, 24);
+            }
+            PreviewSubject::Reaction(ReactionKind::Evaporate) => {
+                // Upward convection arrows + soft cloud reticle
+                let col = Color32::from_rgba_unmultiplied(198, 224, 248, 195);
+                for &(ox, oz) in &[(-0.45, -0.2), (0.0, 0.15), (0.45, -0.15)] {
+                    let y0 = 0.25 + phase * 0.65;
+                    draw_3d_arrow(
+                        painter,
+                        proj,
+                        Vec3::new(ox, y0, oz),
+                        Vec3::new(ox, y0 + 0.85, oz),
+                        col,
+                        1.6,
+                    );
+                }
+                draw_ground_circle_dashed(
+                    painter,
+                    proj,
+                    Vec3::new(0.0, 1.35, 0.0),
+                    0.85,
+                    Color32::from_rgba_unmultiplied(212, 232, 255, 130),
+                    1.3,
+                    20,
+                );
+            }
+            PreviewSubject::Reaction(ReactionKind::Extinguish) => {
+                // Converging blue arrows cancelling fire core
+                let col = Color32::from_rgb(76, 196, 255);
+                for i in 0..4 {
+                    let ang = (i as f32 / 4.0) * std::f32::consts::TAU + 0.4;
+                    let outer = Vec3::new(ang.cos() * 1.4, 0.45, ang.sin() * 1.4);
+                    let inner = Vec3::new(ang.cos() * 0.42, 0.45, ang.sin() * 0.42);
+                    draw_3d_arrow(painter, proj, outer, inner, col, 1.7);
+                }
+                if let Some(c) = proj.project(Vec3::new(0.0, 0.95, 0.0)) {
+                    painter.text(
+                        c,
+                        Align2::CENTER_CENTER,
+                        if is_zh { "✕ 熄灭" } else { "✕ Clear" },
+                        FontId::proportional(11.0),
+                        Color32::from_rgb(138, 222, 255),
+                    );
+                }
+            }
+            PreviewSubject::Reaction(ReactionKind::Frost | ReactionKind::Freeze) => {
+                // Hexagonal crystalline lock lattice around target
+                let is_freeze = matches!(self.subject, PreviewSubject::Reaction(ReactionKind::Freeze));
+                let col = Color32::from_rgb(152, 238, 255);
+                let rad = if is_freeze { 0.95 } else { 0.82 };
+                let mut prev: Option<Pos2> = None;
+                for i in 0..=6 {
+                    let ang = (i as f32 / 6.0) * std::f32::consts::TAU + self.total_sim_time * 0.3;
+                    let pt = Vec3::new(ang.cos() * rad, 0.48, ang.sin() * rad);
+                    let cur = proj.project(pt);
+                    if let (Some(a), Some(b)) = (prev, cur) {
+                        painter.line_segment([a, b], Stroke::new(if is_freeze { 2.0 } else { 1.4 }, col));
+                    }
+                    prev = cur;
+                }
+            }
+            PreviewSubject::Reaction(ReactionKind::Liquefy | ReactionKind::LiquefyAndExtinguish) => {
+                // Phase-change downward melt arrow + water ripple ring
+                let col = Color32::from_rgb(76, 196, 255);
+                draw_3d_arrow(
+                    painter,
+                    proj,
+                    Vec3::new(0.0, 1.25, 0.0),
+                    Vec3::new(0.0, 0.35, 0.0),
+                    col,
+                    2.0,
+                );
+                let r = 0.4 + phase * 1.25;
+                draw_ground_circle(
+                    painter,
+                    proj,
+                    Vec3::new(0.0, 0.05, 0.0),
+                    r,
+                    Color32::from_rgba_unmultiplied(76, 196, 255, ((1.0 - phase) * 200.0) as u8),
+                    1.6,
+                );
+            }
+            PreviewSubject::Reaction(ReactionKind::Flourish) => {
+                // Radiating emerald vitality rings + upward pulse ticks
+                let col = Color32::from_rgb(98, 240, 134);
+                let r = 0.45 + phase * 1.15;
+                draw_ground_circle(
+                    painter,
+                    proj,
+                    Vec3::new(0.0, 0.10, 0.0),
+                    r,
+                    Color32::from_rgba_unmultiplied(98, 240, 134, ((1.0 - phase) * 210.0) as u8),
+                    1.8,
+                );
+                draw_3d_arrow(
+                    painter,
+                    proj,
+                    Vec3::new(0.0, 0.55, 0.0),
+                    Vec3::new(0.0, 1.45, 0.0),
+                    col,
+                    1.8,
+                );
+            }
+            PreviewSubject::Reaction(ReactionKind::Sow) => {
+                // Radial seed scatter arcs onto fertile soil
+                let col = Color32::from_rgb(112, 232, 92);
+                for i in 0..5 {
+                    let ang = (i as f32 / 5.0) * std::f32::consts::TAU + 0.3;
+                    let dst = Vec3::new(ang.cos() * 1.05, 0.16, ang.sin() * 1.05);
+                    draw_3d_arrow(painter, proj, Vec3::new(0.0, 0.45, 0.0), dst, col.gamma_multiply(0.8), 1.4);
+                    if let Some(sp) = proj.project(dst) {
+                        painter.circle_filled(sp, 3.5, col);
+                    }
+                }
+            }
+            PreviewSubject::Projectile(elem) => {
+                // Ballistic trajectory curve from Caster (-1.85) -> TargetDummy (+2.0)
+                let col = elem_color32(elem);
+                let mut prev: Option<Pos2> = None;
+                for s in 0..=18 {
+                    let u = s as f32 / 18.0;
+                    let x = -1.85 + 3.85 * u;
+                    let y = 0.78 + 0.55 * u - 0.85 * u * u;
+                    let cur = proj.project(Vec3::new(x, y.max(0.1), 0.0));
+                    if s % 2 == 1 {
+                        if let (Some(a), Some(b)) = (prev, cur) {
+                            painter.line_segment([a, b], Stroke::new(1.8, col));
+                        }
+                    }
+                    prev = cur;
+                }
+            }
+            PreviewSubject::Reaction(ReactionKind::None) => {}
+        }
+    }
+
+    fn paint_top_formula_ribbon(&self, painter: &egui::Painter, rect: Rect, is_zh: bool) {
+        let mut cursor = pos2(rect.left() + 8.0, rect.top() + 8.0);
+        let pill_h = 19.0_f32;
+        match self.subject {
+            PreviewSubject::Reaction(kind) => {
+                let (e_target, e_applied, mech_zh, mech_en) = reaction_formula_meta(kind);
+                cursor.x = paint_inline_badge(
+                    painter,
+                    cursor,
+                    pill_h,
+                    elem_short_label(e_target),
+                    elem_color32(e_target),
+                ) + 4.0;
+                cursor.x = paint_inline_text(painter, cursor, pill_h, "+", theme::TEXT_MUTED) + 4.0;
+                cursor.x = paint_inline_badge(
+                    painter,
+                    cursor,
+                    pill_h,
+                    elem_short_label(e_applied),
+                    elem_color32(e_applied),
+                ) + 5.0;
+                cursor.x = paint_inline_text(painter, cursor, pill_h, "▶", theme::TEXT_MUTED) + 5.0;
+                let [r, g, b] = kind.color_rgb();
+                let rcol = Color32::from_rgb(r, g, b);
+                let label = format!(
+                    "{} · {}",
+                    reaction_short_label(kind),
+                    if is_zh { mech_zh } else { mech_en }
+                );
+                paint_inline_badge(painter, cursor, pill_h, &label, rcol);
+            }
+            PreviewSubject::Projectile(elem) => {
+                let col = elem_color32(elem);
+                let lbl = if is_zh {
+                    format!("画笔蘸取 [{}]  ▶  抛射体弹道  ▶  命中触发", elem_short_label(elem))
+                } else {
+                    format!("Dip [{}]  ▶  Ballistic Cast  ▶  Impact", elem_short_label(elem))
+                };
+                paint_inline_badge(painter, cursor, pill_h, &lbl, col);
+            }
+        }
+    }
+
+    fn paint_bottom_logic_strip(&self, painter: &egui::Painter, rect: Rect, is_zh: bool) {
+        let mut chips: Vec<(String, Color32)> = Vec::new();
+        if let PreviewSubject::Reaction(_) = self.subject {
+            let s = &self.last_spec;
+            if s.gas_effect_enabled {
+                let dur = match s.gas_duration_policy {
+                    ReactionEffectDuration::Instant => {
+                        if is_zh { "瞬发".into() } else { "Inst".into() }
+                    }
+                    ReactionEffectDuration::Duration => format!("{:.1}s", s.gas_duration_sec),
+                    ReactionEffectDuration::Infinite => "∞".into(),
+                };
+                let aoe = if s.gas_apply_aoe {
+                    format!(" AoE {:.1}m", s.gas_aoe_radius * s.radius_mul)
+                } else {
+                    String::new()
+                };
+                chips.push((
+                    format!(
+                        "GAS: {} {}{:.2} ({dur}{aoe})",
+                        s.gas_attribute,
+                        s.gas_modifier_op.symbol(),
+                        s.gas_magnitude
+                    ),
+                    Color32::from_rgb(108, 236, 154),
+                ));
+            }
+            if let Some(tag) = s.gas_granted_tags.first() {
+                let short = tag.rsplit('.').next().unwrap_or(tag);
+                chips.push((format!("+{short}"), Color32::from_rgb(142, 212, 255)));
+            }
+            if s.blast_strength > 1e-3 {
+                chips.push((
+                    if is_zh {
+                        format!("冲击 {:.1}", s.blast_strength)
+                    } else {
+                        format!("Blast {:.1}", s.blast_strength)
+                    },
+                    Color32::from_rgb(255, 168, 86),
+                ));
+            } else if s.wind_impulse_strength > 1e-3 {
+                chips.push((
+                    if is_zh {
+                        format!("风冲 {:.1}", s.wind_impulse_strength)
+                    } else {
+                        format!("Wind {:.1}", s.wind_impulse_strength)
+                    },
+                    Color32::from_rgb(122, 242, 206),
+                ));
+            } else if s.water_splash_volume > 1e-3 {
+                chips.push((
+                    if is_zh {
+                        format!("水体 {:.2}", s.water_splash_volume)
+                    } else {
+                        format!("Water {:.2}", s.water_splash_volume)
+                    },
+                    Color32::from_rgb(76, 196, 255),
+                ));
+            }
+            if !s.audio_event.is_empty() || !s.audio_file.is_empty() {
+                chips.push(("SFX ✓".into(), Color32::from_rgb(218, 158, 255)));
+            }
+            if s.camera_shake_amp > 1e-4 {
+                chips.push((
+                    format!("CAM {:.2}", s.camera_shake_amp),
+                    Color32::from_rgb(255, 132, 148),
+                ));
+            }
+        } else {
+            for b in self.pulse_badges.iter().rev().take(3) {
+                chips.push((b.label.clone(), b.color));
+            }
+        }
+
+        let mut x = rect.left() + 8.0;
+        let y = rect.bottom() - 24.0;
+        let h = 17.0_f32;
+        for (txt, col) in chips {
+            let next_x = paint_inline_badge(painter, pos2(x, y), h, &txt, col) + 5.0;
+            if next_x > rect.right() - 8.0 {
+                break;
+            }
+            x = next_x;
+        }
     }
 }
 
@@ -1863,10 +2662,9 @@ pub fn draw_element_preview_floating_window_with_view(
     .resizable(true)
     .collapsible(true)
     .default_pos(pos2(120.0, 90.0))
-    .default_size(vec2(540.0, 420.0))
+    .default_size(vec2(560.0, 430.0))
     .min_size(vec2(340.0, 260.0))
     .show(ctx, |ui| {
-        // Quick Subject Switcher right inside the floating preview window!
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
             let is_proj_mode = matches!(desired_subject, PreviewSubject::Projectile(_));
@@ -1969,6 +2767,186 @@ pub fn draw_element_preview_floating_window_with_view(
     state.preview.popout_open = open;
 }
 
+// ── Rendering & Vector Diagram Helpers ──────────────────────────────────────
+
+fn reaction_formula_meta(kind: ReactionKind) -> (ElementType, ElementType, &'static str, &'static str) {
+    match kind {
+        ReactionKind::Explode => (ElementType::Fire, ElementType::Lightning, "范围爆破冲击", "AoE Blast"),
+        ReactionKind::BurnLevel1 => (ElementType::Grass, ElementType::Fire, "引燃蔓延", "Ignite Spread"),
+        ReactionKind::BurnLevel2 => (ElementType::Fire, ElementType::Grass, "助燃烈焰", "Flare Up"),
+        ReactionKind::Diffuse => (ElementType::Fire, ElementType::Wind, "顺风飞跃扩散", "Downwind Leap"),
+        ReactionKind::Conduct => (ElementType::Water, ElementType::Lightning, "链式 BFS 传导", "Chain BFS"),
+        ReactionKind::Evaporate => (ElementType::Water, ElementType::Fire, "升腾蒸汽云", "Rising Steam"),
+        ReactionKind::Extinguish => (ElementType::Fire, ElementType::Water, "降温熄灭", "Quench Fire"),
+        ReactionKind::Frost => (ElementType::Earth, ElementType::Ice, "覆霜减速", "Frost Slow"),
+        ReactionKind::Freeze => (ElementType::Ice, ElementType::Water, "结晶封冻", "Crystal Lock"),
+        ReactionKind::Liquefy => (ElementType::Ice, ElementType::Fire, "融化水滩", "Melt Pool"),
+        ReactionKind::LiquefyAndExtinguish => (ElementType::Fire, ElementType::Ice, "互抵融灭", "Melt & Quench"),
+        ReactionKind::Flourish => (ElementType::Grass, ElementType::Water, "生机回复", "Vitality HoT"),
+        ReactionKind::Sow => (ElementType::Earth, ElementType::Grass, "衍生草芽", "Sprout Growth"),
+        ReactionKind::None => (ElementType::Default, ElementType::Default, "无", "None"),
+    }
+}
+
+#[inline]
+fn filmic_srgb_u8(x: f32) -> u8 {
+    let v = x.max(0.0);
+    // ACES-inspired soft shoulder curve
+    let mapped = (v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14);
+    let srgb = mapped.clamp(0.0, 1.0).powf(1.0 / 2.2);
+    (srgb * 255.0).round() as u8
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_hdr_glow_line(
+    buf: &mut [[f32; 3]],
+    w: usize,
+    h: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    halo: [f32; 3],
+    core: [f32; 3],
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let steps = dx.abs().max(dy.abs()).ceil().clamp(1.0, 260.0) as i32;
+    for s in 0..=steps {
+        let u = s as f32 / steps as f32;
+        let cx = (x0 + dx * u).round() as i32;
+        let cy = (y0 + dy * u).round() as i32;
+        for oy in -2..=2 {
+            let py = cy + oy;
+            if py < 0 || py >= h as i32 {
+                continue;
+            }
+            for ox in -2..=2 {
+                let px = cx + ox;
+                if px < 0 || px >= w as i32 {
+                    continue;
+                }
+                let d2 = (ox * ox + oy * oy) as f32;
+                let idx = py as usize * w + px as usize;
+                if d2 <= 0.5 {
+                    buf[idx][0] += core[0];
+                    buf[idx][1] += core[1];
+                    buf[idx][2] += core[2];
+                } else if d2 <= 4.5 {
+                    let att = (-d2 * 0.55).exp() * 0.55;
+                    buf[idx][0] += halo[0] * att;
+                    buf[idx][1] += halo[1] * att;
+                    buf[idx][2] += halo[2] * att;
+                }
+            }
+        }
+    }
+}
+
+fn draw_mode_pill(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    accent: Color32,
+    hovered: bool,
+) {
+    let g = painter.layout_no_wrap(text.to_string(), FontId::proportional(10.0), accent);
+    let pad = vec2(12.0, 5.0);
+    let pill = Rect::from_min_size(
+        pos2(rect.right() - g.size().x - pad.x - 8.0, rect.top() + 7.0),
+        g.size() + pad,
+    );
+    painter.rect_filled(
+        pill,
+        CornerRadius::same(10),
+        Color32::from_rgba_unmultiplied(12, 18, 28, if hovered { 232 } else { 196 }),
+    );
+    painter.rect_stroke(
+        pill,
+        CornerRadius::same(10),
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(
+                accent.r(),
+                accent.g(),
+                accent.b(),
+                if hovered { 215 } else { 125 },
+            ),
+        ),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(pill.min + vec2(6.0, 2.5), g, accent);
+}
+
+fn paint_inline_badge(
+    painter: &egui::Painter,
+    origin: Pos2,
+    height: f32,
+    text: &str,
+    col: Color32,
+) -> f32 {
+    let g = painter.layout_no_wrap(text.to_string(), FontId::proportional(10.0), col);
+    let w = g.size().x + 10.0;
+    let r = Rect::from_min_size(origin, vec2(w, height));
+    painter.rect_filled(
+        r,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 30),
+    );
+    painter.rect_stroke(
+        r,
+        CornerRadius::same(3),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 140)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(r.left() + 5.0, r.center().y - g.size().y * 0.5),
+        g,
+        col,
+    );
+    r.right()
+}
+
+fn paint_inline_text(
+    painter: &egui::Painter,
+    origin: Pos2,
+    height: f32,
+    text: &str,
+    col: Color32,
+) -> f32 {
+    let g = painter.layout_no_wrap(text.to_string(), FontId::proportional(10.5), col);
+    let w = g.size().x;
+    painter.galley(
+        pos2(origin.x, origin.y + (height - g.size().y) * 0.5),
+        g,
+        col,
+    );
+    origin.x + w
+}
+
+fn draw_3d_arrow(
+    painter: &egui::Painter,
+    proj: &Projector,
+    from: Vec3,
+    to: Vec3,
+    color: Color32,
+    width: f32,
+) {
+    let (Some(a), Some(b)) = (proj.project(from), proj.project(to)) else {
+        return;
+    };
+    let d = b - a;
+    if d.length_sq() < 9.0 {
+        return;
+    }
+    painter.line_segment([a, b], Stroke::new(width, color));
+    let dir = d.normalized();
+    let n = vec2(-dir.y, dir.x);
+    let head = 6.5_f32;
+    painter.line_segment([b, b - dir * head + n * (head * 0.55)], Stroke::new(width, color));
+    painter.line_segment([b, b - dir * head - n * (head * 0.55)], Stroke::new(width, color));
+}
+
 fn draw_ground_circle(
     painter: &egui::Painter,
     proj: &Projector,
@@ -1985,6 +2963,29 @@ fn draw_ground_circle(
         let cur = proj.project(pt);
         if let (Some(a), Some(b)) = (prev, cur) {
             painter.line_segment([a, b], Stroke::new(width, color));
+        }
+        prev = cur;
+    }
+}
+
+fn draw_ground_circle_dashed(
+    painter: &egui::Painter,
+    proj: &Projector,
+    center: Vec3,
+    radius: f32,
+    color: Color32,
+    width: f32,
+    segs: usize,
+) {
+    let mut prev: Option<Pos2> = None;
+    for i in 0..=segs {
+        let ang = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let pt = center + Vec3::new(ang.cos() * radius, 0.0, ang.sin() * radius);
+        let cur = proj.project(pt);
+        if i % 2 == 1 {
+            if let (Some(a), Some(b)) = (prev, cur) {
+                painter.line_segment([a, b], Stroke::new(width, color));
+            }
         }
         prev = cur;
     }

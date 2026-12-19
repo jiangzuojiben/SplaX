@@ -9,7 +9,7 @@ pub mod synth;
 pub mod types;
 pub mod wwise;
 
-pub use backend::{AudioDriverMode, AudioEngine, RtpcBindingRule, RtpcTargetKind};
+pub use backend::{AudioDriverMode, AudioEngine, AudioUriLoader, RtpcBindingRule, RtpcTargetKind};
 pub use bus::{AudioBusDef, AudioBusLayout, BusMixer, MASTER_BUS_NAME};
 pub use codec::{
     AudioEnergyMetrics, decode_audio_bytes, decode_audio_file, encode_wav_pcm16, measure_energy,
@@ -635,5 +635,61 @@ mod tests {
             max_err < 1e-3,
             "cpal callback must consume 0 samples while paused (max_err={max_err})"
         );
+    }
+
+    #[test]
+    fn uri_loader_decodes_virtual_res_audio_files() {
+        let mut eng = AudioEngine::new(AudioBackendKind::Native, AudioDriverMode::CaptureOffline);
+        let rate = eng.mix_rate();
+        let sample = synthesize_preset(SynthPreset::BellToll, rate);
+        let wav_bytes = encode_wav_pcm16(&sample.frames, rate);
+        eng.set_uri_loader(Some(std::sync::Arc::new(move |uri: &str| {
+            if uri == "res://audio/elements/test.wav" {
+                Ok((wav_bytes.clone(), Some("wav".to_string())))
+            } else {
+                Err(format!("missing: {uri}"))
+            }
+        })));
+        let pid = eng
+            .play_native(PlayVoiceRequest {
+                entity_id: None,
+                label: "res://audio/elements/test.wav".into(),
+                source: AudioStreamSource::File {
+                    uri: "res://audio/elements/test.wav".into(),
+                },
+                bus: "SFX".into(),
+                volume_db: 0.0,
+                pitch_scale: 1.0,
+                looping: false,
+                spatial: VoiceSpatialParams::default(),
+            })
+            .expect("virtual res:// audio file should decode and play");
+        assert!(pid.0 > 0);
+        eng.tick_frame(0.15);
+        let pcm = eng.take_captured_frames();
+        let energy = measure_energy(&pcm);
+        assert!(
+            energy.rms_total > 0.01 && energy.peak > 0.05,
+            "expected audible playback, got {:?}",
+            energy
+        );
+    }
+
+    #[test]
+    fn clear_file_cache_evicts_cached_audio_entries() {
+        let mut eng = AudioEngine::new(AudioBackendKind::Native, AudioDriverMode::Null);
+        let buf = std::sync::Arc::new(AudioBuffer {
+            sample_rate: 24_000,
+            frames: vec![AudioFrame::new(0.25, 0.25); 64],
+            looping_hint: false,
+        });
+        eng.core
+            .lock()
+            .unwrap()
+            .insert_cached_file("res://audio/sfx/test.wav".into(), buf);
+        assert!(eng.core.lock().unwrap().has_cached_file("res://audio/sfx/test.wav"));
+        assert_eq!(eng.clear_file_cache(), 1);
+        assert!(!eng.core.lock().unwrap().has_cached_file("res://audio/sfx/test.wav"));
+        assert_eq!(eng.clear_file_cache(), 0);
     }
 }

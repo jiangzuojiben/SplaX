@@ -934,6 +934,12 @@ impl SceneListUiState {
         base.to_string()
     }
 
+    /// Force rescan of both scene files and persisted `.splax/scene_groups.json` (used by `Ctrl+R`).
+    pub fn invalidate_for_refresh(&mut self) {
+        self.dirty_rescan = true;
+        self.groups_loaded = false;
+    }
+
     /// Ensure the scene catalog & custom group configuration match the current project root on disk.
     pub fn ensure_scanned(&mut self, host: &EngineHost) {
         let root = host.project.vfs.project_root().map(Path::to_path_buf);
@@ -1877,16 +1883,9 @@ pub fn draw_scene_list_panel(
                                         pos2(right_cursor - 9.0, cy),
                                         vec2(18.0, 18.0),
                                     );
-                                    let chov = !is_playing
-                                        && row_hovered
+                                    let chov = row_hovered
                                         && ptr.map_or(false, |p| crect.contains(p));
-                                    let (cfill, cborder, cfg) = if is_playing {
-                                        (
-                                            Color32::from_rgba_unmultiplied(36, 40, 50, 110),
-                                            theme::BORDER_SUBTLE,
-                                            theme::TEXT_MUTED,
-                                        )
-                                    } else if chov {
+                                    let (cfill, cborder, cfg) = if chov {
                                         (
                                             Color32::from_rgba_unmultiplied(212, 68, 68, 92),
                                             theme::ERROR_RED,
@@ -2098,7 +2097,8 @@ pub fn draw_scene_list_panel(
                                                 scene_key.clone(),
                                                 display_name.clone(),
                                             );
-                                        } else if !is_playing {
+                                        } else {
+                                            // Safe in both Edit and Play mode: EditorShell stops Play cleanly before switching!
                                             state.selected_scene_key = Some(scene_key.clone());
                                             if let Some(slot) = open_slot {
                                                 if !slot.is_active {
@@ -2111,11 +2111,9 @@ pub fn draw_scene_list_panel(
                                     }
                                 } else if row_resp.clicked() {
                                     let cpos = row_resp.interact_pointer_pos().or(ptr);
-                                    if !is_playing
-                                        && cpos.map_or(false, |p| {
-                                            close_btn_rect.map_or(false, |r| r.contains(p))
-                                        })
-                                    {
+                                    if cpos.map_or(false, |p| {
+                                        close_btn_rect.map_or(false, |r| r.contains(p))
+                                    }) {
                                         if let Some(slot) = open_slot {
                                             if slot.dirty {
                                                 state.pending_confirm =
@@ -2166,11 +2164,8 @@ pub fn draw_scene_list_panel(
                                     if let Some(slot) = open_slot {
                                         if !slot.is_active
                                             && ui
-                                                .add_enabled(
-                                                    !is_playing,
-                                                    egui::Button::new(
-                                                        t("scene_list.ctx_switch_to") /* Switch to Scene */,
-                                                    ),
+                                                .button(
+                                                    t("scene_list.ctx_switch_to") /* Switch to Scene */,
                                                 )
                                                 .clicked()
                                         {
@@ -2178,11 +2173,8 @@ pub fn draw_scene_list_panel(
                                             ui.close_menu();
                                         }
                                         if ui
-                                            .add_enabled(
-                                                !is_playing,
-                                                egui::Button::new(
-                                                    t("scene_list.ctx_close_open") /* Close Open Scene */,
-                                                ),
+                                            .button(
+                                                t("scene_list.ctx_close_open") /* Close Open Scene */,
                                             )
                                             .clicked()
                                         {
@@ -2200,11 +2192,8 @@ pub fn draw_scene_list_panel(
                                         }
                                     } else {
                                         if ui
-                                            .add_enabled(
-                                                !is_playing,
-                                                egui::Button::new(
-                                                    t("scene_list.ctx_open_multi") /* Open Scene (Multi-Open) */,
-                                                ),
+                                            .button(
+                                                t("scene_list.ctx_open_multi") /* Open Scene (Multi-Open) */,
                                             )
                                             .clicked()
                                         {
@@ -2212,11 +2201,8 @@ pub fn draw_scene_list_panel(
                                             ui.close_menu();
                                         }
                                         if ui
-                                            .add_enabled(
-                                                !is_playing,
-                                                egui::Button::new(
-                                                    t("scene_list.ctx_open_replace") /* Open (Replace Current) */,
-                                                ),
+                                            .button(
+                                                t("scene_list.ctx_open_replace") /* Open (Replace Current) */,
                                             )
                                             .clicked()
                                         {

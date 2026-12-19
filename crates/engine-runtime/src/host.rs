@@ -117,6 +117,29 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+fn make_audio_vfs_loader(
+    vfs: Arc<dyn engine_vfs::Vfs>,
+) -> engine_audio::AudioUriLoader {
+    Arc::new(move |uri: &str| {
+        let trimmed = uri.trim();
+        let bytes = if trimmed.starts_with("user://") {
+            vfs.read_user_bytes(trimmed)?
+        } else {
+            vfs.read_res_bytes(trimmed)?
+        };
+        let ext = Path::new(
+            trimmed
+                .strip_prefix("res://")
+                .or_else(|| trimmed.strip_prefix("user://"))
+                .unwrap_or(trimmed),
+        )
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+        Ok((bytes, ext))
+    })
+}
+
 /// Bridges `engine_vfs::Vfs` (both `DirVfs` and `SplaxPakVfs`) into `engine_assets::AssetByteSource`
 /// so external `.glb`/`.gltf`/`.obj`/`.vox`/`.ply`/`.spz`/`.cvol` assets load seamlessly inside `.splaxpak` and WebGPU!
 pub(crate) struct VfsAssetByteSource(pub Arc<dyn Vfs>);
@@ -176,6 +199,21 @@ pub struct SpxgStreamRuntimeStats {
     pub total_chunks: u32,
     pub subdivided_parents: u32,
     pub complete: bool,
+}
+
+/// Summary of disk-backed resources reloaded during a Unity-style `Ctrl+R` Project Asset Refresh.
+#[derive(Clone, Debug, Default)]
+pub struct ProjectRefreshReport {
+    pub manifest_reloaded: bool,
+    pub disk_assets_invalidated: usize,
+    pub splat_entities_reloaded: usize,
+    pub destructible_entities_reloaded: usize,
+    pub scripts_reloaded: usize,
+    pub vfx_assets_reloaded: usize,
+    pub element_skills_reloaded: bool,
+    pub audio_files_cleared: usize,
+    pub custom_graphs_cleared: usize,
+    pub warnings: Vec<String>,
 }
 
 /// Core runtime host shared identically by `splax-studio` (Editor), `splax-player` (Standalone),
@@ -719,6 +757,7 @@ impl EngineHost {
             }),
         };
         let mut audio = AudioEngine::new(AudioBackendKind::Auto, driver_mode);
+        audio.set_uri_loader(Some(make_audio_vfs_loader(Arc::clone(&project.vfs))));
         apply_manifest_audio_config(&mut audio, &project.manifest.audio);
 
         let mut native_plugins = NativePluginHost::new();
@@ -972,6 +1011,9 @@ impl EngineHost {
             self.scripts.register_cue_handler_module(cue_mod);
         }
         self.current_scene_uri = project.manifest.startup_scene.clone();
+        self.audio
+            .set_uri_loader(Some(make_audio_vfs_loader(Arc::clone(&project.vfs))));
+        let _ = self.audio.clear_file_cache();
         apply_manifest_audio_config(&mut self.audio, &project.manifest.audio);
         self.native_plugins.unload_all();
         if let Some(root) = project.vfs.project_root() {
@@ -982,6 +1024,7 @@ impl EngineHost {
         self.debug_cvars = load_project_debug_cvars(&project);
         self.cvar_snapshot_dirty = true;
         self.project = project;
+        self.load_project_vfx_assets();
         self.load_project_element_skill_config();
     }
 
@@ -4368,6 +4411,198 @@ impl EngineHost {
         Ok(updated_entities)
     }
 
+    /// Unity-style full project asset refresh (`Ctrl+R`): reloads external 3DGS/mesh/voxel/sprite
+    /// assets, Luau scripts, VFX recipes & contact matrices, elemental skill configs (when clean),
+    /// audio file caches, custom WGSL/RenderGraphs, video caches, and project manifest settings
+    /// WITHOUT closing or wiping unsaved edits in the current scene.
+    pub fn refresh_project_assets(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> ProjectRefreshReport {
+        let mut report = ProjectRefreshReport::default();
+
+        // 1. Reload `splax.project.ron` manifest if backed by a writable project directory
+        if let Some(root) = self.project.vfs.project_root().map(Path::to_path_buf) {
+            let manifest_path = root.join(engine_vfs::PROJECT_MANIFEST_FILENAME);
+            if manifest_path.is_file() {
+                match engine_vfs::ProjectManifest::load_from_path(&manifest_path) {
+                    Ok(mut manifest) => {
+                        manifest.sanitize();
+                        self.scripts.set_memory_limit_bytes(
+                            (manifest.scripts.memory_limit_mb.max(4) as usize) * 1024 * 1024,
+                        );
+                        self.scripts.clear_cue_handler_modules();
+                        self.scripts.set_autoload_modules(&manifest.scripts.autoloads);
+                        for cue_mod in &manifest.scripts.cue_handlers {
+                            self.scripts.register_cue_handler_module(cue_mod);
+                        }
+                        apply_manifest_audio_config(&mut self.audio, &manifest.audio);
+                        self.project.manifest = manifest;
+                        report.manifest_reloaded = true;
+                        if !self.mode.is_playing() {
+                            self.enhanced_input = load_project_input_engine(&self.project);
+                            self.debug_cvars = load_project_debug_cvars(&self.project);
+                            self.cvar_snapshot_dirty = true;
+                        }
+                    }
+                    Err(e) => {
+                        report
+                            .warnings
+                            .push(format!("Manifest reload failed: {e}"));
+                    }
+                }
+            }
+        }
+
+        // 2. Evict all disk-backed 3DGS, Mesh, Volume (.cvol), and Destructible Voxel caches
+        report.disk_assets_invalidated = self.state.assets.invalidate_all_disk_assets();
+
+        // Detect external image-backed `SpriteExtrudeComp` entities so edited PNGs also re-extrude
+        let has_external_sprites = self
+            .state
+            .world
+            .ecs
+            .query::<&SpriteExtrudeComp>()
+            .iter()
+            .any(|(_, s)| {
+                s.source_uri
+                    .as_deref()
+                    .map(|u| !u.trim().is_empty())
+                    .unwrap_or(false)
+            });
+        if has_external_sprites {
+            let _ = self.state.assets.invalidate_procedural_cache();
+        }
+
+        // 3. Re-load external `SplatAssetRefComp` entities & `DestructibleVoxelComp` entities in Edit world
+        let mut need_gpu_world_upload = has_external_sprites || report.disk_assets_invalidated > 0;
+        if !self.mode.is_playing() {
+            let entity_ids: Vec<EntityId> = self.state.world.entity_ids().to_vec();
+            for eid in entity_ids {
+                let Some(he) = self.state.world.hecs_entity(eid) else {
+                    continue;
+                };
+                let reload_spec = self
+                    .state
+                    .world
+                    .ecs
+                    .get::<&SplatAssetRefComp>(he)
+                    .ok()
+                    .and_then(|r| {
+                        let uri = r.source_uri.as_deref()?.trim();
+                        if uri.is_empty() {
+                            None
+                        } else {
+                            Some((
+                                uri.to_string(),
+                                engine_scene::scene_doc::import_options_from_asset_ref(&r),
+                            ))
+                        }
+                    });
+                if let Some((src_u, opts)) = reload_spec {
+                    match self
+                        .state
+                        .assets
+                        .ensure_uri_loaded_with_options(&src_u, &opts)
+                    {
+                        Ok(new_id) => {
+                            if let Ok(mut aref) =
+                                self.state.world.ecs.get::<&mut SplatAssetRefComp>(he)
+                            {
+                                aref.asset = new_id;
+                                report.splat_entities_reloaded += 1;
+                                need_gpu_world_upload = true;
+                            }
+                        }
+                        Err(err) => {
+                            report
+                                .warnings
+                                .push(format!("Asset '{src_u}' reload failed: {err}"));
+                        }
+                    }
+                }
+            }
+
+            report.destructible_entities_reloaded =
+                hydrate_world_destructibles(&mut self.state.world, &mut self.state.assets, true);
+            if report.destructible_entities_reloaded > 0 {
+                need_gpu_world_upload = true;
+            }
+        }
+
+        // 4. Hot-reload all Luau scripts (works in both Edit and Play mode)
+        match self.scripts.reload_all() {
+            Ok(n) => report.scripts_reloaded = n,
+            Err(err) => report.warnings.push(format!("Scripts reload failed: {err}")),
+        }
+
+        // 5. Reload project VFX recipes, VFX systems, and `.contacts.ron`
+        let prev_vfx_count = self.vfx.recipes.len() + self.vfx.systems.len();
+        self.load_project_vfx_assets();
+        let next_vfx_count = self.vfx.recipes.len() + self.vfx.systems.len();
+        report.vfx_assets_reloaded = next_vfx_count.max(prev_vfx_count);
+
+        // 6. Reload `res://data/element_skills.ron` ONLY when there are no unsaved workbench edits
+        if !self.element_skill_config_dirty {
+            self.load_project_element_skill_config();
+            report.element_skills_reloaded = true;
+        }
+
+        // 7. Evict decoded audio file cache so overwritten `.wav`/`.ogg`/`.mp3`/`.flac` re-decode
+        report.audio_files_cleared = self.audio.clear_file_cache();
+
+        // 8. Evict custom RenderGraphs / WGSL shaders & video texture caches so shaders recompile next frame
+        report.custom_graphs_cleared = self.loaded_custom_graph_uris.len();
+        self.renderer.clear_custom_graphs();
+        self.loaded_custom_graph_uris.clear();
+        self.video_cache.clear_for_scene();
+
+        // 9. Reconcile GPU world buffers immediately in Edit mode
+        if !self.mode.is_playing() && need_gpu_world_upload {
+            self.cached_world_bounds = None;
+            let _ = self.reconcile_dirty(
+                device,
+                queue,
+                DirtyFlags::UPLOAD_WORLD | DirtyFlags::SYNC_INSTANCES,
+            );
+        }
+
+        // Log structured summary to Output Log
+        let summary = format!(
+            "Project Refresh (Ctrl+R): {} 3D/splat entities, {} destructibles, {} scripts, {} audio cache, {} custom graphs",
+            report.splat_entities_reloaded,
+            report.destructible_entities_reloaded,
+            report.scripts_reloaded,
+            report.audio_files_cleared,
+            report.custom_graphs_cleared,
+        );
+        engine_debug::global_log_hub().push_structured(
+            engine_debug::LogLevel::Info,
+            engine_debug::LogCategory::Assets,
+            None,
+            "AssetRefresh",
+            summary.clone(),
+            None,
+            None,
+            None,
+        );
+        for w in &report.warnings {
+            engine_debug::global_log_hub().push_structured(
+                engine_debug::LogLevel::Warn,
+                engine_debug::LogCategory::Assets,
+                None,
+                "AssetRefresh",
+                w.clone(),
+                None,
+                None,
+                None,
+            );
+        }
+        self.status_message = summary;
+        report
+    }
+
     /// Workspace root used for `.splax/runs/` Harness session & trajectory persistence.
     pub fn harness_workspace_root(&self) -> std::path::PathBuf {
         self.project
@@ -4738,13 +4973,8 @@ impl EngineHost {
             }
             self.flush_pending_rest_to_live_copy(device, queue);
             let has_frame_scripts = self.play_world.as_ref().is_some_and(|pw| {
-                pw.ecs
-                    .query::<&engine_ecs::components::ScriptComp>()
-                    .iter()
-                    .next()
-                    .is_some()
-            }) || !self.project.manifest.scripts.autoloads.is_empty()
-                || self.scripts.running_task_count() > 0;
+                self.scripts.has_any_frame_scripts(pw)
+            });
             if has_frame_scripts {
                 let eff_cam = self.effective_camera();
                 if let Some(mut pw) = self.play_world.take() {
@@ -6147,6 +6377,7 @@ impl EngineHost {
             AudioBackendKind::Native
         };
         let mut cap = AudioEngine::new(bounce_backend, AudioDriverMode::CaptureOffline);
+        cap.set_uri_loader(self.audio.uri_loader());
         sync_audio_bank_for_play(&mut snap_world, &mut cap);
         // Re-apply live bus layout, event_map, and Wwise GameSyncs AFTER bank sync so live tweaks are honored!
         cap.select_backend(bounce_backend, "", false, 24024);
@@ -12447,9 +12678,31 @@ fn read_joint_transforms(world: &GameWorld, root: EntityId, sk: &mut SkeletonCom
 /// - Walks arbitrary ancestor `Parent` chains when `BoneSocketComp.skeleton_entity` is `None`.
 /// - Recursively memoizes effective parent world transforms so non-driven intermediate holders never lag.
 fn apply_skeleton_attachments(world: &mut GameWorld, use_rest_pose: bool) -> Vec<EntityId> {
+    // Fast O(skeletons + sockets) early-exit: skip redundant `refresh_world_bones()` and
+    // `SkeletonRig` / `world_bones` cloning when no active bone binds an entity name and no
+    // active `BoneSocketComp` exists (the common skinned-character case, e.g. SnowStoatHero!).
+    let any_bound_entity_name = world
+        .ecs
+        .query::<(&EffectiveActive, &SkeletonComp)>()
+        .iter()
+        .any(|(_, (ea, sk))| {
+            ea.0 && sk
+                .rig
+                .bones
+                .iter()
+                .any(|b| b.bound_entity_name.as_deref().is_some_and(|s| !s.is_empty()))
+        });
+    let any_active_socket = world
+        .ecs
+        .query::<(&EffectiveActive, &BoneSocketComp)>()
+        .iter()
+        .any(|(_, (ea, _))| ea.0);
+    if !any_bound_entity_name && !any_active_socket {
+        return Vec::new();
+    }
+
     let mut skel_world_bones: HashMap<EntityId, (engine_anim::SkeletonRig, Vec<Mat4>)> =
         HashMap::new();
-    let mut any_bound_entity_name = false;
 
     for (_, (id, ea, global, sk)) in world
         .ecs
@@ -12465,15 +12718,6 @@ fn apply_skeleton_attachments(world: &mut GameWorld, use_rest_pose: bool) -> Vec
             sk.refresh_world_bones(root_world);
         }
         if !sk.world_bones.is_empty() {
-            if !any_bound_entity_name
-                && sk
-                    .rig
-                    .bones
-                    .iter()
-                    .any(|b| b.bound_entity_name.as_deref().is_some_and(|s| !s.is_empty()))
-            {
-                any_bound_entity_name = true;
-            }
             skel_world_bones.insert(*id, (sk.rig.clone(), sk.world_bones.clone()));
         }
     }

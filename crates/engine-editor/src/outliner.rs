@@ -146,8 +146,10 @@ pub struct PlaceActorsActions {
     pub quick_place_whitebox: Option<(PathBuf, bool)>,
     /// Open the interactive Import Dialog pre-configured in Whitebox Reference mode.
     pub open_whitebox_import_dialog: Option<PathBuf>,
-    /// Start dragging a whitebox asset URI into the 3D Viewport.
+    /// Start dragging a project asset URI into the 3D Viewport.
     pub start_drag_asset_uri: Option<String>,
+    pub smart_spawn_prefab: Option<String>,
+    pub select_stamp_prefab: Option<String>,
     /// Toggle visibility (`Active`) of all `"whitebox"`-tagged entities in the active scene.
     pub toggle_all_whiteboxes_visibility: bool,
     /// Click-placed actor template ID (grounded smartly near viewport focus).
@@ -237,6 +239,7 @@ pub struct OutlinerUiState {
     pub place_category: Option<ActorCategory>,
     pub place_collapsed_categories: HashSet<ActorCategory>,
     pub place_search: String,
+    pub(crate) prefabs: crate::prefab_library::PrefabLibrary,
     pub quick_add_search: String,
     /// Cached whitebox files indexed under `<project>/assets/whiteboxes/`.
     pub whitebox_assets: Vec<WhiteboxAssetEntry>,
@@ -267,6 +270,7 @@ impl Default for OutlinerUiState {
             place_category: None,
             place_collapsed_categories: HashSet::new(),
             place_search: String::new(),
+            prefabs: Default::default(),
             quick_add_search: String::new(),
             whitebox_assets: Vec::new(),
             whitebox_dirty: true,
@@ -744,6 +748,13 @@ fn compute_scope_guide_masks(rows: &mut [OutlinerRow]) {
     }
 }
 
+fn is_engine_internal_entity(world: &GameWorld, id: EntityId) -> bool {
+    world
+        .hecs_entity(id)
+        .and_then(|e| world.ecs.get::<&Name>(e).ok().map(|n| n.0.starts_with("__")))
+        .unwrap_or(false)
+}
+
 fn rebuild_outliner_rows(
     world: &GameWorld,
     collapsed_nodes: &HashSet<EntityId>,
@@ -757,11 +768,16 @@ fn rebuild_outliner_rows(
     let mut children_map: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
     let mut roots: Vec<EntityId> = Vec::new();
     for &id in entity_ids {
+        // Hide internal Play-mode runtime pools (`__PhysSpark_*`, `__PhysWaterTile_*`,
+        // `__PhysRibbonSeg_*`, `__ElemProj_*`, `__ElemDipOrb_*`) so Play mode never floods Outliner.
+        if is_engine_internal_entity(world, id) {
+            continue;
+        }
         let parent = world
             .hecs_entity(id)
             .and_then(|e| world.ecs.get::<&Parent>(e).ok().map(|p| p.0));
         if let Some(pid) = parent {
-            if world.hecs_entity(pid).is_some() {
+            if world.hecs_entity(pid).is_some() && !is_engine_internal_entity(world, pid) {
                 children_map.entry(pid).or_default().push(id);
             } else {
                 roots.push(id);
@@ -1411,14 +1427,14 @@ fn draw_outliner_background_scene_bar(
         pos2(rect.right() - 13.0, rect.center().y),
         vec2(18.0, 18.0),
     );
-    let close_hovered = !is_playing && hovered && ptr.map_or(false, |p| close_rect.contains(p));
+    let close_hovered = hovered && ptr.map_or(false, |p| close_rect.contains(p));
     paint_compact_card_button(
         ui.painter(),
         close_rect,
         "×",
         12.5,
         close_hovered,
-        !is_playing,
+        true,
         true,
         false,
     );
@@ -1489,7 +1505,7 @@ fn draw_outliner_background_scene_bar(
         title_col,
     );
 
-    if !is_playing && resp.clicked() {
+    if resp.clicked() {
         let click_pos = resp.interact_pointer_pos().or(ptr);
         if click_pos.map_or(false, |p| close_rect.contains(p)) {
             if slot.dirty {
@@ -1513,18 +1529,16 @@ fn draw_outliner_background_scene_bar(
     resp.on_hover_text(tip).context_menu(|ui| {
         ui.label(egui::RichText::new(&slot.name).strong());
         ui.separator();
-        if !is_playing
-            && ui
-                .button(t("outliner.scene_card.switch_to") /* Switch to Scene */)
-                .clicked()
+        if ui
+            .button(t("outliner.scene_card.switch_to") /* Switch to Scene */)
+            .clicked()
         {
             scene_list_actions.switch_open_scene = Some(slot.id);
             ui.close_menu();
         }
-        if !is_playing
-            && ui
-                .button(t("scene_list.close_btn") /* Close */)
-                .clicked()
+        if ui
+            .button(t("scene_list.close_btn") /* Close */)
+            .clicked()
         {
             if slot.dirty {
                 scene_list_state.pending_confirm = Some(PendingSceneTransition::CloseOpenScene {
@@ -1914,7 +1928,11 @@ pub fn draw_world_outliner(
     let mut actions = OutlinerActions::default();
     let is_playing = host.mode.is_playing();
     let world = host.active_world();
-    let entity_count = world.entity_count();
+    let entity_count = world
+        .entity_ids()
+        .iter()
+        .filter(|&&id| !is_engine_internal_entity(world, id))
+        .count();
 
     // ── Header Bar: Search + Filter + Quick Add ──
     ui.horizontal(|ui| {
@@ -3486,21 +3504,22 @@ fn draw_actor_menu_row(
 pub fn draw_place_actors_panel(
     ui: &mut Ui,
     host: &EngineHost,
-    _selected_entity: Option<EntityId>,
+    previews: &mut crate::asset_preview::AssetPreviewCache,
     state: &mut OutlinerUiState,
-    active_stamp_template_id: Option<&'static str>,
-    _commands_out: &mut Vec<(EngineCommand, Option<String>)>,
+    active_stamp_template_id: Option<&str>,
 ) -> PlaceActorsActions {
     let mut actions = PlaceActorsActions::default();
     let is_playing = host.mode.is_playing();
     let project_root = host.project.vfs.project_root();
     state.ensure_whiteboxes_scanned(project_root);
+    state.prefabs.ensure_indexed(&host.project);
     ui.style_mut().interaction.selectable_labels = false;
 
     // ── Compact Search Bar + Collapse/Expand All Toggle ──
     let all_collapsed = ActorCategory::ALL
         .iter()
-        .all(|c| state.place_collapsed_categories.contains(c));
+        .all(|c| state.place_collapsed_categories.contains(c))
+        && state.prefabs.all_collapsed();
     ui.horizontal(|ui| {
         draw_inline_icon(ui, 13.0, IconKind::Search, theme::TEXT_MUTED);
         let search_w = (ui.available_width() - 28.0).max(80.0);
@@ -3526,6 +3545,7 @@ pub fn draw_place_actors_panel(
             .on_hover_text(toggle_tip)
             .clicked()
         {
+            state.prefabs.set_expanded(all_collapsed);
             if all_collapsed {
                 state.place_collapsed_categories.clear();
             } else {
@@ -3546,7 +3566,10 @@ pub fn draw_place_actors_panel(
         egui::ScrollArea::vertical()
             .id_salt("place_actors_scroll")
             .show(ui, |ui| {
-                let mut shown = 0usize;
+                let mut shown = state.prefabs.draw(
+                    ui, host.project.vfs.as_ref(), previews, &needle,
+                    active_stamp_template_id, &mut actions,
+                );
 
                 for &cat in ActorCategory::ALL {
                     let matching_templates: Vec<&crate::actor_catalog::ActorTemplate> = catalog
