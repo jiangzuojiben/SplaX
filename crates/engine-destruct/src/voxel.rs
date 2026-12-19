@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Side length of an incremental baking/invalidation voxel brick (`8×8×8` voxels).
 pub const BRICK_SIZE: u32 = 8;
@@ -1425,7 +1426,7 @@ pub struct DestructibleVoxelComp {
     #[serde(skip)]
     pub resolved_asset: Option<ResolvedVoxelAsset>,
     #[serde(skip)]
-    pub cached_volume: Option<VoxelVolume>,
+    pub cached_volume: Option<Arc<VoxelVolume>>,
     #[serde(skip)]
     pub cached_fingerprint: u64,
 }
@@ -1568,7 +1569,7 @@ impl DestructibleVoxelComp {
         };
         let fp = comp.compute_fingerprint();
         comp.cached_fingerprint = fp;
-        comp.cached_volume = Some(vol);
+        comp.cached_volume = Some(Arc::new(vol));
         comp
     }
 
@@ -1920,20 +1921,31 @@ impl DestructibleVoxelComp {
     pub fn ensure_volume(&mut self) -> &VoxelVolume {
         let fp = self.compute_fingerprint();
         if self.cached_volume.is_none() || self.cached_fingerprint != fp {
-            self.cached_volume = Some(self.build_volume_with_overrides());
+            self.cached_volume = Some(Arc::new(self.build_volume_with_overrides()));
             self.cached_fingerprint = fp;
         }
-        self.cached_volume.as_ref().unwrap()
+        self.cached_volume.as_deref().unwrap()
     }
 
     /// Ensure `cached_volume` is up-to-date and return a mutable reference.
     pub(crate) fn ensure_volume_mut(&mut self) -> &mut VoxelVolume {
         let fp = self.compute_fingerprint();
         if self.cached_volume.is_none() || self.cached_fingerprint != fp {
-            self.cached_volume = Some(self.build_volume_with_overrides());
+            self.cached_volume = Some(Arc::new(self.build_volume_with_overrides()));
             self.cached_fingerprint = fp;
         }
-        self.cached_volume.as_mut().unwrap()
+        Arc::make_mut(self.cached_volume.as_mut().unwrap())
+    }
+
+    /// Share the cached volume via O(1) `Arc::clone` if fresh, or build a fresh volume otherwise.
+    pub fn volume_arc(&self) -> Arc<VoxelVolume> {
+        let fp = self.compute_fingerprint();
+        if self.cached_fingerprint == fp
+            && let Some(ref vol) = self.cached_volume
+        {
+            return Arc::clone(vol);
+        }
+        Arc::new(self.build_volume_with_overrides())
     }
 
     /// Borrow the cached volume if fresh, or build an owned copy without mutating `self`.
@@ -1942,7 +1954,7 @@ impl DestructibleVoxelComp {
         if self.cached_fingerprint == fp
             && let Some(ref vol) = self.cached_volume
         {
-            return Cow::Borrowed(vol);
+            return Cow::Borrowed(vol.as_ref());
         }
         Cow::Owned(self.build_volume_with_overrides())
     }

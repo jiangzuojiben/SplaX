@@ -12,7 +12,6 @@ use engine_gameplay::{
 use engine_splat::components::ProceduralSdfComp;
 use engine_terrain::TerrainComp;
 use glam::{EulerRot, Mat4, Vec3};
-use std::sync::Arc;
 
 fn mat4_to_sdf_node(
     entity_id: u64,
@@ -131,7 +130,7 @@ pub fn build_gameplay_collision_world(world: &GameWorld) -> GameplayCollisionWor
             if !global.is_finite() || global.determinant().abs() <= 1e-8 {
                 continue;
             }
-            let grid = Arc::new(tc.grid_cow().into_owned());
+            let grid = tc.grid_arc();
             if let Some(tcol) = TerrainCollider::from_arc(id.0, global, grid) {
                 cw.terrains.push(tcol);
             }
@@ -154,9 +153,8 @@ pub fn build_gameplay_collision_world(world: &GameWorld) -> GameplayCollisionWor
             if !global.is_finite() || global.determinant().abs() <= 1e-8 {
                 continue;
             }
-            let vol_cow = dv.volume_cow();
-            if vol_cow.solid_count() > 0 {
-                let vol_arc = Arc::new(vol_cow.into_owned());
+            let vol_arc = dv.volume_arc();
+            if vol_arc.solid_count() > 0 {
                 if let Some(vc) = VoxelCollider::from_arc(id.0, global, vol_arc) {
                     cw.voxels.push(vc);
                 }

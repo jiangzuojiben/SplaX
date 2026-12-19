@@ -292,7 +292,7 @@ pub(crate) fn step_play_gameplay_tick(
 
     // 3 & 4. Step all active NavAgentComps against the first baked NavGrid (ZERO NavGridComp clone!)
     let mut nav_wish_xz: HashMap<EntityId, [f32; 2]> = HashMap::new();
-    let mut any_transform_changed = false;
+    let mut moved_transform_roots: Vec<EntityId> = Vec::new();
     if let Some(nav_e) = first_baked_nav_entity {
         let mut agent_entries: Vec<(EntityId, engine_ecs::hecs::Entity)> = pw
             .ecs
@@ -473,7 +473,7 @@ pub(crate) fn step_play_gameplay_tick(
                                     {
                                         tr.pos = cand.to_array();
                                         tr.rot_deg[1] = vx.atan2(vz).to_degrees();
-                                        any_transform_changed = true;
+                                        moved_transform_roots.push(aid);
                                         moved_standalone = true;
                                     }
                                 }
@@ -738,7 +738,7 @@ pub(crate) fn step_play_gameplay_tick(
                 if let Some(yaw) = step_out.new_yaw_deg {
                     tr.rot_deg[1] = yaw;
                 }
-                any_transform_changed = true;
+                moved_transform_roots.push(cid);
             }
             mark_entity_and_descendants_dirty(pw, cid, &mut out.dirty_instances);
         }
@@ -843,15 +843,15 @@ pub(crate) fn step_play_gameplay_tick(
                     }
                     tr.rot_deg = rot;
                 }
-                any_transform_changed = true;
+                moved_transform_roots.push(fid);
                 out.dirty_instances.push(fid);
             }
         }
     }
 
-    // 6. Rebuild hierarchy transforms so children & moved characters have exact GlobalTransforms before triggers!
-    if any_transform_changed {
-        pw.rebuild_children_and_transforms();
+    // 6. Incrementally propagate transforms ONLY for moved characters/agents/followers + their descendants!
+    if !moved_transform_roots.is_empty() {
+        pw.update_dirty_transforms(&moved_transform_roots);
     }
 
     // 7. Evaluate TriggerVolumeComps -> emit deterministic Enter / Stay / Exit events -> Luau callbacks!

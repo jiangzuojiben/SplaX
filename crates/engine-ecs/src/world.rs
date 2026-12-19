@@ -378,6 +378,7 @@ struct HierarchyScratch {
     parent_idx: Vec<usize>,
     eval_parent_idx: Vec<usize>,
     topo_order: Vec<usize>,
+    topo_rank: Vec<usize>,
     locals: Vec<Mat4>,
     self_active: Vec<bool>,
     globals: Vec<Mat4>,
@@ -388,6 +389,8 @@ struct HierarchyScratch {
     children_flat: Vec<usize>,
     visit_state: Vec<u8>,
     dfs_stack: Vec<usize>,
+    dirty_mark: Vec<u32>,
+    dirty_stamp: u32,
 }
 
 /// Authoritative `hecs`-backed ECS world with stable persistent `EntityId` mapping,
@@ -1231,6 +1234,17 @@ impl GameWorld {
                 }
             }
 
+            h.topo_rank.clear();
+            h.topo_rank.resize(n, 0);
+            for (rank, &node_idx) in h.topo_order.iter().enumerate() {
+                h.topo_rank[node_idx] = rank;
+            }
+            if h.dirty_mark.len() != n {
+                h.dirty_mark.clear();
+                h.dirty_mark.resize(n, 0);
+                h.dirty_stamp = 0;
+            }
+
             h.topology_valid = h.dense_ids.len() == self.order.len();
         }
 
@@ -1266,6 +1280,121 @@ impl GameWorld {
         }
 
         if topology_rebuilt_from_ecs || eff_active_changed {
+            self.bump_metadata_version();
+        }
+    }
+
+    /// Incrementally propagate `Transform` -> `GlobalTransform` and `Active` -> `EffectiveActive`
+    /// for ONLY the specified dirty roots and their descendant subtrees (`O(k log k)` instead of `O(N)`).
+    ///
+    /// Falls back transparently to full `rebuild_children_and_transforms()` whenever cached topology
+    /// is invalidated or a direct ECS `Parent` mutation is detected on any visited node.
+    pub fn update_dirty_transforms(&mut self, dirty_roots: &[EntityId]) {
+        if dirty_roots.is_empty() {
+            return;
+        }
+        if !self.hierarchy.topology_valid
+            || self.hierarchy.dense_ids.len() != self.order.len()
+            || self.hierarchy.topo_rank.len() != self.order.len()
+        {
+            self.rebuild_children_and_transforms();
+            return;
+        }
+
+        let n = self.hierarchy.entities.len();
+        if self.hierarchy.globals.len() != n || self.hierarchy.eff_active.len() != n {
+            self.rebuild_children_and_transforms();
+            return;
+        }
+
+        let h = &mut self.hierarchy;
+        if h.dirty_mark.len() != n {
+            h.dirty_mark.clear();
+            h.dirty_mark.resize(n, 0);
+            h.dirty_stamp = 0;
+        }
+        h.dirty_stamp = h.dirty_stamp.wrapping_add(1);
+        if h.dirty_stamp == 0 {
+            h.dirty_mark.fill(0);
+            h.dirty_stamp = 1;
+        }
+        let stamp = h.dirty_stamp;
+
+        h.dfs_stack.clear();
+        for &id in dirty_roots {
+            if let Some(&idx) = h.id_to_dense.get(&id) {
+                if h.dirty_mark[idx] != stamp {
+                    h.dirty_mark[idx] = stamp;
+                    h.dfs_stack.push(idx);
+                }
+            }
+        }
+        if h.dfs_stack.is_empty() {
+            return;
+        }
+
+        // Expand BFS through CSR children to collect all affected descendants without allocation.
+        let mut head = 0usize;
+        while head < h.dfs_stack.len() {
+            let u = h.dfs_stack[head];
+            head += 1;
+            let start = h.child_offsets[u];
+            let end = h.child_offsets[u + 1];
+            for &c in &h.children_flat[start..end] {
+                if h.dirty_mark[c] != stamp {
+                    h.dirty_mark[c] = stamp;
+                    h.dfs_stack.push(c);
+                }
+            }
+        }
+
+        // Sort affected indices by cached topological rank so every dirty parent runs before its children.
+        let topo_rank = &h.topo_rank;
+        h.dfs_stack.sort_unstable_by_key(|&idx| topo_rank[idx]);
+
+        let mut eff_active_changed = false;
+        let mut parent_mismatch = false;
+        for &i in &h.dfs_stack {
+            let e = h.entities[i];
+            let cur_parent = self.ecs.get::<&Parent>(e).ok().map(|p| p.0);
+            if cur_parent != h.cached_parents[i] {
+                parent_mismatch = true;
+                break;
+            }
+            let local = self
+                .ecs
+                .get::<&Transform>(e)
+                .map(|t| t.to_mat4())
+                .unwrap_or(Mat4::IDENTITY);
+            let self_act = self.ecs.get::<&Active>(e).map(|a| a.0).unwrap_or(true);
+            h.locals[i] = local;
+            h.self_active[i] = self_act;
+
+            let pi = h.eval_parent_idx[i];
+            let (global, eff_act) = if pi == usize::MAX {
+                (local, self_act)
+            } else {
+                (h.globals[pi] * local, h.eff_active[pi] && self_act)
+            };
+            h.globals[i] = global;
+            h.eff_active[i] = eff_act;
+
+            if let Ok(mut gt) = self.ecs.get::<&mut GlobalTransform>(e) {
+                gt.0 = global;
+            }
+            if let Ok(mut eac) = self.ecs.get::<&mut EffectiveActive>(e) {
+                if eac.0 != eff_act {
+                    eac.0 = eff_act;
+                    eff_active_changed = true;
+                }
+            }
+        }
+
+        if parent_mismatch {
+            self.rebuild_children_and_transforms();
+            return;
+        }
+        if eff_active_changed {
             self.bump_metadata_version();
         }
     }
@@ -1848,5 +1977,73 @@ mod tests {
         world.despawn(child_b);
         assert!(world.metadata_version() > v_before_despawn);
         assert!(world.children_of(child_a).is_empty());
+    }
+
+    #[test]
+    fn update_dirty_transforms_matches_full_rebuild_for_subtrees_and_active_flags() {
+        let mut world = GameWorld::new(SceneMeta::default());
+        let static_prop = world.spawn_blueprint(EntityBlueprint {
+            name: "StaticProp".into(),
+            transform: Transform {
+                pos: [50.0, 0.0, -20.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let root = world.spawn_blueprint(EntityBlueprint {
+            name: "HeroRoot".into(),
+            transform: Transform {
+                pos: [1.0, 0.0, 2.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let hip = world.spawn_blueprint(EntityBlueprint {
+            name: "Hip".into(),
+            parent: Some(root),
+            transform: Transform {
+                pos: [0.0, 0.5, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let tail = world.spawn_blueprint(EntityBlueprint {
+            name: "Tail".into(),
+            parent: Some(hip),
+            transform: Transform {
+                pos: [0.0, 0.0, -0.5],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        // Mutate both root and child out-of-order (child first, root second) and run incremental update
+        if let Some(e) = world.hecs_entity(tail) {
+            world.ecs.get::<&mut Transform>(e).unwrap().pos = [0.0, 0.25, -0.75];
+        }
+        if let Some(e) = world.hecs_entity(root) {
+            world.ecs.get::<&mut Transform>(e).unwrap().pos = [10.0, 2.0, -3.0];
+        }
+        let v_before = world.metadata_version();
+        world.update_dirty_transforms(&[tail, root]);
+        assert_eq!(world.metadata_version(), v_before);
+
+        let tail_inc = world.get_comp::<GlobalTransform>(tail).unwrap().0;
+        let prop_inc = world.get_comp::<GlobalTransform>(static_prop).unwrap().0;
+        world.rebuild_children_and_transforms();
+        let tail_full = world.get_comp::<GlobalTransform>(tail).unwrap().0;
+        let prop_full = world.get_comp::<GlobalTransform>(static_prop).unwrap().0;
+        assert!(tail_inc.abs_diff_eq(tail_full, 1e-6));
+        assert!(prop_inc.abs_diff_eq(prop_full, 1e-6));
+
+        // Toggling Active on parent must propagate EffectiveActive to descendants and bump metadata_version
+        if let Some(e) = world.hecs_entity(hip) {
+            let _ = world.ecs.insert_one(e, Active(false));
+        }
+        world.update_dirty_transforms(&[hip]);
+        assert!(!world.is_effective_active(hip));
+        assert!(!world.is_effective_active(tail));
+        assert!(world.is_effective_active(root));
+        assert!(world.metadata_version() > v_before);
     }
 }

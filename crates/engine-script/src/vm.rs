@@ -2765,41 +2765,65 @@ impl LuauRuntime {
             });
             return;
         }
-        let mut transform_dirty = false;
+        let mut dirty_transform_roots: Vec<EntityId> = Vec::new();
+        let mut need_full_transform_rebuild = false;
+        let vec3_eq = |a: [f32; 3], b: [f32; 3]| -> bool {
+            (a[0] - b[0]).abs() <= 1e-6
+                && (a[1] - b[1]).abs() <= 1e-6
+                && (a[2] - b[2]).abs() <= 1e-6
+        };
         for cmd in cmds {
             match cmd {
                 ScriptCommand::SetPosition { entity, pos } => {
                     if let Some(e) = world.hecs_entity(entity) {
                         if let Ok(mut tr) = world.ecs.get::<&mut Transform>(e) {
-                            tr.pos = pos;
-                            transform_dirty = true;
-                            out.dirty_instances.push(entity);
+                            if !vec3_eq(tr.pos, pos) {
+                                tr.pos = pos;
+                                dirty_transform_roots.push(entity);
+                                out.dirty_instances.push(entity);
+                            }
                         }
                     }
                 }
                 ScriptCommand::Translate { entity, delta } => {
-                    if let Some(e) = world.hecs_entity(entity) {
-                        if let Ok(mut tr) = world.ecs.get::<&mut Transform>(e) {
-                            tr.pos[0] += delta[0];
-                            tr.pos[1] += delta[1];
-                            tr.pos[2] += delta[2];
-                            transform_dirty = true;
-                            out.dirty_instances.push(entity);
+                    if delta[0].abs() > 1e-7 || delta[1].abs() > 1e-7 || delta[2].abs() > 1e-7 {
+                        if let Some(e) = world.hecs_entity(entity) {
+                            if let Ok(mut tr) = world.ecs.get::<&mut Transform>(e) {
+                                tr.pos[0] += delta[0];
+                                tr.pos[1] += delta[1];
+                                tr.pos[2] += delta[2];
+                                dirty_transform_roots.push(entity);
+                                out.dirty_instances.push(entity);
+                            }
                         }
                     }
                 }
                 ScriptCommand::SetTransform { entity, transform } => {
                     if let Some(e) = world.hecs_entity(entity) {
-                        let _ = world.ecs.insert_one(e, transform);
-                        transform_dirty = true;
-                        out.dirty_instances.push(entity);
+                        let unchanged = world
+                            .ecs
+                            .get::<&Transform>(e)
+                            .map(|cur| {
+                                vec3_eq(cur.pos, transform.pos)
+                                    && vec3_eq(cur.rot_deg, transform.rot_deg)
+                                    && vec3_eq(cur.scale, transform.scale)
+                            })
+                            .unwrap_or(false);
+                        if !unchanged {
+                            let _ = world.ecs.insert_one(e, transform);
+                            dirty_transform_roots.push(entity);
+                            out.dirty_instances.push(entity);
+                        }
                     }
                 }
                 ScriptCommand::SetActive { entity, active } => {
                     if let Some(e) = world.hecs_entity(entity) {
-                        let _ = world.ecs.insert_one(e, Active(active));
-                        transform_dirty = true;
-                        out.dirty_instances.push(entity);
+                        let cur = world.ecs.get::<&Active>(e).map(|a| a.0).unwrap_or(true);
+                        if cur != active {
+                            let _ = world.ecs.insert_one(e, Active(active));
+                            dirty_transform_roots.push(entity);
+                            out.dirty_instances.push(entity);
+                        }
                     }
                 }
                 ScriptCommand::SetGroupActive { tag, active } => {
@@ -2822,9 +2846,12 @@ impl LuauRuntime {
                         .collect();
                     for id in matching {
                         if let Some(e) = world.hecs_entity(id) {
-                            let _ = world.ecs.insert_one(e, Active(active));
-                            transform_dirty = true;
-                            out.dirty_instances.push(id);
+                            let cur = world.ecs.get::<&Active>(e).map(|a| a.0).unwrap_or(true);
+                            if cur != active {
+                                let _ = world.ecs.insert_one(e, Active(active));
+                                dirty_transform_roots.push(id);
+                                out.dirty_instances.push(id);
+                            }
                         }
                     }
                 }
@@ -2841,11 +2868,12 @@ impl LuauRuntime {
                         }
                     } else if let Some(e) = world.hecs_entity(entity) {
                         if let Ok(mut mat) = world.ecs.get::<&mut PixelMaterialComp>(e) {
-                            mat.color = color;
-                            if let Some(r) = ramp_id {
-                                mat.ramp_id = r;
+                            let next_ramp = ramp_id.unwrap_or(mat.ramp_id);
+                            if mat.color != color || mat.ramp_id != next_ramp {
+                                mat.color = color;
+                                mat.ramp_id = next_ramp;
+                                out.dirty_instances.push(entity);
                             }
-                            out.dirty_instances.push(entity);
                         }
                     }
                 }
@@ -2889,13 +2917,24 @@ impl LuauRuntime {
                 } => {
                     if let Some(e) = world.hecs_entity(entity) {
                         if let Ok(mut mat) = world.ecs.get::<&mut PixelMaterialComp>(e) {
+                            let mut changed = false;
                             if let Some(i) = intensity {
-                                mat.emissive_intensity = i.max(0.0);
+                                let clamped = i.max(0.0);
+                                if (mat.emissive_intensity - clamped).abs() > 1e-5 {
+                                    mat.emissive_intensity = clamped;
+                                    changed = true;
+                                }
                             }
                             if let Some(c) = color {
-                                mat.emissive_color = [c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)];
+                                let clamped = [c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)];
+                                if !vec3_eq(mat.emissive_color, clamped) {
+                                    mat.emissive_color = clamped;
+                                    changed = true;
+                                }
                             }
-                            out.dirty_instances.push(entity);
+                            if changed {
+                                out.dirty_instances.push(entity);
+                            }
                         }
                     }
                 }
@@ -3083,9 +3122,13 @@ impl LuauRuntime {
                         })
                         .unwrap_or_default();
                     if !cancelled.is_empty() {
-                        if transform_dirty {
+                        if need_full_transform_rebuild {
                             world.rebuild_children_and_transforms();
-                            transform_dirty = false;
+                            need_full_transform_rebuild = false;
+                            dirty_transform_roots.clear();
+                        } else if !dirty_transform_roots.is_empty() {
+                            world.update_dirty_transforms(&dirty_transform_roots);
+                            dirty_transform_roots.clear();
                         }
                         self.cancel_task_handles(
                             world,
@@ -3104,9 +3147,13 @@ impl LuauRuntime {
                     ability_id,
                     target,
                 } => {
-                    if transform_dirty {
+                    if need_full_transform_rebuild {
                         world.rebuild_children_and_transforms();
-                        transform_dirty = false;
+                        need_full_transform_rebuild = false;
+                        dirty_transform_roots.clear();
+                    } else if !dirty_transform_roots.is_empty() {
+                        world.update_dirty_transforms(&dirty_transform_roots);
+                        dirty_transform_roots.clear();
                     }
                     let _ = self.activate_ability_inner(
                         world,
@@ -3138,9 +3185,13 @@ impl LuauRuntime {
                         })
                         .unwrap_or_default();
                     if !cancelled.is_empty() {
-                        if transform_dirty {
+                        if need_full_transform_rebuild {
                             world.rebuild_children_and_transforms();
-                            transform_dirty = false;
+                            need_full_transform_rebuild = false;
+                            dirty_transform_roots.clear();
+                        } else if !dirty_transform_roots.is_empty() {
+                            world.update_dirty_transforms(&dirty_transform_roots);
+                            dirty_transform_roots.clear();
                         }
                         self.cancel_task_handles(
                             world,
@@ -3172,9 +3223,13 @@ impl LuauRuntime {
                         })
                         .unwrap_or_default();
                     if !cancelled.is_empty() {
-                        if transform_dirty {
+                        if need_full_transform_rebuild {
                             world.rebuild_children_and_transforms();
-                            transform_dirty = false;
+                            need_full_transform_rebuild = false;
+                            dirty_transform_roots.clear();
+                        } else if !dirty_transform_roots.is_empty() {
+                            world.update_dirty_transforms(&dirty_transform_roots);
+                            dirty_transform_roots.clear();
                         }
                         self.cancel_task_handles(
                             world,
@@ -3420,7 +3475,7 @@ impl LuauRuntime {
                         if let Some(e) = world.hecs_entity(entity) {
                             if let Ok(mut tr) = world.ecs.get::<&mut Transform>(e) {
                                 tr.pos = pos;
-                                transform_dirty = true;
+                                dirty_transform_roots.push(entity);
                                 out.dirty_instances.push(entity);
                             }
                             if let Ok(mut cc) = world.ecs.get::<&mut CharacterControllerComp>(e) {
@@ -3491,9 +3546,11 @@ impl LuauRuntime {
                     if rot_deg.iter().all(|v| v.is_finite()) {
                         if let Some(e) = world.hecs_entity(entity) {
                             if let Ok(mut tr) = world.ecs.get::<&mut Transform>(e) {
-                                tr.rot_deg = rot_deg;
-                                transform_dirty = true;
-                                out.dirty_instances.push(entity);
+                                if !vec3_eq(tr.rot_deg, rot_deg) {
+                                    tr.rot_deg = rot_deg;
+                                    dirty_transform_roots.push(entity);
+                                    out.dirty_instances.push(entity);
+                                }
                             }
                         }
                     }
@@ -3502,9 +3559,11 @@ impl LuauRuntime {
                     if scale.iter().all(|v| v.is_finite() && *v > 1e-4) {
                         if let Some(e) = world.hecs_entity(entity) {
                             if let Ok(mut tr) = world.ecs.get::<&mut Transform>(e) {
-                                tr.scale = scale;
-                                transform_dirty = true;
-                                out.dirty_instances.push(entity);
+                                if !vec3_eq(tr.scale, scale) {
+                                    tr.scale = scale;
+                                    dirty_transform_roots.push(entity);
+                                    out.dirty_instances.push(entity);
+                                }
                             }
                         }
                     }
@@ -3537,7 +3596,7 @@ impl LuauRuntime {
                             ..Default::default()
                         },
                     );
-                    transform_dirty = true;
+                    need_full_transform_rebuild = true;
                     out.dirty_instances.push(entity);
                 }
                 ScriptCommand::SetCustomData { entity, key, value } => {
@@ -3599,7 +3658,7 @@ impl LuauRuntime {
                                 if let Some(t) = ttl {
                                     self.timed_despawns.push((spawned_id, t));
                                 }
-                                transform_dirty = true;
+                                need_full_transform_rebuild = true;
                                 out.structure_changed = true;
                             }
                             Err(err) => {
@@ -3657,14 +3716,14 @@ impl LuauRuntime {
                             ..Default::default()
                         };
                         let _ = world.ecs.insert_one(e, sock);
-                        transform_dirty = true;
+                        dirty_transform_roots.push(entity);
                         out.dirty_instances.push(entity);
                     }
                 }
                 ScriptCommand::AnimDetachSocket { entity } => {
                     if let Some(e) = world.hecs_entity(entity) {
                         let _ = world.ecs.remove_one::<BoneSocketComp>(e);
-                        transform_dirty = true;
+                        dirty_transform_roots.push(entity);
                         out.dirty_instances.push(entity);
                     }
                 }
@@ -3711,8 +3770,10 @@ impl LuauRuntime {
                 } => {
                     if mutate_ui_canvas(world, canvas_entity, |c| {
                         if let Some(n) = c.find_mut(&node_id) {
-                            n.text = text.clone();
-                            return true;
+                            if n.text != text {
+                                n.text = text.clone();
+                                return true;
+                            }
                         }
                         false
                     }) {
@@ -3726,8 +3787,10 @@ impl LuauRuntime {
                 } => {
                     if mutate_ui_canvas(world, canvas_entity, |c| {
                         if let Some(n) = c.find_mut(&node_id) {
-                            n.visible = visible;
-                            return true;
+                            if n.visible != visible {
+                                n.visible = visible;
+                                return true;
+                            }
                         }
                         false
                     }) {
@@ -3741,8 +3804,11 @@ impl LuauRuntime {
                 } => {
                     if mutate_ui_canvas(world, canvas_entity, |c| {
                         if let Some(n) = c.find_mut(&node_id) {
-                            n.value = value.clamp(0.0, 1.0);
-                            return true;
+                            let clamped = value.clamp(0.0, 1.0);
+                            if (n.value - clamped).abs() > 1e-5 {
+                                n.value = clamped;
+                                return true;
+                            }
                         }
                         false
                     }) {
@@ -3758,16 +3824,26 @@ impl LuauRuntime {
                 } => {
                     if mutate_ui_canvas(world, canvas_entity, |c| {
                         if let Some(n) = c.find_mut(&node_id) {
+                            let mut changed = false;
                             if let Some(bg) = bg_color {
-                                n.bg_color = bg;
+                                if n.bg_color != bg {
+                                    n.bg_color = bg;
+                                    changed = true;
+                                }
                             }
                             if let Some(tc) = text_color {
-                                n.text_color = tc;
+                                if n.text_color != tc {
+                                    n.text_color = tc;
+                                    changed = true;
+                                }
                             }
                             if let Some(fc) = fill_color {
-                                n.fill_color = fc;
+                                if n.fill_color != fc {
+                                    n.fill_color = fc;
+                                    changed = true;
+                                }
                             }
-                            return true;
+                            return changed;
                         }
                         false
                     }) {
@@ -4051,8 +4127,10 @@ impl LuauRuntime {
                 }
             }
         }
-        if transform_dirty {
+        if need_full_transform_rebuild {
             world.rebuild_children_and_transforms();
+        } else if !dirty_transform_roots.is_empty() {
+            world.update_dirty_transforms(&dirty_transform_roots);
         }
     }
 
@@ -4115,6 +4193,30 @@ impl LuauRuntime {
         let cmds = std::mem::take(&mut br.commands);
         let logs = std::mem::take(&mut br.logs);
         (Some(br), cmds, logs)
+    }
+
+    /// Fast check whether any active `ScriptComp` in `world` defines an `on_frame` hook.
+    /// Allows render-only frames (144–300 FPS) to skip building `ScriptRuntimeSnapshot` completely!
+    pub fn has_any_frame_scripts(&mut self, world: &GameWorld) -> bool {
+        let mut any = false;
+        let paths: Vec<String> = world
+            .ecs
+            .query::<(&EffectiveActive, &ScriptComp)>()
+            .iter()
+            .filter_map(|(_, (ea, sc))| {
+                (ea.0 && sc.enabled && !sc.script_path.trim().is_empty())
+                    .then(|| sc.script_path.clone())
+            })
+            .collect();
+        for path in paths {
+            if let Ok((hooks, _)) = self.ensure_module_meta(&path) {
+                if (hooks & HOOK_ON_FRAME) != 0 {
+                    any = true;
+                    break;
+                }
+            }
+        }
+        any
     }
 
     /// Run Godot-style `on_frame(ctx, self, dt)` per render frame on active `ScriptComp` entities.
