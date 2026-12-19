@@ -553,6 +553,7 @@ pub struct ContentBrowserActions {
     pub open_in_viewer: Option<String>,
     pub preview_actions: AssetPreviewActions,
     pub dock_in_layout: bool,
+    pub refresh_project_assets: bool,
     pub status_message: Option<String>,
 }
 
@@ -755,9 +756,16 @@ pub fn draw_content_browser(
                     t("content.read_only_splaxpak") /* Read-Only (.splaxpak) */,
                 );
             }
-            if ui.small_button(t("content.refresh") /* Refresh */).clicked() {
+            if ui
+                .small_button(t("content.refresh") /* Refresh */)
+                .on_hover_text(
+                    t("content.refresh_project_assets_tip") /* Refresh all project assets, scripts, VFX, audio & thumbnails from disk (Ctrl+R) */,
+                )
+                .clicked()
+            {
                 state.mark_dirty();
                 preview_cache.invalidate_all();
+                actions.refresh_project_assets = true;
             }
             if small_icon_button(
                 ui,
@@ -1304,7 +1312,7 @@ fn draw_asset_card(
             entry.size_bytes,
         ) {
             match thumb {
-                GridThumb::Texture(tex) => {
+                GridThumb::Texture(tex) | GridThumb::Prefab(tex, _) => {
                     let ts = tex.size_vec2();
                     let aspect = (ts.x / ts.y.max(1.0)).max(0.1);
                     let max_w = (thumb_rect.width() - 4.0).max(8.0);
@@ -2010,17 +2018,70 @@ pub fn import_file_into_folder(src: &Path, dest_dir: &Path) -> Result<PathBuf, S
 }
 
 pub fn save_entity_as_prefab(bp: &EntityBlueprint, out_path: &Path) -> Result<(), String> {
-    if let Some(p) = out_path.parent() {
-        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-    }
     let mut clean = bp.clone();
     clean.id = None;
     clean.parent = None;
-    let txt = ron::ser::to_string_pretty(&clean, ron::ser::PrettyConfig::default())
-        .map_err(|e| {
-            tf("content.failed_serializing_prefab_e", &[("e", &e)]) /* Failed serializing prefab: {e} */
-        })?;
+    clean.tags.retain(|t| t != engine_scene::scene_doc::TRANSIENT_PREFAB_CHILD_TAG);
+    write_prefab(&clean, out_path)
+}
+
+fn write_prefab(value: &impl serde::Serialize, out_path: &Path) -> Result<(), String> {
+    if let Some(p) = out_path.parent() {
+        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    let txt = if out_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+        serde_json::to_string_pretty(value).map_err(|e| e.to_string())
+    } else {
+        ron::ser::to_string_pretty(value, ron::ser::PrettyConfig::default()).map_err(|e| e.to_string())
+    }.map_err(|e| {
+        tf("content.failed_serializing_prefab_e", &[("e", &e)]) /* Failed serializing prefab: {e} */
+    })?;
     std::fs::write(out_path, txt).map_err(|e| e.to_string())
+}
+
+/// Save all authored descendants under the selected pivot. A live nested prefab keeps its
+/// reference and regenerates its transient children when placed.
+pub(crate) fn save_prefab_hierarchy(world: &GameWorld, bp: &EntityBlueprint, out_path: &Path) -> Result<(), String> {
+    use engine_scene::scene_doc::{PrefabBundle, TRANSIENT_PREFAB_CHILD_TAG};
+    let mut clean = bp.clone();
+    clean.parent = None;
+    clean.tags.retain(|tag| tag != TRANSIENT_PREFAB_CHILD_TAG);
+    let mut children = Vec::new();
+    if let Some(id) = bp.id {
+        let mut seen = BTreeSet::from([id]);
+        let mut stack = world.children_of(id);
+        stack.reverse();
+        while let Some(child) = stack.pop() {
+            if !seen.insert(child) {
+                return Err(format!("Cyclic hierarchy for '{}'", bp.name));
+            }
+            if let Some(part) = world.export_blueprint(child) {
+                if part.tags.iter().any(|tag| tag == TRANSIENT_PREFAB_CHILD_TAG) {
+                    continue;
+                }
+                children.push(part);
+                stack.extend(world.children_of(child).into_iter().rev());
+            }
+        }
+    }
+    if children.is_empty() {
+        return save_entity_as_prefab(bp, out_path);
+    }
+    clean.transform.pos = [0.0; 3];
+    // Elide an unmodified placement pivot to avoid growing a new empty wrapper
+    // with each Save as Prefab -> place -> save cycle.
+    if clean.active && clean.tags.is_empty() && clean.components.is_empty()
+        && clean.transform.rot_deg == [0.0; 3] && clean.transform.scale == [1.0; 3]
+    {
+        for part in &mut children {
+            if part.parent == clean.id {
+                part.parent = None;
+            }
+        }
+    } else {
+        children.insert(0, clean);
+    }
+    write_prefab(&PrefabBundle { entities: children }, out_path)
 }
 
 fn reveal_in_os_explorer(path: &Path) {

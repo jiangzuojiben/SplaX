@@ -6,7 +6,7 @@ use crate::character_3c_panel::{
     Character3CActions, Character3CPanelState, draw_character_3c_panel,
 };
 use crate::content_browser::{
-    ContentBrowserActions, ContentBrowserState, draw_content_browser, save_entity_as_prefab,
+    ContentBrowserActions, ContentBrowserState, draw_content_browser, save_prefab_hierarchy,
 };
 use crate::debug_panel::{
     DebugPanelUiState, draw_enhanced_console_panel, draw_profiler_debug_panel,
@@ -76,7 +76,8 @@ use crate::timeline::{TimelineUiState, draw_timeline_panel};
 use crate::viewport::EditorViewport;
 use crate::viewport_tools::{
     FlyCameraState, LevelToolsState, draw_and_interact_level_tools, find_actor_template,
-    interact_and_draw_fly_camera, screen_ray_hit_surface, spawn_actor_template_smart,
+    focus_surface, interact_and_draw_fly_camera, placement_at_hit, screen_ray_hit_surface,
+    spawn_actor_template_smart,
 };
 use crate::world_settings_panel::draw_world_settings_panel;
 use egui_dock::{DockArea, DockState, TabViewer};
@@ -224,12 +225,13 @@ pub struct EditorFrameOutput {
     pub quick_save_scene: bool,
     pub scene_list_actions: SceneListActions,
     pub save_prefab: Option<(EntityId, PathBuf)>,
-    pub spawn_prefab_at: Option<(String, [f32; 3])>,
+    pub spawn_prefab_at: Option<(String, Transform)>,
     pub create_csg_group: Option<(Vec<EntityId>, CsgOp)>,
     pub freeze_to_spxg2: Option<EntityId>,
     pub outliner_actions: OutlinerActions,
     pub init_export_presets: bool,
     pub run_build_target: Option<String>,
+    pub refresh_project_assets: bool,
     pub reload_scripts: bool,
     pub regen_luau_stubs: bool,
     pub export_png_native: Option<PathBuf>,
@@ -248,6 +250,7 @@ pub struct EditorFrameOutput {
     pub open_character_3c_tab: bool,
     pub physics_actions: PhysicsPanelActions,
     pub open_physics_tab: bool,
+    pub open_tool_docs: Option<EditorTab>,
     pub gm_actions: GmCommandActions,
 }
 
@@ -300,6 +303,7 @@ pub struct EditorShell {
     pub command_palette_open: bool,
     pub command_palette_query: String,
     pub show_shortcuts_modal: bool,
+    pub tool_docs: crate::tool_docs_panel::ToolDocsState,
     pub saved_gizmo_visibility: Option<GizmoVisibility>,
     pub import_dialog: crate::import_dialog::ImportDialogState,
     pub runtime_ui: RuntimeViewState,
@@ -358,6 +362,7 @@ impl EditorShell {
             command_palette_open: false,
             command_palette_query: String::new(),
             show_shortcuts_modal: false,
+            tool_docs: crate::tool_docs_panel::ToolDocsState::default(),
             saved_gizmo_visibility: None,
             import_dialog: crate::import_dialog::ImportDialogState::default(),
             runtime_ui: RuntimeViewState::default(),
@@ -374,6 +379,25 @@ impl EditorShell {
     /// Open the interactive Import modal pre-configured in Whitebox Reference mode (`.skp`, `.glb`, etc.).
     pub fn open_whitebox_import_dialog(&mut self, path: PathBuf) {
         self.import_dialog.open_for_path_with_whitebox(path, true);
+    }
+
+    /// Unified safe Play-mode entry used by tool panels (Physics, 3C, Element Debugger).
+    /// Ends active Edit brushes and focuses `EditorTab::Runtime` so Studio NEVER enters Play invisibly.
+    fn enter_play_from_panel(&mut self, host: &mut EngineHost) {
+        if host.mode.is_playing() {
+            return;
+        }
+        self.splat_paint.end_stroke();
+        self.terrain_brush.mode = TerrainBrushMode::Off;
+        self.terrain_brush.end_stroke();
+        self.chem_brush.end_stroke();
+        if self.destruct_tool.mode == DestructToolMode::Carve {
+            self.destruct_tool.mode = DestructToolMode::Blast;
+        }
+        host.enter_play();
+        focus_or_open_tab(&mut self.dock_state, EditorTab::Runtime);
+        self.runtime_ui.focused = true;
+        self.runtime_ui.cursor_captured = false;
     }
 
     /// True when the active open scene has unsaved edits relative to the last load/save checkpoint.
@@ -583,6 +607,8 @@ impl EditorShell {
         }
         if host.mode.is_playing() {
             host.stop_play();
+            self.runtime_ui.focused = false;
+            self.runtime_ui.cursor_captured = false;
         }
         self.snapshot_active_scene_into_slot(host);
 
@@ -716,6 +742,8 @@ impl EditorShell {
 
         if host.mode.is_playing() {
             host.stop_play();
+            self.runtime_ui.focused = false;
+            self.runtime_ui.cursor_captured = false;
         }
         if !self.open_scenes.is_empty() {
             let next_idx = pos.min(self.open_scenes.len() - 1);
@@ -1102,6 +1130,7 @@ impl EditorShell {
             ctrl_o,
             ctrl_s,
             ctrl_shift_s,
+            ctrl_r,
             ctrl_f4,
             ctrl_z,
             ctrl_y,
@@ -1128,6 +1157,7 @@ impl EditorShell {
                 ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::O),
                 ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::S),
                 ctrl && i.modifiers.shift && i.key_pressed(egui::Key::S),
+                ctrl && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::R),
                 ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::F4),
                 ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
                 (ctrl && i.key_pressed(egui::Key::Y))
@@ -1177,6 +1207,9 @@ impl EditorShell {
         }
         if ctrl_s && !self.scene_closed {
             out.quick_save_scene = true;
+        }
+        if ctrl_r {
+            out.refresh_project_assets = true;
         }
         if key_f5 && (is_playing || !self.scene_closed) {
             out.commands.push((
@@ -1771,6 +1804,11 @@ impl EditorShell {
             &mut menu_actions,
         );
         draw_shortcuts_modal(ctx, &mut self.show_shortcuts_modal);
+        if let Some(focus_tab) =
+            crate::tool_docs_panel::draw_tool_docs_window(ctx, &mut self.tool_docs)
+        {
+            out.focus_tab = Some(focus_tab);
+        }
         crate::element_preview::draw_element_preview_floating_window(
             ctx,
             host,
@@ -1976,6 +2014,12 @@ impl EditorShell {
         if menu_actions.open_shortcuts_modal {
             self.show_shortcuts_modal = true;
         }
+        if menu_actions.open_tool_docs {
+            self.tool_docs.open = true;
+        }
+        if let Some(doc_tab) = out.open_tool_docs {
+            self.tool_docs.open_for_tab(doc_tab);
+        }
         if menu_actions.launch_external_harness {
             out.launch_external_harness = true;
         }
@@ -2017,6 +2061,9 @@ impl EditorShell {
             out.run_build_target = Some(target);
             self.log_drawer_open = true;
             self.content_drawer_open = false;
+        }
+        if menu_actions.refresh_project_assets {
+            out.refresh_project_assets = true;
         }
         if menu_actions.reload_scripts {
             out.reload_scripts = true;
@@ -2619,7 +2666,7 @@ impl EditorShell {
         // Dispatch Physics Workbench actions
         let pa = out.physics_actions;
         if pa.start_play && !host.mode.is_playing() {
-            host.enter_play();
+            self.enter_play_from_panel(host);
         }
         if let Some(cfg) = pa.apply_config {
             let grav_changed = host.physics.config.gravity != cfg.gravity;
@@ -2675,7 +2722,7 @@ impl EditorShell {
             self.selected_entity = Some(sel_id);
         }
         if out.character_3c_actions.start_play && !host.mode.is_playing() {
-            host.enter_play();
+            self.enter_play_from_panel(host);
         }
         if out.character_3c_actions.clear_camera_trail {
             host.camera_brain.recent_eye_trail.clear();
@@ -2802,7 +2849,7 @@ impl EditorShell {
             host.element_runtime.reaction_counts.clear();
         }
         if out.element_actions.start_play && !host.mode.is_playing() {
-            host.enter_play();
+            self.enter_play_from_panel(host);
         }
         if let Some((reaction, target_opt)) = out.element_actions.preview_reaction {
             if host.mode.is_playing() {
@@ -2833,27 +2880,7 @@ impl EditorShell {
             }
         }
         if let Some((event_name, file_uri, vol)) = out.element_actions.audition_audio {
-            if !event_name.trim().is_empty() {
-                let _ = host.audio.post_event(event_name.trim(), None, None);
-            }
-            if !file_uri.trim().is_empty() {
-                let vol_db = if vol <= 1e-4 {
-                    engine_audio::SILENCE_DB
-                } else {
-                    20.0 * vol.log10()
-                };
-                let req = engine_audio::PlayVoiceRequest {
-                    entity_id: None,
-                    label: file_uri.clone(),
-                    source: engine_audio::AudioStreamSource::File { uri: file_uri },
-                    bus: "SFX".to_string(),
-                    volume_db: vol_db,
-                    pitch_scale: 1.0,
-                    looping: false,
-                    spatial: engine_audio::VoiceSpatialParams::default(),
-                };
-                let _ = host.audio.play_native(req);
-            }
+            host.audition_element_audio(&event_name, &file_uri, vol);
         }
         if let Some((target_id, applied)) = out.element_actions.apply_to_entity {
             if host.mode.is_playing() {
@@ -3231,8 +3258,10 @@ impl EditorShell {
         let _ = quick_save_requested;
         if let Some((eid, out_path)) = out.save_prefab {
             if let Some(bp) = host.state.world.export_blueprint(eid) {
-                match save_entity_as_prefab(&bp, &out_path) {
+                match save_prefab_hierarchy(&host.state.world, &bp, &out_path) {
                     Ok(()) => {
+                        self.outliner_ui.prefabs.invalidate();
+                        self.asset_preview.invalidate_prefab_thumbnails();
                         self.content_browser.dirty_rescan = true;
                         host.status_message = tf("shell.saved_prefab_name_out_path", &[("name", &bp.name), ("out_path", &out_path.display())]) /* Saved Prefab '{name}' -> {out_path} */;
                     }
@@ -3605,37 +3634,12 @@ impl EditorShell {
                 }
             }
         }
-        if let Some((uri, drop_pos)) = out.spawn_prefab_at {
-            match host
-                .project
-                .vfs
-                .read_res_string(&uri)
-                .and_then(|s| ron::from_str::<EntityBlueprint>(&s).map_err(|e| e.to_string()))
-            {
-                Ok(mut bp) => {
-                    bp.id = None;
-                    bp.transform.pos = drop_pos;
-                    match host.execute_command(
-                        device,
-                        queue,
-                        CommandSource::Ui,
-                        EngineCommand::SpawnEntity { blueprint: bp },
-                        None,
-                    ) {
-                        Ok(rec) => {
-                            if let Some(ent) = rec.affected_entity {
-                                self.selected_entity = Some(ent);
-                            }
-                            host.status_message = tf("shell.dropped_prefab_uri_message", &[("uri", &uri), ("message", &rec.message)]) /* Dropped Prefab {uri}: {message} */;
-                        }
-                        Err(e) => {
-                            host.status_message = tf("shell.drop_prefab_uri_failed_e", &[("uri", &uri), ("e", &e)]) /* Drop Prefab {uri} failed: {e} */;
-                        }
-                    }
-                }
-                Err(e) => {
-                    host.status_message = tf("shell.failed_loading_prefab_uri_e", &[("uri", &uri), ("e", &e)]) /* Failed loading Prefab {uri}: {e} */;
-                }
+        if let Some((uri, transform)) = out.spawn_prefab_at {
+            self.ensure_scene_open_for_whitebox(device, queue, host, crate::prefab_library::prefab_name(&uri));
+            if let Some(root) = crate::prefab_library::place_prefab(device, queue, host, &uri, Some(transform)) {
+                self.selected_entity = Some(root);
+                self.outliner_ui.multi_selected = vec![root];
+                self.outliner_ui.force_rebuild = true;
             }
         }
         if out.init_export_presets {
@@ -3660,6 +3664,38 @@ impl EditorShell {
             let root = host.project.vfs.project_root().map(Path::to_path_buf);
             spawn_background_splax_build(root, target.clone());
             host.status_message = tf("shell.started_splax_build_target_target", &[("target", &target)]) /* Started `splax build --target {target}` (see Output Log)... */;
+        }
+        if out.refresh_project_assets {
+            let report = host.refresh_project_assets(device, queue);
+            self.content_browser.dirty_rescan = true;
+            self.scene_list.invalidate_for_refresh();
+            self.outliner_ui.whitebox_dirty = true;
+            self.outliner_ui.prefabs.invalidate();
+            self.layout_ui.dirty_rescan = true;
+            self.asset_preview.invalidate_all();
+            self.editor_scripts.reload(host.project.vfs.as_ref());
+            self.related_assets_cache.clear();
+            self.character_3c.reload_project_config(host);
+            self.element_debug.preview.invalidate_for_refresh();
+            if report.warnings.is_empty() {
+                host.status_message = tf(
+                    "shell.refreshed_project_assets",
+                    &[
+                        ("models", &report.splat_entities_reloaded),
+                        ("scripts", &report.scripts_reloaded),
+                        ("audio", &report.audio_files_cleared),
+                    ],
+                ) /* Refreshed project assets (Ctrl+R): {models} models · {scripts} scripts · {audio} audio caches */;
+            } else {
+                host.status_message = tf(
+                    "shell.refreshed_project_assets_warn",
+                    &[
+                        ("models", &report.splat_entities_reloaded),
+                        ("scripts", &report.scripts_reloaded),
+                        ("warns", &report.warnings.len()),
+                    ],
+                ) /* Refreshed project assets (Ctrl+R): {models} models · {scripts} scripts ({warns} warning(s) — see Output Log) */;
+            }
         }
         if out.reload_scripts {
             self.editor_scripts.reload(host.project.vfs.as_ref());
@@ -4004,6 +4040,7 @@ impl EditorShell {
                 replace_current_on_open
             } else {
                 // Switching entire project resets the open-scene workspace
+                self.level_tools.active_place_template_id = None;
                 self.open_scenes.clear();
                 self.active_scene_idx = None;
                 false
@@ -4011,6 +4048,7 @@ impl EditorShell {
             self.register_newly_loaded_scene(host, resolved_path, None, should_replace);
             self.scene_list.dirty_rescan = true;
             self.outliner_ui.whitebox_dirty = true;
+            self.outliner_ui.prefabs.invalidate();
             self.content_browser.dirty_rescan = true;
             self.asset_preview.invalidate_all();
         }
@@ -4068,6 +4106,9 @@ fn apply_content_browser_actions(
     if actions.dock_in_layout {
         *content_drawer_open = false;
         focus_or_open_tab(dock_state, EditorTab::ContentBrowser);
+    }
+    if actions.refresh_project_assets {
+        out.refresh_project_assets = true;
     }
     if let Some(msg) = actions.status_message {
         out.status_message_override = Some(msg);
@@ -4239,6 +4280,23 @@ impl TabViewer for StudioTabViewer<'_> {
             }
             EditorTab::ContentBrowser => self.ui_content_browser(ui),
         }
+    }
+
+    fn context_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        tab: &mut Self::Tab,
+        _surface: egui_dock::SurfaceIndex,
+        _node: egui_dock::NodeIndex,
+    ) {
+        if ui
+            .button(t("tool_docs.tab_context_open") /* Tool Guide & Parameter Docs... */)
+            .clicked()
+        {
+            self.out.open_tool_docs = Some(*tab);
+            ui.close_menu();
+        }
+        ui.separator();
     }
 
     fn closeable(&mut self, tab: &mut Self::Tab) -> bool {
@@ -5549,9 +5607,14 @@ impl StudioTabViewer<'_> {
         if let Some(msg) = level_tools_res.status_message {
             self.out.status_message_override = Some(msg);
         }
+        if let Some(request) = level_tools_res.spawn_prefab_at {
+            self.out.spawn_prefab_at = Some(request);
+        }
         if level_tools_res.request_duplicate {
             if let Some(sel_id) = *self.selected_entity {
-                if let Some(mut dup) = self.host.state.world.export_blueprint(sel_id) {
+                if !self.host.state.world.children_of(sel_id).is_empty() {
+                    self.out.outliner_actions.duplicate_entities = Some(vec![sel_id]);
+                } else if let Some(mut dup) = self.host.state.world.export_blueprint(sel_id) {
                     dup.id = None;
                     dup.name = format!("{}_Copy", dup.name);
                     dup.transform.pos[0] += 0.35;
@@ -5861,7 +5924,6 @@ transform: Transform {
                     if ui.input(|i| i.pointer.any_released()) {
                         match kind {
                             crate::content_browser::AssetKind::Prefab => {
-                                let mut drop_pos = [0.0f32, 0.0, 0.0];
                                 if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                                     if let Some(hit) = screen_ray_hit_surface(
                                         self.host,
@@ -5871,14 +5933,12 @@ transform: Transform {
                                         None,
                                         0.0,
                                     ) {
-                                        drop_pos = [
-                                            hit.pos.x,
-                                            hit.pos.y + self.level_tools.surface_offset,
-                                            hit.pos.z,
-                                        ];
+                                        let transform = placement_at_hit(
+                                            hit, self.level_tools, self.gizmos, false, Transform::default(), 0.0,
+                                        );
+                                        self.out.spawn_prefab_at = Some((drag_uri, transform));
                                     }
                                 }
-                                self.out.spawn_prefab_at = Some((drag_uri, drop_pos));
                             }
                             crate::content_browser::AssetKind::Mesh3D => {
                                 if let Some(root) = self.host.project.vfs.project_root() {
@@ -6031,11 +6091,25 @@ transform: Transform {
         let actions = draw_place_actors_panel(
             ui,
             self.host,
-            *self.selected_entity,
+            self.asset_preview,
             self.outliner_ui,
-            self.level_tools.active_place_template_id,
-            &mut self.out.commands,
+            self.level_tools.active_place_template_id.as_deref(),
         );
+        if let Some(uri) = actions.smart_spawn_prefab {
+            let hit = focus_surface(self.host);
+            let transform = placement_at_hit(
+                hit, self.level_tools, self.gizmos, false, Transform::default(), 0.0,
+            );
+            self.out.spawn_prefab_at = Some((uri, transform));
+        }
+        if let Some(uri) = actions.select_stamp_prefab {
+            let name = crate::prefab_library::prefab_name(&uri);
+            self.out.status_message_override = Some(tf(
+                "level_tools.status_brush_selected",
+                &[("name", &name)],
+            ) /* Ray Stamp Brush set to '{name}' — click in Viewport to place (RMB / Esc to exit) */);
+            self.level_tools.set_stamp_template(uri);
+        }
         if let Some((path, auto_frame)) = actions.quick_place_whitebox {
             self.out.quick_place_whitebox = Some((path, [0.0, 0.0, 0.0], auto_frame));
         }
@@ -6105,6 +6179,9 @@ transform: Transform {
             self.out.open_in_viewer = Some(rel);
         }
         self.out.preview_actions.merge(actions.preview_actions);
+        if actions.refresh_project_assets {
+            self.out.refresh_project_assets = true;
+        }
         if let Some(msg) = actions.status_message {
             self.out.status_message_override = Some(msg);
         }

@@ -2,7 +2,6 @@
 
 use crate::i18n::{draw_language_selector_row, user_preferences_path, t, tf};
 use engine_command::command::{CommandSource, EngineCommand};
-use engine_ecs::world::EntityBlueprint;
 use engine_runtime::host::EngineHost;
 use engine_scene::scene_doc::SceneDoc;
 use engine_script::{generate_luau_type_stubs, generate_luaurc_json};
@@ -452,27 +451,7 @@ pub fn apply_project_actions(
     }
 
     if let Some(uri) = state.pending_instantiate_prefab_uri.take() {
-        let res = host.project.vfs.read_res_string(&uri).and_then(|txt| {
-            ron::from_str::<EntityBlueprint>(&txt)
-                .or_else(|_| serde_json::from_str::<EntityBlueprint>(&txt))
-                .map_err(|e| format!("Invalid prefab '{uri}': {e}"))
-        });
-        match res {
-            Ok(mut bp) => {
-                bp.id = None;
-                match host.execute_command(
-                    device,
-                    queue,
-                    CommandSource::Ui,
-                    EngineCommand::SpawnEntity { blueprint: bp },
-                    None,
-                ) {
-                    Ok(rec) => host.status_message = format!("Spawned {uri}: {}", rec.message),
-                    Err(e) => host.status_message = format!("Spawn {uri} failed: {e}"),
-                }
-            }
-            Err(e) => host.status_message = e,
-        }
+        crate::prefab_library::place_prefab(device, queue, host, &uri, None);
     }
 
     if let Some(uri) = state.pending_check_script_uri.take() {

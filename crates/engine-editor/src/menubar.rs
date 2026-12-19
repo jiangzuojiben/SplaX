@@ -221,6 +221,7 @@ pub struct MenuBarActions {
     pub toggle_log_drawer: bool,
     pub open_command_palette: bool,
     pub open_shortcuts_modal: bool,
+    pub open_tool_docs: bool,
     pub launch_external_harness: bool,
     pub duplicate_selected: bool,
     pub delete_selected: bool,
@@ -228,6 +229,7 @@ pub struct MenuBarActions {
     pub frame_selected: bool,
     pub init_export_presets: bool,
     pub run_build_target: Option<String>,
+    pub refresh_project_assets: bool,
     pub reload_scripts: bool,
     pub regen_luau_stubs: bool,
     pub set_viewport_tool_tab: Option<ViewportToolTab>,
@@ -433,6 +435,16 @@ pub fn draw_menu_bar(
                 .clicked()
             {
                 out.revert_scene = true;
+                ui.close_menu();
+            }
+            if ui
+                .button(t("menu.refresh_project_assets_ctrl_r") /* Refresh Project Assets   (Ctrl+R) */)
+                .on_hover_text(
+                    t("menu.refresh_project_assets_tip") /* Reload externally modified 3D/3DGS models, textures, scripts, VFX, audio, shaders & folder listings without restarting Studio */,
+                )
+                .clicked()
+            {
+                out.refresh_project_assets = true;
                 ui.close_menu();
             }
             if ui
@@ -764,6 +776,16 @@ pub fn draw_menu_bar(
                 out.regen_luau_stubs = true;
                 ui.close_menu();
             }
+            if ui
+                .button(t("menu.refresh_project_assets_ctrl_r") /* Refresh Project Assets   (Ctrl+R) */)
+                .on_hover_text(
+                    t("menu.refresh_project_assets_tip") /* Reload externally modified 3D/3DGS models, textures, scripts, VFX, audio, shaders & folder listings without restarting Studio */,
+                )
+                .clicked()
+            {
+                out.refresh_project_assets = true;
+                ui.close_menu();
+            }
             if ui.button(t("menu.reload_scripts") /* Reload Scripts */).clicked() {
                 out.reload_scripts = true;
                 ui.close_menu();
@@ -843,6 +865,13 @@ pub fn draw_menu_bar(
 
         // ── HELP ──
         ui.menu_button(t("menu.help") /* Help */, |ui| {
+            if ui
+                .button(t("menu.tool_docs_manual") /* Tool Guide & Parameter Manual... */)
+                .clicked()
+            {
+                out.open_tool_docs = true;
+                ui.close_menu();
+            }
             if ui
                 .button(t("menu.keyboard_shortcuts") /* Keyboard Shortcuts... */)
                 .clicked()
@@ -1438,7 +1467,21 @@ pub fn draw_command_palette(
             egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
                 let mut shown = 0usize;
 
-                // 0. Language switching quick commands
+                // 0. Quick project actions & language switching
+                {
+                    let refresh_lbl = t("palette_cmd.refresh_project_assets") /* [Assets]  Refresh Project Assets (Ctrl+R) */;
+                    let refresh_kw = "refresh reload assets project 刷新 资产 重载 ctrl+r unity";
+                    if q.is_empty()
+                        || refresh_kw.contains(&q)
+                        || refresh_lbl.to_ascii_lowercase().contains(&q)
+                    {
+                        shown += 1;
+                        if ui.selectable_label(false, refresh_lbl).clicked() {
+                            out.refresh_project_assets = true;
+                            close_now = true;
+                        }
+                    }
+                }
                 for (lang, cmd_label, keywords) in [
                     (
                         UiLanguage::ZhCn,
@@ -1661,6 +1704,7 @@ pub fn draw_shortcuts_modal(ctx: &egui::Context, open: &mut bool) {
                         ("Ctrl + Space", t("shortcuts.toggle_ue5_content_drawer") /* Toggle UE5 Content Drawer */),
                         ("Ctrl + P", t("shortcuts.open_command_palette") /* Open Command Palette */),
                         ("Ctrl + S", t("shortcuts.quick_save_scene") /* Quick Save Scene */),
+                        ("Ctrl + R", t("shortcuts.refresh_project_assets") /* Refresh Project Assets (Reload Models, Scripts, VFX, Audio & Folders) */),
                         ("Ctrl + Z / Ctrl + Y", t("shortcuts.undo_redo") /* Undo / Redo */),
                         ("Ctrl + D", t("shortcuts.duplicate_selected_entity") /* Duplicate Selected Entity */),
                         ("Ctrl + W", t("shortcuts.ray_snap_to_cursor") /* Raycast Snap Selected Entity to Mouse Cursor */),
