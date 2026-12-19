@@ -1,17 +1,22 @@
 --!strict
 -- Chemistry & Destructibles Lab interactive controller (`chemistry_destruct_lab.ron`):
 -- Starts completely quiet on Play so manual Chem Brush / Destruct painting and automated
--- tests see a clean baseline. Hotkeys trigger isolated stations or a guided tour:
---   `1`     : Bay 1 Pyro-Oil Trench ignition (OilFlash -> OilBarrelA -> OilBarrelB chain blast)
---   `2`     : Bay 2 Downwind Wildfire ignition (DryGrassMeadow -> ThermalUpdraft + State.Burning)
---   `3`     : Bay 2 Water Quench (SteamBurst extinguish -> K.ecology char fade & fuel regrowth)
---   `4`     : Bay 3 Cryo-Thermal toggle (Fire melts IceBlock <-> Frost refreezes basin & pool)
---   `5`     : Bay 4 Electro-Hydro Zap (WaterPoolA -> MetalConductor -> ChemDummy_Conductor; stops at Dry Gap)
---   `6`     : Bay 4 Water Bridge over Dry Insulator Gap + Re-Zap (arcs into WaterPoolB & ChemDummy_Insulated)
---   `7`     : Bay 5 Destructibles demo (CantileverBridge anchor sever + Glass vs Metal low-power blast)
---   `W`     : Cycle 3D Wind Field mode (+X Breeze 2.2 -> +X Gale 5.5 -> Calm 0.0)
---   `C`     : Cycle station cameras (MainCamera -> Cam_PyroOil -> Cam_CryoElectro -> Cam_DestructRow)
---   `Space` : Toggle automated timed demo sequence across all chemistry stations
+-- tests see a clean baseline. Full 100% chemistry capability hotkeys:
+--   `WASD` + `Shift` + `Space` : Move / Sprint / Jump `ChemLabExplorer` (ice slip, water/ice/wood/stone footsteps, GAS tags)
+--   `1` : Bay 1 Pyro-Oil Trench ignition (Fire -> OilFlash -> OilBarrelA/B chain blast)
+--   `2` : Bay 2 Downwind Wildfire (Fire -> ThermalUpdraft lifts ThermalFloatOrb MPM + State.Burning + AI patrol detour)
+--   `3` : Bay 2 Water Quench (Water -> SteamBurst extinguish -> K.ecology char fade & fuel regrowth)
+--   `4` : Bay 3 Cryo-Thermal toggle (Fire melts IceBlock & ChemDummy_Cryo Frozen->Wet <-> Frost refreezes basin)
+--   `5` : Bay 4 Electro-Hydro Zap (Electricity -> WaterPoolA + MetalConductor -> ChemDummy_Conductor; stops at Dry Gap)
+--   `6` : Bay 4 Water Bridge over Dry Insulator Gap + Re-Zap (arcs into WaterPoolB & ChemDummy_Insulated)
+--   `7` : Bay 5 Destructibles demo (CantileverBridge anchor sever + Glass vs Metal low-power blast)
+--   `8` : Pour Oil Slick (`ElementKind::Oil` bridging Bay 1 oil trench into Bay 2 meadow)
+--   `9` : Reseed Dry Fuel (`ElementKind::Fuel` regrowing combustible biomass across Bay 2)
+--   `0` : Rapid Extinguish (`ElementKind::Extinguish` instant quench, rapid cooling & charge discharge across Bay 1 & Bay 2)
+--   `G` : Chemistry Wind Gust (`ElementKind::Wind` elemental impulse fanning Bay 1 & Bay 2 flames downwind)
+--   `V` : Cycle 3D Wind Field mode (+X Breeze 2.2 -> +X Gale 5.5 -> Calm 0.0)
+--   `C` : Cycle station cameras (MainCamera -> Cam_PyroOil -> Cam_CryoElectro -> Cam_DestructRow)
+--   `T` : Toggle automated timed demo sequence across all chemistry stations
 local M = {}
 
 local CAMERA_NAMES = {
@@ -40,9 +45,10 @@ local function trigger_bay1_pyro_oil(ctx)
 end
 
 local function trigger_bay2_wildfire(ctx)
-	-- Ignite upwind west edge of DryGrassMeadow so wind drives wildfire east across ChemDummy_Fire
-	ctx.chem.inject_fire(-4.0, 1.8, 0.95, 1.55)
-	ctx.log("[ChemLab] Bay 2: Ignited DryGrassMeadow -> Downwind wildfire & ThermalUpdraft")
+	-- Ignite west edge & south-east pocket of DryGrassMeadow -> downwind wildfire, ThermalUpdraft lifts ThermalFloatOrb, AI bot detours
+	ctx.chem.inject_fire(-3.6, 1.75, 1.10, 1.65)
+	ctx.chem.inject_fire(-2.55, 2.68, 0.90, 1.55)
+	ctx.log("[ChemLab] Bay 2: Ignited DryGrassMeadow -> Wildfire, ThermalUpdraft MPM lift & AI detour")
 end
 
 local function trigger_bay2_water_quench(ctx)
@@ -54,12 +60,15 @@ end
 
 local function trigger_bay3_cryo_toggle(ctx)
 	if cryo_melt_next then
-		ctx.chem.inject_fire(-0.35, 1.65, 1.20, 1.65)
-		ctx.log("[ChemLab] Bay 3: Applied Fire -> Melting FrostIceBasin & IceBlock (IceMelted)")
+		ctx.chem.inject_fire(-0.35, 1.95, 1.35, 1.75)
+		ctx.log("[ChemLab] Bay 3: Applied Fire -> Melting FrostIceBasin, IceBlock & ChemDummy_Cryo (Frozen -> Wet)")
 	else
-		ctx.chem.inject_frost(-0.35, 1.65, 1.20, 1.70)
-		ctx.chem.inject_frost(1.45, 1.70, 1.10, 1.70)
-		ctx.log("[ChemLab] Bay 3: Applied Frost -> Refreezing FrostIceBasin & WaterPoolA edge (Frozen)")
+		-- Rapidly cool residual heat from a recent melt, then snap-freeze basin & WaterPoolA edge
+		ctx.chem.inject(-0.35, 1.95, "extinguish", 1.45, 2.20)
+		ctx.chem.inject_frost(-0.35, 1.75, 1.35, 2.40)
+		ctx.chem.inject_frost(-0.35, 2.35, 1.25, 2.40)
+		ctx.chem.inject_frost(1.45, 1.70, 1.10, 1.85)
+		ctx.log("[ChemLab] Bay 3: Applied Frost -> Refreezing FrostIceBasin & ChemDummy_Cryo (State.Frozen)")
 	end
 	cryo_melt_next = not cryo_melt_next
 end
@@ -89,16 +98,43 @@ local function trigger_bay5_destruct_demo(ctx)
 	ctx.log("[ChemLab] Bay 5: Severed CantileverBridge & ran Glass (shatter) vs Metal (intact) hardness blast")
 end
 
+local function trigger_pour_oil_bridge(ctx)
+	-- ElementKind::Oil — replenish Bay 1 trench & pour flammable oil bridge connecting Bay 1 into Bay 2 meadow
+	ctx.chem.inject_oil(-2.45, -0.55, 1.10, 1.50)
+	ctx.chem.inject_oil(-2.60, 0.35, 1.05, 1.50)
+	ctx.log("[ChemLab] Key 8 (Oil): Poured flammable oil slick bridging Bay 1 -> Bay 2")
+end
+
+local function trigger_reseed_fuel(ctx)
+	-- ElementKind::Fuel — regrow dense dry combustible grass/biomass across Bay 2 meadow
+	ctx.chem.inject(-3.70, 1.85, "fuel", 1.45, 1.60)
+	ctx.chem.inject(-2.45, 1.85, "fuel", 1.35, 1.60)
+	ctx.log("[ChemLab] Key 9 (Fuel): Reseeded combustible dry biomass across Bay 2 meadow")
+end
+
+local function trigger_dry_extinguish(ctx)
+	-- ElementKind::Extinguish — rapid flame suppression, cooling & charge discharge across Bay 1 & Bay 2
+	ctx.chem.inject(-2.40, -0.85, "extinguish", 1.95, 1.80)
+	ctx.chem.inject(-3.10, 1.85, "extinguish", 2.10, 1.80)
+	ctx.log("[ChemLab] Key 0 (Extinguish): Rapid quench, cooling & discharge across Bay 1 & Bay 2")
+end
+
+local function trigger_chem_wind_gust(ctx)
+	-- ElementKind::Wind — elemental wind impulse fanning flames downwind across Bay 1 & Bay 2
+	ctx.chem.inject(-3.10, 0.65, "wind", 2.20, 1.60)
+	ctx.log("[ChemLab] Key G (Wind): Injected elemental chemistry wind gust across Bay 1 & Bay 2")
+end
+
 local function apply_wind_mode(ctx)
 	if wind_mode == 1 then
 		ctx.wind.set_global(1.0, 0.0, 0.0, 2.2)
-		ctx.log("[ChemLab] Wind Mode: +X East Breeze (2.2 m/s)")
+		ctx.log("[ChemLab] Wind Field Mode: +X East Breeze (2.2 m/s)")
 	elseif wind_mode == 2 then
 		ctx.wind.set_global(1.0, 0.0, 0.15, 5.5)
-		ctx.log("[ChemLab] Wind Mode: +X Strong Gale (5.5 m/s)")
+		ctx.log("[ChemLab] Wind Field Mode: +X Strong Gale (5.5 m/s)")
 	else
 		ctx.wind.set_global(1.0, 0.0, 0.0, 0.0)
-		ctx.log("[ChemLab] Wind Mode: Calm (0.0 m/s)")
+		ctx.log("[ChemLab] Wind Field Mode: Calm (0.0 m/s)")
 	end
 end
 
@@ -144,7 +180,19 @@ function M.on_tick(ctx, _self, dt)
 	if pressed_digit(ctx, "7") then
 		trigger_bay5_destruct_demo(ctx)
 	end
-	if ctx.input.just_pressed("w") then
+	if pressed_digit(ctx, "8") then
+		trigger_pour_oil_bridge(ctx)
+	end
+	if pressed_digit(ctx, "9") then
+		trigger_reseed_fuel(ctx)
+	end
+	if pressed_digit(ctx, "0") then
+		trigger_dry_extinguish(ctx)
+	end
+	if ctx.input.just_pressed("g") then
+		trigger_chem_wind_gust(ctx)
+	end
+	if ctx.input.just_pressed("v") then
 		wind_mode = (wind_mode % 3) + 1
 		apply_wind_mode(ctx)
 	end
@@ -152,19 +200,20 @@ function M.on_tick(ctx, _self, dt)
 		cam_index = (cam_index % #CAMERA_NAMES) + 1
 		select_camera(ctx, cam_index)
 	end
-	if ctx.input.just_pressed("space") then
+	if ctx.input.just_pressed("t") then
 		demo_running = not demo_running
 		demo_timer = 0.0
 		demo_stage = 0
 		if demo_running then
-			ctx.log("[ChemLab] Auto-Demo STARTED (press Space again to stop)")
+			ctx.log("[ChemLab] Auto-Demo Tour STARTED (press T again to stop)")
 		else
-			ctx.log("[ChemLab] Auto-Demo STOPPED")
+			ctx.log("[ChemLab] Auto-Demo Tour STOPPED")
 		end
 	end
 
 	if demo_running then
-		demo_timer += dt
+		local step_dt = dt or ctx.dt or (1.0 / 60.0)
+		demo_timer += step_dt
 		if demo_timer >= 3.5 then
 			demo_timer = 0.0
 			demo_stage += 1
@@ -181,9 +230,12 @@ function M.on_tick(ctx, _self, dt)
 				trigger_bay4_electro_zap(ctx)
 			elseif demo_stage == 6 then
 				trigger_bay4_bridge_and_zap(ctx)
+			elseif demo_stage == 7 then
+				trigger_pour_oil_bridge(ctx)
+				trigger_reseed_fuel(ctx)
 			else
 				demo_running = false
-				ctx.log("[ChemLab] Auto-Demo COMPLETE")
+				ctx.log("[ChemLab] Auto-Demo Tour COMPLETE")
 			end
 		end
 	end

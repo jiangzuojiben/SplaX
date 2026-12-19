@@ -360,12 +360,88 @@ fn chemistry_destruct_lab_hotkeys_1_to_7_wind_camera_and_space_work_in_play() {
         "Key '7' power 1.4 blast must leave MetalConductorPillar intact"
     );
 
-    // Key 'W': Wind mode switch (2.2 -> 5.5 m/s)
-    step_studio_frame(&mut host, Some("w"));
+    // Key '8': Pour Oil Slick bridging Bay 1 -> Bay 2 (ElementKind::Oil)
+    step_studio_frame(&mut host, Some("8"));
+    step_studio_frame(&mut host, None);
+    let s8_oil = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: -2.60,
+            z: 0.35,
+        },
+    );
+    assert!(
+        s8_oil["cell"]["oil"].as_f64().unwrap_or(0.0) > 0.35,
+        "Key '8' must pour Oil slick across Bay 1 -> Bay 2 bridge: {s8_oil}"
+    );
+
+    // Key '9': Reseed Dry Fuel across Bay 2 meadow (ElementKind::Fuel)
+    step_studio_frame(&mut host, Some("9"));
+    step_studio_frame(&mut host, None);
+    let s9_fuel = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: -3.70,
+            z: 1.85,
+        },
+    );
+    assert!(
+        s9_fuel["cell"]["fuel"].as_f64().unwrap_or(0.0) > 0.50,
+        "Key '9' must reseed Fuel across Bay 2 meadow: {s9_fuel}"
+    );
+
+    // Key '0': Dry Extinguish (ElementKind::Extinguish) quenches active fire without adding water
+    step_studio_frame(&mut host, Some("2"));
+    for _ in 0..4 {
+        step_studio_frame(&mut host, None);
+    }
+    let moisture_before_dry = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: -3.60,
+            z: 1.75,
+        },
+    )["cell"]["moisture"]
+        .as_f64()
+        .unwrap_or(0.0);
+    step_studio_frame(&mut host, Some("0"));
+    for _ in 0..3 {
+        step_studio_frame(&mut host, None);
+    }
+    let s0_dry = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::ChemistrySample {
+            entity: None,
+            x: -3.60,
+            z: 1.75,
+        },
+    );
+    assert!(
+        s0_dry["cell"]["burn"].as_f64().unwrap_or(1.0) < 0.05,
+        "Key '0' must rapidly extinguish Bay 2 fire: {s0_dry}"
+    );
+    assert!(
+        s0_dry["cell"]["temperature"].as_f64().unwrap_or(999.0) < 90.0,
+        "Key '0' must cool Bay 2 temperature back toward ambient (before_moist={moisture_before_dry}): {s0_dry}"
+    );
+
+    // Key 'G': Chemistry Wind Gust (ElementKind::Wind) executes cleanly
+    step_studio_frame(&mut host, Some("g"));
+    step_studio_frame(&mut host, None);
+
+    // Key 'V': Wind Field mode switch (2.2 -> 5.5 m/s)
+    step_studio_frame(&mut host, Some("v"));
     step_studio_frame(&mut host, None);
     assert!(
         (host.wind_state.config.global_speed - 5.5).abs() < 0.1,
-        "Key 'W' must switch wind speed from 2.2 to 5.5 m/s, got {}",
+        "Key 'V' must switch wind speed from 2.2 to 5.5 m/s, got {}",
         host.wind_state.config.global_speed
     );
 
@@ -378,6 +454,34 @@ fn chemistry_destruct_lab_hotkeys_1_to_7_wind_camera_and_space_work_in_play() {
         "Key 'C' must switch from orthographic MainCamera to perspective Cam_PyroOil"
     );
 
+    // Key 'T': Toggle Auto-Demo Tour cleanly
+    step_studio_frame(&mut host, Some("t"));
+    step_studio_frame(&mut host, None);
+    step_studio_frame(&mut host, Some("t"));
+    step_studio_frame(&mut host, None);
+
+    // Verify ChemDummy_Cryo acquires State.Frozen after Key '4' refreeze, and ChemPatrolBot + LabNavGrid are live!
+    {
+        let cryo_id = find_entity_by_name(&host, "ChemDummy_Cryo");
+        let pw = host.play_world.as_ref().expect("play_world");
+        let cryo_e = pw.hecs_entity(cryo_id).expect("ChemDummy_Cryo hecs");
+        let cryo_asc = pw.ecs.get::<&AbilitySystemComp>(cryo_e).expect("cryo ASC");
+        assert!(
+            cryo_asc.has_tag(&GameplayTag::new(engine_chemistry::TAG_STATE_FROZEN)),
+            "ChemDummy_Cryo must hold State.Frozen after Bay 3 refreeze"
+        );
+        let nav_id = find_entity_by_name(&host, "LabNavGrid");
+        let nav_e = pw.hecs_entity(nav_id).expect("LabNavGrid hecs");
+        let ng = pw
+            .ecs
+            .get::<&engine_gameplay::NavGridComp>(nav_e)
+            .expect("NavGridComp");
+        assert!(
+            !ng.runtime.cells.is_empty(),
+            "LabNavGrid must auto-bake on Play entry"
+        );
+    }
+
     // Ensure ZERO Luau script errors occurred across all hotkey invocations!
     let err_logs: Vec<_> = host
         .scripts
@@ -387,7 +491,7 @@ fn chemistry_destruct_lab_hotkeys_1_to_7_wind_camera_and_space_work_in_play() {
         .collect();
     assert!(
         err_logs.is_empty(),
-        "Hotkeys 1-7 / W / C must execute with ZERO Luau errors, got: {err_logs:?}"
+        "Hotkeys 1-0 / G / V / C / T must execute with ZERO Luau errors, got: {err_logs:?}"
     );
 
     host.stop_play();
@@ -1692,4 +1796,214 @@ fn terrain_valley_scene_brushes_undo_and_tilted_raycast() {
         "Tilted plane slope_deg should be ~25 deg, got {:.2}",
         plane_sample.slope_deg
     );
+}
+
+#[test]
+fn chemistry_destruct_lab_debug_view_chemistry_field_renders_edit_and_play() {
+    use engine_render_config::render_settings::DebugView;
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let mut host = new_headless_host(&gpu);
+    load_scene_into_host(&mut host, &gpu, "scenes/chemistry_destruct_lab.ron");
+    host.state.settings.debug_view = DebugView::ChemistryField;
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+    // 1. Edit mode (before Play): must auto-seed terrain & render vivid green fuel + blue water + cyan frost
+    let eff_cam = host.effective_camera();
+    let eff_settings = host.effective_render_settings();
+    assert_eq!(eff_settings.debug_view, DebugView::ChemistryField);
+    host.sync_scene_lighting(&eff_settings);
+    host.sync_chemistry_debug_heatmap(&gpu.device, &gpu.queue, &eff_settings);
+    let (w, h, edit_rgba) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &eff_cam,
+        &eff_settings,
+        0.0,
+        1,
+    );
+    assert!(w > 0 && h > 0 && edit_rgba.len() == (w * h * 4) as usize);
+
+    let edit_green_fuel = edit_rgba
+        .chunks_exact(4)
+        .filter(|px| px[1] > 95 && px[1] > px[0] + 25 && px[1] > px[2] + 20)
+        .count();
+    let edit_blue_water = edit_rgba
+        .chunks_exact(4)
+        .filter(|px| px[2] > 120 && px[2] > px[0] + 45 && px[2] > px[1] + 25)
+        .count();
+    let edit_fire_orange = edit_rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] > 165 && px[1] > 65 && px[0] > px[2] + 55)
+        .count();
+    assert!(
+        edit_green_fuel > 120,
+        "Edit-mode ChemistryField view must show seeded green fuel zone (got {edit_green_fuel} px)"
+    );
+    assert!(
+        edit_blue_water > 80,
+        "Edit-mode ChemistryField view must show seeded blue water pools (got {edit_blue_water} px)"
+    );
+    assert!(
+        edit_fire_orange < 30,
+        "Edit-mode ChemistryField view should have no active fire before Play (got {edit_fire_orange} px)"
+    );
+
+    // 2. Play mode: ignite Bay 1 Oil+Fuel and step -> orange-yellow fire hotspot must appear live!
+    host.enter_play();
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::ChemistryInject {
+            entity: None,
+            pos_xz: [-2.8, 0.3],
+            radius: 1.1,
+            element: ElementKind::Fire,
+            strength: 1.8,
+            edit_persistent: false,
+        },
+        None,
+    )
+    .expect("inject fire in Bay 1");
+    host.step_sim(12, Some(1.0 / 30.0));
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+    let play_cam = host.effective_camera();
+    let play_settings = host.effective_render_settings();
+    host.sync_scene_lighting(&play_settings);
+    host.sync_chemistry_debug_heatmap(&gpu.device, &gpu.queue, &play_settings);
+    let (_, _, play_rgba) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &play_cam,
+        &play_settings,
+        host.clock.sim_time,
+        1,
+    );
+    let play_fire_orange = play_rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] > 165 && px[1] > 65 && px[0] > px[2] + 55)
+        .count();
+    assert!(
+        play_fire_orange > edit_fire_orange + 60,
+        "Play-mode ChemistryField view must reflect live fire hotspot (edit={edit_fire_orange}, play={play_fire_orange})"
+    );
+}
+
+#[test]
+fn chemistry_destruct_lab_full_coverage_cryo_mpm_nav_detour_and_explorer() {
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let mut host = new_headless_host(&gpu);
+    load_scene_into_host(&mut host, &gpu, "scenes/chemistry_destruct_lab.ron");
+
+    let cryo_id = find_entity_by_name(&host, "ChemDummy_Cryo");
+    let bot_id = find_entity_by_name(&host, "ChemPatrolBot");
+    let explorer_id = find_entity_by_name(&host, "ChemLabExplorer");
+    let nav_id = find_entity_by_name(&host, "LabNavGrid");
+
+    let explorer_start = entity_world_pos(&host, explorer_id);
+    let bot_start = entity_world_pos(&host, bot_id);
+
+    host.enter_play();
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    host.step_sim(6, Some(1.0 / 30.0));
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+    // 1. Bay 3 Cryo dummy immediately holds State.Frozen on Play entry
+    {
+        let pw = host.play_world.as_ref().expect("play_world");
+        let cryo_e = pw.hecs_entity(cryo_id).expect("ChemDummy_Cryo");
+        let asc = pw.ecs.get::<&AbilitySystemComp>(cryo_e).expect("cryo ASC");
+        assert!(
+            asc.has_tag(&GameplayTag::new(engine_chemistry::TAG_STATE_FROZEN)),
+            "ChemDummy_Cryo must start with State.Frozen in Bay 3 FrostIceBasin"
+        );
+    }
+
+    // 2. MPM ThermalFloatOrb particles are live in Play mode
+    assert!(
+        host.mpm.particle_count() > 0,
+        "ThermalFloatOrb MPM body must populate live MPM particles in Play mode"
+    );
+
+    // 3. Ignite Bay 2 -> verify LabNavGrid hazard cost spikes & ChemPatrolBot moves cleanly
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::ChemistryInject {
+            entity: None,
+            pos_xz: [-3.20, 1.65],
+            radius: 1.25,
+            element: ElementKind::Fire,
+            strength: 1.80,
+            edit_persistent: false,
+        },
+        None,
+    )
+    .expect("ignite Bay 2 for NavGrid hazard + MPM updraft");
+
+    // Hold 'W' to walk ChemLabExplorer forward into the lab while stepping simulation
+    host.input.press_key("w");
+    for _ in 0..24 {
+        host.step_sim(1, Some(1.0 / 30.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    }
+    host.input.release_key("w");
+
+    let explorer_after = entity_world_pos(&host, explorer_id);
+    let bot_after = entity_world_pos(&host, bot_id);
+    assert!(
+        explorer_after.distance(explorer_start) > 0.35,
+        "ChemLabExplorer must move on WASD input (start={explorer_start:?}, after={explorer_after:?})"
+    );
+    assert!(
+        bot_after.distance(bot_start) > 0.25,
+        "ChemPatrolBot must actively patrol via NavAgentComp (start={bot_start:?}, after={bot_after:?})"
+    );
+
+    // Verify LabNavGrid dynamically elevated hazard_cost above 1.0 in burning Bay 2
+    let nav_snap = query_json(
+        &mut host,
+        &gpu,
+        EngineQuery::NavInspect {
+            entity: Some(nav_id),
+        },
+    );
+    assert!(
+        nav_snap["snapshot"]["walkable_spans"].as_u64().unwrap_or(0) > 100,
+        "LabNavGrid must be baked with walkable spans: {nav_snap}"
+    );
+    let max_hazard_cost = {
+        let pw = host.play_world.as_ref().expect("play_world");
+        let nav_e = pw.hecs_entity(nav_id).expect("LabNavGrid");
+        let ng = pw
+            .ecs
+            .get::<&engine_gameplay::NavGridComp>(nav_e)
+            .expect("NavGridComp");
+        ng.runtime
+            .cells
+            .iter()
+            .flat_map(|col| col.spans.iter().map(|sp| sp.hazard_cost))
+            .fold(1.0f32, f32::max)
+    };
+    assert!(
+        max_hazard_cost > 2.5,
+        "Igniting Bay 2 must raise LabNavGrid chemistry hazard_cost above 2.5 (got {max_hazard_cost:.2})"
+    );
+
+    host.stop_play();
 }

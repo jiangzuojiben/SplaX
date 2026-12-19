@@ -155,10 +155,13 @@ pub enum DebugView {
     WaterNormals = 44,
     WaterRefraction = 45,
     WaterReflection = 46,
+
+    // ── Environment Chemistry Diagnostics (47) ──
+    ChemistryField = 47,
 }
 
 impl DebugView {
-    pub const ALL: [DebugView; 46] = [
+    pub const ALL: [DebugView; 47] = [
         DebugView::Final,
         DebugView::RawSplats,
         DebugView::PreTonemapHdr,
@@ -205,6 +208,7 @@ impl DebugView {
         DebugView::WaterNormals,
         DebugView::WaterRefraction,
         DebugView::WaterReflection,
+        DebugView::ChemistryField,
     ];
 
     pub fn category(self) -> DebugViewCategory {
@@ -251,7 +255,8 @@ impl DebugView {
             | Self::WaterDepth
             | Self::WaterNormals
             | Self::WaterRefraction
-            | Self::WaterReflection => DebugViewCategory::DiagnosticsAndVolume,
+            | Self::WaterReflection
+            | Self::ChemistryField => DebugViewCategory::DiagnosticsAndVolume,
         }
     }
 
@@ -303,6 +308,7 @@ impl DebugView {
             Self::WaterNormals => "Water Wave Normals (FFT + Ripples)",
             Self::WaterRefraction => "Water Refraction & Caustics",
             Self::WaterReflection => "Water Reflections (SSR + Surfel + Sky)",
+            Self::ChemistryField => "Chemistry Field Heatmap (8-Ch)",
         }
     }
 
@@ -354,6 +360,7 @@ impl DebugView {
             Self::WaterNormals => "Water Norm",
             Self::WaterRefraction => "Water Refr",
             Self::WaterReflection => "Water Refl",
+            Self::ChemistryField => "Chem Field",
         }
     }
 
@@ -409,6 +416,9 @@ impl DebugView {
             "water_normals" | "water_normal" => Some(Self::WaterNormals),
             "water_refraction" | "water_caustics" => Some(Self::WaterRefraction),
             "water_reflection" | "water_ssr" => Some(Self::WaterReflection),
+            "chemistry" | "chem" | "chem_field" | "chemistry_field" | "chem_heatmap" => {
+                Some(Self::ChemistryField)
+            }
             _ => None,
         }
     }
@@ -430,6 +440,7 @@ impl DebugView {
                 | Self::MaterialAo
                 | Self::ShadingModel
                 | Self::PbrValidator
+                | Self::ChemistryField
         )
     }
 
@@ -516,6 +527,16 @@ impl DebugView {
             Self::NanInfDetector => &[
                 DebugLegendEntry { rgb: [255, 0, 255], label: "NaN / Inf Detected!" },
                 DebugLegendEntry { rgb: [90, 96, 108], label: "Finite (Clean)" },
+            ],
+            Self::ChemistryField => &[
+                DebugLegendEntry { rgb: [76, 168, 82], label: "Fuel (Grass)" },
+                DebugLegendEntry { rgb: [82, 48, 102], label: "Oil Slick" },
+                DebugLegendEntry { rgb: [28, 108, 218], label: "Water (Wet)" },
+                DebugLegendEntry { rgb: [182, 244, 255], label: "Frost / Ice" },
+                DebugLegendEntry { rgb: [255, 190, 56], label: "Fire / Heat" },
+                DebugLegendEntry { rgb: [24, 22, 24], label: "Char / Ash" },
+                DebugLegendEntry { rgb: [152, 224, 255], label: "Electric Arc" },
+                DebugLegendEntry { rgb: [112, 122, 136], label: "Metal Cond." },
             ],
             _ => &[],
         }
@@ -2917,9 +2938,9 @@ mod tests {
     #[test]
     fn extended_debug_view_and_render_debug_config_roundtrip_and_uniform_packing() {
         use std::collections::HashSet;
-        assert_eq!(DebugView::ALL.len(), 46);
+        assert_eq!(DebugView::ALL.len(), 47);
         let ids: HashSet<u32> = DebugView::ALL.iter().map(|v| *v as u32).collect();
-        assert_eq!(ids.len(), 46, "all DebugView discriminants must be unique");
+        assert_eq!(ids.len(), 47, "all DebugView discriminants must be unique");
 
         for &dv in &DebugView::ALL {
             assert!(!dv.label().is_empty());
@@ -2938,6 +2959,9 @@ mod tests {
         assert_eq!(DebugView::from_name("lighting_only"), Some(DebugView::LightingOnly));
         assert_eq!(DebugView::from_name("ev"), Some(DebugView::FalseColorExposure));
         assert_eq!(DebugView::from_name("nan"), Some(DebugView::NanInfDetector));
+        assert_eq!(DebugView::from_name("chemistry"), Some(DebugView::ChemistryField));
+        assert_eq!(DebugView::from_name("chem_field"), Some(DebugView::ChemistryField));
+        assert_eq!(DebugView::ChemistryField.legend().len(), 8);
 
         let mut cfg = RenderDebugConfig::default();
         assert!(cfg.is_default_clean());

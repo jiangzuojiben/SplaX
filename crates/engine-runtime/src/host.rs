@@ -9637,6 +9637,56 @@ impl EngineHost {
         }
     }
 
+    /// Upload the 8-channel chemistry diagnostic heatmap to `renderer` when
+    /// `DebugView::ChemistryField` is active (works live in Play mode and seeded on-the-fly in Edit mode).
+    pub(crate) fn sync_chemistry_debug_heatmap(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        eff_settings: &RenderSettings,
+    ) {
+        if eff_settings.debug_view != engine_render_config::render_settings::DebugView::ChemistryField {
+            return;
+        }
+        let world = self.active_world();
+        let Some(cid) = find_active_chemistry_entity(world) else {
+            self.renderer
+                .sync_chemistry_heatmap(device, queue, [0.0, 0.0], 0.25, 1, 1, None);
+            return;
+        };
+        let Some(e) = world.hecs_entity(cid) else {
+            self.renderer
+                .sync_chemistry_heatmap(device, queue, [0.0, 0.0], 0.25, 1, 1, None);
+            return;
+        };
+        let payload = world.ecs.get::<&EnvironmentFieldComp>(e).ok().map(|ef| {
+            if let Some(ref grid) = ef.runtime_grid {
+                let (w, h, rgba) = render_heatmap_rgba8(grid);
+                ([grid.origin_x(), grid.origin_z()], grid.cell_size(), w, h, rgba)
+            } else {
+                let mut cloned = (*ef).clone();
+                seed_env_field_from_world_terrain(world, &mut cloned);
+                let grid = cloned.ensure_grid();
+                let (w, h, rgba) = render_heatmap_rgba8(grid);
+                ([grid.origin_x(), grid.origin_z()], grid.cell_size(), w, h, rgba)
+            }
+        });
+        if let Some((origin_xz, cell_size, w, h, rgba)) = payload {
+            self.renderer.sync_chemistry_heatmap(
+                device,
+                queue,
+                origin_xz,
+                cell_size,
+                w,
+                h,
+                Some(&rgba),
+            );
+        } else {
+            self.renderer
+                .sync_chemistry_heatmap(device, queue, [0.0, 0.0], 0.25, 1, 1, None);
+        }
+    }
+
     /// Stage 6 (`RenderStage`): encode full RenderGraph WebGPU Pixel Gaussian Splat + UE5.9 PBR + GI pipeline.
     pub(crate) fn encode_render_stage(
         &mut self,
@@ -9654,6 +9704,7 @@ impl EngineHost {
         self.flush_dynamic_surfaces_and_videos(device, queue);
         self.sync_and_dispatch_gpu_terrain(device, queue, encoder, eff_cam.eye_position());
         self.sync_and_dispatch_gpu_water(device, queue, encoder, &eff_cam, &eff_settings);
+        self.sync_chemistry_debug_heatmap(device, queue, &eff_settings);
         self.sync_custom_render_passes(device, queue);
         let rtt_cams =
             engine_scene::scene_doc::resolve_rtt_cameras(self.active_world(), &eff_cam);
@@ -18968,7 +19019,7 @@ fn seed_env_field_from_flammable_voxels(world: &GameWorld, ef: &mut EnvironmentF
     }
 }
 
-fn seed_env_field_from_world_terrain(world: &GameWorld, ef: &mut EnvironmentFieldComp) {
+pub fn seed_env_field_from_world_terrain(world: &GameWorld, ef: &mut EnvironmentFieldComp) {
     if !ef.seed_from_scene_terrain {
         ef.ensure_grid();
         return;
