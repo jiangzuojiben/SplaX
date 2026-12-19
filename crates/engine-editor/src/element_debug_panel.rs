@@ -555,7 +555,7 @@ fn draw_reaction_orchestrator_tab(
     // - Narrow dock (`< 560px`, e.g. right-side Inspector pane): full-width 13-reaction quick-select strip
     //   on top + full-width inspector below so the reaction list is NEVER clipped or pushed off-screen.
     if avail_w >= 560.0 {
-        let list_w = (avail_w * 0.27).clamp(184.0, 236.0);
+        let list_w = (avail_w * 0.28).clamp(202.0, 250.0);
         let right_w = (avail_w - list_w - 14.0).max(260.0);
 
         ui.horizontal_top(|ui| {
@@ -755,7 +755,9 @@ fn draw_reaction_list_row(
                 ui.add_space(4.0);
                 if ui
                     .checkbox(&mut en, "")
-                    .on_hover_text(t("elem_debug.orch.enable_reaction") /* Enabled */)
+                    .on_hover_text(
+                        t("elem_debug.orch.enable_reaction_tip") /* Enable / Disable this reaction rule globally (unchecked reactions will not fire in gameplay) */,
+                    )
                     .changed()
                 {
                     cfg.reaction_spec_mut(kind).enabled = en;
@@ -929,6 +931,7 @@ fn draw_reaction_inspector_column(
                     )
                     .changed();
 
+                // Isolated zero-side-effect sandbox audition button (NEVER mutates main scene or locks scene switching!)
                 let preview_btn = egui::Button::new(
                     RichText::new(
                         t("elem_debug.orch.preview_btn") /* ▶ Preview FX & GAS */,
@@ -937,23 +940,31 @@ fn draw_reaction_inspector_column(
                     .strong()
                     .color(Color32::from_rgb(14, 18, 22)),
                 )
-                .fill(if is_playing {
-                    accent
-                } else {
-                    Color32::from_rgb(100, 108, 120)
-                });
+                .fill(accent);
                 if ui
                     .add(preview_btn)
                     .on_hover_text(
-                        t("elem_debug.orch.preview_tip") /* Immediately fires this reaction's full GAS effect, VFX, lightning arcs, micro-debris, blast, wind, audio & camera shake in Play mode (on selected entity or in front of the camera). */,
+                        t("elem_debug.orch.preview_tip") /* Safely replays this reaction with full VFX, GAS effects & SFX inside the isolated preview stage — never modifies your active scene or blocks scene switching. */,
                     )
                     .clicked()
                 {
-                    if is_playing {
-                        actions.preview_reaction = Some((kind, selected_entity));
-                    } else {
-                        actions.start_play = true;
+                    if !state.preview.popout_open {
+                        state.preview.embedded_open = true;
                     }
+                    state.preview.paused = false;
+                    state.preview.request_explicit_replay();
+                }
+                if is_playing
+                    && ui
+                        .small_button(
+                            t("elem_debug.orch.trigger_in_play_btn") /* ⚡ Trigger in Play Scene */,
+                        )
+                        .on_hover_text(
+                            t("elem_debug.orch.trigger_in_play_tip") /* Trigger this reaction directly on the selected entity (or in front of camera) inside the currently running Play scene. */,
+                        )
+                        .clicked()
+                {
+                    actions.preview_reaction = Some((kind, selected_entity));
                 }
                 if ui
                     .small_button(t("elem_debug.orch.reset_one") /* Reset Default */)
@@ -2934,7 +2945,11 @@ fn draw_small_tag(ui: &mut egui::Ui, text: &str, col: Color32) {
         .corner_radius(2.0)
         .inner_margin(egui::Margin::symmetric(4, 1))
         .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(text).size(9.5).color(col)).selectable(false));
+            ui.add(
+                egui::Label::new(RichText::new(text).size(9.5).color(col))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
+            );
         });
 }
 
@@ -3479,5 +3494,55 @@ mod tests {
         .expect("Conduct cell must be visible in Matrix tab");
         click_pos(&ctx, &mut dock, &mut viewer, screen, cell_rect.center());
         assert_eq!(viewer.state.selected_reaction, ReactionKind::Conduct);
+    }
+
+    #[test]
+    fn preview_button_never_starts_play_or_mutates_scene_and_defaults_to_rendered_view() {
+        let ctx = egui::Context::default();
+        let mut dock = DockState::new(vec![0usize]);
+        let mut viewer = DockElementViewer::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1040.0, 760.0));
+
+        assert_eq!(
+            viewer.state.preview.view_mode,
+            crate::element_preview::PreviewViewMode::Rendered
+        );
+
+        for _ in 0..3 {
+            run_frame(&ctx, &mut dock, &mut viewer, screen, Vec::new());
+        }
+        let initial_entities = viewer.world.entity_count();
+
+        let btn_rect = find_widget_rect_by_text(
+            &ctx,
+            &mut dock,
+            &mut viewer,
+            screen,
+            t("elem_debug.orch.preview_btn"),
+        )
+        .expect("Preview FX & GAS button must be visible");
+        click_pos(&ctx, &mut dock, &mut viewer, screen, btn_rect.center());
+
+        assert!(
+            !viewer.actions.start_play,
+            "Clicking Preview FX & GAS must NEVER silently enter Play mode on the main scene"
+        );
+        assert!(
+            viewer.actions.preview_reaction.is_none(),
+            "Clicking Preview FX & GAS in Edit mode must NOT dispatch live main-scene preview_reaction"
+        );
+        assert_eq!(
+            viewer.world.entity_count(),
+            initial_entities,
+            "Main scene entity count must remain untouched after previewing"
+        );
+
+        // Toggle view mode directly to AbstractLogic and verify clean rendering
+        viewer.state.preview.view_mode = viewer.state.preview.view_mode.toggle();
+        assert_eq!(
+            viewer.state.preview.view_mode,
+            crate::element_preview::PreviewViewMode::AbstractLogic
+        );
+        run_frame(&ctx, &mut dock, &mut viewer, screen, Vec::new());
     }
 }
