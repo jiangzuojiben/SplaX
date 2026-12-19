@@ -33,6 +33,13 @@ test('scene guides require the scene tests even without Rust changes', () => {
   }
 });
 
+test('scene documentation and CLI changes keep both checks regardless of order', () => {
+  const paths = ['README.md', 'Contents/scenes/demo.md', 'apps/cli/src/main.rs'];
+  const expected = { ...core, scenes: true };
+  assert.deepEqual(selectChecks(paths), expected);
+  assert.deepEqual(selectChecks(paths.reverse()), expected);
+});
+
 test('UI changes select the editor suite and mixed PRs take the union', () => {
   for (const path of ['assets/i18n/en_us/studio.json', 'apps/studio/src/main.rs',
     'apps/harness/src/main.rs', 'crates/engine-editor/src/i18n.rs', 'crates/engine-core/src/i18n.rs']) {

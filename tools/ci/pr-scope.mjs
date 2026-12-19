@@ -24,7 +24,7 @@ export function changedPaths(base, head, cwd = process.cwd()) {
 export function selectChecks(paths) {
   let core = false, scenes = false, editor = false;
   for (const path of paths) {
-    if (path.endsWith('.md')) continue;
+    if (ordinaryDocs.has(path)) continue;
     if (path === 'Contents/README.md' || path.startsWith('Contents/scenes/')) {
       scenes = true;
       continue;
