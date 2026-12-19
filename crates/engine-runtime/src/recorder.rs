@@ -2,7 +2,7 @@
 //! (`record_clip_deterministic`) integrated directly into `EngineHost`.
 
 use crate::host::EngineHost;
-use engine_core::render_settings::DebugView;
+use engine_render_config::render_settings::DebugView;
 use engine_render::recorder::{
     CapturedFrame, RecordingEncodeOptions, RecordingFormat, RecordingManifest, finalize_recording,
     preflight_format,

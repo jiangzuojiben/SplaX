@@ -10,7 +10,7 @@
 
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
-use engine_core::render_settings::FootprintShape;
+use engine_render_config::render_settings::FootprintShape;
 use engine_ecs::components::{EntityId, GlobalTransform};
 use engine_runtime::host::EngineHost;
 use engine_splat::paint::{

@@ -9,7 +9,7 @@
 use crate::theme;
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
 use engine_core::platform::RenderQualityTier;
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     GiTier, SortMode, StylizationPipelineMode, UpscalerMode,
 };
 use engine_runtime::host::EngineHost;
@@ -18,7 +18,7 @@ type CommandVec = Vec<(EngineCommand, Option<String>)>;
 
 fn emit_lighting_patch(
     commands: &mut CommandVec,
-    lighting: engine_core::render_settings::LightingSettings,
+    lighting: engine_render_config::render_settings::LightingSettings,
     coalesce: Option<&str>,
 ) {
     commands.push((
@@ -482,7 +482,7 @@ pub fn draw_graphics_settings_panel(
 #[cfg(test)]
 mod tests {
     use engine_command::command::RenderSettingsPatch;
-    use engine_core::render_settings::{RenderSettings, StylizationPipelineMode};
+    use engine_render_config::render_settings::{RenderSettings, StylizationPipelineMode};
 
     #[test]
     fn graphics_settings_patches_and_presets_roundtrip() {

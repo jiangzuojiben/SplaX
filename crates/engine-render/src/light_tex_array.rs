@@ -10,7 +10,7 @@
 
 use crate::dynamic_textures::{DynamicTexturePool, normalize_slot_name};
 use crate::graph::PhysicalId;
-use engine_core::render_ext::DynamicTextureFormat;
+use engine_render_config::render_ext::DynamicTextureFormat;
 
 pub const MAX_LIGHT_TEX_LAYERS: usize = 16;
 pub const LIGHT_TEX_DIM: u32 = 512;

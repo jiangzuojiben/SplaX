@@ -2,7 +2,7 @@
 
 use crate::theme;
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     DebugCompareMode, DebugQuadPreset, DebugView, DebugViewCategory, RenderDebugConfig,
     RenderSettings, RenderShowFlags,
 };

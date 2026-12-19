@@ -7,7 +7,7 @@
 //! - Exact CPU evaluation of SplaX's `ColorManagementSettings` (matching `combine_lut.wgsl` math)
 //!   to export standard `33^3` `.cube` 3D LUTs compatible with DaVinci Resolve, Nuke, Photoshop & UE5.
 
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     ColorGradingBand, ColorManagementSettings, CustomLutDomain, TonemapperKind, WorkingColorSpace,
 };
 use glam::{Mat3, Vec3};

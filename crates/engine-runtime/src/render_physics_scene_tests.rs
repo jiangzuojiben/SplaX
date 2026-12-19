@@ -1,6 +1,6 @@
 use crate::host::EngineHost;
 use engine_command::command::{CommandSource, EngineCommand, EngineQuery, RenderSettingsPatch};
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     DitherMode, ExposureMode, LightingSettings, PostProcessSettings, SortMode, VolSplatBlendMode,
 };
 use engine_ecs::components::Transform;
@@ -724,7 +724,7 @@ fn volumetric_procedural_shapes_and_multipass_gpu_safety() {
 
 #[test]
 fn clay_debug_view_strips_albedo_and_preserves_colored_lighting() {
-    use engine_core::render_settings::{DebugView, StylizationPipelineMode};
+    use engine_render_config::render_settings::{DebugView, StylizationPipelineMode};
     use engine_ecs::components::PointLightComp;
     use engine_splat::sdf::{CsgOp, SdfShape};
     use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
@@ -914,7 +914,7 @@ fn clay_debug_view_strips_albedo_and_preserves_colored_lighting() {
 
 #[test]
 fn m2_rtt_ui_and_video_sequence_dynamic_textures() {
-    use engine_core::render_ext::VideoSourceKind;
+    use engine_render_config::render_ext::VideoSourceKind;
     use engine_ecs::components::VideoSourceComp;
     use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
     use engine_scene::scene_doc::SceneDoc;
@@ -1095,7 +1095,7 @@ fn m2_rtt_ui_and_video_sequence_dynamic_textures() {
 
 #[test]
 fn m3_custom_rgraph_glyphoras_and_scanline_ca_and_dynamic_splat_patch() {
-    use engine_core::render_ext::{
+    use engine_render_config::render_ext::{
         CustomBindingRef, CustomBufDesc, CustomBufKind, CustomPassDesc, CustomPassKind,
         CustomRenderGraphSpec, CustomRenderHook, CustomTexDesc, CustomTexSize,
         CustomWorkgroupMode, DynamicTextureFormat,
@@ -1380,7 +1380,7 @@ return M
 
 #[test]
 fn m4_stylized_2_painterly_history_mixbox_pixel_rules_scanline_ca_and_iridescent_clouds() {
-    use engine_core::render_settings::{
+    use engine_render_config::render_settings::{
         ChromaticAberrationMode, LitEdgeMode, MaterialDitherRule, PainterlyBrushZone,
         PainterlyReliefLightMode, StylizationPipelineMode,
     };
@@ -1692,7 +1692,7 @@ fn m4_stylized_2_painterly_history_mixbox_pixel_rules_scanline_ca_and_iridescent
 
 #[test]
 fn v03_m2_dynamic_splat_frame0_no_race_anisotropic_quat_and_active_count() {
-    use engine_core::render_settings::FootprintShape;
+    use engine_render_config::render_settings::FootprintShape;
     use engine_ecs::components::{DynamicSplatComp, ScriptComp};
     use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
     use engine_scene::scene_doc::SceneDoc;
@@ -1880,7 +1880,7 @@ return M
 
 #[test]
 fn v03_m3_prefab_ref_expansion_and_zero_rebake_lighting_preset_shot_switch() {
-    use engine_core::render_settings::LightingAtmospherePreset;
+    use engine_render_config::render_settings::LightingAtmospherePreset;
     use engine_ecs::components::{PrefabRefComp, ScriptComp};
     use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
     use engine_scene::scene_doc::{PrefabBundle, SceneDoc, TRANSIENT_PREFAB_CHILD_TAG};
@@ -2123,7 +2123,7 @@ return M
 
 #[test]
 fn v03_m4_native_glyph_ascii_3dgs_stylization_and_custom_atlas() {
-    use engine_core::render_settings::{GlyphCharsetMode, GlyphColorMode, StylizationPipelineMode};
+    use engine_render_config::render_settings::{GlyphCharsetMode, GlyphColorMode, StylizationPipelineMode};
     use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
     use engine_scene::scene_doc::SceneDoc;
     use engine_splat::sdf::{CsgOp, SdfShape};
@@ -2302,7 +2302,7 @@ fn v03_m4_native_glyph_ascii_3dgs_stylization_and_custom_atlas() {
 #[test]
 fn v04_m1_volfog_start_distance_dir_cookie_and_pcss_soft_shadows() {
     use engine_core::camera::ProjectionMode;
-    use engine_core::render_settings::{
+    use engine_render_config::render_settings::{
         ShadowFilterMode, StylizationPipelineMode, TonemapperKind,
     };
     use engine_ecs::components::Transform;
@@ -2633,7 +2633,7 @@ fn v04_m2_per_splat_material_palette_and_sh1_3_view_dependent_eval() {
     use engine_assets::codecs::CoordSystem;
     use engine_assets::codecs::spz_codec::encode_spz_with_sh;
     use engine_core::camera::ProjectionMode;
-    use engine_core::render_settings::StylizationPipelineMode;
+    use engine_render_config::render_settings::StylizationPipelineMode;
     use engine_ecs::components::{DynamicSplatComp, SplatAssetRefComp};
     use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
     use engine_scene::scene_doc::SceneDoc;
@@ -2925,7 +2925,7 @@ return M
 fn v04_m3_motion_vectors_taa_fsr1_and_fsr2_temporal_upscaling() {
     use engine_core::camera::{OrbitCamera, ProjectionMode};
     use engine_core::palette::builtin_palettes;
-    use engine_core::render_settings::{AnimMode, RenderSettings, UpscalerMode};
+    use engine_render_config::render_settings::{AnimMode, RenderSettings, UpscalerMode};
     use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool};
     use engine_render::pipeline::SplatRenderer;
     use engine_splat::ShadingModel;
@@ -3201,7 +3201,7 @@ fn v04_m3_motion_vectors_taa_fsr1_and_fsr2_temporal_upscaling() {
 fn v04_m4_dof_physical_telephoto_and_tilt_shift_both_stages() {
     use engine_core::camera::{OrbitCamera, ProjectionMode};
     use engine_core::palette::builtin_palettes;
-    use engine_core::render_settings::{AnimMode, DofMode, DofStage, RenderSettings};
+    use engine_render_config::render_settings::{AnimMode, DofMode, DofStage, RenderSettings};
     use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool};
     use engine_render::pipeline::SplatRenderer;
     use engine_splat::ShadingModel;
@@ -3456,7 +3456,7 @@ fn v04_m4_dof_physical_telephoto_and_tilt_shift_both_stages() {
 fn custom_normal_semantic_motion_and_niagara_dust_motes_e2e() {
     use engine_assets::depth_to_splat::{DepthImportOptions, decode_depth_rgbd_extended_to_splats};
     use engine_assets::codecs::{AssetExportOptions, AssetFormat, export_world_buffer_to_path};
-    use engine_core::render_settings::{
+    use engine_render_config::render_settings::{
         DebugView, NormalMapProjection, NormalMapSpace, SemanticMotionKind,
     };
     use engine_ecs::components::SplatAssetRefComp;

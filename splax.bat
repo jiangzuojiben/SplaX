@@ -23,6 +23,26 @@ if errorlevel 1 (
 set "PROFILE=release"
 set "FORCE_BUILD=0"
 set "OFFLINE_FLAG=--offline"
+set "BUILD_ALL=0"
+set "SPLAX_LINKER_HINT=0"
+
+REM Auto-detect fast lld-link.exe on Windows MSVC without affecting CI or non-LLVM machines
+if "%CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER%"=="" (
+    where lld-link.exe >nul 2>&1
+    if not errorlevel 1 (
+        set "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe"
+    ) else if exist "C:\Program Files\LLVM\bin\lld-link.exe" (
+        set "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=C:\Program Files\LLVM\bin\lld-link.exe"
+    ) else (
+        for %%E in (Community Professional Enterprise BuildTools) do (
+            if "!CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER!"=="" (
+                if exist "C:\Program Files\Microsoft Visual Studio\2022\%%E\VC\Tools\Llvm\x64\bin\lld-link.exe" (
+                    set "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=C:\Program Files\Microsoft Visual Studio\2022\%%E\VC\Tools\Llvm\x64\bin\lld-link.exe"
+                )
+            )
+        )
+    )
+)
 
 if "%~1"=="" goto :menu
 
@@ -50,8 +70,8 @@ echo ============================================================
 echo   [1] Launch Studio (Release, auto-build if missing)
 echo   [2] Launch Studio + Living World Showcase (scenes\living_world.ron)
 echo   [3] Launch Player + Living World Showcase (Play Mode)
-echo   [4] Build Workspace (Release)
-echo   [5] Build Workspace (Debug)
+echo   [4] Build Desktop Apps (Release: studio / player / cli)
+echo   [5] Build Desktop Apps (Debug: studio / player / cli)
 echo   [6] Run Workspace Tests (single-threaded GPU safe)
 echo   [0] Exit
 echo ============================================================
@@ -96,6 +116,7 @@ goto :menu
 
 :cmd_build
 set "BUILD_PKG="
+set "BUILD_ALL=0"
 :parse_build_args
 if "%~1"=="" goto :run_cmd_build
 if /i "%~1"=="debug" (
@@ -108,6 +129,16 @@ if /i "%~1"=="debug" (
     set "PROFILE=release"
 ) else if /i "%~1"=="--online" (
     set "OFFLINE_FLAG="
+) else if /i "%~1"=="all" (
+    set "BUILD_ALL=1"
+) else if /i "%~1"=="--workspace" (
+    set "BUILD_ALL=1"
+) else if /i "%~1"=="splax-studio" (
+    set "BUILD_PKG=%BUILD_PKG% --bin splax-studio"
+) else if /i "%~1"=="splax-player" (
+    set "BUILD_PKG=%BUILD_PKG% --bin splax-player"
+) else if /i "%~1"=="splax" (
+    set "BUILD_PKG=%BUILD_PKG% --bin splax"
 ) else (
     set "BUILD_PKG=%BUILD_PKG% -p %~1"
 )
@@ -235,28 +266,47 @@ goto :collect_cli_args
 "%EXE_PATH%" %CLI_ARGS%
 exit /b %ERRORLEVEL%
 
-:do_build_workspace
-if /i "%PROFILE%"=="release" (
-    echo [Build] cargo build --release --workspace %OFFLINE_FLAG%
-    "%CARGO_BIN%" build --release --workspace %OFFLINE_FLAG%
+:print_linker_info
+if "%SPLAX_LINKER_HINT%"=="1" exit /b 0
+set "SPLAX_LINKER_HINT=1"
+if not "%CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER%"=="" (
+    echo [Linker] Using fast linker: %CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER%
 ) else (
-    echo [Build] cargo build --workspace %OFFLINE_FLAG%
-    "%CARGO_BIN%" build --workspace %OFFLINE_FLAG%
+    echo [Linker] Using default MSVC link.exe ^(tip: install LLVM `winget install LLVM.LLVM` to auto-enable lld-link for 3-5x faster linking^)
+)
+exit /b 0
+
+:do_build_workspace
+call :print_linker_info
+set "SCOPE_FLAG="
+if "%BUILD_ALL%"=="1" set "SCOPE_FLAG=--workspace"
+if /i "%PROFILE%"=="release" (
+    echo [Build] cargo build --release %SCOPE_FLAG% %OFFLINE_FLAG%
+    "%CARGO_BIN%" build --release %SCOPE_FLAG% %OFFLINE_FLAG%
+) else (
+    echo [Build] cargo build %SCOPE_FLAG% %OFFLINE_FLAG%
+    "%CARGO_BIN%" build %SCOPE_FLAG% %OFFLINE_FLAG%
 )
 exit /b %ERRORLEVEL%
 
 :do_build_single
+call :print_linker_info
 set "PKG_NAME=%~1"
+set "TARGET_FLAG=-p %PKG_NAME%"
+if /i "%PKG_NAME%"=="splax-studio" set "TARGET_FLAG=--bin splax-studio"
+if /i "%PKG_NAME%"=="splax-player" set "TARGET_FLAG=--bin splax-player"
+if /i "%PKG_NAME%"=="splax" set "TARGET_FLAG=--bin splax"
 if /i "%PROFILE%"=="release" (
-    echo [Build] cargo build --release -p %PKG_NAME% %OFFLINE_FLAG%
-    "%CARGO_BIN%" build --release -p %PKG_NAME% %OFFLINE_FLAG%
+    echo [Build] cargo build --release %TARGET_FLAG% %OFFLINE_FLAG%
+    "%CARGO_BIN%" build --release %TARGET_FLAG% %OFFLINE_FLAG%
 ) else (
-    echo [Build] cargo build -p %PKG_NAME% %OFFLINE_FLAG%
-    "%CARGO_BIN%" build -p %PKG_NAME% %OFFLINE_FLAG%
+    echo [Build] cargo build %TARGET_FLAG% %OFFLINE_FLAG%
+    "%CARGO_BIN%" build %TARGET_FLAG% %OFFLINE_FLAG%
 )
 exit /b %ERRORLEVEL%
 
 :do_build_packages
+call :print_linker_info
 set "PKG_FLAGS=%~1"
 if /i "%PROFILE%"=="release" (
     echo [Build] cargo build --release %PKG_FLAGS% %OFFLINE_FLAG%
@@ -275,7 +325,7 @@ echo   (no args)                   Open interactive build ^& launch menu
 echo   studio [scene.ron] [opts]   Launch splax-studio.exe (auto-builds if missing)
 echo   player [scene.ron] [opts]   Launch splax-player.exe (default: scenes\living_world.ron)
 echo   cli ^<args...^>               Run splax.exe with workspace root as CWD
-echo   build [release^|debug] [pkg] Build workspace or specific crate(s)
+echo   build [release^|debug] [all^|pkg...]  Build desktop apps (default), all workspace crates, or specific crate(s)
 echo   test [args...]              Run workspace tests (default: -- --test-threads=1)
 echo   help                        Show this help message
 echo.
@@ -290,4 +340,6 @@ echo   splax.bat studio scenes\living_world.ron --build
 echo   splax.bat player scenes\living_world.ron
 echo   splax.bat cli pcg biomes
 echo   splax.bat build release
+echo   splax.bat build release splax-studio
+echo   splax.bat build release all
 exit /b 0

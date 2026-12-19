@@ -5,7 +5,7 @@ use engine_core::lighting::{
     SceneAreaLight, SceneLightingInput, SceneLocalLight, compute_sky_l2_sh,
     srgb_f32_to_linear_clamped,
 };
-use engine_core::render_settings::RenderSettings;
+use engine_render_config::render_settings::RenderSettings;
 use glam::{Mat4, Vec3, Vec4};
 
 /// 6-plane world-space camera frustum extracted via Gribb-Hartmann from `view_proj`

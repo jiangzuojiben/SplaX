@@ -4,7 +4,7 @@
 
 use crate::host::EngineHost;
 use engine_chemistry::EnvironmentFieldComp;
-use engine_core::render_settings::SortMode;
+use engine_render_config::render_settings::SortMode;
 use engine_curve::SplineSweepComp;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{

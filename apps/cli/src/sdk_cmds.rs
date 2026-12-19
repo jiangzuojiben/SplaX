@@ -9,7 +9,7 @@
 
 use engine_assets::asset_server::{AssetByteSource, AssetServer};
 use engine_assets::codecs::{AssetExportOptions, AssetFormat, export_splats_to_path};
-use engine_core::render_settings::{AnimMode, FootprintShape};
+use engine_render_config::render_settings::{AnimMode, FootprintShape};
 use engine_ecs::components::{CsgGroupComp, DynamicSplatComp, EntityId, ScriptComp, SplatAssetRefComp, Tags};
 use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
 use engine_runtime::ui_bridge::{find_clickable_ui_node, inspect_world_ui, set_world_ui_text};

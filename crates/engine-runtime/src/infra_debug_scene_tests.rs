@@ -552,7 +552,7 @@ fn infra_splaxpak_cooked_bundle_and_user_save_roundtrip() {
 #[test]
 fn splaxpak_loads_external_glb_ply_vox_cvol_without_disk_files() {
     use engine_assets::codecs::{AssetExportOptions, AssetFormat, export_splats_to_bytes};
-    use engine_core::render_settings::{AnimMode, FootprintShape};
+    use engine_render_config::render_settings::{AnimMode, FootprintShape};
     use engine_ecs::components::{DirectionalLightComp, SplatAssetRefComp};
     use engine_splat::types::SplatGpu;
     use engine_volume::{

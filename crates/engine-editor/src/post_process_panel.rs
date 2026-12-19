@@ -6,7 +6,7 @@
 //! with strict toggle/mode conditional visibility.
 
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     BUILTIN_BLOOM_KERNELS, BloomFftSize, BloomSpace, ChromaticAberrationMode, ColorGradingBand,
     CustomLutDomain, DEFAULT_BLOOM_KERNEL_ASSET, DofMode, DofStage, ExposureMode,
     StylizationPipelineMode, TonemapperKind, UpscalerMode, WorkingColorSpace,

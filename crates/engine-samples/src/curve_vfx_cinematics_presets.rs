@@ -11,7 +11,7 @@ use engine_cinematics::{
     VirtualCameraComp,
 };
 use engine_core::camera::ProjectionMode;
-use engine_core::render_settings::FootprintShape;
+use engine_render_config::render_settings::FootprintShape;
 use engine_curve::{
     ColorGradient, ControlPoint, Curve1D, CurveKind, Easing, FrameMode, GradientStop, Spline3D,
     SplineComp, SplineFollowerComp, SplineLoopMode, SplineSweepComp, SweepProfile,

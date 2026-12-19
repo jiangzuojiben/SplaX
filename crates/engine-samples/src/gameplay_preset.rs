@@ -5,7 +5,7 @@ use engine_anim::{
 };
 use engine_chemistry::{EnvironmentFieldComp, EnvironmentFieldConfig};
 use engine_core::camera::ProjectionMode;
-use engine_core::render_settings::FootprintShape;
+use engine_render_config::render_settings::FootprintShape;
 use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
 use engine_ecs::components::{
     CameraComp, DirectionalLightComp, PointLightComp, ScriptComp, SkyLightComp, Transform,

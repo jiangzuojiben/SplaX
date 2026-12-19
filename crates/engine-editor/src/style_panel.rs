@@ -4,7 +4,7 @@
 //! 3DGS Splat & SH base controls, strictly mode-gated stylization sections, and Palette & Color Ramps.
 
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     DitherMode, EdgeSupersampleMode, FootprintShape, GlyphCharsetMode, GlyphColorMode,
     PainterlyMedium, PainterlyReliefLightMode, StylizationPipelineMode,
 };

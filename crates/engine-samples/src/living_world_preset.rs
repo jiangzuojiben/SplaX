@@ -1,6 +1,6 @@
 use engine_scene::scene_doc::spawn_compiled_world_plan;
 use engine_core::camera::ProjectionMode;
-use engine_core::render_settings::FootprintShape;
+use engine_render_config::render_settings::FootprintShape;
 use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
 use engine_ecs::components::{
     CameraComp, DirectionalLightComp, MpmBodyComp, MpmMaterialKind, ParticleVolumeComp, Transform,

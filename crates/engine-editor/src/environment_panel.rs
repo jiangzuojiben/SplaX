@@ -6,7 +6,7 @@
 
 use crate::theme;
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_core::render_settings::{GiTier, ShadowFilterMode, VolSplatBlendMode};
+use engine_render_config::render_settings::{GiTier, ShadowFilterMode, VolSplatBlendMode};
 use engine_ecs::components::{DirectionalLightComp, EntityId, SkyLightComp, Transform};
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
 use engine_runtime::host::EngineHost;

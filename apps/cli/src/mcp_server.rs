@@ -1464,7 +1464,7 @@ fn dispatch_mcp_tool(ctx: &mut McpServerContext, name: &str, args: &Value) -> Re
                         renderer.set_external_cube_lut(&gpu.queue, &eff_settings.color.custom_lut_uri, Some(&lut));
                     }
                 }
-                eff_settings.debug_view = engine_core::render_settings::DebugView::Final;
+                eff_settings.debug_view = engine_render_config::render_settings::DebugView::Final;
                 let (fw, fh, rgba) = renderer.render_frame_to_rgba8(
                     &gpu.device,
                     &gpu.queue,
@@ -1509,7 +1509,7 @@ fn dispatch_mcp_tool(ctx: &mut McpServerContext, name: &str, args: &Value) -> Re
                         renderer.set_external_cube_lut(&gpu.queue, &eff_settings.color.custom_lut_uri, Some(&lut));
                     }
                 }
-                eff_settings.debug_view = engine_core::render_settings::DebugView::Final;
+                eff_settings.debug_view = engine_render_config::render_settings::DebugView::Final;
                 let (fw, fh, rgba) = renderer.render_frame_to_rgba8(
                     &gpu.device,
                     &gpu.queue,
@@ -1524,7 +1524,7 @@ fn dispatch_mcp_tool(ctx: &mut McpServerContext, name: &str, args: &Value) -> Re
                     &gpu.device,
                     &gpu.queue,
                     &eff_settings,
-                    engine_core::render_settings::DebugView::NanInfDetector,
+                    engine_render_config::render_settings::DebugView::NanInfDetector,
                     1,
                 );
                 let rep = engine_render::observability::evaluate_color_grading_qc(
@@ -1571,8 +1571,8 @@ fn dispatch_mcp_tool(ctx: &mut McpServerContext, name: &str, args: &Value) -> Re
                         let domain = args
                             .get("domain")
                             .and_then(|v| v.as_str())
-                            .and_then(engine_core::render_settings::CustomLutDomain::parse_str)
-                            .unwrap_or(engine_core::render_settings::CustomLutDomain::SrgbDisplay);
+                            .and_then(engine_render_config::render_settings::CustomLutDomain::parse_str)
+                            .unwrap_or(engine_render_config::render_settings::CustomLutDomain::SrgbDisplay);
                         let policy = ctx.offline_policy(false, false);
                         let mut bus = std::mem::take(&mut ctx.offline_bus);
                         let res = (|| {

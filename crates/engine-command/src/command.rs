@@ -1,7 +1,7 @@
 use engine_anim::{AnimParamValue, BoneMask, LayerBlendMode};
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_core::dirty::DirtyFlags;
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     ColorManagementSettings, DebugView, DitherMode, EdgeSupersampleMode, FootprintShape,
     GlyphAsciiSettings, LightingSettings, PainterlySettings, PostProcessSettings, RenderSettings,
     SortMode, StylizationPipelineMode,
@@ -136,14 +136,14 @@ pub struct RenderSettingsPatch {
     pub lighting: Option<LightingSettings>,
     pub color: Option<ColorManagementSettings>,
     pub post: Option<PostProcessSettings>,
-    pub volume: Option<engine_core::render_settings::VolumeSettings>,
-    pub volumetric_fog: Option<engine_core::render_settings::VolumetricFogSettings>,
+    pub volume: Option<engine_render_config::render_settings::VolumeSettings>,
+    pub volumetric_fog: Option<engine_render_config::render_settings::VolumetricFogSettings>,
     #[serde(default)]
     pub painterly: Option<PainterlySettings>,
     #[serde(default)]
     pub glyph_ascii: Option<GlyphAsciiSettings>,
     #[serde(default)]
-    pub debug_config: Option<engine_core::render_settings::RenderDebugConfig>,
+    pub debug_config: Option<engine_render_config::render_settings::RenderDebugConfig>,
     #[serde(default)]
     pub sh_max_degree: Option<u8>,
     #[serde(default)]

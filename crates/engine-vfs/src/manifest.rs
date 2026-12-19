@@ -1,4 +1,4 @@
-use engine_core::render_settings::RenderSettings;
+use engine_render_config::render_settings::RenderSettings;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

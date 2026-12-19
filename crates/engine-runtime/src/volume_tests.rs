@@ -6,7 +6,7 @@ use std::path::PathBuf;
     #[test]
     fn phase6_smolder_showcase_and_gas_smoke_grenade_los_blocking() {
         use engine_command::command::{EngineQuery, RenderSettingsPatch};
-        use engine_core::render_settings::{VolumeSettings, VolumetricFogSettings};
+        use engine_render_config::render_settings::{VolumeSettings, VolumetricFogSettings};
         use engine_gas::{AbilitySystemComp, GameplayTag};
 
         let gpu = match GpuContext::new_headless() {
@@ -166,7 +166,7 @@ use std::path::PathBuf;
     #[test]
     fn phase_d_dual_track_showcase_mpm_smoke_and_gaussian_cloud_comparison() {
         use engine_command::command::RenderSettingsPatch;
-        use engine_core::render_settings::{DebugView, VolSplatBlendMode};
+        use engine_render_config::render_settings::{DebugView, VolSplatBlendMode};
 
         let gpu = match GpuContext::new_headless() {
             Ok(g) => g,

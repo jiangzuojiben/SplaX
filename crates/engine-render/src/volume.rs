@@ -4,7 +4,7 @@
 use crate::lighting::GpuLight;
 use crate::volume_sim::SceneVolumeForce;
 use bytemuck::{Pod, Zeroable};
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     DebugView, RenderSettings, VolSplatBlendMode, VolumeSettings,
     VolumeStylizeMode, VolumetricFogSettings,
 };

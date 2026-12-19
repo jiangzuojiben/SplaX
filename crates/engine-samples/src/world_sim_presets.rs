@@ -1,7 +1,7 @@
 use crate::blueprint::{SampleBlueprint, spawn_sample};
 use engine_chemistry::{EnvironmentFieldComp, EnvironmentFieldConfig};
 use engine_core::camera::{OrbitCamera, ProjectionMode};
-use engine_core::render_settings::{FootprintShape, RenderSettings, StylizationPipelineMode};
+use engine_render_config::render_settings::{FootprintShape, RenderSettings, StylizationPipelineMode};
 use engine_destruct::{
     AnchorPolicy, DestructibleVoxelComp, VoxelMaterialKind, VoxelRecipe, VoxelVolume,
 };

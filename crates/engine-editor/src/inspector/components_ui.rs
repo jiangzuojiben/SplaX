@@ -9,8 +9,8 @@ use engine_audio::{
 use engine_chemistry::{ElementKind, EnvironmentFieldComp};
 use engine_command::command::EngineCommand;
 use engine_core::camera::ProjectionMode;
-use engine_core::render_ext::VideoSourceKind;
-use engine_core::render_settings::{
+use engine_render_config::render_ext::VideoSourceKind;
+use engine_render_config::render_settings::{
     AnimMode, FootprintShape, NormalMapProjection, NormalMapSpace, SemanticMotionKind,
     VolumeStylizeMode,
 };
@@ -312,7 +312,7 @@ impl ComponentInspector for SplatAssetRefInspector {
                     )
                     .pick_file()
                 {
-                    sa.asset = engine_core::render_settings::AssetId::INVALID;
+                    sa.asset = engine_render_config::render_settings::AssetId::INVALID;
                     sa.source_uri = Some(p.display().to_string());
                     changed = true;
                     discrete = true;
@@ -370,7 +370,7 @@ impl ComponentInspector for SplatAssetRefInspector {
                 .changed()
             {
                 sa.import_res = if has_res { Some(0.08) } else { None };
-                sa.asset = engine_core::render_settings::AssetId::INVALID;
+                sa.asset = engine_render_config::render_settings::AssetId::INVALID;
                 changed = true;
                 discrete = true;
             }
@@ -384,7 +384,7 @@ impl ComponentInspector for SplatAssetRefInspector {
                     )
                     .changed()
                 {
-                    sa.asset = engine_core::render_settings::AssetId::INVALID;
+                    sa.asset = engine_render_config::render_settings::AssetId::INVALID;
                     changed = true;
                 }
             }
@@ -397,7 +397,7 @@ impl ComponentInspector for SplatAssetRefInspector {
                 .changed()
             {
                 sa.max_splats = if has_cap { Some(50_000) } else { None };
-                sa.asset = engine_core::render_settings::AssetId::INVALID;
+                sa.asset = engine_render_config::render_settings::AssetId::INVALID;
                 changed = true;
                 discrete = true;
             }
@@ -406,7 +406,7 @@ impl ComponentInspector for SplatAssetRefInspector {
                     .add(egui::DragValue::new(cap).speed(500.0).range(256..=500_000))
                     .changed()
                 {
-                    sa.asset = engine_core::render_settings::AssetId::INVALID;
+                    sa.asset = engine_render_config::render_settings::AssetId::INVALID;
                     changed = true;
                 }
             }
@@ -416,7 +416,7 @@ impl ComponentInspector for SplatAssetRefInspector {
             .on_hover_text("Apply Ink/SplaX crisp pixel-art disc footprints when importing triangle meshes")
             .changed()
         {
-            sa.asset = engine_core::render_settings::AssetId::INVALID;
+            sa.asset = engine_render_config::render_settings::AssetId::INVALID;
             mat_footprint_override = Some(if sa.stylize_pixel {
                 FootprintShape::HardDisc
             } else {
@@ -432,7 +432,7 @@ impl ComponentInspector for SplatAssetRefInspector {
             .changed()
         {
             sa.anisotropic_fit = Some(aniso);
-            sa.asset = engine_core::render_settings::AssetId::INVALID;
+            sa.asset = engine_render_config::render_settings::AssetId::INVALID;
             changed = true;
             discrete = true;
         }
@@ -444,7 +444,7 @@ impl ComponentInspector for SplatAssetRefInspector {
                 .changed()
             {
                 sa.unit_scale = if (us - 1.0).abs() > 1e-4 { Some(us) } else { None };
-                sa.asset = engine_core::render_settings::AssetId::INVALID;
+                sa.asset = engine_render_config::render_settings::AssetId::INVALID;
                 changed = true;
             }
         });
@@ -462,7 +462,7 @@ impl ComponentInspector for SplatAssetRefInspector {
             ] {
                 if ui.selectable_label(cur_piv == key, lbl).clicked() {
                     sa.pivot_mode = if key == "keep_origin" { None } else { Some(key.to_string()) };
-                    sa.asset = engine_core::render_settings::AssetId::INVALID;
+                    sa.asset = engine_render_config::render_settings::AssetId::INVALID;
                     changed = true;
                     discrete = true;
                 }
@@ -474,7 +474,7 @@ impl ComponentInspector for SplatAssetRefInspector {
             for (key, lbl) in [("auto", "Auto"), ("y_up", "Y-Up"), ("z_up", "Z-Up")] {
                 if ui.selectable_label(cur_up == key, lbl).clicked() {
                     sa.up_axis = if key == "auto" { None } else { Some(key.to_string()) };
-                    sa.asset = engine_core::render_settings::AssetId::INVALID;
+                    sa.asset = engine_render_config::render_settings::AssetId::INVALID;
                     changed = true;
                     discrete = true;
                 }
@@ -1890,8 +1890,8 @@ impl ComponentInspector for PixelMaterialInspector {
                     .selected_text(format!("{:?}", m.vol_stylize_mode))
                     .show_ui(ui, |ui| {
                         for sm in [
-                            engine_core::render_settings::VolumeStylizeMode::SceneDefault,
-                            engine_core::render_settings::VolumeStylizeMode::Pixelized,
+                            engine_render_config::render_settings::VolumeStylizeMode::SceneDefault,
+                            engine_render_config::render_settings::VolumeStylizeMode::Pixelized,
                         ] {
                             changed |= ui
                                 .selectable_value(&mut m.vol_stylize_mode, sm, format!("{sm:?}"))
@@ -1947,7 +1947,7 @@ impl ComponentInspector for PixelMaterialInspector {
             egui::ComboBox::from_id_salt(("mat_dither_rule", id.0))
                 .selected_text(m.pixel_dither.label())
                 .show_ui(ui, |ui| {
-                    for rule in engine_core::render_settings::MaterialDitherRule::ALL {
+                    for rule in engine_render_config::render_settings::MaterialDitherRule::ALL {
                         changed |= ui
                             .selectable_value(&mut m.pixel_dither, rule, rule.label())
                             .changed();
@@ -1964,13 +1964,13 @@ impl ComponentInspector for PixelMaterialInspector {
             egui::ComboBox::from_id_salt(("mat_lit_edge", id.0))
                 .selected_text(m.lit_edge_mode.label())
                 .show_ui(ui, |ui| {
-                    for lm in engine_core::render_settings::LitEdgeMode::ALL {
+                    for lm in engine_render_config::render_settings::LitEdgeMode::ALL {
                         changed |= ui
                             .selectable_value(&mut m.lit_edge_mode, lm, lm.label())
                             .changed();
                     }
                 });
-            if m.lit_edge_mode != engine_core::render_settings::LitEdgeMode::Off {
+            if m.lit_edge_mode != engine_render_config::render_settings::LitEdgeMode::Off {
                 ui.horizontal(|ui| {
                     ui.label("Edge Warm Color");
                     changed |= ui.color_edit_button_srgb(&mut m.lit_edge_color).changed();

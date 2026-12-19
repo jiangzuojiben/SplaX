@@ -7,7 +7,7 @@
 
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
 use engine_command::{is_lighting_entity_in_world, is_lookdev_probe_in_world};
-use engine_core::render_settings::RenderSettings;
+use engine_render_config::render_settings::RenderSettings;
 use engine_ecs::world::{EntityBlueprint, GameWorld};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

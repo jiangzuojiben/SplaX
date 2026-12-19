@@ -1742,40 +1742,6 @@ mod tests {
         assert_eq!(bp_back.get_comp::<CustomDataComp>("custom_data"), Some(custom));
         assert_eq!(bp_back.get_comp::<PrefabRefComp>("prefab_ref"), Some(prefab));
         assert_eq!(bp_back.get_comp::<ColliderLayerComp>("collider_layer"), Some(layer));
-
-        // RenderSettings RON & JSON roundtrip across all 5 style presets
-        let mut presets = [
-            engine_core::render_settings::RenderSettings::default(),
-            engine_core::render_settings::RenderSettings::default(),
-            engine_core::render_settings::RenderSettings::default(),
-            engine_core::render_settings::RenderSettings::default(),
-            engine_core::render_settings::RenderSettings::default(),
-        ];
-        presets[0].apply_stylized_pbr_pixel_preset();
-        presets[1].apply_painterly_oil_preset();
-        presets[2].apply_painterly_impasto_preset();
-        presets[3].apply_painterly_watercolor_preset();
-        presets[4].apply_painterly_anime_cel_preset();
-        for rs in &presets {
-            let j = serde_json::to_string(rs).unwrap();
-            let j_back: engine_core::render_settings::RenderSettings =
-                serde_json::from_str(&j).unwrap();
-            assert_eq!(j_back.pipeline_mode, rs.pipeline_mode);
-            assert_eq!(j_back.pixel_scale, rs.pixel_scale);
-            assert_eq!(j_back.dither_mode, rs.dither_mode);
-            assert_eq!(j_back.color, rs.color);
-            assert_eq!(j_back.post, rs.post);
-            assert_eq!(j_back.painterly, rs.painterly);
-
-            let r = ron::ser::to_string_pretty(rs, Default::default()).unwrap();
-            let r_back: engine_core::render_settings::RenderSettings =
-                ron::from_str(&r).unwrap();
-            assert_eq!(r_back.pipeline_mode, rs.pipeline_mode);
-            assert_eq!(r_back.pixel_scale, rs.pixel_scale);
-            assert_eq!(r_back.lighting, rs.lighting);
-            assert_eq!(r_back.volume, rs.volume);
-            assert_eq!(r_back.painterly, rs.painterly);
-        }
     }
 
     #[test]

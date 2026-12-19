@@ -1651,7 +1651,7 @@ mod tests {
     fn grading_author_scope_locks_geometry_and_lights_and_only_permits_color_and_post() {
         use crate::bus::{CommandBus, EngineState};
         use crate::command::{CommandSource, EngineCommand, RenderSettingsPatch};
-        use engine_core::render_settings::{ColorManagementSettings, PostProcessSettings, TonemapperKind};
+        use engine_render_config::render_settings::{ColorManagementSettings, PostProcessSettings, TonemapperKind};
         use engine_ecs::world::EntityBlueprint;
         use std::collections::BTreeMap;
 

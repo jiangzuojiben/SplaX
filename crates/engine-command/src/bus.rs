@@ -6,7 +6,7 @@ use engine_chemistry::{ElementKind, EnvironmentFieldComp, step_environment_field
 use engine_core::camera::OrbitCamera;
 use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_core::palette::{PalettePreset, builtin_palettes};
-use engine_core::render_settings::RenderSettings;
+use engine_render_config::render_settings::RenderSettings;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
     CameraComp, ClothSheetComp, DirectionalLightComp, EntityId, GlobalTransform,
@@ -3616,7 +3616,7 @@ fn find_terrain_entity_at(world: &GameWorld, world_x: f32, world_z: f32) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::render_settings::FootprintShape;
+    use engine_render_config::render_settings::FootprintShape;
     use engine_ecs::components::Transform;
     use engine_ecs::world::EntityBlueprint;
     use engine_splat::sdf::{CsgOp, SdfShape};

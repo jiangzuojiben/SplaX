@@ -1978,7 +1978,7 @@ pub fn run_color_offline(
                     renderer.set_external_cube_lut(&gpu.queue, &eff_settings.color.custom_lut_uri, Some(&lut));
                 }
             }
-            eff_settings.debug_view = engine_core::render_settings::DebugView::Final;
+            eff_settings.debug_view = engine_render_config::render_settings::DebugView::Final;
             let (fw, fh, rgba) = renderer.render_frame_to_rgba8(
                 &gpu.device,
                 &gpu.queue,
@@ -2019,7 +2019,7 @@ pub fn run_color_offline(
                     renderer.set_external_cube_lut(&gpu.queue, &eff_settings.color.custom_lut_uri, Some(&lut));
                 }
             }
-            eff_settings.debug_view = engine_core::render_settings::DebugView::Final;
+            eff_settings.debug_view = engine_render_config::render_settings::DebugView::Final;
             let (fw, fh, rgba) = renderer.render_frame_to_rgba8(
                 &gpu.device,
                 &gpu.queue,
@@ -2034,7 +2034,7 @@ pub fn run_color_offline(
                 &gpu.device,
                 &gpu.queue,
                 &eff_settings,
-                engine_core::render_settings::DebugView::NanInfDetector,
+                engine_render_config::render_settings::DebugView::NanInfDetector,
                 1,
             );
             let cfg = engine_render::observability::ColorGradingQcConfig {
@@ -2117,7 +2117,7 @@ pub fn run_color_offline(
                 let mut state = load_offline_state_with_project(project, scene, preset)?;
                 state.settings.color.custom_lut_uri = p.to_string();
                 state.settings.color.custom_lut_intensity = intensity.clamp(0.0, 1.0);
-                if let Some(d) = engine_core::render_settings::CustomLutDomain::parse_str(domain) {
+                if let Some(d) = engine_render_config::render_settings::CustomLutDomain::parse_str(domain) {
                     state.settings.color.custom_lut_domain = d;
                 }
                 let saved = save_offline_if_needed(&state, scene, in_place, out_scene)?;

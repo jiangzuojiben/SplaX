@@ -8,7 +8,7 @@
 //! without ever touching geometry or 3D lights!
 
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_core::render_settings::{
+use engine_render_config::render_settings::{
     ColorManagementSettings, PostProcessSettings, RenderSettings,
 };
 use schemars::JsonSchema;

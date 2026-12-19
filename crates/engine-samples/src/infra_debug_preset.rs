@@ -1,6 +1,6 @@
 use crate::blueprint::{SampleBlueprint, spawn_sample};
 use engine_core::camera::ProjectionMode;
-use engine_core::render_settings::FootprintShape;
+use engine_render_config::render_settings::FootprintShape;
 use engine_ecs::components::{
     CameraComp, ColliderLayerComp, CustomDataComp, DirectionalLightComp, PointLightComp,
     PrefabRefComp, ScriptComp, ScriptValue, SkyLightComp, Transform,

@@ -4,7 +4,7 @@
 
 use crate::ui_bridge::build_dirty_world_ui_rtt_batches;
 use engine_assets::asset_server::AssetServer;
-use engine_core::render_ext::VideoSourceKind;
+use engine_render_config::render_ext::VideoSourceKind;
 use engine_ecs::components::{
     EffectiveActive, EntityId, RectLightComp, SpotLightComp, VideoSourceComp,
 };
