@@ -831,6 +831,44 @@ impl AssetServer {
         removed_ids
     }
 
+    /// Invalidate ALL external disk/VFS-backed cached assets (3DGS/Mesh URIs, `.cvol` volumes,
+    /// external destructible voxel meshes, and cached load diagnostics) while keeping purely
+    /// in-memory procedural SDF bakes intact. Used by Studio's Unity-style `Ctrl+R` Refresh.
+    pub fn invalidate_all_disk_assets(&mut self) -> usize {
+        let mut removed_ids: Vec<AssetId> = Vec::new();
+        for (_, id) in self.uri_opts_index.drain() {
+            if !removed_ids.contains(&id) {
+                removed_ids.push(id);
+            }
+        }
+        for (_, id) in self.uri_index.drain() {
+            if !removed_ids.contains(&id) {
+                removed_ids.push(id);
+            }
+        }
+        for id in &removed_ids {
+            self.assets.remove(id);
+        }
+        let vol_count = self.volume_uri_cache.len();
+        self.volume_uri_cache.clear();
+        let vox_count = self.destruct_voxel_cache.len();
+        self.destruct_voxel_cache.clear();
+        self.load_errors.clear();
+        removed_ids.len() + vol_count + vox_count
+    }
+
+    /// Clear cached procedural bakes (e.g. when external image-backed `SpriteExtrudeComp` textures
+    /// changed on disk during a full project asset refresh).
+    pub fn invalidate_procedural_cache(&mut self) -> usize {
+        let mut removed = 0usize;
+        for (_, id) in self.proc_hash_index.drain() {
+            if self.assets.remove(&id).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// Force-reload an external asset URI from disk/VFS with the specified `AssetImportOptions`.
     pub fn reload_uri(
         &mut self,
@@ -948,5 +986,39 @@ mod tests {
         });
         assert_eq!(a1, a2);
         assert_eq!(server.bake_count(), 1);
+    }
+
+    #[test]
+    fn invalidate_all_disk_assets_evicts_uri_entries_and_errors_but_keeps_procedural_cache() {
+        let mut server = AssetServer::new();
+        let splat = SplatGpu::new(
+            Vec3::ZERO,
+            1.0,
+            [0.01, 0.0, 0.0, 0.01, 0.0, 0.01],
+            [200, 200, 200],
+            0,
+            1,
+            FootprintShape::HardDisc,
+            0,
+            Vec3::Y,
+            AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let proc_id = server.get_or_bake_procedural(0x1122_3344, "Proc", || vec![splat]);
+        let ext_id = server.insert_raw(
+            "ExternalProp",
+            Some("res://assets/prop.spxg2".into()),
+            vec![splat],
+        );
+        server.uri_index.insert("res://assets/prop.spxg2".into(), ext_id);
+        server.record_load_error("res://assets/missing.glb", "not found".into());
+
+        let cleared = server.invalidate_all_disk_assets();
+        assert!(cleared >= 1);
+        assert!(server.get(ext_id).is_none(), "disk URI asset must be evicted");
+        assert!(server.get(proc_id).is_some(), "pure procedural SDF bake must remain cached");
+        assert!(server.last_load_error("res://assets/missing.glb").is_none());
     }
 }
