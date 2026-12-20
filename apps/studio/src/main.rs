@@ -1,6 +1,9 @@
 mod splash;
 
 use engine_command::command::{CommandSource, EngineCommand};
+use engine_editor::i18n::{
+    UiLanguage, current_language, init_language_from_disk, t, tf,
+};
 use engine_editor::shell::EditorShell;
 use engine_editor::viewport::EditorViewport;
 use engine_gpu::context::GpuContext;
@@ -24,7 +27,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
-const STUDIO_WINDOW_TITLE: &str = "SplaX Studio — Agent-Native Pixel Gaussian Splat Engine";
+fn studio_window_title() -> &'static str {
+    t("studio.window_title") /* SplaX Studio — Agent-Native Pixel Gaussian Splat Engine */
+}
 const STUDIO_DEFAULT_LOGICAL_WIDTH: f64 = 1440.0;
 const STUDIO_DEFAULT_LOGICAL_HEIGHT: f64 = 860.0;
 const SPLASH_MIN_DISPLAY_SECS: f32 = 0.25;
@@ -111,6 +116,7 @@ struct StudioState {
     gpu: GpuContext,
 
     last_ipc_scene_name: String,
+    last_language: UiLanguage,
     editor: EditorShell,
     scene_viewport: EditorViewport,
     runtime_viewport: EditorViewport,
@@ -160,7 +166,8 @@ impl StudioState {
             .map(|s| s.descriptor.endpoint.clone())
             .unwrap_or_default();
 
-        engine_editor::i18n::init_language_from_disk(host.project.vfs.project_root());
+        let last_language = init_language_from_disk(host.project.vfs.project_root());
+        window.set_title(studio_window_title());
         let egui_ctx = egui::Context::default();
         engine_editor::fonts::install_default_fonts(&egui_ctx);
         engine_editor::theme::apply_ue5_theme(&egui_ctx);
@@ -199,6 +206,7 @@ impl StudioState {
             window,
             gpu,
             last_ipc_scene_name,
+            last_language,
             editor,
             scene_viewport,
             runtime_viewport,
@@ -419,10 +427,10 @@ impl StudioState {
                     // Open interactive Import Dialog instead of wiping the active scene!
                     self.editor.open_import_dialog(path.clone());
                 } else {
-                    self.host.status_message = format!(
-                        "Dropped unsupported file '{}' (drop .ron/.json to open scene, or 3D/3DGS model to import)",
-                        path.display()
-                    );
+                    self.host.status_message = tf(
+                        "studio.dropped_unsupported_file",
+                        &[("path", &path.display())],
+                    ) /* Dropped unsupported file '{path}' (drop .ron/.json to open scene, or 3D/3DGS model to import) */;
                 }
             }
             WindowEvent::KeyboardInput {
@@ -735,6 +743,11 @@ impl StudioState {
                 Err(err) => self.host.status_message = err,
             }
         }
+        let cur_lang = current_language();
+        if cur_lang != self.last_language {
+            self.last_language = cur_lang;
+            self.window.set_title(studio_window_title());
+        }
         if self.host.state.world.meta.name != self.last_ipc_scene_name {
             self.last_ipc_scene_name = self.host.state.world.meta.name.clone();
             if let Some(ref mut ipc) = self.ipc {
@@ -841,7 +854,7 @@ fn start_ipc(host: &EngineHost, proxy: EventLoopProxy<AppEvent>) -> Option<IpcSe
 
 fn create_main_studio_window(event_loop: &ActiveEventLoop, visible: bool) -> Arc<Window> {
     let mut attrs = Window::default_attributes()
-        .with_title(STUDIO_WINDOW_TITLE)
+        .with_title(studio_window_title())
         .with_inner_size(LogicalSize::new(
             STUDIO_DEFAULT_LOGICAL_WIDTH,
             STUDIO_DEFAULT_LOGICAL_HEIGHT,
@@ -960,10 +973,10 @@ impl StudioApp {
                     proj,
                     self.initial_scene.as_deref(),
                 );
-                boot.detail_override = Some(format!(
-                    "Scene ready: {} — Mounting Luau VM & IPC...",
-                    host.state.world.meta.name
-                ));
+                boot.detail_override = Some(tf(
+                    "studio.splash.scene_ready_mounting_luau",
+                    &[("name", &host.state.world.meta.name)],
+                ) /* Scene ready: {name} — Mounting Luau VM & IPC... */);
                 boot.host = Some(host);
                 boot.stage = SplashStage::ScriptsAndIpc;
                 boot.frames_in_stage = 0;
@@ -1190,16 +1203,16 @@ fn spawn_external_harness_window(pid: &str, project_root: &std::path::Path) -> R
         .arg(project_root)
         .spawn()
         .map(|child| {
-            format!(
-                "Launched external Agent Harness window (pid={}, attached to Studio PID {pid})",
-                child.id()
-            )
+            tf(
+                "studio.launched_external_agent_harness",
+                &[("child_pid", &child.id()), ("pid", &pid)],
+            ) /* Launched external Agent Harness window (pid={child_pid}, attached to Studio PID {pid}) */
         })
         .map_err(|e| {
-            format!(
-                "Could not launch `{}` ({e}). Build it first with `cargo build -p splax-harness`.",
-                candidate.display()
-            )
+            tf(
+                "studio.could_not_launch_harness",
+                &[("path", &candidate.display()), ("e", &e)],
+            ) /* Could not launch `{path}` ({e}). Build it first with `cargo build -p splax-harness`. */
         })
 }
 
@@ -1214,6 +1227,7 @@ fn main() {
         return;
     }
 
+    let _ = init_language_from_disk(args.project_dir.as_deref());
     let _ = engine_debug::init_global_logger(
         engine_debug::LogLevel::Info,
         true,

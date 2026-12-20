@@ -5,6 +5,7 @@
 //! selectable backgrounds into an `egui::ColorImage` — zero extra GPU render-target plumbing
 //! and 100% compatible with both `DirVfs` and read-only `.splaxpak` byte streams.
 
+use crate::i18n::t;
 use egui::{Color32, ColorImage};
 use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
 use engine_splat::types::{WorldBuffer, unpack_normal_anim, unpack_rgb_ramp};
@@ -22,9 +23,9 @@ pub enum TurntableBg {
 impl TurntableBg {
     pub fn label(self) -> &'static str {
         match self {
-            Self::DarkSlate => "Dark",
-            Self::Checkerboard => "Checker",
-            Self::StudioLight => "Light",
+            Self::DarkSlate => t("preview.turntable.dark") /* Dark */,
+            Self::Checkerboard => t("preview.turntable.checker") /* Checker */,
+            Self::StudioLight => t("preview.turntable.light") /* Light */,
         }
     }
 
@@ -158,7 +159,6 @@ impl TurntableModel {
 
     /// Bake a Prefab `EntityBlueprint` into a turntable preview model if it produces geometry splats.
     pub fn from_blueprint(bp: &EntityBlueprint) -> Option<Self> {
-        engine_scene::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(SceneMeta::default());
         let mut clean = bp.clone();
         clean.id = None;
@@ -176,7 +176,7 @@ impl TurntableModel {
     pub fn from_cvol_bytes(bytes: &[u8]) -> Result<Self, String> {
         let asset = engine_volume::VolumeAsset::from_bytes(bytes)?;
         let Some(frame) = asset.frame_at(0, 0) else {
-            return Err("CVOL asset contains no frames".into());
+            return Err(t("preview.turntable.cvol_asset_contains_no_frames") /* CVOL asset contains no frames */.into());
         };
         let [bx, by, bz] = frame.brick_dims;
         let [dx, dy, dz] = frame.voxel_dims;

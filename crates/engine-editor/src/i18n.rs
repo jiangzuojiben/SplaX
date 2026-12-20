@@ -440,10 +440,10 @@ pub fn gi_tier_label(tier: GiTier) -> &'static str {
     match tier {
         GiTier::SkyShOnly => t("enum.gi_tier.tier_1_sky_sh_ibl") /* Tier 1: Sky SH + IBL */,
         GiTier::SurfelVct => {
-            t("enum.gi_tier.tier_2_anisotropic_surfel_clipmap") /* Tier 2: Anisotropic Surfel Clipmap VCT */
+            t("enum.gi_tier.tier_1_near_ssilvb_world_rc") /* Tier 1: Near SSILVB + World RC (No SSR) */
         }
         GiTier::WorldRcVctSsr => {
-            t("enum.gi_tier.tier_3_world_3d_rc") /* Tier 3: World 3D RC + VCT + SSR */
+            t("enum.gi_tier.tier_2_ssilvb_world_rc_ssr") /* Tier 2: SSILVB + World RC + SSR */
         }
     }
 }
@@ -693,7 +693,7 @@ pub fn debug_view_label(dv: DebugView) -> &'static str {
             t("debug_view.full.indirect_specular_reflections") /* Indirect Specular (Reflections) */
         }
         DebugView::SkyIbl => t("debug_view.full.sky_ibl_only") /* Sky IBL Only */,
-        DebugView::SurfelVct => t("debug_view.full.surfel_vct_bounce") /* Surfel VCT Bounce */,
+        DebugView::SurfelVct => t("debug_view.full.near_gi_ssilvb") /* Near GI (SSILVB) */,
         DebugView::WorldRc => {
             t("debug_view.full.world_3d_rc_radiance_cascades") /* World 3D RC (Radiance Cascades) */
         }
@@ -781,7 +781,7 @@ pub fn debug_view_short_label(dv: DebugView) -> &'static str {
         DebugView::IndirectGi => t("debug_view.short.indirect_gi") /* Indirect GI */,
         DebugView::Reflections => t("debug_view.short.reflections") /* Reflections */,
         DebugView::SkyIbl => t("debug_view.short.sky_ibl") /* Sky IBL */,
-        DebugView::SurfelVct => "Surfel VCT",
+        DebugView::SurfelVct => t("debug_view.short.near_gi_ssil") /* Near GI (SSIL) */,
         DebugView::WorldRc => t("debug_view.short.world_3d_rc") /* World 3D RC */,
         DebugView::Ssr => "SSR",
         DebugView::Ao => t("debug_view.short.hybrid_ao") /* Hybrid AO */,
@@ -1578,7 +1578,8 @@ mod tests {
         let mut visitor = AstI18nScanner {
             rel_path,
             is_harness_file,
-            is_i18n_def_file: normalized_rel == "crates/engine-editor/src/i18n.rs",
+            is_i18n_def_file: normalized_rel == "crates/engine-editor/src/i18n.rs"
+                || normalized_rel == "apps/harness/src/i18n.rs",
             src,
             lines: SourceLineIndex::new(src),
             tables,

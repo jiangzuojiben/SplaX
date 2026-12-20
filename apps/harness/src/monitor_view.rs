@@ -4,7 +4,9 @@
 //! filter pills, structured `AgentDiagnostic` inspection, and clickable `#EntityId`
 //! deep-links that remotely select & frame entities in the attached `splax-studio`!
 
+use crate::{access_mode_label, call_source_label, call_status_label, scope_label};
 use engine_command::ToolAccessMode;
+use crate::i18n::{t, tf};
 use engine_pipeline::{AgentCallEvent, CallStatus, HarnessMonitorStats};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -91,11 +93,16 @@ pub fn draw_monitor_view(
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                kpi_pill(ui, "TOTAL CALLS", &stats.total_calls.to_string(), egui::Color32::WHITE);
+                kpi_pill(
+                    ui,
+                    t("harness.monitor.total_calls") /* TOTAL CALLS */,
+                    &stats.total_calls.to_string(),
+                    egui::Color32::WHITE,
+                );
                 ui.separator();
                 kpi_pill(
                     ui,
-                    "SUCCESS RATE",
+                    t("harness.monitor.success_rate") /* SUCCESS RATE */,
                     &format!("{:.0}%", stats.success_rate_pct),
                     if stats.success_rate_pct >= 90.0 {
                         egui::Color32::from_rgb(90, 215, 130)
@@ -106,14 +113,14 @@ pub fn draw_monitor_view(
                 ui.separator();
                 kpi_pill(
                     ui,
-                    "VALIDATION ERR",
+                    t("harness.monitor.validation_err") /* VALIDATION ERR */,
                     &stats.validation_errors.to_string(),
                     egui::Color32::from_rgb(245, 185, 75),
                 );
                 ui.separator();
                 kpi_pill(
                     ui,
-                    "BLOCKED (SCOPE/GATE/LOCK)",
+                    t("harness.monitor.blocked_scope_gate_lock") /* BLOCKED (SCOPE/GATE/LOCK) */,
                     &blocked.to_string(),
                     if blocked > 0 {
                         egui::Color32::from_rgb(245, 100, 95)
@@ -124,14 +131,14 @@ pub fn draw_monitor_view(
                 ui.separator();
                 kpi_pill(
                     ui,
-                    "PTC TX",
+                    t("harness.monitor.ptc_tx") /* PTC TX */,
                     &stats.ptc_calls.to_string(),
                     egui::Color32::from_rgb(195, 145, 250),
                 );
                 ui.separator();
                 kpi_pill(
                     ui,
-                    "AVG LATENCY",
+                    t("harness.monitor.avg_latency") /* AVG LATENCY */,
                     &format!("{:.1} ms", stats.avg_duration_ms),
                     egui::Color32::from_rgb(130, 185, 235),
                 );
@@ -139,7 +146,7 @@ pub fn draw_monitor_view(
                     ui.separator();
                     kpi_pill(
                         ui,
-                        "LOCKED ENTITIES",
+                        t("harness.monitor.locked_entities") /* LOCKED ENTITIES */,
                         &locked_entities.len().to_string(),
                         egui::Color32::from_rgb(245, 185, 75),
                     );
@@ -152,10 +159,10 @@ pub fn draw_monitor_view(
     // ── Filter Bar ──
     ui.horizontal_wrapped(|ui| {
         for (f, lbl) in [
-            (MonitorFilter::All, "All"),
-            (MonitorFilter::Errors, "Errors"),
-            (MonitorFilter::Blocked, "Blocked"),
-            (MonitorFilter::Mutations, "Mutations"),
+            (MonitorFilter::All, t("common.all") /* All */),
+            (MonitorFilter::Errors, t("harness.monitor.errors") /* Errors */),
+            (MonitorFilter::Blocked, t("harness.monitor.blocked") /* Blocked */),
+            (MonitorFilter::Mutations, t("harness.monitor.mutations") /* Mutations */),
             (MonitorFilter::Ptc, "PTC"),
         ] {
             ui.selectable_value(&mut state.filter, f, lbl);
@@ -164,7 +171,7 @@ pub fn draw_monitor_view(
         ui.add(
             egui::TextEdit::singleline(&mut state.search)
                 .desired_width(240.0)
-                .hint_text("Search tool, args, corr_id..."),
+                .hint_text(t("harness.monitor.search_tool_args_corr_id") /* Search tool, args, corr_id... */),
         );
     });
 
@@ -184,9 +191,7 @@ pub fn draw_monitor_view(
             if filtered.is_empty() {
                 ui.add_space(16.0);
                 ui.label(
-                    egui::RichText::new(
-                        "No Agent calls captured yet. Start an MCP/CLI/PTC call against Studio or run a Workflow gate to observe invocations live.",
-                    )
+                    egui::RichText::new(t("harness.monitor.no_agent_calls_captured_yet") /* No Agent calls captured yet. Start an MCP/CLI/PTC call against Studio or run a Workflow gate to observe invocations live. */)
                     .weak(),
                 );
             } else {
@@ -222,15 +227,18 @@ pub fn draw_monitor_view(
                                                 .weak(),
                                         );
                                         ui.label(
-                                            egui::RichText::new(ev.status.label())
+                                            egui::RichText::new(call_status_label(ev.status))
                                                 .small()
                                                 .strong()
                                                 .color(status_color(ev.status)),
                                         );
                                         ui.label(
-                                            egui::RichText::new(format!("[{:?}]", ev.source))
-                                                .small()
-                                                .weak(),
+                                            egui::RichText::new(format!(
+                                                "[{}]",
+                                                call_source_label(ev.source)
+                                            ))
+                                            .small()
+                                            .weak(),
                                         );
                                         ui.label(
                                             egui::RichText::new(&ev.tool_name)
@@ -238,13 +246,13 @@ pub fn draw_monitor_view(
                                                 .strong(),
                                         );
                                         ui.label(
-                                            egui::RichText::new(format!("{:?}", ev.access_mode))
+                                            egui::RichText::new(access_mode_label(ev.access_mode))
                                                 .small()
                                                 .color(access_color(ev.access_mode)),
                                         );
                                         if ev.dry_run {
                                             ui.label(
-                                                egui::RichText::new("DRY-RUN")
+                                                egui::RichText::new(t("harness.monitor.dry_run") /* DRY-RUN */)
                                                     .small()
                                                     .color(egui::Color32::from_rgb(110, 195, 250)),
                                             );
@@ -273,14 +281,18 @@ pub fn draw_monitor_view(
                                     }
                                     if !ev.affected_entities.is_empty() {
                                         ui.horizontal_wrapped(|ui| {
-                                            ui.label(egui::RichText::new("Entities:").small().weak());
+                                            ui.label(
+                                                egui::RichText::new(t("harness.monitor.entities") /* Entities: */)
+                                                    .small()
+                                                    .weak(),
+                                            );
                                             for &eid in ev.affected_entities.iter().take(8) {
                                                 let btn = ui
                                                     .small_button(format!("#{eid}"))
                                                     .on_hover_text(if connected {
-                                                        "Select & frame entity in attached SplaX Studio"
+                                                        t("harness.monitor.select_frame_entity_attached_splax") /* Select & frame entity in attached SplaX Studio */
                                                     } else {
-                                                        "Attach to SplaX Studio to deep-link entity"
+                                                        t("harness.monitor.attach_splax_studio_deep_link") /* Attach to SplaX Studio to deep-link entity */
                                                     });
                                                 if btn.clicked() && connected {
                                                     actions.focus_entity_in_studio = Some(eid);
@@ -303,7 +315,7 @@ pub fn draw_monitor_view(
 
         // Right: Event / Diagnostic Inspector
         ui.vertical(|ui| {
-            ui.strong("Invocation & Diagnostic Inspector");
+            ui.strong(t("harness.monitor.invocation_diagnostic_inspector") /* Invocation & Diagnostic Inspector */);
             ui.add_space(4.0);
             let chosen = state
                 .selected_seq
@@ -321,22 +333,24 @@ pub fn draw_monitor_view(
                         );
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                egui::RichText::new(ev.status.label())
+                                egui::RichText::new(call_status_label(ev.status))
                                     .color(status_color(ev.status))
                                     .strong(),
                             );
-                            ui.label(format!(
-                                "· {:?} · Scope: {} · {} ms",
-                                ev.access_mode,
-                                ev.scope.label(),
-                                ev.duration_ms
-                            ));
+                            let mode_lbl = access_mode_label(ev.access_mode);
+                            let sc_lbl = scope_label(ev.scope);
+                            let dur = ev.duration_ms;
+                            ui.label(tf("harness.monitor.mode_lbl_scope_sc_lbl", &[("mode_lbl", &mode_lbl), ("sc_lbl", &sc_lbl), ("dur", &dur)]) /* · {mode_lbl} · Scope: {sc_lbl} · {dur} ms */);
                         });
                         ui.separator();
-                        ui.label(egui::RichText::new("Arguments").small().strong());
+                        ui.label(egui::RichText::new(t("harness.monitor.arguments") /* Arguments */).small().strong());
                         ui.code(&ev.args_summary);
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new("Result / Output").small().strong());
+                        ui.label(
+                            egui::RichText::new(t("harness.monitor.result_output") /* Result / Output */)
+                                .small()
+                                .strong(),
+                        );
                         ui.code(&ev.result_summary);
 
                         if let Some(ref diag) = ev.diagnostic {
@@ -348,25 +362,23 @@ pub fn draw_monitor_view(
                                 .inner_margin(egui::Margin::same(8))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        egui::RichText::new(format!("AgentDiagnostic [{}]", diag.code))
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(250, 125, 115)),
+                                        egui::RichText::new(tf("harness.monitor.agentdiagnostic_code", &[("code", &diag.code)]) /* AgentDiagnostic [{code}] */)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(250, 125, 115)),
                                     );
-                                    ui.label(format!("Path: {}", diag.path));
+                                    ui.label(tf("harness.monitor.path_path", &[("path", &diag.path)]) /* Path: {path} */);
                                     ui.label(&diag.message);
                                     if !diag.did_you_mean.is_empty() {
+                                        let joined = diag.did_you_mean.join(", ");
                                         ui.label(
-                                            egui::RichText::new(format!(
-                                                "Did you mean: {}",
-                                                diag.did_you_mean.join(", ")
-                                            ))
+                                            egui::RichText::new(tf("harness.monitor.did_you_mean_joined", &[("joined", &joined)]) /* Did you mean: {joined} */)
                                             .color(egui::Color32::from_rgb(250, 210, 110)),
                                         );
                                     }
                                     if !diag.remediation.is_empty() {
                                         ui.label(
-                                            egui::RichText::new(format!("Fix: {}", diag.remediation))
-                                                .color(egui::Color32::from_rgb(130, 225, 165)),
+                                            egui::RichText::new(tf("harness.monitor.fix_remediation", &[("remediation", &diag.remediation)]) /* Fix: {remediation} */)
+                                            .color(egui::Color32::from_rgb(130, 225, 165)),
                                         );
                                     }
                                 });
@@ -374,11 +386,15 @@ pub fn draw_monitor_view(
 
                         if !ev.affected_entities.is_empty() {
                             ui.add_space(6.0);
-                            ui.label(egui::RichText::new("Affected Entities (Deep-Link to Studio)").small().strong());
+                            ui.label(
+                                egui::RichText::new(t("harness.monitor.affected_entities_deep_link_studio") /* Affected Entities (Deep-Link to Studio) */)
+                                .small()
+                                .strong(),
+                            );
                             ui.horizontal_wrapped(|ui| {
                                 for &eid in &ev.affected_entities {
                                     if ui
-                                        .button(format!("Focus #{eid} in Studio"))
+                                        .button(tf("harness.monitor.focus_eid_in_studio", &[("eid", &eid)]) /* Focus #{eid} in Studio */)
                                         .clicked()
                                         && connected
                                     {
@@ -389,7 +405,10 @@ pub fn draw_monitor_view(
                         }
                     });
             } else {
-                ui.label(egui::RichText::new("Select an invocation to inspect details.").weak());
+                ui.label(
+                    egui::RichText::new(t("harness.monitor.select_invocation_inspect_details") /* Select an invocation to inspect details. */)
+                    .weak(),
+                );
             }
         });
     });

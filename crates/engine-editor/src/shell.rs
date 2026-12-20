@@ -17,6 +17,7 @@ use crate::gizmos::{GizmoFrameResult, GizmoMode, GizmoSystem, GizmoVisibility};
 use crate::gm_console::{
     GmConsoleState, GmDeferredActions, dispatch_gm_actions, draw_gm_console_overlay,
 };
+use crate::i18n::{t, tf};
 use crate::icons::{self, IconKind};
 use crate::input_panel::{InputPanelUiState, draw_input_panel};
 use crate::graphics_settings_panel::draw_graphics_settings_panel;
@@ -115,10 +116,10 @@ pub enum PlayTool {
 impl PlayTool {
     pub fn label(self) -> &'static str {
         match self {
-            PlayTool::OrbitPick => "Pick",
-            PlayTool::RadialBlast => "Blast",
-            PlayTool::ThrowElastic => "Throw Jelly",
-            PlayTool::ThrowRigid => "Throw Crate",
+            PlayTool::OrbitPick => t("shell.play_tool.pick") /* Pick */,
+            PlayTool::RadialBlast => t("shell.play_tool.blast") /* Blast */,
+            PlayTool::ThrowElastic => t("shell.play_tool.throw_jelly") /* Throw Jelly */,
+            PlayTool::ThrowRigid => t("shell.play_tool.throw_crate") /* Throw Crate */,
         }
     }
 }
@@ -145,11 +146,11 @@ impl RuntimeAspectPreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Free => "Free Aspect",
+            Self::Free => t("shell.runtime.free_aspect") /* Free Aspect */,
             Self::Aspect16x9 => "16:9",
             Self::Aspect16x10 => "16:10",
             Self::Aspect4x3 => "4:3",
-            Self::Aspect9x16 => "9:16 (Portrait)",
+            Self::Aspect9x16 => t("shell.runtime.portrait_9x16") /* 9:16 (Portrait) */,
             Self::Aspect1x1 => "1:1",
         }
     }
@@ -933,10 +934,10 @@ impl EditorShell {
                         } else {
                             egui::Color32::from_rgb(222, 180, 92)
                         },
-                        "Content Drawer",
+                        t("shell.content_drawer") /* Content Drawer */,
                         self.content_drawer_open,
                     )
-                    .on_hover_text("Toggle UE5 Content Drawer (Ctrl+Space)")
+                    .on_hover_text(t("shell.toggle_ue5_content_drawer_ctrl") /* Toggle UE5 Content Drawer (Ctrl+Space) */)
                     .clicked()
                     {
                         self.content_drawer_open = !self.content_drawer_open;
@@ -946,9 +947,9 @@ impl EditorShell {
                     }
 
                     let log_label = if log_error_count > 0 {
-                        format!("Output Log ({log_error_count})")
+                        tf("shell.output_log_errors", &[("count", &log_error_count)]) /* Output Log ({count}) */
                     } else {
-                        "Output Log".to_string()
+                        (t("layout.tab.output_log") /* Output Log */).to_string()
                     };
                     if icons::icon_label_button(
                         ui,
@@ -963,7 +964,7 @@ impl EditorShell {
                         &log_label,
                         self.log_drawer_open,
                     )
-                    .on_hover_text("Toggle Floating Output Log Drawer")
+                    .on_hover_text(t("shell.toggle_floating_output_log_drawer") /* Toggle Floating Output Log Drawer */)
                     .clicked()
                     {
                         self.log_drawer_open = !self.log_drawer_open;
@@ -975,23 +976,21 @@ impl EditorShell {
                     ui.separator();
 
                     let scene_status_text = if scene_closed {
-                        "Scene: No Scene Open".to_string()
+                        (t("shell.scene_no_scene_open") /* Scene: No Scene Open */).to_string()
                     } else if active_dirty {
-                        format!(
-                            "Scene: {} *",
-                            self.scene_workspace
-                                .active_slot()
-                                .map(|s| s.name.as_str())
-                                .unwrap_or(host.state.world.meta.name.as_str())
-                        )
+                        let name = self
+                            .scene_workspace
+                            .active_slot()
+                            .map(|s| s.name.as_str())
+                            .unwrap_or(host.state.world.meta.name.as_str());
+                        tf("shell.scene_name_dirty", &[("name", &name)]) /* Scene: {name} * */
                     } else {
-                        format!(
-                            "Scene: {}",
-                            self.scene_workspace
-                                .active_slot()
-                                .map(|s| s.name.as_str())
-                                .unwrap_or(host.state.world.meta.name.as_str())
-                        )
+                        let name = self
+                            .scene_workspace
+                            .active_slot()
+                            .map(|s| s.name.as_str())
+                            .unwrap_or(host.state.world.meta.name.as_str());
+                        tf("shell.scene_name", &[("name", &name)]) /* Scene: {name} */
                     };
                     ui.label(
                         egui::RichText::new(scene_status_text)
@@ -1033,9 +1032,12 @@ impl EditorShell {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let tab_count = self.dock_state.iter_all_tabs().count();
                         ui.label(
-                            egui::RichText::new(format!("Ctrl+Space Drawer · Ctrl+P Search · {tab_count} panels"))
-                                .size(10.5)
-                                .color(theme::TEXT_MUTED),
+                            egui::RichText::new(tf(
+                                "shell.status_right_hint",
+                                &[("tab_count", &tab_count)],
+                            ) /* Ctrl+Space Drawer · Ctrl+P Search · {tab_count} panels */)
+                            .size(10.5)
+                            .color(theme::TEXT_MUTED),
                         );
                     });
                 });
@@ -1211,16 +1213,16 @@ impl EditorShell {
                             ui.set_max_size(egui::vec2((screen_rect.width() - 24.0).max(320.0), drawer_h));
                             ui.horizontal(|ui| {
                                 icons::draw_inline_icon(ui, 13.0, IconKind::Log, theme::ACCENT_BLUE);
-                                ui.strong("Output Log");
+                                ui.strong(t("layout.tab.output_log") /* Output Log */);
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("Close").clicked() {
+                                    if ui.small_button(t("common.close") /* Close */).clicked() {
                                         close_log = true;
                                     }
                                     if icons::icon_label_button(
                                         ui,
                                         IconKind::Pin,
                                         theme::ACCENT_BLUE,
-                                        "Dock in Layout",
+                                        t("shell.dock_in_layout") /* Dock in Layout */,
                                         false,
                                     )
                                     .clicked()
@@ -3439,10 +3441,13 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::AgentPipeline => {
                 ui.vertical_centered(|ui| {
                     ui.add_space(24.0);
-                    ui.heading("Agent Harness moved to External Window");
-                    ui.label("Launch `splax-harness` via Tools -> Launch Agent Harness (External Window).");
+                    ui.heading(t("shell.agent_harness_moved_external_window") /* Agent Harness moved to External Window */);
+                    ui.label(t("shell.launch_splax_harness_via_tools") /* Launch `splax-harness` via Tools -> Launch Agent Harness (External Window). */);
                     ui.add_space(8.0);
-                    if ui.button("Launch External Agent Harness").clicked() {
+                    if ui
+                        .button(t("shell.launch_external_agent_harness") /* Launch External Agent Harness */)
+                        .clicked()
+                    {
                         self.out.launch_external_harness = true;
                     }
                 });
@@ -3506,10 +3511,10 @@ impl StudioTabViewer<'_> {
                     free_cam_enabled,
                     egui::SelectableLabel::new(
                         self.host.state.camera.projection == ProjectionMode::Orthographic,
-                        "Ortho",
+                        t("shell.vp.ortho") /* Ortho */,
                     ),
                 )
-                .on_hover_text("Editor Viewport free camera: Isometric Orthographic projection")
+                .on_hover_text(t("shell.vp.ortho_tip") /* Editor Viewport free camera: Isometric Orthographic projection */)
                 .clicked()
             {
                 self.out.commands.push((
@@ -3524,10 +3529,10 @@ impl StudioTabViewer<'_> {
                     free_cam_enabled,
                     egui::SelectableLabel::new(
                         self.host.state.camera.projection == ProjectionMode::Perspective,
-                        "Persp",
+                        t("shell.vp.persp") /* Persp */,
                     ),
                 )
-                .on_hover_text("Editor Viewport free camera: Perspective projection")
+                .on_hover_text(t("shell.vp.persp_tip") /* Editor Viewport free camera: Perspective projection */)
                 .clicked()
             {
                 self.out.commands.push((
@@ -3538,23 +3543,26 @@ impl StudioTabViewer<'_> {
                 ));
             }
             if ui
-                .add_enabled(free_cam_enabled, egui::Button::new("Frame"))
-                .on_hover_text("Frame the Editor Viewport free camera to scene bounds (F)")
+                .add_enabled(
+                    free_cam_enabled,
+                    egui::Button::new(t("shell.vp.frame") /* Frame */),
+                )
+                .on_hover_text(t("shell.vp.frame_tip") /* Frame the Editor Viewport free camera to scene bounds (F) */)
                 .clicked()
             {
                 self.out.commands.push((EngineCommand::FrameCamera, None));
             }
             ui.add_enabled_ui(free_cam_enabled, |ui| {
-                ui.menu_button("Cam ▾", |ui| {
+                ui.menu_button(t("shell.vp.cam_menu") /* Cam ▾ */, |ui| {
                     ui.set_min_width(210.0);
-                    ui.strong("View Presets");
+                    ui.strong(t("shell.vp.view_presets") /* View Presets */);
                     ui.horizontal_wrapped(|ui| {
                         for (label, preset) in [
-                            ("Iso", CameraPreset::Isometric),
-                            ("Persp", CameraPreset::Perspective),
-                            ("Front", CameraPreset::Front),
-                            ("Top", CameraPreset::Top),
-                            ("Side", CameraPreset::Side),
+                            (t("shell.vp.iso") /* Iso */, CameraPreset::Isometric),
+                            (t("shell.vp.persp") /* Persp */, CameraPreset::Perspective),
+                            (t("enum.camera_preset.front") /* Front */, CameraPreset::Front),
+                            (t("enum.camera_preset.top") /* Top */, CameraPreset::Top),
+                            (t("enum.camera_preset.side") /* Side */, CameraPreset::Side),
                         ] {
                             if ui.small_button(label).clicked() {
                                 self.out
@@ -3570,7 +3578,10 @@ impl StudioTabViewer<'_> {
                         ProjectionMode::Perspective => {
                             let mut fov = cam.fov_y_deg;
                             if ui
-                                .add(egui::Slider::new(&mut fov, 15.0..=110.0).text("FOV Y °"))
+                                .add(
+                                    egui::Slider::new(&mut fov, 15.0..=110.0)
+                                        .text(t("shell.vp.fov_y_deg") /* FOV Y ° */),
+                                )
                                 .changed()
                             {
                                 self.out.commands.push((
@@ -3590,7 +3601,7 @@ impl StudioTabViewer<'_> {
                                 .add(
                                     egui::Slider::new(&mut hh, 0.3..=40.0)
                                         .logarithmic(true)
-                                        .text("Ortho Half-H"),
+                                        .text(t("shell.vp.ortho_half_h") /* Ortho Half-H */),
                                 )
                                 .changed()
                             {
@@ -3605,7 +3616,10 @@ impl StudioTabViewer<'_> {
                                 ));
                             }
                             let mut snap = cam.pixel_snap;
-                            if ui.checkbox(&mut snap, "Pixel Grid Snap").changed() {
+                            if ui
+                                .checkbox(&mut snap, t("shell.vp.pixel_grid_snap") /* Pixel Grid Snap */)
+                                .changed()
+                            {
                                 self.out.commands.push((
                                     EngineCommand::SetCamera {
                                         patch: CameraPatch {
@@ -3620,7 +3634,10 @@ impl StudioTabViewer<'_> {
                     }
                     ui.separator();
                     let mut tt = cam.auto_turntable;
-                    if ui.checkbox(&mut tt, "Auto Turntable").changed() {
+                    if ui
+                        .checkbox(&mut tt, t("shell.vp.auto_turntable") /* Auto Turntable */)
+                        .changed()
+                    {
                         self.out.commands.push((
                             EngineCommand::SetCamera {
                                 patch: CameraPatch {
@@ -3636,7 +3653,7 @@ impl StudioTabViewer<'_> {
                         if ui
                             .add(
                                 egui::Slider::new(&mut spd, -3.0..=3.0)
-                                    .text("Turntable Speed"),
+                                    .text(t("shell.vp.turntable_speed") /* Turntable Speed */),
                             )
                             .changed()
                         {
@@ -3657,10 +3674,11 @@ impl StudioTabViewer<'_> {
             ui.separator();
 
             let game_cam_tip = match (active_cam_id, active_cam_name.as_deref()) {
-                (Some(cid), Some(name)) => {
-                    format!("Preview scene Camera entity #{} '{}' in Viewport", cid.0, name)
-                }
-                _ => "No active CameraComp entity in scene (add Camera via + Add)".to_string(),
+                (Some(cid), Some(name)) => tf(
+                    "shell.vp.preview_game_cam_tip",
+                    &[("id", &cid.0), ("name", &name)],
+                ) /* Preview scene Camera entity #{id} '{name}' in Viewport */,
+                _ => (t("shell.vp.no_game_cam_tip") /* No active CameraComp entity in scene (add Camera via + Add) */).to_string(),
             };
             ui.add_enabled_ui(has_game_cam, |ui| {
                 if icons::icon_label_button(
@@ -3671,7 +3689,7 @@ impl StudioTabViewer<'_> {
                     } else {
                         theme::TEXT_SECONDARY
                     },
-                    "Game Cam",
+                    t("shell.vp.game_cam") /* Game Cam */,
                     previewing_game_cam,
                 )
                 .on_hover_text(game_cam_tip)
@@ -3689,7 +3707,7 @@ impl StudioTabViewer<'_> {
                     );
                     if ui
                         .small_button(egui::RichText::new(badge).color(theme::PAUSE_AMBER))
-                        .on_hover_text("Viewport orbit locked to Game Camera. Click to select Camera in Details.")
+                        .on_hover_text(t("shell.vp.game_cam_locked_tip") /* Viewport orbit locked to Game Camera. Click to select Camera in Details. */)
                         .clicked()
                     {
                         *self.selected_entity = Some(cid);
@@ -3770,19 +3788,19 @@ impl StudioTabViewer<'_> {
                     GizmoMode::Translate,
                     IconKind::GizmoMove,
                     "W",
-                    "Translate Gizmo (W) — XYZ axes + XY/XZ/YZ planes",
+                    t("shell.vp.gizmo_w_tip") /* Translate Gizmo (W) — XYZ axes + XY/XZ/YZ planes */,
                 ),
                 (
                     GizmoMode::Rotate,
                     IconKind::GizmoRotate,
                     "E",
-                    "Rotate Gizmo (E) — XYZ rings + angle arc",
+                    t("shell.vp.gizmo_e_tip") /* Rotate Gizmo (E) — XYZ rings + angle arc */,
                 ),
                 (
                     GizmoMode::Scale,
                     IconKind::GizmoScale,
                     "R",
-                    "Scale Gizmo (R) — XYZ handles + uniform center",
+                    t("shell.vp.gizmo_r_tip") /* Scale Gizmo (R) — XYZ handles + uniform center */,
                 ),
             ] {
                 let active = self.gizmos.mode == mode;
@@ -3805,7 +3823,7 @@ impl StudioTabViewer<'_> {
             }
             if ui
                 .button(self.gizmos.space.label())
-                .on_hover_text("Toggle Transform Gizmo Space: World / Local (X)")
+                .on_hover_text(t("shell.vp.gizmo_space_tip") /* Toggle Transform Gizmo Space: World / Local (X) */)
                 .clicked()
             {
                 self.gizmos.space = self.gizmos.space.toggle();
@@ -3818,15 +3836,17 @@ impl StudioTabViewer<'_> {
                 } else {
                     theme::TEXT_SECONDARY
                 },
-                "Snap",
+                t("shell.vp.snap") /* Snap */,
                 self.gizmos.snap.enabled,
             )
-            .on_hover_text(format!(
-                "Toggle Grid ({:.2}m) / Angle ({:.0}°) / Scale ({:.2}) Snap (or hold Ctrl while dragging)",
-                self.gizmos.snap.grid_step,
-                self.gizmos.snap.angle_step_deg,
-                self.gizmos.snap.scale_step
-            ))
+            .on_hover_text(tf(
+                "shell.vp.snap_tip",
+                &[
+                    ("grid", &format!("{:.2}", self.gizmos.snap.grid_step)),
+                    ("angle", &format!("{:.0}", self.gizmos.snap.angle_step_deg)),
+                    ("scale", &format!("{:.2}", self.gizmos.snap.scale_step)),
+                ],
+            ) /* Toggle Grid ({grid}m) / Angle ({angle}°) / Scale ({scale}) Snap (or hold Ctrl while dragging) */)
             .clicked()
             {
                 self.gizmos.snap.enabled = !self.gizmos.snap.enabled;
@@ -3846,7 +3866,7 @@ impl StudioTabViewer<'_> {
                 if ui
                     .toggle_value(&mut self.gm_console.open, "GM (~)")
                     .on_hover_text(
-                        "Toggle Runtime GM Command Console (~) with autocomplete, CVar passthrough & showGizmos",
+                        t("shell.vp.gm_console_tip") /* Toggle Runtime GM Command Console (~) with autocomplete, CVar passthrough & showGizmos */,
                     )
                     .changed()
                     && self.gm_console.open
@@ -3867,10 +3887,10 @@ impl StudioTabViewer<'_> {
                     } else {
                         theme::TEXT_SECONDARY
                     },
-                    "Game View",
+                    t("shell.vp.game_view") /* Game View */,
                     game_view_on,
                 )
-                .on_hover_text("Toggle Game View — Hide/Show all Viewport Gizmos (G)")
+                .on_hover_text(t("shell.vp.game_view_tip") /* Toggle Game View — Hide/Show all Viewport Gizmos (G) */)
                 .clicked()
                 {
                     if let Some(prev) = self.saved_gizmo_visibility.take() {
@@ -3937,11 +3957,11 @@ impl StudioTabViewer<'_> {
                 } else {
                     self.terrain_brush.end_stroke();
                     ui.horizontal(|ui| {
-                        ui.strong("🏔 Terrain Brush:");
+                        ui.strong(t("shell.terrain_brush") /* 🏔 Terrain Brush: */);
                         if is_playing {
-                            ui.weak("Terrain sculpting is available in Edit mode.");
+                            ui.weak(t("shell.terrain_sculpting_available_in_edit") /* Terrain sculpting is available in Edit mode. */);
                         } else {
-                            ui.weak("Select an active Terrain entity in Hierarchy to sculpt.");
+                            ui.weak(t("shell.select_active_terrain_entity_in") /* Select an active Terrain entity in Outliner to sculpt. */);
                         }
                     });
                 }
@@ -4432,9 +4452,15 @@ transform: Transform {
 
             // Transport controls
             if !is_playing {
-                if icons::icon_label_button(ui, IconKind::Play, theme::PLAY_GREEN, "Play", false)
-                    .on_hover_text("Enter Play Mode in RunTime window (F5)")
-                    .clicked()
+                if icons::icon_label_button(
+                    ui,
+                    IconKind::Play,
+                    theme::PLAY_GREEN,
+                    t("toolbar.play") /* Play */,
+                    false,
+                )
+                .on_hover_text(t("shell.runtime.play_tip") /* Enter Play Mode in RunTime window (F5) */)
+                .clicked()
                 {
                     self.out.commands.push((
                         EngineCommand::SetSimControl {
@@ -4444,7 +4470,11 @@ transform: Transform {
                     ));
                 }
             } else {
-                let pause_label = if is_paused { "Resume" } else { "Pause" };
+                let pause_label = if is_paused {
+                    t("shell.runtime.resume") /* Resume */
+                } else {
+                    t("toolbar.pause") /* Pause */
+                };
                 let pause_icon = if is_paused {
                     IconKind::Play
                 } else {
@@ -4457,7 +4487,7 @@ transform: Transform {
                     pause_label,
                     is_paused,
                 )
-                .on_hover_text("Pause / Resume simulation")
+                .on_hover_text(t("shell.runtime.pause_tip") /* Pause / Resume simulation */)
                 .clicked()
                 {
                     self.out.commands.push((
@@ -4467,9 +4497,15 @@ transform: Transform {
                         None,
                     ));
                 }
-                if icons::icon_label_button(ui, IconKind::Step, theme::ACCENT_BLUE, "Step", false)
-                    .on_hover_text("Advance simulation by 1 deterministic fixed tick")
-                    .clicked()
+                if icons::icon_label_button(
+                    ui,
+                    IconKind::Step,
+                    theme::ACCENT_BLUE,
+                    t("toolbar.step") /* Step */,
+                    false,
+                )
+                .on_hover_text(t("shell.runtime.step_tip") /* Advance simulation by 1 deterministic fixed tick */)
+                .clicked()
                 {
                     self.out.commands.push((
                         EngineCommand::StepSim {
@@ -4479,9 +4515,15 @@ transform: Transform {
                         None,
                     ));
                 }
-                if icons::icon_label_button(ui, IconKind::Stop, theme::ERROR_RED, "Stop", false)
-                    .on_hover_text("Stop Play Mode and restore Edit world (F5)")
-                    .clicked()
+                if icons::icon_label_button(
+                    ui,
+                    IconKind::Stop,
+                    theme::ERROR_RED,
+                    t("toolbar.stop") /* Stop */,
+                    false,
+                )
+                .on_hover_text(t("shell.runtime.stop_tip") /* Stop Play Mode and restore Edit world (F5) */)
+                .clicked()
                 {
                     self.out.commands.push((
                         EngineCommand::SetSimControl {
@@ -4508,12 +4550,18 @@ transform: Transform {
                     }
                 });
 
-            ui.toggle_value(&mut self.runtime_view.maximize_on_play, "Max on Play")
-                .on_hover_text("Temporarily maximize RunTime tab while playing and restore layout on Stop");
+            ui.toggle_value(
+                &mut self.runtime_view.maximize_on_play,
+                t("shell.runtime.max_on_play") /* Max on Play */,
+            )
+            .on_hover_text(t("shell.runtime.max_on_play_tip") /* Temporarily maximize RunTime tab while playing and restore layout on Stop */);
 
             if ui
-                .selectable_label(self.runtime_view.mute_audio, "Mute")
-                .on_hover_text("Mute / Unmute Master audio bus")
+                .selectable_label(
+                    self.runtime_view.mute_audio,
+                    t("shell.runtime.mute") /* Mute */,
+                )
+                .on_hover_text(t("shell.runtime.mute_tip") /* Mute / Unmute Master audio bus */)
                 .clicked()
             {
                 self.runtime_view.mute_audio = !self.runtime_view.mute_audio;
@@ -4529,8 +4577,11 @@ transform: Transform {
                 ));
             }
 
-            ui.toggle_value(&mut self.runtime_view.show_stats, "Stats")
-                .on_hover_text("Show compact RunTime FPS & resolution overlay");
+            ui.toggle_value(
+                &mut self.runtime_view.show_stats,
+                t("shell.runtime.stats") /* Stats */,
+            )
+            .on_hover_text(t("shell.runtime.stats_tip") /* Show compact RunTime FPS & resolution overlay */);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let badge_color = if has_play_cam {
@@ -4539,16 +4590,19 @@ transform: Transform {
                     theme::PAUSE_AMBER
                 };
                 let focus_tag = if is_playing && self.runtime_view.focused {
-                    " [Input Active]"
+                    t("shell.runtime.input_active") /*  [Input Active] */
                 } else if is_playing {
-                    " [Click to Focus]"
+                    t("shell.runtime.click_to_focus") /*  [Click to Focus] */
                 } else {
                     ""
                 };
                 ui.label(
-                    egui::RichText::new(format!("Play Cam: {play_cam_name}{focus_tag}"))
-                        .size(11.0)
-                        .color(badge_color),
+                    egui::RichText::new(tf(
+                        "shell.runtime.play_cam_badge",
+                        &[("cam", &play_cam_name), ("focus", &focus_tag)],
+                    ) /* Play Cam: {cam}{focus} */)
+                    .size(11.0)
+                    .color(badge_color),
                 );
             });
         });
@@ -4657,11 +4711,11 @@ transform: Transform {
         // Optional compact translucent Stats overlay
         if self.runtime_view.show_stats {
             let mode_str = if is_paused {
-                "PLAY (PAUSED)"
+                t("shell.runtime.mode_paused") /* PLAY (PAUSED) */
             } else if is_playing {
-                "PLAY"
+                t("shell.runtime.mode_play") /* PLAY */
             } else {
-                "EDIT PREVIEW"
+                t("shell.runtime.mode_edit_preview") /* EDIT PREVIEW */
             };
             let overlay_rect = egui::Rect::from_min_size(
                 resp.rect.min + egui::vec2(8.0, 8.0),
@@ -4672,14 +4726,17 @@ transform: Transform {
                 4.0,
                 egui::Color32::from_black_alpha(170),
             );
-            let stats_text = format!(
-                "{mode_str}  |  {:.1} FPS ({:.2} ms)\nRes: {}x{}  |  Cam: {}",
-                self.host.fps_smooth,
-                self.host.frame_ms,
-                phys_w,
-                phys_h,
-                play_cam_name
-            );
+            let stats_text = tf(
+                "shell.runtime.stats_overlay",
+                &[
+                    ("mode", &mode_str),
+                    ("fps", &format!("{:.1}", self.host.fps_smooth)),
+                    ("ms", &format!("{:.2}", self.host.frame_ms)),
+                    ("w", &phys_w),
+                    ("h", &phys_h),
+                    ("cam", &play_cam_name),
+                ],
+            ) /* {mode}  |  {fps} FPS ({ms} ms)\nRes: {w}x{h}  |  Cam: {cam} */;
             ui.painter().text(
                 overlay_rect.min + egui::vec2(8.0, 8.0),
                 egui::Align2::LEFT_TOP,
@@ -4770,17 +4827,18 @@ transform: Transform {
             self.chem_brush.end_stroke();
             self.destruct_tool.mode = DestructToolMode::Off;
             if let Some(tmpl) = crate::actor_catalog::find_actor_template(tmpl_id) {
-                self.out.status_message_override = Some(format!(
-                    "Ray Stamp Brush set to '{}' — click in Viewport to place (RMB / Esc to exit)",
-                    tmpl.label
-                ));
+                self.out.status_message_override = Some(tf(
+                    "level_tools.status_brush_selected",
+                    &[("name", &tmpl.display_label())],
+                ) /* Ray Stamp Brush set to '{name}' — click in Viewport to place (RMB / Esc to exit) */);
             }
         } else if actions.clear_stamp_template {
             self.viewport_tools
                 .level_tools
                 .select_entity_stamp_source(*self.selected_entity);
             self.viewport_tools.cancel_modal();
-            self.out.status_message_override = Some("Cleared Ray Stamp brush".to_string());
+            self.out.status_message_override =
+                Some((t("shell.cleared_ray_stamp_brush") /* Cleared Ray Stamp brush */).to_string());
         }
         if let Some(msg) = actions.status_message {
             self.out.status_message_override = Some(msg);
@@ -4828,11 +4886,11 @@ transform: Transform {
                 icons::draw_inline_icon(ui, 32.0, IconKind::Preview, theme::TEXT_MUTED);
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("No asset open in Asset Viewer")
+                    egui::RichText::new(t("shell.no_asset_open_in_asset_viewer") /* No asset open in Asset Viewer */)
                         .strong()
                         .color(theme::TEXT_SECONDARY),
                 );
-                ui.weak("Double-click any asset in Content Browser or Content Drawer (Ctrl+Space) to inspect it here.");
+                ui.weak(t("shell.double_click_any_asset_in_content") /* Double-click any asset in Content Browser or Content Drawer (Ctrl+Space) to inspect it here. */);
             });
             return;
         }

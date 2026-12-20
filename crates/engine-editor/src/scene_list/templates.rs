@@ -1,5 +1,6 @@
 //! Starter templates for creating new editable scenes in SplaX Studio.
 
+use crate::i18n::t;
 use engine_ecs::components::{CameraComp, DirectionalLightComp, SkyLightComp, Transform};
 use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
 use engine_render_config::render_settings::FootprintShape;
@@ -23,21 +24,17 @@ impl NewSceneTemplate {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::BasicLitStage => "Basic Lit Stage (Recommended)",
-            Self::WhiteboxLevel => "Whitebox Level Starter",
-            Self::Empty => "Empty Scene",
+            Self::BasicLitStage => t("scene_list.tpl.basic_lit_label") /* Basic Lit Stage (Recommended) */,
+            Self::WhiteboxLevel => t("scene_list.tpl.whitebox_label") /* Whitebox Level Starter */,
+            Self::Empty => t("scene_list.tpl.empty_label") /* Empty Scene */,
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::BasicLitStage => {
-                "MainCamera + SunLight + SkyLight + 20m neutral ground floor — ready to edit immediately."
-            }
-            Self::WhiteboxLevel => {
-                "60m greybox ground + 1.8m human scale reference + neutral daylight — tailored for blockout layout."
-            }
-            Self::Empty => "Minimal MainCamera + ambient SkyLight with zero geometry.",
+            Self::BasicLitStage => t("scene_list.tpl.basic_lit_desc") /* MainCamera + SunLight + SkyLight + 20m neutral ground floor — ready to edit immediately. */,
+            Self::WhiteboxLevel => t("scene_list.tpl.whitebox_desc") /* 60m greybox ground + 1.8m human scale reference + neutral daylight — tailored for blockout layout. */,
+            Self::Empty => t("scene_list.tpl.empty_desc") /* Minimal MainCamera + ambient SkyLight with zero geometry. */,
         }
     }
 }

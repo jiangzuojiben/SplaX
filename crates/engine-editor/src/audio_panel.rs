@@ -1,3 +1,4 @@
+use crate::i18n::{t, tf};
 use engine_audio::{
     ActiveBackendKind, AudioBackendKind, AudioBankComp, AudioBusTelemetry, AudioTelemetrySnapshot,
     SPLAX_WWISE_ABI_VERSION, SILENCE_DB, WwiseDynamicBridge, WwiseManifest,
@@ -50,17 +51,20 @@ pub fn draw_audio_mixer_panel(
         let (badge_col, badge_txt) = match snap.active_backend {
             ActiveBackendKind::WwiseNativeSdk => (
                 egui::Color32::from_rgb(72, 232, 145),
-                "● Wwise Native SDK",
+                t("audio.wwise_native_sdk") /* ● Wwise Native SDK */,
             ),
             ActiveBackendKind::NativeWwiseEmulation => (
                 egui::Color32::from_rgb(95, 195, 255),
-                "● Native + Wwise Emulation",
+                t("audio.native_wwise_emulation") /* ● Native + Wwise Emulation */,
             ),
             ActiveBackendKind::Native => (
                 egui::Color32::from_rgb(120, 215, 255),
-                "● Native AudioServer",
+                t("audio.native_audioserver") /* ● Native AudioServer */,
             ),
-            ActiveBackendKind::Null => (egui::Color32::from_rgb(150, 155, 168), "○ Null (Silent)"),
+            ActiveBackendKind::Null => (
+                egui::Color32::from_rgb(150, 155, 168),
+                t("audio.null_silent") /* ○ Null (Silent) */,
+            ),
         };
         ui.colored_label(badge_col, egui::RichText::new(badge_txt).strong());
         ui.separator();
@@ -87,22 +91,15 @@ pub fn draw_audio_mixer_panel(
         }
 
         if ui
-            .button("⏹ Stop All")
-            .on_hover_text("Stop all active native & Wwise audio voices")
+            .button(t("audio.stop_all") /* ⏹ Stop All */)
+            .on_hover_text(t("audio.stop_all_active_native_wwise") /* Stop all active native & Wwise audio voices */)
             .clicked()
         {
             commands_out.push((EngineCommand::AudioStopAll, None));
         }
 
         ui.separator();
-        ui.small(format!(
-            "Driver: {} @ {} Hz | Voices: {} | GameObjs: {} | Rooms: {}",
-            snap.driver_name,
-            snap.mix_rate,
-            snap.active_voice_count,
-            snap.registered_game_objects,
-            snap.active_rooms
-        ));
+        ui.small(tf("audio.driver_driver_name_mix_rate", &[("driver_name", &snap.driver_name), ("mix_rate", &snap.mix_rate), ("active_voice_count", &snap.active_voice_count), ("registered_game_obje", &snap.registered_game_objects), ("active_rooms", &snap.active_rooms)]) /* Driver: {driver_name} @ {mix_rate} Hz | Voices: {active_voice_count} | GameObjs: {registered_game_obje} | Rooms: {active_rooms} */);
     });
     ui.separator();
 
@@ -110,7 +107,7 @@ pub fn draw_audio_mixer_panel(
     ui.columns(2, |cols| {
         // LEFT COLUMN: Godot-Style Vertical Channel Strip Mixer
         cols[0].vertical(|ui| {
-            ui.strong("🎚 Audio Bus Mixer (Godot-Style DAG)");
+            ui.strong(t("audio.audio_bus_mixer_godot_style") /* 🎚 Audio Bus Mixer (Godot-Style DAG) */);
             ui.add_space(4.0);
             egui::ScrollArea::horizontal()
                 .id_salt("audio_mixer_bus_strips")
@@ -130,7 +127,7 @@ pub fn draw_audio_mixer_panel(
                 .find(|b| b.name.eq_ignore_ascii_case(&state.selected_bus))
                 .map(|b| b.name.clone())
             {
-                let fx_labels: Vec<(String, bool)> = host
+                let fx_labels: Vec<(&'static str, bool)> = host
                     .audio
                     .core
                     .lock()
@@ -143,15 +140,16 @@ pub fn draw_audio_mixer_panel(
                             .map(|b| {
                                 b.effects
                                     .iter()
-                                    .map(|e| (e.label().to_string(), e.is_enabled()))
+                                    .map(|e| (dsp_effect_display_label(e.label()), e.is_enabled()))
                                     .collect()
                             })
                     })
                     .unwrap_or_default();
                 ui.horizontal_wrapped(|ui| {
-                    ui.small(format!("DSP Chain [{bus_name}]:"));
+                    let bus_disp = bus_display_name(&bus_name);
+                    ui.small(tf("audio.dsp_chain_bus_disp", &[("bus_disp", &bus_disp)]) /* DSP Chain [{bus_disp}]: */);
                     if fx_labels.is_empty() {
-                        ui.weak("(No effects — add on AudioBankComp Inspector)");
+                        ui.weak(t("audio.no_effects_add_audiobankcomp_inspector") /* (No effects — add on AudioBankComp Inspector) */);
                     } else {
                         for (lbl, en) in fx_labels {
                             let col = if en {
@@ -172,15 +170,15 @@ pub fn draw_audio_mixer_panel(
         // RIGHT COLUMN: Audiokinetic Wwise Live Monitor & Event Console
         cols[1].vertical(|ui| {
             ui.horizontal(|ui| {
-                ui.strong("🎛 Wwise Live Monitor");
+                ui.strong(t("audio.wwise_live_monitor") /* 🎛 Wwise Live Monitor */);
                 ui.weak(format!("(ABI v{SPLAX_WWISE_ABI_VERSION})"));
                 if ui
-                    .small_button("📂 SoundBanksInfo.json...")
-                    .on_hover_text("Load Audiokinetic Wwise SoundBanksInfo.json or Wwise_IDs.h")
+                    .small_button(t("audio.soundbanksinfo_json") /* 📂 SoundBanksInfo.json... */)
+                    .on_hover_text(t("audio.load_audiokinetic_wwise_soundbanksinfo_json") /* Load Audiokinetic Wwise SoundBanksInfo.json or Wwise_IDs.h */)
                     .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Wwise Manifest", &["json", "h", "hpp"])
+                        .add_filter(t("audio.wwise_manifest") /* Wwise Manifest */, &["json", "h", "hpp"])
                         .pick_file()
                     {
                         match WwiseManifest::load_from_path(&p) {
@@ -188,12 +186,11 @@ pub fn draw_audio_mixer_panel(
                                 let ev_count = manifest.events.len();
                                 let bk_count = manifest.banks.len();
                                 host.audio.manifest = manifest;
-                                state.manifest_status = Some(format!(
-                                    "Loaded {} ({bk_count} banks, {ev_count} events)",
-                                    p.file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("manifest")
-                                ));
+                                let fname = p
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("manifest");
+                                state.manifest_status = Some(tf("audio.loaded_fname_bk_count_banks", &[("fname", &fname), ("bk_count", &bk_count), ("ev_count", &ev_count)]) /* Loaded {fname} ({bk_count} banks, {ev_count} events) */);
                                 // Persist manifest path onto scene AudioBankComp when in Edit mode
                                 if !is_playing {
                                     if let Some(bid) = find_first_audio_bank(host) {
@@ -221,7 +218,7 @@ pub fn draw_audio_mixer_panel(
                                 }
                             }
                             Err(e) => {
-                                state.manifest_status = Some(format!("Manifest error: {e}"));
+                                state.manifest_status = Some(tf("audio.manifest_error_e", &[("e", &e)]) /* Manifest error: {e} */);
                             }
                         }
                     }
@@ -229,19 +226,15 @@ pub fn draw_audio_mixer_panel(
             });
 
             if let Some(ref bridge_path) = snap.wwise_bridge_path {
-                ui.small(format!(
-                    "Bridge: {bridge_path} | Profiler: {}",
-                    if snap.wwise_profiler_active {
-                        "ON"
-                    } else {
-                        "OFF"
-                    }
-                ));
+                let prof_st = if snap.wwise_profiler_active {
+                    t("audio.on") /* ON */
+                } else {
+                    t("audio.off") /* OFF */
+                };
+                ui.small(tf("audio.bridge_bridge_path_profiler_prof", &[("bridge_path", &bridge_path), ("prof_st", &prof_st)]) /* Bridge: {bridge_path} | Profiler: {prof_st} */);
             } else {
-                ui.small(format!(
-                    "Bridge '{}' not loaded — zero-SDK Wwise emulation active",
-                    WwiseDynamicBridge::default_library_filename()
-                ));
+                let lib_name = WwiseDynamicBridge::default_library_filename();
+                ui.small(tf("audio.bridge_lib_name_not_loaded", &[("lib_name", &lib_name)]) /* Bridge '{lib_name}' not loaded — zero-SDK Wwise emulation active */);
             }
             if let Some(ref msg) = state.manifest_status {
                 ui.small(msg);
@@ -249,7 +242,7 @@ pub fn draw_audio_mixer_panel(
 
             // Quick Post Event bar
             ui.horizontal(|ui| {
-                ui.label("Event:");
+                ui.label(t("audio.event") /* Event: */);
                 let mut known_events: Vec<String> = host
                     .audio
                     .event_map
@@ -275,7 +268,9 @@ pub fn draw_audio_mixer_panel(
                         .desired_width(110.0)
                         .hint_text("Play_..."),
                 );
-                if ui.button("▶ Post").clicked() && !state.test_event_name.trim().is_empty() {
+                if ui.button(t("audio.post") /* ▶ Post */).clicked()
+                    && !state.test_event_name.trim().is_empty()
+                {
                     commands_out.push((
                         EngineCommand::AudioPostEvent {
                             event: state.test_event_name.trim().to_string(),
@@ -292,14 +287,14 @@ pub fn draw_audio_mixer_panel(
                 state.rtpc_value = 0.0;
             }
             ui.horizontal(|ui| {
-                ui.label("RTPC:");
+                ui.label(t("audio.rtpc") /* RTPC: */);
                 ui.add(egui::TextEdit::singleline(&mut state.rtpc_name).desired_width(88.0));
                 ui.add(
                     egui::DragValue::new(&mut state.rtpc_value)
                         .speed(0.05)
                         .range(-100.0..=100.0),
                 );
-                if ui.small_button("Set").clicked()
+                if ui.small_button(t("audio.set") /* Set */).clicked()
                     && !state.rtpc_name.trim().is_empty()
                     && state.rtpc_value.is_finite()
                 {
@@ -313,10 +308,10 @@ pub fn draw_audio_mixer_panel(
                     ));
                 }
                 ui.separator();
-                ui.label("State:");
+                ui.label(t("audio.state") /* State: */);
                 ui.add(egui::TextEdit::singleline(&mut state.state_group).desired_width(70.0));
                 ui.add(egui::TextEdit::singleline(&mut state.state_value).desired_width(64.0));
-                if ui.small_button("Set").clicked()
+                if ui.small_button(t("audio.set") /* Set */).clicked()
                     && !state.state_group.trim().is_empty()
                     && !state.state_value.trim().is_empty()
                 {
@@ -332,17 +327,17 @@ pub fn draw_audio_mixer_panel(
 
             // Banks & Live States/RTPCs summary
             ui.horizontal_wrapped(|ui| {
-                ui.small(format!(
-                    "Banks ({}): {}",
-                    snap.loaded_banks.len(),
-                    if snap.loaded_banks.is_empty() {
-                        "none".to_string()
-                    } else {
-                        snap.loaded_banks.join(", ")
-                    }
-                ));
+                let bank_count = snap.loaded_banks.len();
+                let banks_list = if snap.loaded_banks.is_empty() {
+                    t("audio.none") /* none */.to_string()
+                } else {
+                    snap.loaded_banks.join(", ")
+                };
+                ui.small(tf("audio.banks_bank_count_banks_list", &[("bank_count", &bank_count), ("banks_list", &banks_list)]) /* Banks ({bank_count}): {banks_list} */);
                 ui.add(egui::TextEdit::singleline(&mut state.bank_name_draft).desired_width(84.0));
-                if ui.small_button("+ Load").clicked() && !state.bank_name_draft.trim().is_empty() {
+                if ui.small_button(t("audio.load") /* + Load */).clicked()
+                    && !state.bank_name_draft.trim().is_empty()
+                {
                     commands_out.push((
                         EngineCommand::AudioLoadBank {
                             bank: state.bank_name_draft.trim().to_string(),
@@ -358,19 +353,14 @@ pub fn draw_audio_mixer_panel(
                 .max_height(130.0)
                 .show(ui, |ui| {
                     if !snap.voices.is_empty() {
-                        ui.small(egui::RichText::new("Active Voices:").strong());
+                        ui.small(
+                            egui::RichText::new(t("audio.active_voices") /* Active Voices: */).strong(),
+                        );
                         for v in &snap.voices {
-                            ui.small(format!(
-                                "  #{} [{}] {} | 3D={} loop={} obs={:.2} occ={:.2} gain={:.2}",
-                                v.playing_id,
-                                v.bus,
-                                v.label,
-                                if v.is_3d { "Y" } else { "N" },
-                                if v.looping { "Y" } else { "N" },
-                                v.obstruction,
-                                v.occlusion,
-                                v.gain_linear,
-                            ));
+                            let is_3d = if v.is_3d { t("audio.y") /* Y */ } else { t("audio.n") /* N */ };
+                            let is_loop = if v.looping { t("audio.y") /* Y */ } else { t("audio.n") /* N */ };
+                            let bus_disp = bus_display_name(&v.bus);
+                            ui.small(tf("audio.playing_id_bus_disp_label", &[("playing_id", &v.playing_id), ("bus_disp", &bus_disp), ("label", &v.label), ("is_3d", &is_3d), ("is_loop", &is_loop), ("obstruction", &format!("{:.2}", v.obstruction)), ("occlusion", &format!("{:.2}", v.occlusion)), ("gain_linear", &format!("{:.2}", v.gain_linear))]) /* #{playing_id} [{bus_disp}] {label} | 3D={is_3d} loop={is_loop} obs={obstruction} occ={occlusion} gain={gain_linear} */);
                         }
                     }
                     if !snap.global_states.is_empty() || !snap.global_rtpcs.is_empty() {
@@ -384,13 +374,9 @@ pub fn draw_audio_mixer_panel(
                             .iter()
                             .map(|(k, v)| format!("{k}:{v:.2}"))
                             .collect();
-                        ui.small(format!(
-                            "States: [{}] | RTPCs: [{}]",
-                            states_txt.join(", "),
-                            rtpcs_txt.join(", ")
-                        ));
+                        ui.small(tf("audio.states_join_rtpcs_join_2", &[("join", &(states_txt.join(", "))), ("join_2", &(rtpcs_txt.join(", ")))]) /* States: [{join}] | RTPCs: [{join_2}] */);
                     }
-                    ui.small(egui::RichText::new("Recent Events:").strong());
+                    ui.small(egui::RichText::new(t("audio.recent_events") /* Recent Events: */).strong());
                     for ev in snap.recent_events.iter().rev().take(24) {
                         let col = match ev.kind.as_str() {
                             "wwise_event" => egui::Color32::from_rgb(90, 240, 155),
@@ -429,12 +415,19 @@ fn draw_bus_strip(
         ui.set_width(74.0);
         ui.vertical_centered(|ui| {
             if ui
-                .selectable_label(is_selected, egui::RichText::new(&bus.name).strong())
+                .selectable_label(
+                    is_selected,
+                    egui::RichText::new(bus_display_name(&bus.name)).strong(),
+                )
                 .clicked()
             {
                 *selected_bus = bus.name.clone();
             }
-            ui.small(bus.send.as_deref().unwrap_or("OUT"));
+            let send_label = match bus.send.as_deref() {
+                Some(s) => bus_display_name(s),
+                None => t("audio.out") /* OUT */,
+            };
+            ui.small(send_label);
 
             // Vertical Fader + Stereo L/R VU Peak Meter side-by-side
             let safe_vol = if bus.volume_db.is_finite() {
@@ -447,7 +440,12 @@ fn draw_bus_strip(
                 let slider = egui::Slider::new(&mut vol, SILENCE_DB..=12.0)
                     .vertical()
                     .show_value(false);
-                if ui.add_sized([20.0, 86.0], slider).changed() && vol.is_finite() {
+                if ui
+                    .add_sized([20.0, 86.0], slider)
+                    .on_hover_text(t("audio.bus_volume_db") /* Bus Volume (dB) */)
+                    .changed()
+                    && vol.is_finite()
+                {
                     commands_out.push((
                         EngineCommand::AudioBusSet {
                             bus: bus.name.clone(),
@@ -467,7 +465,13 @@ fn draw_bus_strip(
             // Mute / Solo / Bypass FX toggles
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if toggle_pill(ui, "M", bus.mute, egui::Color32::from_rgb(235, 85, 85)) {
+                if toggle_pill(
+                    ui,
+                    t("audio.m") /* M */,
+                    t("audio.mute") /* Mute */,
+                    bus.mute,
+                    egui::Color32::from_rgb(235, 85, 85),
+                ) {
                     commands_out.push((
                         EngineCommand::AudioBusSet {
                             bus: bus.name.clone(),
@@ -479,7 +483,13 @@ fn draw_bus_strip(
                         None,
                     ));
                 }
-                if toggle_pill(ui, "S", bus.solo, egui::Color32::from_rgb(245, 200, 65)) {
+                if toggle_pill(
+                    ui,
+                    t("audio.s") /* S */,
+                    t("audio.solo") /* Solo */,
+                    bus.solo,
+                    egui::Color32::from_rgb(245, 200, 65),
+                ) {
                     commands_out.push((
                         EngineCommand::AudioBusSet {
                             bus: bus.name.clone(),
@@ -493,7 +503,8 @@ fn draw_bus_strip(
                 }
                 if toggle_pill(
                     ui,
-                    "FX",
+                    t("audio.fx") /* FX */,
+                    t("audio.bypass_fx") /* Bypass FX */,
                     bus.bypass_fx,
                     egui::Color32::from_rgb(160, 120, 245),
                 ) {
@@ -509,21 +520,51 @@ fn draw_bus_strip(
                     ));
                 }
             });
-            ui.small(format!("{} fx", bus.effect_count));
+            let fx_n = bus.effect_count;
+            ui.small(tf("audio.fx_n_fx", &[("fx_n", &fx_n)]) /* {fx_n} fx */);
         });
     });
 }
 
-fn toggle_pill(ui: &mut egui::Ui, label: &str, active: bool, active_col: egui::Color32) -> bool {
+fn dsp_effect_display_label(raw: &'static str) -> &'static str {
+    match raw {
+        "LowPass Filter" => t("audio.lowpass_filter") /* LowPass Filter */,
+        "HighPass Filter" => t("audio.highpass_filter") /* HighPass Filter */,
+        "BandPass Filter" => t("audio.bandpass_filter") /* BandPass Filter */,
+        "Reverb (Freeverb)" => t("audio.reverb_freeverb") /* Reverb (Freeverb) */,
+        "Stereo Delay" => t("audio.stereo_delay") /* Stereo Delay */,
+        "Compressor / Limiter" => t("audio.compressor_limiter") /* Compressor / Limiter */,
+        "Distortion" => t("audio.distortion") /* Distortion */,
+        "Stereo Enhance" => t("audio.stereo_enhance") /* Stereo Enhance */,
+        other => other,
+    }
+}
+
+fn bus_display_name(name: &str) -> &str {
+    if name.eq_ignore_ascii_case("Master") {
+        t("audio.master") /* Master */
+    } else {
+        name
+    }
+}
+
+fn toggle_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    tooltip: &str,
+    active: bool,
+    active_col: egui::Color32,
+) -> bool {
     let mut btn = egui::Button::new(egui::RichText::new(label).small());
     if active {
         btn = btn.fill(active_col);
     }
-    ui.add(btn).clicked()
+    ui.add(btn).on_hover_text(tooltip).clicked()
 }
 
 fn draw_stereo_vu_meter(ui: &mut egui::Ui, db_l: f32, db_r: f32, size: egui::Vec2) {
-    let (rect, _resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    resp.on_hover_text(tf("audio.peak_l_db_l_db", &[("db_l", &format!("{:.1}", db_l)), ("db_r", &format!("{:.1}", db_r))]) /* Peak: L {db_l} dB / R {db_r} dB */);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(18, 22, 30));
 
@@ -563,10 +604,10 @@ fn draw_stereo_vu_meter(ui: &mut egui::Ui, db_l: f32, db_r: f32, size: egui::Vec
 
 fn backend_pref_label(pref: AudioBackendKind) -> &'static str {
     match pref {
-        AudioBackendKind::Auto => "Auto",
-        AudioBackendKind::Native => "Native",
-        AudioBackendKind::Wwise => "Wwise SDK",
-        AudioBackendKind::Null => "Null",
+        AudioBackendKind::Auto => t("common.auto") /* Auto */,
+        AudioBackendKind::Native => t("audio.native") /* Native */,
+        AudioBackendKind::Wwise => t("audio.wwise_sdk") /* Wwise SDK */,
+        AudioBackendKind::Null => t("audio.null") /* Null */,
     }
 }
 

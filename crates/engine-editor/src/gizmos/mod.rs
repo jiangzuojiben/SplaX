@@ -22,6 +22,7 @@ pub use registry::{
     GizmoCategory, GizmoContext, GizmoDrawFlags, GizmoFilter, GizmoProvider, GizmoRegistry,
 };
 
+use crate::i18n::{t, tf};
 use crate::theme;
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
@@ -42,9 +43,9 @@ pub enum GizmoVisibility {
 impl GizmoVisibility {
     pub fn label(self) -> &'static str {
         match self {
-            GizmoVisibility::Off => "Gizmos: Off",
-            GizmoVisibility::Selected => "Gizmos: Selected",
-            GizmoVisibility::All => "Gizmos: All",
+            GizmoVisibility::Off => t("gizmo.visibility.off") /* Gizmos: Off */,
+            GizmoVisibility::Selected => t("gizmo.visibility.selected") /* Gizmos: Selected */,
+            GizmoVisibility::All => t("gizmo.visibility.all") /* Gizmos: All */,
         }
     }
 
@@ -269,19 +270,21 @@ impl GizmoSystem {
         // Compact top-right runtime status pill when `showGizmos` or a `debug.draw.*` category is active
         if self.runtime_enabled || any_cvar_cat {
             let badge_text = if self.runtime_enabled {
-                format!(
-                    "GM: showGizmos [ON] ({}/{})  (~)",
-                    self.runtime_filter.enabled_count(),
-                    GizmoCategory::COUNT
-                )
+                tf(
+                    "gizmo.runtime_badge_on",
+                    &[
+                        ("enabled", &self.runtime_filter.enabled_count()),
+                        ("total", &GizmoCategory::COUNT),
+                    ],
+                ) /* GM: showGizmos [ON] ({enabled}/{total})  (~) */
             } else {
                 let active_cats: Vec<&str> = GizmoCategory::ALL
                     .iter()
                     .copied()
                     .filter(|c| cvar_overrides[c.index()])
-                    .map(GizmoCategory::key)
+                    .map(GizmoCategory::label)
                     .collect();
-                format!("Gizmos: {}  (~)", active_cats.join(", "))
+                tf("gizmo.runtime_badge_cats", &[("cats", &active_cats.join(", "))]) /* Gizmos: {cats}  (~) */
             };
             let painter = drawer.painter();
             let galley = painter.layout_no_wrap(
@@ -346,15 +349,15 @@ impl GizmoSystem {
     ) {
         let btn_label = if is_playing {
             if self.runtime_enabled {
-                "Gizmos: Play ON ▾"
+                t("gizmo.dropdown.play_on") /* Gizmos: Play ON ▾ */
             } else {
-                "Gizmos: Play OFF ▾"
+                t("gizmo.dropdown.play_off") /* Gizmos: Play OFF ▾ */
             }
         } else {
             match self.visibility {
-                GizmoVisibility::Off => "Gizmos: Off ▾",
-                GizmoVisibility::Selected => "Gizmos: Sel ▾",
-                GizmoVisibility::All => "Gizmos: All ▾",
+                GizmoVisibility::Off => t("gizmo.dropdown.off") /* Gizmos: Off ▾ */,
+                GizmoVisibility::Selected => t("gizmo.dropdown.sel") /* Gizmos: Sel ▾ */,
+                GizmoVisibility::All => t("gizmo.dropdown.all") /* Gizmos: All ▾ */,
             }
         };
 
@@ -362,24 +365,27 @@ impl GizmoSystem {
             ui.set_min_width(210.0);
             if is_playing {
                 ui.label(
-                    egui::RichText::new("Runtime Gizmos (Play Mode)")
+                    egui::RichText::new(t("gizmo.dropdown.runtime_header") /* Runtime Gizmos (Play Mode) */)
                         .strong()
                         .size(11.5)
                         .color(theme::PLAY_GREEN),
                 );
-                ui.checkbox(&mut self.runtime_enabled, "Show Runtime Gizmos (showGizmos)");
+                ui.checkbox(
+                    &mut self.runtime_enabled,
+                    t("gizmo.dropdown.show_runtime") /* Show Runtime Gizmos (showGizmos) */,
+                );
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.small_button("All").clicked() {
+                    if ui.small_button(t("common.all") /* All */).clicked() {
                         self.runtime_filter.set_all(true);
                     }
-                    if ui.small_button("None").clicked() {
+                    if ui.small_button(t("common.none") /* None */).clicked() {
                         self.runtime_filter.set_all(false);
                     }
                 });
                 ui.add(
                     egui::Slider::new(&mut self.runtime_filter.icon_scale, 0.5..=2.0)
-                        .text("Icon Scale"),
+                        .text(t("gizmo.dropdown.icon_scale") /* Icon Scale */),
                 );
                 ui.separator();
                 for &cat in GizmoCategory::ALL {
@@ -390,16 +396,16 @@ impl GizmoSystem {
                 }
             } else {
                 ui.label(
-                    egui::RichText::new("Scene Gizmos (Edit Mode)")
+                    egui::RichText::new(t("gizmo.dropdown.scene_header") /* Scene Gizmos (Edit Mode) */)
                         .strong()
                         .size(11.5)
                         .color(theme::ACCENT_BLUE),
                 );
                 ui.horizontal(|ui| {
                     for (vis, lbl) in [
-                        (GizmoVisibility::All, "All"),
-                        (GizmoVisibility::Selected, "Selected"),
-                        (GizmoVisibility::Off, "Off"),
+                        (GizmoVisibility::All, t("common.all") /* All */),
+                        (GizmoVisibility::Selected, t("gizmo.dropdown.selected") /* Selected */),
+                        (GizmoVisibility::Off, t("common.off") /* Off */),
                     ] {
                         if ui.selectable_label(self.visibility == vis, lbl).clicked() {
                             *saved_gizmo_visibility = None;
@@ -409,18 +415,18 @@ impl GizmoSystem {
                 });
                 ui.checkbox(
                     &mut self.edit_filter.always_draw_selected,
-                    "Always Draw Selected",
+                    t("gizmo.dropdown.always_draw_selected") /* Always Draw Selected */,
                 );
                 ui.add(
                     egui::Slider::new(&mut self.edit_filter.icon_scale, 0.5..=2.0)
-                        .text("Icon Scale"),
+                        .text(t("gizmo.dropdown.icon_scale") /* Icon Scale */),
                 );
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.small_button("All").clicked() {
+                    if ui.small_button(t("common.all") /* All */).clicked() {
                         self.edit_filter.set_all(true);
                     }
-                    if ui.small_button("None").clicked() {
+                    if ui.small_button(t("common.none") /* None */).clicked() {
                         self.edit_filter.set_all(false);
                     }
                 });

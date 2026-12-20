@@ -5,6 +5,7 @@
 //! `CommandBus` Undo/Redo path can be verified deterministically in unit tests.
 
 use crate::actor_catalog::ActorTemplate;
+use crate::i18n::tf;
 use engine_assets::asset_server::AssetServer;
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
@@ -508,10 +509,15 @@ pub fn snap_entity_to_hit(
         None,
     ));
     let name = entity_display_name(world, entity_id);
-    Some(format!(
-        "Ray-snapped '{name}' to ({:.2}, {:.2}, {:.2})",
-        hit.pos.x, hit.pos.y, hit.pos.z
-    ))
+    Some(tf(
+        "level_tools.status_ray_snapped",
+        &[
+            ("name", &name),
+            ("x", &format!("{:.2}", hit.pos.x)),
+            ("y", &format!("{:.2}", hit.pos.y)),
+            ("z", &format!("{:.2}", hit.pos.z)),
+        ],
+    ) /* Ray-snapped '{name}' to ({x}, {y}, {z}) */)
 }
 
 /// Execute `Ctrl+Shift+W` or `RayStamp` click: clone `entity_id` and place it grounded onto `hit`.
@@ -595,10 +601,15 @@ pub fn clone_entity_to_hit(
     let spawned_name = dup.name.clone();
     commands_out.push((EngineCommand::SpawnEntity { blueprint: dup }, None));
 
-    Some(format!(
-        "Stamped '{spawned_name}' at ({:.2}, {:.2}, {:.2})",
-        hit.pos.x, hit.pos.y, hit.pos.z
-    ))
+    Some(tf(
+        "level_tools.status_stamped_entity",
+        &[
+            ("name", &spawned_name),
+            ("x", &format!("{:.2}", hit.pos.x)),
+            ("y", &format!("{:.2}", hit.pos.y)),
+            ("z", &format!("{:.2}", hit.pos.z)),
+        ],
+    ) /* Stamped '{name}' at ({x}, {y}, {z}) */)
 }
 
 /// Estimate reasonable bottom-to-origin clearance for a freshly built `EntityBlueprint`
@@ -686,10 +697,15 @@ pub fn spawn_actor_template_at_hit(
     let spawned_name = bp.name.clone();
     commands_out.push((EngineCommand::SpawnEntity { blueprint: bp }, None));
 
-    format!(
-        "Placed '{spawned_name}' at ({:.2}, {:.2}, {:.2})",
-        hit.pos.x, hit.pos.y, hit.pos.z
-    )
+    tf(
+        "level_tools.status_placed_actor",
+        &[
+            ("name", &spawned_name),
+            ("x", &format!("{:.2}", hit.pos.x)),
+            ("y", &format!("{:.2}", hit.pos.y)),
+            ("z", &format!("{:.2}", hit.pos.z)),
+        ],
+    ) /* Placed '{name}' at ({x}, {y}, {z}) */
 }
 
 /// Drop `entity_id` straight down onto the nearest surface beneath it (`End` key).
@@ -800,7 +816,10 @@ pub fn drop_entity_to_floor(
         None,
     ));
     let name = entity_display_name(world, entity_id);
-    Some(format!("Snapped '{name}' to surface (Y = {:.2})", hit.pos.y))
+    Some(tf(
+        "level_tools.status_snapped_ground",
+        &[("name", &name), ("y", &format!("{:.2}", hit.pos.y))],
+    ) /* Snapped '{name}' to surface (Y = {y}) */)
 }
 
 /// Rotate `entity_id` around local Yaw by `delta_deg` degrees.
@@ -823,10 +842,14 @@ pub fn rotate_entity_yaw(
         None,
     ));
     let name = entity_display_name(world, entity_id);
-    Some(format!(
-        "Rotated '{name}' by {:+.0}° (Yaw {:.0}°)",
-        delta_deg, tf_local.rot_deg[1]
-    ))
+    Some(tf(
+        "level_tools.status_rotated_yaw",
+        &[
+            ("name", &name),
+            ("deg", &format!("{delta_deg:+.0}")),
+            ("yaw", &format!("{:.0}", tf_local.rot_deg[1])),
+        ],
+    ) /* Rotated '{name}' by {deg}° (Yaw {yaw}°) */)
 }
 
 /// Scale `entity_id` uniformly by `factor`, optionally keeping its world AABB bottom pinned in place
@@ -867,7 +890,10 @@ pub fn scale_entity_factor(
         None,
     ));
     let name = entity_display_name(world, entity_id);
-    Some(format!("Scaled '{name}' (scale = {:.2})", tf_local.scale[0]))
+    Some(tf(
+        "level_tools.status_scaled",
+        &[("name", &name), ("s", &format!("{:.2}", tf_local.scale[0]))],
+    ) /* Scaled '{name}' (scale = {s}) */)
 }
 
 /// Reset Pitch & Roll to `0°` (keeping Yaw), or full Rotation `(0, 0, 0)` when `reset_yaw` is true.
@@ -895,9 +921,9 @@ pub fn level_entity_rotation(
     ));
     let name = entity_display_name(world, entity_id);
     if reset_yaw {
-        Some(format!("Reset rotation on '{name}'"))
+        Some(tf("level_tools.status_reset_rot", &[("name", &name)]) /* Reset rotation on '{name}' */)
     } else {
-        Some(format!("Leveled '{name}' upright (Pitch/Roll = 0°)"))
+        Some(tf("level_tools.status_leveled", &[("name", &name)]) /* Leveled '{name}' upright (Pitch/Roll = 0°) */)
     }
 }
 
@@ -934,7 +960,7 @@ pub fn reset_entity_scale(
         None,
     ));
     let name = entity_display_name(world, entity_id);
-    Some(format!("Reset scale on '{name}' to 1.0"))
+    Some(tf("level_tools.status_reset_scale", &[("name", &name)]) /* Reset scale on '{name}' to 1.0 */)
 }
 
 /// Snap entity's current local position to the nearest `grid_step` increment.
@@ -959,7 +985,10 @@ pub fn snap_entity_to_grid(
         None,
     ));
     let name = entity_display_name(world, entity_id);
-    Some(format!("Snapped '{name}' to {grid_step:.2}m grid"))
+    Some(tf(
+        "level_tools.status_snapped_grid",
+        &[("name", &name), ("step", &format!("{grid_step:.2}"))],
+    ) /* Snapped '{name}' to {step}m grid */)
 }
 
 /// Apply natural organic variation (random Yaw + uniform scale jitter + optional slight tilt) to `entity_id`.
@@ -1012,10 +1041,14 @@ pub fn randomize_entity_variation(
         None,
     ));
     let name = entity_display_name(world, entity_id);
-    Some(format!(
-        "Randomized '{name}' (Yaw {:.0}°, scale {:.2})",
-        tf_local.rot_deg[1], tf_local.scale[0]
-    ))
+    Some(tf(
+        "level_tools.status_randomized",
+        &[
+            ("name", &name),
+            ("yaw", &format!("{:.0}", tf_local.rot_deg[1])),
+            ("s", &format!("{:.2}", tf_local.scale[0])),
+        ],
+    ) /* Randomized '{name}' (Yaw {yaw}°, scale {s}) */)
 }
 
 pub fn entity_display_name(world: &GameWorld, entity_id: EntityId) -> String {

@@ -6,6 +6,7 @@
 
 use crate::bookmarks::{ProjectBookmarkCache, TeleportBookmarkDef};
 use crate::gizmos::{GizmoCategory, GizmoSystem, entity_world_pos};
+use crate::i18n::t;
 use crate::theme;
 use egui::{Color32, FontId, Key, Pos2, Rect, RichText, Stroke};
 use engine_command::command::{CommandSource, EngineCommand};
@@ -1230,7 +1231,7 @@ pub fn draw_gm_console_overlay(
                     // ── Header Bar with Quick Gizmo Status Pill ──
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("GM Command Console (~)")
+                            RichText::new(t("gm_console.header_title") /* GM Command Console (~) */)
                                 .strong()
                                 .size(12.5)
                                 .color(theme::ACCENT_BLUE),
@@ -1244,10 +1245,11 @@ pub fn draw_gm_console_overlay(
                         };
                         if ui
                             .small_button(
-                                RichText::new(format!(
-                                    "showGizmos: {}",
-                                    if gizmos.runtime_enabled { "ON" } else { "OFF" }
-                                ))
+                                RichText::new(if gizmos.runtime_enabled {
+                                    t("gm_console.show_gizmos_on") /* showGizmos: ON */
+                                } else {
+                                    t("gm_console.show_gizmos_off") /* showGizmos: OFF */
+                                })
                                 .monospace()
                                 .color(giz_col),
                             )
@@ -1270,7 +1272,7 @@ pub fn draw_gm_console_overlay(
                             }
                             ui.label(
                                 RichText::new(
-                                    "Tab Complete · ↑↓ Select · Alt+↑↓ History · Enter Run · ~/Esc Close",
+                                    t("gm_console.hotkeys_hint") /* Tab Complete · ↑↓ Select · Alt+↑↓ History · Enter Run · ~/Esc Close */,
                                 )
                                 .size(10.0)
                                 .color(theme::TEXT_MUTED),
@@ -1295,11 +1297,14 @@ pub fn draw_gm_console_overlay(
                                 .desired_width(panel_w - 110.0)
                                 .font(FontId::monospace(14.0))
                                 .hint_text(
-                                    "Type GM command or CVar (e.g. showGizmos, tpZone, entities, timeScale 0.5)...",
+                                    t("gm_console.input_hint") /* Type GM command or CVar (e.g. showGizmos, tpZone, entities, timeScale 0.5)... */,
                                 )
                                 .lock_focus(true);
                             let r = ui.add(te);
-                            if ui.button(RichText::new("Run").strong()).clicked() {
+                            if ui
+                                .button(RichText::new(t("gm_console.run_btn") /* Run */).strong())
+                                .clicked()
+                            {
                                 let line = state.input.clone();
                                 execute_gm_command(
                                     state,

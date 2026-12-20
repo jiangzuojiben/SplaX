@@ -17,6 +17,7 @@ pub use scanner::{SceneIndexEntry, format_bytes_short, sanitize_scene_file_stem,
 pub use templates::{NewSceneTemplate, build_new_scene_world};
 pub use ui::draw_scene_list_panel;
 
+use crate::i18n::{t, tf};
 use engine_runtime::host::EngineHost;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -42,21 +43,30 @@ impl PendingSceneTransition {
     /// Human-readable description of the pending action shown in the Unsaved Changes modal.
     pub fn summary_label(&self) -> String {
         match self {
-            Self::OpenNewSceneDialog => "create a new scene".to_string(),
-            Self::OpenPath { path, .. } => format!(
-                "open '{}'",
-                path.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("scene")
-            ),
-            Self::OpenUri { uri, .. } => format!("open '{uri}'"),
-            Self::LoadPreset { preset_id, .. } => format!("load preset '{preset_id}'"),
-            Self::CloseScene => "close the current scene".to_string(),
-            Self::CloseOpenScene { name, .. } => format!("close '{name}'"),
-            Self::CloseOtherOpenScenes { dirty_name, .. } => {
-                format!("close '{dirty_name}' (while closing other open scenes)")
+            Self::OpenNewSceneDialog => (t("scene_list.transition.new_scene") /* create a new scene */).to_string(),
+            Self::OpenPath { path, .. } => tf(
+                "scene_list.transition.open_path",
+                &[(
+                    "name",
+                    &path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("scene"),
+                )],
+            ) /* open '{name}' */,
+            Self::OpenUri { uri, .. } => tf("scene_list.transition.open_uri", &[("uri", uri)]) /* open '{uri}' */,
+            Self::LoadPreset { preset_id, .. } => {
+                tf("scene_list.transition.load_preset", &[("preset", preset_id)]) /* load preset '{preset}' */
             }
-            Self::RevertScene => "revert the current scene from disk".to_string(),
+            Self::CloseScene => (t("scene_list.transition.close_current") /* close the current scene */).to_string(),
+            Self::CloseOpenScene { name, .. } => {
+                tf("scene_list.transition.close_named", &[("name", name)]) /* close '{name}' */
+            }
+            Self::CloseOtherOpenScenes { dirty_name, .. } => tf(
+                "scene_list.transition.close_others_dirty",
+                &[("name", dirty_name)],
+            ) /* close '{name}' (while closing other open scenes) */,
+            Self::RevertScene => (t("scene_list.transition.revert") /* revert the current scene from disk */).to_string(),
         }
     }
 

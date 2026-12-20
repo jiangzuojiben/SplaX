@@ -1,6 +1,7 @@
 //! Declarative UE5-style Actor Spawn Catalog driving both Main Toolbar `+ Add` and `Place Actors` panel.
 //! Replaces the 28-button wall that previously cluttered the left Hierarchy panel.
 
+use crate::i18n::t;
 use crate::icons::IconKind;
 use crate::theme;
 use egui::Color32;
@@ -61,6 +62,24 @@ impl ActorCategory {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Basic => t("actor.cat.basic_shapes") /* Basic & Shapes */,
+            Self::Whitebox => t("actor.cat.whitebox") /* Whitebox */,
+            Self::ProceduralWorld => t("actor.cat.nature_arch_cables") /* Nature, Arch & Cables */,
+            Self::Lights => t("actor.cat.lights_sky") /* Lights & Sky */,
+            Self::Volumes => t("actor.cat.volumes_weather") /* Volumes & Weather */,
+            Self::PhysicsAndDestruct => {
+                t("actor.cat.physics_destructibles") /* Physics & Destructibles */
+            }
+            Self::GameplayAndAi => t("actor.cat.gameplay_ai") /* Gameplay & AI */,
+            Self::CinematicsAndVfx => {
+                t("actor.cat.cinematics_vfx_splines") /* Cinematics, VFX & Splines */
+            }
+            Self::Audio => t("actor.cat.audio") /* Audio */,
+        }
+    }
+
+    pub fn en_label(self) -> &'static str {
+        match self {
             Self::Basic => "Basic & Shapes",
             Self::Whitebox => "Whitebox",
             Self::ProceduralWorld => "Nature, Arch & Cables",
@@ -112,17 +131,327 @@ pub struct ActorTemplate {
 }
 
 impl ActorTemplate {
-    /// Case-insensitive search predicate matching template label, stable ID, category label, or tooltip.
+    pub fn display_label(&self) -> &'static str {
+        match self.id {
+            // Basic & Shapes
+            "sdf_box" => t("actor.sdf_box.label") /* SDF Box */,
+            "sdf_sphere" => t("actor.sdf_sphere.label") /* SDF Sphere */,
+            "sdf_cylinder" => t("actor.sdf_cylinder.label") /* SDF Cylinder */,
+            "sdf_torus" => t("actor.sdf_torus.label") /* SDF Torus */,
+            "sdf_text3d" => t("actor.sdf_text3d.label") /* 3D Text (Extruded) */,
+            "sdf_voxel_sphere" => t("actor.sdf_voxel_sphere.label") /* Voxelized SDF Orb */,
+            "sdf_faceted_gem" => t("actor.sdf_faceted_gem.label") /* Faceted SDF Gem */,
+            "empty" => t("actor.empty.label") /* Empty Actor */,
+            "terrain" => t("actor.terrain.label") /* Terrain Heightfield */,
+            "sprite_2d" => t("actor.sprite_2d.label") /* Pixel Sprite 2D */,
+            // Whitebox
+            "wb_floor" => t("actor.wb_floor.label") /* Whitebox Floor (10x10m) */,
+            "wb_wall" => t("actor.wb_wall.label") /* Whitebox Wall (6x3m) */,
+            "wb_block" => t("actor.wb_block.label") /* Whitebox Block (2x2x2m) */,
+            "wb_platform" => t("actor.wb_platform.label") /* Whitebox Platform (4x4m) */,
+            "wb_ramp" => t("actor.wb_ramp.label") /* Whitebox Ramp */,
+            "wb_stairs" => t("actor.wb_stairs.label") /* Whitebox Stairs */,
+            "wb_arch" => t("actor.wb_arch.label") /* Whitebox Arch / Doorway */,
+            "wb_pillar" => t("actor.wb_pillar.label") /* Whitebox Pillar (4m) */,
+            "wb_cover" => t("actor.wb_cover.label") /* Whitebox Cover (Waist-High) */,
+            "wb_bridge" => t("actor.wb_bridge.label") /* Whitebox Bridge (8m) */,
+            "wb_human_ref" => t("actor.wb_human_ref.label") /* Human Scale Reference (1.8m) */,
+            // Nature, Arch, Water & Cables
+            "proc_tree_billow" => t("actor.proc_tree_billow.label") /* Stylized Tree (Billow) */,
+            "proc_tree_conifer" => t("actor.proc_tree_conifer.label") /* Conifer Pine Tree */,
+            "proc_tree_palm" => t("actor.proc_tree_palm.label") /* Palm Tree */,
+            "proc_surface_vine" => t("actor.proc_surface_vine.label") /* Climbing Surface Vine */,
+            "proc_layered_rock" => t("actor.proc_layered_rock.label") /* Layered Rock */,
+            "proc_basalt_columns" => t("actor.proc_basalt_columns.label") /* Basalt Columns */,
+            "proc_crystal_cluster" => t("actor.proc_crystal_cluster.label") /* Crystal Cluster */,
+            "proc_arch_stone" => t("actor.proc_arch_stone.label") /* Modular Stone Arch */,
+            "proc_arch_stairs" => t("actor.proc_arch_stairs.label") /* Modular Stone Stairs */,
+            "proc_arch_pillar" => t("actor.proc_arch_pillar.label") /* Modular Pillar */,
+            "proc_arch_wall" => t("actor.proc_arch_wall.label") /* Masonry Wall */,
+            "proc_bistro_lights" => t("actor.proc_bistro_lights.label") /* Bistro Light String */,
+            "proc_cafe_awning" => t("actor.proc_cafe_awning.label") /* Striped Cafe Awning */,
+            "proc_banner" => t("actor.proc_banner.label") /* Hanging Banner */,
+            "water_ocean_fft" => {
+                t("actor.water_ocean_fft.label") /* Water Ocean (Infinite CDLOD + FFT) */
+            }
+            "water_lake_clear" => {
+                t("actor.water_lake_clear.label") /* Water Lake (Clear Tropical) */
+            }
+            "water_river_spline" => {
+                t("actor.water_river_spline.label") /* Water River (Spline3D FlowMap) */
+            }
+            "water_waterfall_4stage" => {
+                t("actor.water_waterfall_4stage.label") /* Waterfall (4-Stage Parabolic) */
+            }
+            // Lights & Sky
+            "dir_light" => t("actor.dir_light.label") /* Directional Sun Light */,
+            "point_light" => t("actor.point_light.label") /* Point Light */,
+            "spot_light" => t("actor.spot_light.label") /* Spot Light */,
+            "rect_light" => t("actor.rect_light.label") /* Rect Area Light */,
+            "disk_light" => t("actor.disk_light.label") /* Disk Area Light */,
+            "tube_light" => t("actor.tube_light.label") /* Tube Area Light */,
+            "sky_light" => t("actor.sky_light.label") /* Sky Light (SH IBL) */,
+            // Volumes & Weather
+            "vol_smoke" => t("actor.vol_smoke.label") /* Smoke Plume Volume */,
+            "vol_fire" => t("actor.vol_fire.label") /* Fireball Volume */,
+            "vol_cloud" => t("actor.vol_cloud.label") /* Cumulus Cloud Volume */,
+            "vol_fluid" => t("actor.vol_fluid.label") /* Fluid Smoke Simulation */,
+            "vol_gaussian_cloud" => {
+                t("actor.vol_gaussian_cloud.label") /* Gaussian Cloud (Track B) */
+            }
+            "vol_mpm_smoke" => t("actor.vol_mpm_smoke.label") /* MPM Smoke Plume */,
+            "chem_field" => t("actor.chem_field.label") /* Chemistry Environment Field */,
+            "unified_wind_field" => {
+                t("actor.unified_wind_field.label") /* Unified 3D Wind Field */
+            }
+            "wind_motor_vortex" => {
+                t("actor.wind_motor_vortex.label") /* Wind Motor (Vortex Tornado) */
+            }
+            "wind_motor_fan" => t("actor.wind_motor_fan.label") /* Wind Motor (Directional Fan) */,
+            "wind_motor_thermal" => {
+                t("actor.wind_motor_thermal.label") /* Wind Motor (Thermal Updraft) */
+            }
+            "wind_field" => t("actor.wind_field.label") /* Wind Force Field */,
+            // Physics & Destructibles
+            "water_buoyant_raft" => t("actor.water_buoyant_raft.label") /* Buoyant Wooden Raft */,
+            "elastic_sphere" => t("actor.elastic_sphere.label") /* Elastic Sphere (MPM) */,
+            "rigid_crate" => t("actor.rigid_crate.label") /* Rigid Crate (MPM) */,
+            "cloth_flag" => t("actor.cloth_flag.label") /* Cloth Banner */,
+            "watchtower" => t("actor.watchtower.label") /* Destructible Watchtower */,
+            "wooden_bridge" => t("actor.wooden_bridge.label") /* Destructible Wooden Bridge */,
+            "oil_barrel" => t("actor.oil_barrel.label") /* Explosive Oil Barrel */,
+            // Gameplay & AI
+            "character" => t("actor.character.label") /* Character Controller (KCC) */,
+            "trigger_volume" => t("actor.trigger_volume.label") /* Trigger Volume */,
+            "nav_grid" => t("actor.nav_grid.label") /* Navigation Grid 2.5D */,
+            // Cinematics, VFX & Splines
+            "camera" => t("actor.camera.label") /* Game Camera */,
+            "virtual_camera" => t("actor.virtual_camera.label") /* Virtual Camera Rig */,
+            "third_person_camera" => {
+                t("actor.third_person_camera.label") /* Third-Person Camera Rig */
+            }
+            "sequencer" => t("actor.sequencer.label") /* Level Sequencer */,
+            "spline" => t("actor.spline.label") /* 3D Parametric Spline */,
+            "vfx_emitter" => t("actor.vfx_emitter.label") /* VFX Recipe Emitter */,
+            // Audio
+            "audio_source" => t("actor.audio_source.label") /* Audio Source 3D */,
+            "audio_listener" => t("actor.audio_listener.label") /* Audio Listener 3D */,
+            "audio_room" => t("actor.audio_room.label") /* Audio Reverb Room */,
+            "audio_bank" => t("actor.audio_bank.label") /* Audio Bank & Bus */,
+            _ => self.label,
+        }
+    }
+
+    pub fn display_description(&self) -> &'static str {
+        match self.id {
+            // Basic & Shapes
+            "sdf_box" => t("actor.sdf_box.desc") /* Static analytic Rounded Box SDF solid */,
+            "sdf_sphere" => t("actor.sdf_sphere.desc") /* Static analytic Sphere SDF solid */,
+            "sdf_cylinder" => t("actor.sdf_cylinder.desc") /* Static analytic Cylinder SDF solid */,
+            "sdf_torus" => t("actor.sdf_torus.desc") /* Static analytic Torus SDF ring */,
+            "sdf_text3d" => t("actor.sdf_text3d.desc") /* Extruded 3D Typography SDF sign */,
+            "sdf_voxel_sphere" => {
+                t("actor.sdf_voxel_sphere.desc") /* Voxelized Minecraft-style stepped SDF sphere */
+            }
+            "sdf_faceted_gem" => {
+                t("actor.sdf_faceted_gem.desc") /* Faceted low-poly crystalline SDF gem */
+            }
+            "empty" => t("actor.empty.desc") /* Empty Transform container node */,
+            "terrain" => t("actor.terrain.desc") /* Procedural multi-biome heightfield terrain */,
+            "sprite_2d" => t("actor.sprite_2d.desc") /* 2.5D extruded pixel-art sprite actor */,
+            // Whitebox
+            "wb_floor" => t("actor.wb_floor.desc") /* 10m x 10m level greybox floor platform */,
+            "wb_wall" => t("actor.wb_wall.desc") /* 6m wide x 3m tall standard greybox wall */,
+            "wb_block" => t("actor.wb_block.desc") /* 2m x 2m x 2m greybox block */,
+            "wb_platform" => t("actor.wb_platform.desc") /* 4m x 4m elevated greybox platform */,
+            "wb_ramp" => t("actor.wb_ramp.desc") /* 20-degree greybox ramp for slope traversal */,
+            "wb_stairs" => t("actor.wb_stairs.desc") /* Parametric greybox stairs for step height tests */,
+            "wb_arch" => t("actor.wb_arch.desc") /* Neutral greybox doorway / archway module */,
+            "wb_pillar" => t("actor.wb_pillar.desc") /* 0.6m x 4m cylindrical greybox column */,
+            "wb_cover" => t("actor.wb_cover.desc") /* 2.2m x 1.2m waist-high combat cover block */,
+            "wb_bridge" => t("actor.wb_bridge.desc") /* 8m x 2.5m spanning greybox bridge */,
+            "wb_human_ref" => {
+                t("actor.wb_human_ref.desc") /* High-contrast 1.8m human scale reference capsule */
+            }
+            // Nature, Arch, Water & Cables
+            "proc_tree_billow" => {
+                t("actor.proc_tree_billow.desc") /* Procedural branching trunk + soft billowing foliage clusters */
+            }
+            "proc_tree_conifer" => {
+                t("actor.proc_tree_conifer.desc") /* Procedural tiered alpine conifer pine tree */
+            }
+            "proc_tree_palm" => {
+                t("actor.proc_tree_palm.desc") /* Procedural curved trunk tropical palm tree */
+            }
+            "proc_surface_vine" => {
+                t("actor.proc_surface_vine.desc") /* Procedural climbing vine tendrils with heart-shaped leaves */
+            }
+            "proc_layered_rock" => {
+                t("actor.proc_layered_rock.desc") /* Procedural stratified sedimentary cliff boulder */
+            }
+            "proc_basalt_columns" => {
+                t("actor.proc_basalt_columns.desc") /* Procedural hexagonal volcanic basalt columns */
+            }
+            "proc_crystal_cluster" => {
+                t("actor.proc_crystal_cluster.desc") /* Procedural glowing prismatic crystal cluster */
+            }
+            "proc_arch_stone" => {
+                t("actor.proc_arch_stone.desc") /* Procedural modular stone archway with keystone */
+            }
+            "proc_arch_stairs" => {
+                t("actor.proc_arch_stairs.desc") /* Procedural modular carved stone staircase */
+            }
+            "proc_arch_pillar" => {
+                t("actor.proc_arch_pillar.desc") /* Procedural fluted architectural column with base & capital */
+            }
+            "proc_arch_wall" => {
+                t("actor.proc_arch_wall.desc") /* Procedural running-bond masonry wall section */
+            }
+            "proc_bistro_lights" => {
+                t("actor.proc_bistro_lights.desc") /* XPBD catenary string with warm glowing hanging bulbs */
+            }
+            "proc_cafe_awning" => {
+                t("actor.proc_cafe_awning.desc") /* Wind-responsive striped cloth cafe awning */
+            }
+            "proc_banner" => t("actor.proc_banner.desc") /* Hanging heraldic cloth banner */,
+            "water_ocean_fft" => {
+                t("actor.water_ocean_fft.desc") /* Infinite CDLOD + JONSWAP FFT Gerstner ocean with analytical foam & SSR */
+            }
+            "water_lake_clear" => {
+                t("actor.water_lake_clear.desc") /* Crystal-clear turquoise tropical lake with Beer-Lambert absorption & caustics */
+            }
+            "water_river_spline" => {
+                t("actor.water_river_spline.desc") /* Sloping variable-width Spline3D river ribbon with Dual-Phase FlowMap advection */
+            }
+            "water_waterfall_4stage" => {
+                t("actor.water_waterfall_4stage.desc") /* Parabolic refracting dual-layer waterfall with plunge-pool Wave Particles & rainbow shimmer */
+            }
+            // Lights & Sky
+            "dir_light" => {
+                t("actor.dir_light.desc") /* Primary sun directional light with shadow casting */
+            }
+            "point_light" => t("actor.point_light.desc") /* Omnidirectional local point light */,
+            "spot_light" => t("actor.spot_light.desc") /* Cone-focused spot light */,
+            "rect_light" => {
+                t("actor.rect_light.desc") /* Rectangular LTC area light with barn doors & soft shadows */
+            }
+            "disk_light" => {
+                t("actor.disk_light.desc") /* Circular/elliptical softbox LTC area light */
+            }
+            "tube_light" => {
+                t("actor.tube_light.desc") /* Linear tube / neon capsule LTC area light */
+            }
+            "sky_light" => t("actor.sky_light.desc") /* Hemisphere ambient SkyLight & IBL */,
+            // Volumes & Weather
+            "vol_smoke" => t("actor.vol_smoke.desc") /* Smolder sparse volumetric smoke plume */,
+            "vol_fire" => t("actor.vol_fire.desc") /* Blackbody emissive volumetric fireball */,
+            "vol_cloud" => t("actor.vol_cloud.desc") /* Sparse brick volumetric cumulus cloud */,
+            "vol_fluid" => {
+                t("actor.vol_fluid.desc") /* Real-time GPU 3D Eulerian smoke fluid simulation */
+            }
+            "vol_gaussian_cloud" => {
+                t("actor.vol_gaussian_cloud.desc") /* Native Volumetric Gaussian Splat cloud */
+            }
+            "vol_mpm_smoke" => {
+                t("actor.vol_mpm_smoke.desc") /* Buoyant MLS-MPM volumetric smoke particle emitter */
+            }
+            "chem_field" => {
+                t("actor.chem_field.desc") /* Persistent elemental chemistry field (fire/water/oil/frost/electricity) */
+            }
+            "unified_wind_field" => {
+                t("actor.unified_wind_field.desc") /* God-of-War 3D Eulerian Wind Field driving foliage, MPM cloth/snow, VFX, chemistry & audio */
+            }
+            "wind_motor_vortex" => {
+                t("actor.wind_motor_vortex.desc") /* Analytical Vortex Wind Motor swirling air, leaves, cloth & foliage */
+            }
+            "wind_motor_fan" => {
+                t("actor.wind_motor_fan.desc") /* Directional Wind Motor jetting localized wind gusts along its forward axis */
+            }
+            "wind_motor_thermal" => {
+                t("actor.wind_motor_thermal.desc") /* BotW-style rising Thermal Updraft column lifting leaves, embers & cloth */
+            }
+            "wind_field" => {
+                t("actor.wind_field.desc") /* Directional wind force field affecting MPM cloth & particles */
+            }
+            // Physics & Destructibles
+            "water_buoyant_raft" => {
+                t("actor.water_buoyant_raft.desc") /* Multi-probe Archimedes buoyant wooden raft with Kelvin wake Wave Particle emission */
+            }
+            "elastic_sphere" => {
+                t("actor.elastic_sphere.desc") /* Bouncy elastic MLS-MPM sphere */
+            }
+            "rigid_crate" => t("actor.rigid_crate.desc") /* Dynamic rigid wooden crate */,
+            "cloth_flag" => {
+                t("actor.cloth_flag.desc") /* Tearable MLS-MPM cloth sheet pinned along left edge */
+            }
+            "watchtower" => {
+                t("actor.watchtower.desc") /* Voxel-backed structural destructible watchtower */
+            }
+            "wooden_bridge" => {
+                t("actor.wooden_bridge.desc") /* Voxel-backed wooden bridge with structural collapse */
+            }
+            "oil_barrel" => {
+                t("actor.oil_barrel.desc") /* Destructible explosive oil barrel */
+            }
+            // Gameplay & AI
+            "character" => {
+                t("actor.character.desc") /* Kinematic Character Controller capsule actor */
+            }
+            "trigger_volume" => {
+                t("actor.trigger_volume.desc") /* Luau-callback spatial TriggerVolumeComp sensor */
+            }
+            "nav_grid" => {
+                t("actor.nav_grid.desc") /* 2.5D layered dynamic pathfinding NavGridComp volume */
+            }
+            // Cinematics, VFX & Splines
+            "camera" => t("actor.camera.desc") /* Primary gameplay camera entity */,
+            "virtual_camera" => {
+                t("actor.virtual_camera.desc") /* Cinemachine-style VirtualCameraComp with priority blending, Dolly & External pose */
+            }
+            "third_person_camera" => {
+                t("actor.third_person_camera.desc") /* External VirtualCameraComp + hot-reloadable Luau third-person orbit controller */
+            }
+            "sequencer" => {
+                t("actor.sequencer.desc") /* Multi-track nested cutscene Level Sequencer actor */
+            }
+            "spline" => {
+                t("actor.spline.desc") /* Arc-length parameterized 3D Catmull-Rom / Bezier spline */
+            }
+            "vfx_emitter" => {
+                t("actor.vfx_emitter.desc") /* Data-driven .vfx.ron particle emitter */
+            }
+            // Audio
+            "audio_source" => {
+                t("actor.audio_source.desc") /* 3D Godot/Wwise spatial AudioSourceComp emitter */
+            }
+            "audio_listener" => {
+                t("actor.audio_listener.desc") /* 3D AudioListenerComp (Godot AudioListener3D / Wwise AkListener) */
+            }
+            "audio_room" => {
+                t("actor.audio_room.desc") /* Acoustic Reverb Zone + optional Spatial Portal (AkRoom/AkPortal) */
+            }
+            "audio_bank" => {
+                t("actor.audio_bank.desc") /* Scene AudioBankComp (Godot BusLayout + Wwise SoundBanks) */
+            }
+            _ => self.tooltip,
+        }
+    }
+
+    /// Case-insensitive bilingual search predicate matching localized label/description/category
+    /// as well as stable ASCII ID and English fallback metadata.
     /// Expects `needle_lower` to already be trimmed and lowercased.
     pub fn matches_query(&self, needle_lower: &str) -> bool {
         if needle_lower.is_empty() {
             return true;
         }
-        self.label.to_ascii_lowercase().contains(needle_lower)
+        self.display_label().to_lowercase().contains(needle_lower)
+            || self.display_description().to_lowercase().contains(needle_lower)
+            || self.category.label().to_lowercase().contains(needle_lower)
+            || self.label.to_ascii_lowercase().contains(needle_lower)
             || self.id.to_ascii_lowercase().contains(needle_lower)
             || self
                 .category
-                .label()
+                .en_label()
                 .to_ascii_lowercase()
                 .contains(needle_lower)
             || self.tooltip.to_ascii_lowercase().contains(needle_lower)

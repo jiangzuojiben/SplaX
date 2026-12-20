@@ -5,6 +5,7 @@
 //! with `viewport_tools` (`RayStamp` brush binding & raycast surface-snapped drag-and-drop).
 
 use crate::actor_catalog::{ActorCategory, ActorTemplate, actor_catalog, find_actor_template};
+use crate::i18n::{t, tf};
 use crate::icons::{IconKind, draw_inline_icon, paint_icon, small_icon_button};
 use crate::theme;
 use crate::viewport_tools::overlay::draw_ray_target_preview;
@@ -208,15 +209,15 @@ pub fn draw_place_actors_panel(
         ui.add(
             egui::TextEdit::singleline(&mut state.search)
                 .desired_width(search_w)
-                .hint_text("Search Place Actors..."),
+                .hint_text(t("place_actors.search_hint") /* Search Place Actors... */),
         )
         .on_hover_text(
-            "Click: spawn · Drag to Viewport: ray-snap · Stamp icon / Right-click: Ray Stamp brush",
+            t("place_actors.search_tooltip") /* Click: spawn · Drag to Viewport: ray-snap · Stamp icon / Right-click: Ray Stamp brush */,
         );
         if !state.search.is_empty()
             && ui
                 .small_button("×")
-                .on_hover_text("Clear search")
+                .on_hover_text(t("place_actors.clear_search") /* Clear search */)
                 .clicked()
         {
             state.search.clear();
@@ -227,9 +228,9 @@ pub fn draw_place_actors_panel(
             IconKind::CollapseAll
         };
         let toggle_tip = if all_collapsed {
-            "Expand All Categories"
+            t("place_actors.expand_all") /* Expand All Categories */
         } else {
-            "Collapse All Categories"
+            t("place_actors.collapse_all") /* Collapse All Categories */
         };
         if small_icon_button(ui, toggle_icon, theme::TEXT_SECONDARY, 20.0)
             .on_hover_text(toggle_tip)
@@ -374,11 +375,11 @@ pub fn draw_place_actors_panel(
                                     build_toggle_whiteboxes_visibility_commands(world, key)
                                 {
                                     commands_out.append(&mut cmds);
-                                    let noun = if wb_total == 1 { "entity" } else { "entities" };
-                                    actions.status_message = Some(format!(
-                                        "{} {wb_total} whitebox {noun}",
-                                        if target_active { "Showed" } else { "Hid" }
-                                    ));
+                                    actions.status_message = Some(if target_active {
+                                        tf("place_actors.status_showed_whiteboxes", &[("count", &wb_total)]) /* Showed {count} whitebox entities */
+                                    } else {
+                                        tf("place_actors.status_hid_whiteboxes", &[("count", &wb_total)]) /* Hid {count} whitebox entities */
+                                    });
                                 }
                             }
                         } else if !search_active {
@@ -388,11 +389,11 @@ pub fn draw_place_actors_panel(
 
                     if over_eye {
                         let eye_tip = if wb_total == 0 {
-                            "No whitebox entities in scene".to_string()
+                            (t("place_actors.no_whitebox_in_scene") /* No whitebox entities in scene */).to_string()
                         } else if wb_active > 0 {
-                            format!("Hide all whitebox entities ({wb_active}/{wb_total} visible)")
+                            tf("place_actors.hide_all_whiteboxes", &[("active", &wb_active), ("total", &wb_total)]) /* Hide all whitebox entities ({active}/{total} visible) */
                         } else {
-                            format!("Show all whitebox entities ({wb_total} hidden)")
+                            tf("place_actors.show_all_whiteboxes", &[("total", &wb_total)]) /* Show all whitebox entities ({total} hidden) */
                         };
                         hdr_resp.on_hover_text(eye_tip);
                     }
@@ -445,7 +446,7 @@ pub fn draw_place_actors_panel(
                         ui.painter().text(
                             pos2(icon_rect.right() + 7.0, inner_rect.center().y),
                             egui::Align2::LEFT_CENTER,
-                            tmpl.label,
+                            tmpl.display_label(),
                             egui::FontId::proportional(12.2),
                             if is_brush {
                                 STAMP_LABEL_ACTIVE
@@ -503,26 +504,26 @@ pub fn draw_place_actors_panel(
 
                         let tip = if over_stamp {
                             if is_brush {
-                                "Click to clear Ray Stamp brush"
+                                t("place_actors.click_clear_stamp") /* Click to clear Ray Stamp brush */
                             } else {
-                                "Use as Viewport Ray Stamp brush"
+                                t("place_actors.use_as_stamp") /* Use as Viewport Ray Stamp brush */
                             }
                         } else {
-                            tmpl.tooltip
+                            tmpl.display_description()
                         };
                         resp.on_hover_text(tip).context_menu(|ui| {
-                            ui.label(egui::RichText::new(tmpl.label).strong());
+                            ui.label(egui::RichText::new(tmpl.display_label()).strong());
                             ui.separator();
-                            if ui.button("Spawn Actor").clicked() {
+                            if ui.button(t("place_actors.spawn_actor") /* Spawn Actor */).clicked() {
                                 let bp = (tmpl.build)(entity_count, selected_entity);
                                 commands_out
                                     .push((EngineCommand::SpawnEntity { blueprint: bp }, None));
                                 ui.close_menu();
                             }
                             let brush_btn_label = if is_brush {
-                                "Clear Viewport Ray Stamp Brush"
+                                t("place_actors.clear_stamp_brush") /* Clear Viewport Ray Stamp Brush */
                             } else {
-                                "Use as Viewport Ray Stamp Brush"
+                                t("place_actors.use_stamp_brush") /* Use as Viewport Ray Stamp Brush */
                             };
                             if ui.button(brush_btn_label).clicked() {
                                 if is_brush {
@@ -538,7 +539,7 @@ pub fn draw_place_actors_panel(
                 }
 
                 if shown == 0 {
-                    ui.weak("No matching actors.");
+                    ui.weak(t("place_actors.no_matching") /* No matching actors. */);
                 }
             });
     });
@@ -607,7 +608,7 @@ pub fn handle_viewport_template_drop(
         virt_size,
         hit,
         accent,
-        &format!("Drop: {}", tmpl.label),
+        &tf("place_actors.drop_label", &[("name", &tmpl.display_label())]) /* Drop: {name} */,
     );
 
     if ui.input(|i| i.pointer.any_released()) {

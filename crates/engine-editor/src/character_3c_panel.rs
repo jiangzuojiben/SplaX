@@ -11,6 +11,7 @@
 //!   `play_world` unless `Save to Scene` is enabled or `Apply to Edit` is clicked, which commits
 //!   through `CommandBus` (`EngineCommand::PatchEntity`) with full Undo/Redo support.
 
+use crate::i18n::{t, tf};
 use crate::project_3c_config::{
     CameraPresetDef, LocomotionPresetDef, PROJECT_3C_CONFIG_URI, Project3CConfig,
     Project3CConfigStore,
@@ -601,9 +602,13 @@ pub fn dispatch_character_3c_actions(
 
 fn control_mode_label(mode: CharacterControlMode) -> &'static str {
     match mode {
-        CharacterControlMode::PlayerInput => "Player Input (WASD/Space)",
-        CharacterControlMode::NavAgent => "NavAgent (AI)",
-        CharacterControlMode::ScriptOnly => "Script Only (Luau)",
+        CharacterControlMode::PlayerInput => {
+            t("char_3c.control_mode.player_input") /* Player Input (WASD/Space) */
+        }
+        CharacterControlMode::NavAgent => t("char_3c.control_mode.nav_agent") /* NavAgent (AI) */,
+        CharacterControlMode::ScriptOnly => {
+            t("char_3c.control_mode.script_only") /* Script Only (Luau) */
+        }
     }
 }
 
@@ -624,7 +629,7 @@ pub fn draw_character_3c_panel(
         ui.add_space(12.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new("No entity with CharacterControllerComp found in this scene.")
+                RichText::new(t("char_3c.no_character_found") /* No entity with CharacterControllerComp found in this scene. */)
                     .color(theme::TEXT_MUTED)
                     .size(12.0),
             );
@@ -660,7 +665,7 @@ pub fn draw_character_3c_panel(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         ui.label(
-            RichText::new("Character:")
+            RichText::new(t("char_3c.character_label") /* Character: */)
                 .size(11.0)
                 .strong()
                 .color(theme::TEXT_SECONDARY),
@@ -681,19 +686,25 @@ pub fn draw_character_3c_panel(
                 }
             });
 
-        if ui.small_button("Select").clicked() {
+        if ui.small_button(t("common.select") /* Select */).clicked() {
             actions.select_entity = Some(char_id);
         }
 
-        ui.checkbox(&mut state.persist_to_edit, "Save to Scene")
-            .on_hover_text(
-                "Off by default: Play tweaks mutate only Play world and roll back on Stop.\n\
-                 Enable to mirror Play tweaks into the Edit scene via Undoable CommandBus.",
-            );
+        ui.checkbox(
+            &mut state.persist_to_edit,
+            t("char_3c.save_to_scene") /* Save to Scene */,
+        )
+        .on_hover_text(
+            t("char_3c.save_to_scene_tip") /* Off by default: Play tweaks mutate only Play world and roll back on Stop.\nEnable to mirror Play tweaks into the Edit scene via Undoable CommandBus. */,
+        );
 
         if !is_playing {
             if ui
-                .button(RichText::new("Play Test").color(theme::PLAY_GREEN).strong())
+                .button(
+                    RichText::new(t("char_3c.play_test") /* Play Test */)
+                        .color(theme::PLAY_GREEN)
+                        .strong(),
+                )
                 .clicked()
             {
                 actions.start_play = true;
@@ -701,9 +712,12 @@ pub fn draw_character_3c_panel(
         } else {
             if !state.persist_to_edit
                 && ui
-                    .small_button(RichText::new("Apply to Edit").color(theme::ACCENT_BLUE))
+                    .small_button(
+                        RichText::new(t("char_3c.apply_to_edit") /* Apply to Edit */)
+                            .color(theme::ACCENT_BLUE),
+                    )
                     .on_hover_text(
-                        "Commit current Play-mode 3C character & linked camera parameters to the Edit scene (Undoable)",
+                        t("char_3c.apply_to_edit_tip") /* Commit current Play-mode 3C character & linked camera parameters to the Edit scene (Undoable) */,
                     )
                     .clicked()
             {
@@ -711,11 +725,17 @@ pub fn draw_character_3c_panel(
                 actions.apply_to_edit = Some((char_id, cc.clone(), cam_pair));
             }
             if let Some((_, _, spawn_pos)) = pos_yaw {
-                if ui.small_button("Reset Spawn").clicked() {
+                if ui
+                    .small_button(t("char_3c.reset_spawn") /* Reset Spawn */)
+                    .clicked()
+                {
                     actions.teleport = Some((char_id, spawn_pos));
                 }
             }
-            if ui.small_button("Clear Metrics").clicked() {
+            if ui
+                .small_button(t("char_3c.clear_metrics") /* Clear Metrics */)
+                .clicked()
+            {
                 actions.reset_metrics = Some(char_id);
             }
         }
@@ -725,12 +745,12 @@ pub fn draw_character_3c_panel(
     ui.horizontal_wrapped(|ui| {
         let mode_badge = if is_playing {
             if snap.grounded {
-                ("GROUNDED", theme::PLAY_GREEN)
+                (t("char_3c.badge.grounded") /* GROUNDED */, theme::PLAY_GREEN)
             } else {
-                ("AIRBORNE", theme::PAUSE_AMBER)
+                (t("char_3c.badge.airborne") /* AIRBORNE */, theme::PAUSE_AMBER)
             }
         } else {
-            ("EDIT MODE", theme::TEXT_MUTED)
+            (t("char_3c.badge.edit_mode") /* EDIT MODE */, theme::TEXT_MUTED)
         };
         ui.label(
             RichText::new(mode_badge.0)
@@ -739,13 +759,15 @@ pub fn draw_character_3c_panel(
                 .color(mode_badge.1),
         );
         ui.label(
-            RichText::new(format!(
-                "Spd {:.2} m/s | Vy {:+.2} | Last Jump H:{:.2}m D:{:.2}m",
-                snap.horizontal_speed,
-                snap.velocity[1],
-                metrics.last_jump_height,
-                metrics.last_jump_distance,
-            ))
+            RichText::new(tf(
+                "char_3c.telemetry_strip",
+                &[
+                    ("spd", &format!("{:.2}", snap.horizontal_speed)),
+                    ("vy", &format!("{:+.2}", snap.velocity[1])),
+                    ("h", &format!("{:.2}", metrics.last_jump_height)),
+                    ("d", &format!("{:.2}", metrics.last_jump_distance)),
+                ],
+            ) /* Spd {spd} m/s | Vy {vy} | Last Jump H:{h}m D:{d}m */)
             .size(10.5)
             .monospace()
             .color(theme::TEXT_SECONDARY),
@@ -756,18 +778,26 @@ pub fn draw_character_3c_panel(
 
     // ── Sub-Tab Strip (pure 3C: Locomotion, Jump & Metrics, Camera & Rig, Bookmarks) ──
     ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut state.sub_tab, Character3CSubTab::Locomotion, "Locomotion");
+        ui.selectable_value(
+            &mut state.sub_tab,
+            Character3CSubTab::Locomotion,
+            t("char_3c.tab.locomotion") /* Locomotion */,
+        );
         ui.selectable_value(
             &mut state.sub_tab,
             Character3CSubTab::JumpMetrics,
-            "Jump & Metrics",
+            t("char_3c.tab.jump_metrics") /* Jump & Metrics */,
         );
         ui.selectable_value(
             &mut state.sub_tab,
             Character3CSubTab::Camera,
-            "Camera & Rig",
+            t("char_3c.tab.camera_rig") /* Camera & Rig */,
         );
-        ui.selectable_value(&mut state.sub_tab, Character3CSubTab::Bookmarks, "Bookmarks");
+        ui.selectable_value(
+            &mut state.sub_tab,
+            Character3CSubTab::Bookmarks,
+            t("char_3c.tab.bookmarks") /* Bookmarks */,
+        );
     });
     ui.separator();
 
@@ -837,7 +867,7 @@ fn draw_locomotion_tab(
 ) {
     // ── 1-Click Feel Presets (Project-defined first, then generic engine archetypes) ──
     ui.label(
-        RichText::new("3C Movement Presets")
+        RichText::new(t("char_3c.loco.presets_header") /* 3C Movement Presets */)
             .strong()
             .size(11.5)
             .color(theme::ACCENT_BLUE),
@@ -858,8 +888,8 @@ fn draw_locomotion_tab(
             }
         }
         if ui
-            .small_button("Agile Balanced")
-            .on_hover_text("Balanced walk (4.6 m/s) & responsive sprint (8.05 m/s)")
+            .small_button(t("char_3c.preset.agile_balanced") /* Agile Balanced */)
+            .on_hover_text(t("char_3c.preset.agile_balanced_tip") /* Balanced walk (4.6 m/s) & responsive sprint (8.05 m/s) */)
             .clicked()
         {
             cc.move_speed = 4.6;
@@ -876,7 +906,10 @@ fn draw_locomotion_tab(
             cc.jump_buffer_time = 0.14;
             *changed = true;
         }
-        if ui.small_button("Action Exploration").clicked() {
+        if ui
+            .small_button(t("char_3c.preset.action_exploration") /* Action Exploration */)
+            .clicked()
+        {
             cc.move_speed = 4.8;
             cc.sprint_multiplier = 1.65;
             cc.acceleration = 42.0;
@@ -891,7 +924,10 @@ fn draw_locomotion_tab(
             cc.jump_buffer_time = 0.12;
             *changed = true;
         }
-        if ui.small_button("Airy Adventure").clicked() {
+        if ui
+            .small_button(t("char_3c.preset.airy_adventure") /* Airy Adventure */)
+            .clicked()
+        {
             cc.move_speed = 5.2;
             cc.sprint_multiplier = 1.80;
             cc.acceleration = 36.0;
@@ -906,7 +942,10 @@ fn draw_locomotion_tab(
             cc.jump_buffer_time = 0.16;
             *changed = true;
         }
-        if ui.small_button("Tight Platformer").clicked() {
+        if ui
+            .small_button(t("char_3c.preset.tight_platformer") /* Tight Platformer */)
+            .clicked()
+        {
             cc.move_speed = 4.5;
             cc.sprint_multiplier = 1.48;
             cc.acceleration = 72.0;
@@ -924,138 +963,157 @@ fn draw_locomotion_tab(
     });
 
     ui.add_space(6.0);
-    egui::CollapsingHeader::new(RichText::new("Speed, Acceleration & Turning").strong())
-        .default_open(true)
-        .show(ui, |ui| {
-            egui::Grid::new("char_3c_speed_grid")
-                .num_columns(2)
-                .spacing([8.0, 5.0])
-                .show(ui, |ui| {
-                    ui.label("Enabled");
-                    *changed |= ui.checkbox(&mut cc.enabled, "").changed();
-                    ui.end_row();
+    egui::CollapsingHeader::new(
+        RichText::new(t("char_3c.loco.speed_header") /* Speed, Acceleration & Turning */).strong(),
+    )
+    .id_salt("char_3c_speed_hdr")
+    .default_open(true)
+    .show(ui, |ui| {
+        egui::Grid::new("char_3c_speed_grid")
+            .num_columns(2)
+            .spacing([8.0, 5.0])
+            .show(ui, |ui| {
+                ui.label(t("common.enabled") /* Enabled */);
+                *changed |= ui.checkbox(&mut cc.enabled, "").changed();
+                ui.end_row();
 
-                    ui.label("Control Mode");
-                    egui::ComboBox::from_id_salt("char_3c_ctrl_mode")
-                        .selected_text(control_mode_label(cc.control_mode))
-                        .show_ui(ui, |ui| {
-                            for m in CharacterControlMode::ALL {
-                                if ui
-                                    .selectable_label(cc.control_mode == m, control_mode_label(m))
-                                    .clicked()
-                                {
-                                    cc.control_mode = m;
-                                    *changed = true;
-                                }
+                ui.label(t("char_3c.loco.control_mode") /* Control Mode */);
+                egui::ComboBox::from_id_salt("char_3c_ctrl_mode")
+                    .selected_text(control_mode_label(cc.control_mode))
+                    .show_ui(ui, |ui| {
+                        for m in CharacterControlMode::ALL {
+                            if ui
+                                .selectable_label(cc.control_mode == m, control_mode_label(m))
+                                .clicked()
+                            {
+                                cc.control_mode = m;
+                                *changed = true;
                             }
-                        });
-                    ui.end_row();
-
-                    ui.label("Walk Speed (m/s)");
-                    *changed |= ui
-                        .add(Slider::new(&mut cc.move_speed, 0.5..=16.0).suffix(" m/s"))
-                        .changed();
-                    ui.end_row();
-
-                    ui.label("Sprint Multiplier");
-                    ui.horizontal(|ui| {
-                        *changed |= ui
-                            .add(Slider::new(&mut cc.sprint_multiplier, 1.0..=3.2).suffix("x"))
-                            .changed();
-                        ui.label(
-                            RichText::new(format!("({:.2} m/s)", cc.move_speed * cc.sprint_multiplier))
-                                .size(10.5)
-                                .monospace()
-                                .color(theme::ACCENT_BLUE),
-                        );
+                        }
                     });
-                    ui.end_row();
+                ui.end_row();
 
-                    ui.label("Ground Accel");
+                ui.label(t("char_3c.loco.walk_speed") /* Walk Speed (m/s) */);
+                *changed |= ui
+                    .add(Slider::new(&mut cc.move_speed, 0.5..=16.0).suffix(" m/s"))
+                    .changed();
+                ui.end_row();
+
+                ui.label(t("char_3c.loco.sprint_multiplier") /* Sprint Multiplier */);
+                ui.horizontal(|ui| {
                     *changed |= ui
-                        .add(Slider::new(&mut cc.acceleration, 4.0..=120.0).suffix(" m/s²"))
+                        .add(Slider::new(&mut cc.sprint_multiplier, 1.0..=3.2).suffix("x"))
                         .changed();
-                    ui.end_row();
-
-                    ui.label("Air Control");
-                    *changed |= ui.add(Slider::new(&mut cc.air_control, 0.0..=1.0)).changed();
-                    ui.end_row();
-
-                    ui.label("Turn Speed");
-                    *changed |= ui
-                        .add(Slider::new(&mut cc.turn_speed_deg, 60.0..=1800.0).suffix(" °/s"))
-                        .changed();
-                    ui.end_row();
+                    ui.label(
+                        RichText::new(format!("({:.2} m/s)", cc.move_speed * cc.sprint_multiplier))
+                            .size(10.5)
+                            .monospace()
+                            .color(theme::ACCENT_BLUE),
+                    );
                 });
-        });
+                ui.end_row();
+
+                ui.label(t("char_3c.loco.ground_accel") /* Ground Accel */);
+                *changed |= ui
+                    .add(Slider::new(&mut cc.acceleration, 4.0..=120.0).suffix(" m/s²"))
+                    .changed();
+                ui.end_row();
+
+                ui.label(t("char_3c.loco.air_control") /* Air Control */);
+                *changed |= ui.add(Slider::new(&mut cc.air_control, 0.0..=1.0)).changed();
+                ui.end_row();
+
+                ui.label(t("char_3c.loco.turn_speed") /* Turn Speed */);
+                *changed |= ui
+                    .add(Slider::new(&mut cc.turn_speed_deg, 60.0..=1800.0).suffix(" °/s"))
+                    .changed();
+                ui.end_row();
+            });
+    });
 
     ui.add_space(4.0);
-    egui::CollapsingHeader::new(RichText::new("Slopes, Steps & Capsule Metrics").strong())
-        .default_open(true)
-        .show(ui, |ui| {
-            egui::Grid::new("char_3c_terrain_grid")
-                .num_columns(2)
-                .spacing([8.0, 5.0])
-                .show(ui, |ui| {
-                    ui.label("Max Walkable Slope");
-                    *changed |= ui
-                        .add(Slider::new(&mut cc.max_slope_deg, 15.0..=75.0).suffix(" °"))
-                        .changed();
-                    ui.end_row();
+    egui::CollapsingHeader::new(
+        RichText::new(t("char_3c.loco.terrain_header") /* Slopes, Steps & Capsule Metrics */)
+            .strong(),
+    )
+    .id_salt("char_3c_terrain_hdr")
+    .default_open(true)
+    .show(ui, |ui| {
+        egui::Grid::new("char_3c_terrain_grid")
+            .num_columns(2)
+            .spacing([8.0, 5.0])
+            .show(ui, |ui| {
+                ui.label(t("char_3c.loco.max_slope") /* Max Walkable Slope */);
+                *changed |= ui
+                    .add(Slider::new(&mut cc.max_slope_deg, 15.0..=75.0).suffix(" °"))
+                    .changed();
+                ui.end_row();
 
-                    ui.label("Auto Step-Up Height");
-                    *changed |= ui
-                        .add(Slider::new(&mut cc.step_height, 0.0..=1.0).suffix(" m"))
-                        .changed();
-                    ui.end_row();
+                ui.label(t("char_3c.loco.step_up_height") /* Auto Step-Up Height */);
+                *changed |= ui
+                    .add(Slider::new(&mut cc.step_height, 0.0..=1.0).suffix(" m"))
+                    .changed();
+                ui.end_row();
 
-                    ui.label("Downhill Snap Dist");
-                    *changed |= ui
-                        .add(Slider::new(&mut cc.ground_snap_dist, 0.0..=1.0).suffix(" m"))
-                        .changed();
-                    ui.end_row();
+                ui.label(t("char_3c.loco.downhill_snap") /* Downhill Snap Dist */);
+                *changed |= ui
+                    .add(Slider::new(&mut cc.ground_snap_dist, 0.0..=1.0).suffix(" m"))
+                    .changed();
+                ui.end_row();
 
-                    ui.label("Capsule Radius");
-                    *changed |= ui
-                        .add(Slider::new(&mut cc.radius, 0.12..=1.2).suffix(" m"))
-                        .changed();
-                    ui.end_row();
+                ui.label(t("char_3c.loco.capsule_radius") /* Capsule Radius */);
+                *changed |= ui
+                    .add(Slider::new(&mut cc.radius, 0.12..=1.2).suffix(" m"))
+                    .changed();
+                ui.end_row();
 
-                    ui.label("Capsule Height");
-                    let min_h = (cc.radius * 2.0 + 0.06).max(0.4);
-                    *changed |= ui
-                        .add(Slider::new(&mut cc.height, min_h..=3.2).suffix(" m"))
-                        .changed();
-                    ui.end_row();
-                });
-            ui.label(
-                RichText::new(format!(
-                    "Min doorway clearance: width > {:.2} m, headroom > {:.2} m",
-                    cc.radius * 2.0,
-                    cc.height
-                ))
-                .size(10.5)
-                .color(theme::TEXT_MUTED),
-            );
-        });
+                ui.label(t("char_3c.loco.capsule_height") /* Capsule Height */);
+                let min_h = (cc.radius * 2.0 + 0.06).max(0.4);
+                *changed |= ui
+                    .add(Slider::new(&mut cc.height, min_h..=3.2).suffix(" m"))
+                    .changed();
+                ui.end_row();
+            });
+        ui.label(
+            RichText::new(tf(
+                "char_3c.loco.doorway_clearance",
+                &[
+                    ("w", &format!("{:.2}", cc.radius * 2.0)),
+                    ("h", &format!("{:.2}", cc.height)),
+                ],
+            ) /* Min doorway clearance: width > {w} m, headroom > {h} m */)
+            .size(10.5)
+            .color(theme::TEXT_MUTED),
+        );
+    });
 
     ui.add_space(4.0);
-    egui::CollapsingHeader::new(RichText::new("Integration & Simulation Flags").strong())
-        .default_open(false)
-        .show(ui, |ui| {
-            *changed |= ui
-                .checkbox(&mut cc.auto_drive_anim, "Auto-drive AnimPlayer parameters")
-                .changed();
-            *changed |= ui
-                .checkbox(
-                    &mut cc.interact_chemistry,
-                    "React to ground chemistry field hazards",
-                )
-                .changed();
-            *changed |= ui
-                .checkbox(&mut cc.emit_terrain_trails, "Emit terrain footprint trails")
-                .changed();
-        });
+    egui::CollapsingHeader::new(
+        RichText::new(t("char_3c.loco.integration_header") /* Integration & Simulation Flags */)
+            .strong(),
+    )
+    .id_salt("char_3c_integration_hdr")
+    .default_open(false)
+    .show(ui, |ui| {
+        *changed |= ui
+            .checkbox(
+                &mut cc.auto_drive_anim,
+                t("char_3c.loco.auto_drive_anim") /* Auto-drive AnimPlayer parameters */,
+            )
+            .changed();
+        *changed |= ui
+            .checkbox(
+                &mut cc.interact_chemistry,
+                t("char_3c.loco.interact_chemistry") /* React to ground chemistry field hazards */,
+            )
+            .changed();
+        *changed |= ui
+            .checkbox(
+                &mut cc.emit_terrain_trails,
+                t("char_3c.loco.emit_terrain_trails") /* Emit terrain footprint trails */,
+            )
+            .changed();
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1078,88 +1136,92 @@ fn draw_jump_metrics_tab(
     let sprint_span = cc.move_speed * cc.sprint_multiplier * theory_air;
 
     // ── Jump Dynamics + Dual-Parameter Inverse Solver (H, T_apex) -> (g, v0) ──
-    egui::CollapsingHeader::new(RichText::new("Jump Kinematics & Inverse Solver").strong())
-        .default_open(true)
-        .show(ui, |ui| {
-            egui::Grid::new("char_3c_jump_grid")
-                .num_columns(2)
-                .spacing([8.0, 5.0])
-                .show(ui, |ui| {
-                    let mut target_h =
-                        theory_h.clamp(TARGET_JUMP_HEIGHT_MIN, TARGET_JUMP_HEIGHT_MAX);
-                    let mut target_t_apex =
-                        theory_t_apex.clamp(TARGET_APEX_TIME_MIN, TARGET_APEX_TIME_MAX);
+    egui::CollapsingHeader::new(
+        RichText::new(t("char_3c.jump.kinematics_header") /* Jump Kinematics & Inverse Solver */)
+            .strong(),
+    )
+    .id_salt("char_3c_jump_hdr")
+    .default_open(true)
+    .show(ui, |ui| {
+        egui::Grid::new("char_3c_jump_grid")
+            .num_columns(2)
+            .spacing([8.0, 5.0])
+            .show(ui, |ui| {
+                let mut target_h =
+                    theory_h.clamp(TARGET_JUMP_HEIGHT_MIN, TARGET_JUMP_HEIGHT_MAX);
+                let mut target_t_apex =
+                    theory_t_apex.clamp(TARGET_APEX_TIME_MIN, TARGET_APEX_TIME_MAX);
 
-                    ui.label(
-                        RichText::new("Target Jump Height (H)")
-                            .color(theme::ACCENT_BLUE)
-                            .strong(),
-                    );
-                    let h_changed = ui
-                        .add(
-                            Slider::new(
-                                &mut target_h,
-                                TARGET_JUMP_HEIGHT_MIN..=TARGET_JUMP_HEIGHT_MAX,
-                            )
-                            .suffix(" m"),
+                ui.label(
+                    RichText::new(t("char_3c.jump.target_height") /* Target Jump Height (H) */)
+                        .color(theme::ACCENT_BLUE)
+                        .strong(),
+                );
+                let h_changed = ui
+                    .add(
+                        Slider::new(
+                            &mut target_h,
+                            TARGET_JUMP_HEIGHT_MIN..=TARGET_JUMP_HEIGHT_MAX,
                         )
-                        .on_hover_text(
-                            "Jointly solves gravity = 2H / T_apex² and jump_speed = 2H / T_apex",
+                        .suffix(" m"),
+                    )
+                    .on_hover_text(
+                        t("char_3c.jump.target_height_tip") /* Jointly solves gravity = 2H / T_apex² and jump_speed = 2H / T_apex */,
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label(
+                    RichText::new(t("char_3c.jump.time_to_apex") /* Time to Apex (T_apex) */)
+                        .color(theme::ACCENT_BLUE)
+                        .strong(),
+                );
+                let t_changed = ui
+                    .add(
+                        Slider::new(
+                            &mut target_t_apex,
+                            TARGET_APEX_TIME_MIN..=TARGET_APEX_TIME_MAX,
                         )
-                        .changed();
-                    ui.end_row();
+                        .suffix(" s"),
+                    )
+                    .on_hover_text(
+                        t("char_3c.jump.time_to_apex_tip") /* Rise duration to peak height; jointly solves gravity & jump_speed while preserving H */,
+                    )
+                    .changed();
+                ui.end_row();
 
-                    ui.label(
-                        RichText::new("Time to Apex (T_apex)")
-                            .color(theme::ACCENT_BLUE)
-                            .strong(),
-                    );
-                    let t_changed = ui
-                        .add(
-                            Slider::new(
-                                &mut target_t_apex,
-                                TARGET_APEX_TIME_MIN..=TARGET_APEX_TIME_MAX,
-                            )
-                            .suffix(" s"),
-                        )
-                        .on_hover_text(
-                            "Rise duration to peak height; jointly solves gravity & jump_speed while preserving H",
-                        )
-                        .changed();
-                    ui.end_row();
+                if h_changed || t_changed {
+                    let (new_g, new_v0) = solve_jump_kinematics(target_h, target_t_apex);
+                    cc.gravity = new_g;
+                    cc.jump_speed = new_v0;
+                    *changed = true;
+                }
 
-                    if h_changed || t_changed {
-                        let (new_g, new_v0) = solve_jump_kinematics(target_h, target_t_apex);
-                        cc.gravity = new_g;
-                        cc.jump_speed = new_v0;
-                        *changed = true;
-                    }
+                ui.label(t("char_3c.jump.jump_speed") /* Jump Speed (v0) */);
+                *changed |= ui
+                    .add(Slider::new(&mut cc.jump_speed, 0.0..=24.0).suffix(" m/s"))
+                    .changed();
+                ui.end_row();
 
-                    ui.label("Jump Speed (v0)");
-                    *changed |= ui
-                        .add(Slider::new(&mut cc.jump_speed, 0.0..=24.0).suffix(" m/s"))
-                        .changed();
-                    ui.end_row();
+                ui.label(t("char_3c.jump.gravity") /* Gravity (g) */);
+                *changed |= ui
+                    .add(Slider::new(&mut cc.gravity, 2.0..=60.0).suffix(" m/s²"))
+                    .changed();
+                ui.end_row();
 
-                    ui.label("Gravity (g)");
-                    *changed |= ui
-                        .add(Slider::new(&mut cc.gravity, 2.0..=60.0).suffix(" m/s²"))
-                        .changed();
-                    ui.end_row();
+                ui.label(t("char_3c.jump.coyote_time") /* Coyote Time */);
+                *changed |= ui
+                    .add(Slider::new(&mut cc.coyote_time, 0.0..=0.45).suffix(" s"))
+                    .changed();
+                ui.end_row();
 
-                    ui.label("Coyote Time");
-                    *changed |= ui
-                        .add(Slider::new(&mut cc.coyote_time, 0.0..=0.45).suffix(" s"))
-                        .changed();
-                    ui.end_row();
-
-                    ui.label("Jump Buffer");
-                    *changed |= ui
-                        .add(Slider::new(&mut cc.jump_buffer_time, 0.0..=0.45).suffix(" s"))
-                        .changed();
-                    ui.end_row();
-                });
-        });
+                ui.label(t("char_3c.jump.jump_buffer") /* Jump Buffer */);
+                *changed |= ui
+                    .add(Slider::new(&mut cc.jump_buffer_time, 0.0..=0.45).suffix(" s"))
+                    .changed();
+                ui.end_row();
+            });
+    });
 
     ui.add_space(6.0);
     // ── Theoretical Level Metrics Card ──
@@ -1167,7 +1229,7 @@ fn draw_jump_metrics_tab(
         .fill(theme::BG_CARD)
         .show(ui, |ui| {
             ui.label(
-                RichText::new("Theoretical Level Design Metrics")
+                RichText::new(t("char_3c.jump.theory_header") /* Theoretical Level Design Metrics */)
                     .strong()
                     .color(theme::ACCENT_BLUE),
             );
@@ -1176,11 +1238,11 @@ fn draw_jump_metrics_tab(
                 .num_columns(2)
                 .spacing([14.0, 4.0])
                 .show(ui, |ui| {
-                    ui.label("Max Jump Height (v0²/2g)");
+                    ui.label(t("char_3c.jump.max_jump_height") /* Max Jump Height (v0²/2g) */);
                     ui.label(RichText::new(format!("{:.2} m", theory_h)).monospace().strong());
                     ui.end_row();
 
-                    ui.label("Rise / Full Airtime");
+                    ui.label(t("char_3c.jump.rise_airtime") /* Rise / Full Airtime */);
                     ui.label(
                         RichText::new(format!("{:.2} s / {:.2} s", theory_t_apex, theory_air))
                             .monospace()
@@ -1188,11 +1250,11 @@ fn draw_jump_metrics_tab(
                     );
                     ui.end_row();
 
-                    ui.label("Walk Jump Horizontal Span");
+                    ui.label(t("char_3c.jump.walk_span") /* Walk Jump Horizontal Span */);
                     ui.label(RichText::new(format!("{:.2} m", walk_span)).monospace().strong());
                     ui.end_row();
 
-                    ui.label("Sprint Jump Horizontal Span");
+                    ui.label(t("char_3c.jump.sprint_span") /* Sprint Jump Horizontal Span */);
                     ui.label(
                         RichText::new(format!("{:.2} m", sprint_span))
                             .monospace()
@@ -1201,7 +1263,7 @@ fn draw_jump_metrics_tab(
                     );
                     ui.end_row();
 
-                    ui.label("Step-Up / Max Slope");
+                    ui.label(t("char_3c.jump.step_slope") /* Step-Up / Max Slope */);
                     ui.label(
                         RichText::new(format!("{:.2} m / {:.0}°", cc.step_height, cc.max_slope_deg))
                             .monospace(),
@@ -1217,7 +1279,7 @@ fn draw_jump_metrics_tab(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Measured Runtime Telemetry (Editor)")
+                    RichText::new(t("char_3c.jump.measured_header") /* Measured Runtime Telemetry (Editor) */)
                         .strong()
                         .color(if is_playing {
                             theme::PLAY_GREEN
@@ -1226,7 +1288,10 @@ fn draw_jump_metrics_tab(
                         }),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Clear Metrics").clicked() {
+                    if ui
+                        .small_button(t("char_3c.clear_metrics") /* Clear Metrics */)
+                        .clicked()
+                    {
                         actions.reset_metrics = Some(char_id);
                     }
                 });
@@ -1237,7 +1302,7 @@ fn draw_jump_metrics_tab(
                 .spacing([14.0, 4.0])
                 .show(ui, |ui| {
                     if let Some((p, yaw, _)) = pos_yaw {
-                        ui.label("Position / Yaw");
+                        ui.label(t("char_3c.jump.pos_yaw") /* Position / Yaw */);
                         ui.label(
                             RichText::new(format!(
                                 "({:.2}, {:.2}, {:.2})  {:.0}°",
@@ -1247,17 +1312,20 @@ fn draw_jump_metrics_tab(
                         );
                         ui.end_row();
                     }
-                    ui.label("Horiz / Peak Speed");
+                    ui.label(t("char_3c.jump.horiz_peak_speed") /* Horiz / Peak Speed */);
                     ui.label(
-                        RichText::new(format!(
-                            "{:.2} m/s  (Peak {:.2} m/s)",
-                            snap.horizontal_speed, metrics.peak_horizontal_speed
-                        ))
+                        RichText::new(tf(
+                            "char_3c.jump.horiz_peak_val",
+                            &[
+                                ("cur", &format!("{:.2}", snap.horizontal_speed)),
+                                ("peak", &format!("{:.2}", metrics.peak_horizontal_speed)),
+                            ],
+                        ) /* {cur} m/s  (Peak {peak} m/s) */)
                         .monospace(),
                     );
                     ui.end_row();
 
-                    ui.label("Last Measured Jump Height");
+                    ui.label(t("char_3c.jump.last_jump_height") /* Last Measured Jump Height */);
                     ui.label(
                         RichText::new(format!("{:.2} m", metrics.last_jump_height))
                             .monospace()
@@ -1266,7 +1334,7 @@ fn draw_jump_metrics_tab(
                     );
                     ui.end_row();
 
-                    ui.label("Last Measured Jump Span");
+                    ui.label(t("char_3c.jump.last_jump_span") /* Last Measured Jump Span */);
                     ui.label(
                         RichText::new(format!("{:.2} m", metrics.last_jump_distance))
                             .monospace()
@@ -1275,11 +1343,11 @@ fn draw_jump_metrics_tab(
                     );
                     ui.end_row();
 
-                    ui.label("Last Jump Airtime");
+                    ui.label(t("char_3c.jump.last_jump_airtime") /* Last Jump Airtime */);
                     ui.label(RichText::new(format!("{:.2} s", metrics.last_air_time)).monospace());
                     ui.end_row();
 
-                    ui.label("Coyote / Buffer Timers");
+                    ui.label(t("char_3c.jump.coyote_buffer_timers") /* Coyote / Buffer Timers */);
                     ui.label(
                         RichText::new(format!(
                             "{:.0} ms / {:.0} ms",
@@ -1305,7 +1373,7 @@ fn draw_camera_tab(
 ) {
     let Some((cam_id, cam_name, mut vc)) = linked_cam else {
         ui.label(
-            RichText::new("No VirtualCameraComp found in scene.")
+            RichText::new(t("char_3c.cam.no_vcam") /* No VirtualCameraComp found in scene. */)
                 .color(theme::TEXT_MUTED),
         );
         return;
@@ -1315,11 +1383,14 @@ fn draw_camera_tab(
 
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new(format!("Linked Camera: {cam_name} (#{})", cam_id.0))
-                .strong()
-                .color(theme::ACCENT_BLUE),
+            RichText::new(tf(
+                "char_3c.cam.linked_camera",
+                &[("name", &cam_name), ("id", &cam_id.0)],
+            ) /* Linked Camera: {name} (#{id}) */)
+            .strong()
+            .color(theme::ACCENT_BLUE),
         );
-        if ui.small_button("Select").clicked() {
+        if ui.small_button(t("common.select") /* Select */).clicked() {
             actions.select_entity = Some(cam_id);
         }
     });
@@ -1329,16 +1400,26 @@ fn draw_camera_tab(
         let tgt = glam::Vec3::from_array(pose.target);
         let eff_dist = eye.distance(tgt);
         let body_label = match vc.body {
-            CameraBodyMode::Fixed => "Fixed",
-            CameraBodyMode::FollowTarget { .. } => "FollowTarget",
-            CameraBodyMode::DollyOnSpline { .. } => "DollyOnSpline",
-            CameraBodyMode::External => "External (Script)",
+            CameraBodyMode::Fixed => t("inspector.virtual_camera.body_fixed") /* Fixed */,
+            CameraBodyMode::FollowTarget { .. } => {
+                t("inspector.virtual_camera.body_follow_target") /* FollowTarget */
+            }
+            CameraBodyMode::DollyOnSpline { .. } => {
+                t("inspector.virtual_camera.body_dolly_on_spline") /* DollyOnSpline */
+            }
+            CameraBodyMode::External => {
+                t("inspector.virtual_camera.body_external_script") /* External (Script) */
+            }
         };
         ui.label(
-            RichText::new(format!(
-                "Live Dist: {:.2}m | FOV: {:.1}° | Body: {body_label}",
-                eff_dist, pose.fov_y_deg
-            ))
+            RichText::new(tf(
+                "char_3c.cam.live_summary",
+                &[
+                    ("dist", &format!("{:.2}", eff_dist)),
+                    ("fov", &format!("{:.1}", pose.fov_y_deg)),
+                    ("body", &body_label),
+                ],
+            ) /* Live Dist: {dist}m | FOV: {fov}° | Body: {body} */)
             .size(10.5)
             .monospace()
             .color(theme::TEXT_SECONDARY),
@@ -1362,15 +1443,24 @@ fn draw_camera_tab(
                 cam_changed = true;
             }
         }
-        if ui.small_button("Close 3C Follow").clicked() {
+        if ui
+            .small_button(t("char_3c.cam.preset_close_follow") /* Close 3C Follow */)
+            .clicked()
+        {
             apply_follow_rig_preset(char_id.0, &mut vc, 46.0, [0.0, 2.2, 4.4], [0.0, 0.9, 0.0]);
             cam_changed = true;
         }
-        if ui.small_button("Adventure Wide").clicked() {
+        if ui
+            .small_button(t("char_3c.cam.preset_adventure_wide") /* Adventure Wide */)
+            .clicked()
+        {
             apply_follow_rig_preset(char_id.0, &mut vc, 43.0, [0.0, 3.6, 6.8], [0.0, 0.85, 0.0]);
             cam_changed = true;
         }
-        if ui.small_button("Over-Shoulder").clicked() {
+        if ui
+            .small_button(t("char_3c.cam.preset_over_shoulder") /* Over-Shoulder */)
+            .clicked()
+        {
             apply_follow_rig_preset(char_id.0, &mut vc, 42.0, [0.62, 1.7, 3.4], [0.0, 0.96, 0.0]);
             cam_changed = true;
         }
@@ -1378,47 +1468,50 @@ fn draw_camera_tab(
 
     ui.add_space(4.0);
     // ── Lens ──
-    egui::CollapsingHeader::new(RichText::new("Lens & Framing").strong())
-        .default_open(true)
-        .show(ui, |ui| {
-            egui::Grid::new("char_3c_cam_lens_grid")
-                .num_columns(2)
-                .spacing([8.0, 5.0])
-                .show(ui, |ui| {
-                    ui.label("FOV (°)");
-                    cam_changed |= ui
-                        .add(Slider::new(&mut vc.lens.fov_y_deg, 22.0..=95.0).suffix(" °"))
-                        .changed();
-                    ui.end_row();
+    egui::CollapsingHeader::new(
+        RichText::new(t("char_3c.cam.lens_header") /* Lens & Framing */).strong(),
+    )
+    .id_salt("char_3c_cam_lens_hdr")
+    .default_open(true)
+    .show(ui, |ui| {
+        egui::Grid::new("char_3c_cam_lens_grid")
+            .num_columns(2)
+            .spacing([8.0, 5.0])
+            .show(ui, |ui| {
+                ui.label(t("char_3c.cam.fov_deg") /* FOV (°) */);
+                cam_changed |= ui
+                    .add(Slider::new(&mut vc.lens.fov_y_deg, 22.0..=95.0).suffix(" °"))
+                    .changed();
+                ui.end_row();
 
-                    ui.label("Roll (°)");
-                    cam_changed |= ui
-                        .add(Slider::new(&mut vc.lens.roll_deg, -25.0..=25.0).suffix(" °"))
-                        .changed();
-                    ui.end_row();
+                ui.label(t("char_3c.cam.roll_deg") /* Roll (°) */);
+                cam_changed |= ui
+                    .add(Slider::new(&mut vc.lens.roll_deg, -25.0..=25.0).suffix(" °"))
+                    .changed();
+                ui.end_row();
 
-                    ui.label("Near / Far Clip");
-                    ui.horizontal(|ui| {
-                        cam_changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut vc.lens.near)
-                                    .speed(0.02)
-                                    .range(0.02..=5.0)
-                                    .prefix("N:"),
-                            )
-                            .changed();
-                        cam_changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut vc.lens.far)
-                                    .speed(2.0)
-                                    .range(20.0..=1000.0)
-                                    .prefix("F:"),
-                            )
-                            .changed();
-                    });
-                    ui.end_row();
+                ui.label(t("char_3c.cam.near_far_clip") /* Near / Far Clip */);
+                ui.horizontal(|ui| {
+                    cam_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut vc.lens.near)
+                                .speed(0.02)
+                                .range(0.02..=5.0)
+                                .prefix("N:"),
+                        )
+                        .changed();
+                    cam_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut vc.lens.far)
+                                .speed(2.0)
+                                .range(20.0..=1000.0)
+                                .prefix("F:"),
+                        )
+                        .changed();
                 });
-        });
+                ui.end_row();
+            });
+    });
 
     // ── Follow Body Parameters ──
     if let CameraBodyMode::FollowTarget {
@@ -1429,61 +1522,64 @@ fn draw_camera_tab(
     } = vc.body
     {
         ui.add_space(4.0);
-        egui::CollapsingHeader::new(RichText::new("Follow Body & Damping").strong())
-            .default_open(true)
-            .show(ui, |ui| {
-                egui::Grid::new("char_3c_cam_follow_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 5.0])
-                    .show(ui, |ui| {
-                        ui.label("Follow Offset (X,Y,Z)");
-                        ui.horizontal(|ui| {
-                            cam_changed |= ui
-                                .add(egui::DragValue::new(&mut offset[0]).speed(0.05).prefix("X:"))
-                                .changed();
-                            cam_changed |= ui
-                                .add(egui::DragValue::new(&mut offset[1]).speed(0.05).prefix("Y:"))
-                                .changed();
-                            cam_changed |= ui
-                                .add(egui::DragValue::new(&mut offset[2]).speed(0.05).prefix("Z:"))
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("Follow Damping (X,Y,Z)");
-                        ui.horizontal(|ui| {
-                            cam_changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut damping[0])
-                                        .speed(0.2)
-                                        .range(0.0..=30.0)
-                                        .prefix("X:"),
-                                )
-                                .changed();
-                            cam_changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut damping[1])
-                                        .speed(0.2)
-                                        .range(0.0..=30.0)
-                                        .prefix("Y:"),
-                                )
-                                .changed();
-                            cam_changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut damping[2])
-                                        .speed(0.2)
-                                        .range(0.0..=30.0)
-                                        .prefix("Z:"),
-                                )
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("World-Space Offset");
-                        cam_changed |= ui.checkbox(world_space_offset, "").changed();
-                        ui.end_row();
+        egui::CollapsingHeader::new(
+            RichText::new(t("char_3c.cam.follow_header") /* Follow Body & Damping */).strong(),
+        )
+        .id_salt("char_3c_cam_follow_hdr")
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::Grid::new("char_3c_cam_follow_grid")
+                .num_columns(2)
+                .spacing([8.0, 5.0])
+                .show(ui, |ui| {
+                    ui.label(t("char_3c.cam.follow_offset") /* Follow Offset (X,Y,Z) */);
+                    ui.horizontal(|ui| {
+                        cam_changed |= ui
+                            .add(egui::DragValue::new(&mut offset[0]).speed(0.05).prefix("X:"))
+                            .changed();
+                        cam_changed |= ui
+                            .add(egui::DragValue::new(&mut offset[1]).speed(0.05).prefix("Y:"))
+                            .changed();
+                        cam_changed |= ui
+                            .add(egui::DragValue::new(&mut offset[2]).speed(0.05).prefix("Z:"))
+                            .changed();
                     });
-            });
+                    ui.end_row();
+
+                    ui.label(t("char_3c.cam.follow_damping") /* Follow Damping (X,Y,Z) */);
+                    ui.horizontal(|ui| {
+                        cam_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut damping[0])
+                                    .speed(0.2)
+                                    .range(0.0..=30.0)
+                                    .prefix("X:"),
+                            )
+                            .changed();
+                        cam_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut damping[1])
+                                    .speed(0.2)
+                                    .range(0.0..=30.0)
+                                    .prefix("Y:"),
+                            )
+                            .changed();
+                        cam_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut damping[2])
+                                    .speed(0.2)
+                                    .range(0.0..=30.0)
+                                    .prefix("Z:"),
+                            )
+                            .changed();
+                    });
+                    ui.end_row();
+
+                    ui.label(t("char_3c.cam.world_space_offset") /* World-Space Offset */);
+                    cam_changed |= ui.checkbox(world_space_offset, "").changed();
+                    ui.end_row();
+                });
+        });
     }
 
     // ── Aim & Cinemachine Dead/Soft Zone Framing ──
@@ -1496,74 +1592,77 @@ fn draw_camera_tab(
     } = vc.aim
     {
         ui.add_space(4.0);
-        egui::CollapsingHeader::new(RichText::new("LookAt Aim & Framing Zones").strong())
-            .default_open(true)
-            .show(ui, |ui| {
-                egui::Grid::new("char_3c_cam_aim_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 5.0])
-                    .show(ui, |ui| {
-                        ui.label("Pivot Offset (X,Y,Z)");
-                        ui.horizontal(|ui| {
-                            cam_changed |= ui
-                                .add(egui::DragValue::new(&mut offset[0]).speed(0.02).prefix("X:"))
-                                .changed();
-                            cam_changed |= ui
-                                .add(egui::DragValue::new(&mut offset[1]).speed(0.02).prefix("Y:"))
-                                .changed();
-                            cam_changed |= ui
-                                .add(egui::DragValue::new(&mut offset[2]).speed(0.02).prefix("Z:"))
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("Dead Zone (X,Y)");
-                        ui.horizontal(|ui| {
-                            cam_changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut dead_zone[0])
-                                        .speed(0.01)
-                                        .range(0.0..=0.8)
-                                        .prefix("X:"),
-                                )
-                                .changed();
-                            cam_changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut dead_zone[1])
-                                        .speed(0.01)
-                                        .range(0.0..=0.8)
-                                        .prefix("Y:"),
-                                )
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("Soft Zone (X,Y)");
-                        ui.horizontal(|ui| {
-                            cam_changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut soft_zone[0])
-                                        .speed(0.01)
-                                        .range(0.0..=0.95)
-                                        .prefix("X:"),
-                                )
-                                .changed();
-                            cam_changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut soft_zone[1])
-                                        .speed(0.01)
-                                        .range(0.0..=0.95)
-                                        .prefix("Y:"),
-                                )
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("Aim Damping");
-                        cam_changed |= ui.add(Slider::new(damping, 0.0..=30.0)).changed();
-                        ui.end_row();
+        egui::CollapsingHeader::new(
+            RichText::new(t("char_3c.cam.aim_header") /* LookAt Aim & Framing Zones */).strong(),
+        )
+        .id_salt("char_3c_cam_aim_hdr")
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::Grid::new("char_3c_cam_aim_grid")
+                .num_columns(2)
+                .spacing([8.0, 5.0])
+                .show(ui, |ui| {
+                    ui.label(t("char_3c.cam.pivot_offset") /* Pivot Offset (X,Y,Z) */);
+                    ui.horizontal(|ui| {
+                        cam_changed |= ui
+                            .add(egui::DragValue::new(&mut offset[0]).speed(0.02).prefix("X:"))
+                            .changed();
+                        cam_changed |= ui
+                            .add(egui::DragValue::new(&mut offset[1]).speed(0.02).prefix("Y:"))
+                            .changed();
+                        cam_changed |= ui
+                            .add(egui::DragValue::new(&mut offset[2]).speed(0.02).prefix("Z:"))
+                            .changed();
                     });
-            });
+                    ui.end_row();
+
+                    ui.label(t("char_3c.cam.dead_zone") /* Dead Zone (X,Y) */);
+                    ui.horizontal(|ui| {
+                        cam_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut dead_zone[0])
+                                    .speed(0.01)
+                                    .range(0.0..=0.8)
+                                    .prefix("X:"),
+                            )
+                            .changed();
+                        cam_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut dead_zone[1])
+                                    .speed(0.01)
+                                    .range(0.0..=0.8)
+                                    .prefix("Y:"),
+                            )
+                            .changed();
+                    });
+                    ui.end_row();
+
+                    ui.label(t("char_3c.cam.soft_zone") /* Soft Zone (X,Y) */);
+                    ui.horizontal(|ui| {
+                        cam_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut soft_zone[0])
+                                    .speed(0.01)
+                                    .range(0.0..=0.95)
+                                    .prefix("X:"),
+                            )
+                            .changed();
+                        cam_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut soft_zone[1])
+                                    .speed(0.01)
+                                    .range(0.0..=0.95)
+                                    .prefix("Y:"),
+                            )
+                            .changed();
+                    });
+                    ui.end_row();
+
+                    ui.label(t("char_3c.cam.aim_damping") /* Aim Damping */);
+                    cam_changed |= ui.add(Slider::new(damping, 0.0..=30.0)).changed();
+                    ui.end_row();
+                });
+        });
     }
 
     if cam_changed {
@@ -1608,13 +1707,13 @@ fn draw_bookmarks_tab(
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new("Scene Teleport Bookmarks")
+            RichText::new(t("char_3c.bm.header") /* Scene Teleport Bookmarks */)
                 .strong()
                 .color(theme::ACCENT_BLUE),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .small_button("Reload Config")
+                .small_button(t("char_3c.bm.reload_config") /* Reload Config */)
                 .on_hover_text(PROJECT_3C_CONFIG_URI)
                 .clicked()
             {
@@ -1623,7 +1722,7 @@ fn draw_bookmarks_tab(
         });
     });
     ui.label(
-        RichText::new("Jump directly to spawn or project-defined test bookmarks in Play mode.")
+        RichText::new(t("char_3c.bm.desc") /* Jump directly to spawn or project-defined test bookmarks in Play mode. */)
             .size(10.5)
             .color(theme::TEXT_MUTED),
     );
@@ -1638,10 +1737,14 @@ fn draw_bookmarks_tab(
 
     ui.add_enabled_ui(is_playing, |ui| {
         if ui
-            .button(format!(
-                "[spawn] Scene Spawn Point  ({:.1}, {:.1}, {:.1})",
-                spawn_pos[0], spawn_pos[1], spawn_pos[2]
-            ))
+            .button(tf(
+                "char_3c.bm.spawn_point_btn",
+                &[
+                    ("x", &format!("{:.1}", spawn_pos[0])),
+                    ("y", &format!("{:.1}", spawn_pos[1])),
+                    ("z", &format!("{:.1}", spawn_pos[2])),
+                ],
+            ) /* [spawn] Scene Spawn Point  ({x}, {y}, {z}) */)
             .clicked()
         {
             actions.teleport = Some((char_id, spawn_pos));
@@ -1662,10 +1765,10 @@ fn draw_bookmarks_tab(
     if bookmarks.is_empty() {
         ui.add_space(6.0);
         ui.label(
-            RichText::new(format!(
-                "No project bookmarks defined for this scene. Add entries in {PROJECT_3C_CONFIG_URI} \
-                 to enable 1-click teleports and shared GM tpZone completion."
-            ))
+            RichText::new(tf(
+                "char_3c.bm.empty_hint",
+                &[("uri", &PROJECT_3C_CONFIG_URI)],
+            ) /* No project bookmarks defined for this scene. Add entries in {uri} to enable 1-click teleports and shared GM tpZone completion. */)
             .size(10.5)
             .color(theme::TEXT_MUTED),
         );
@@ -1674,7 +1777,11 @@ fn draw_bookmarks_tab(
     if !is_playing {
         ui.add_space(6.0);
         if ui
-            .button(RichText::new("Play Test").color(theme::PLAY_GREEN).strong())
+            .button(
+                RichText::new(t("char_3c.play_test") /* Play Test */)
+                    .color(theme::PLAY_GREEN)
+                    .strong(),
+            )
             .clicked()
         {
             actions.start_play = true;

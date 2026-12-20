@@ -9,6 +9,7 @@
 //! - Drag-and-drop payload (`dragged_asset_uri`) for spawning Prefabs/3D into Viewport or attaching `.luau` onto entities.
 
 use crate::asset_preview::{AssetPreviewActions, AssetPreviewCache, GridThumb, draw_asset_preview};
+use crate::i18n::{t, tf};
 use crate::icons::{IconKind, draw_inline_icon, icon_label_button, paint_icon, small_icon_button};
 use crate::theme;
 use egui::{Color32, CornerRadius, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -57,39 +58,58 @@ impl AssetKind {
         (Some(AssetKind::Data), "Data"),
     ];
 
+    pub fn filter_label(kind: Option<AssetKind>) -> &'static str {
+        match kind {
+            None => t("common.all") /* All */,
+            Some(Self::Scene) => t("content.scenes") /* Scenes */,
+            Some(Self::Prefab) => t("content.prefabs") /* Prefabs */,
+            Some(Self::Script) => t("content.scripts") /* Scripts */,
+            Some(Self::Mesh3D) => t("content.n_3d_splats") /* 3D / Splats */,
+            Some(Self::Image) => t("content.images") /* Images */,
+            Some(Self::Vfx) => t("content.vfx") /* VFX */,
+            Some(Self::Sequence) => t("content.sequences") /* Sequences */,
+            Some(Self::Audio) => t("common.audio") /* Audio */,
+            Some(Self::Input) => t("content.input") /* Input */,
+            Some(Self::Doc) => t("content.docs") /* Docs */,
+            Some(Self::Data) => t("content.data") /* Data */,
+            Some(Self::Folder) => t("content.folder") /* Folder */,
+            Some(Self::Other) => t("content.file") /* File */,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Folder => "Folder",
-            Self::Scene => "Scene",
-            Self::Prefab => "Prefab",
-            Self::Script => "Luau Script",
-            Self::Mesh3D => "3D / Splat",
-            Self::Image => "Image / Sprite",
-            Self::Vfx => "VFX / Contact",
-            Self::Sequence => "Sequence",
-            Self::Audio => "Audio",
-            Self::Input => "Input Map",
-            Self::Doc => "Markdown Doc",
-            Self::Data => "Data",
-            Self::Other => "File",
+            Self::Folder => t("content.folder") /* Folder */,
+            Self::Scene => t("content.scene") /* Scene */,
+            Self::Prefab => t("content.prefab") /* Prefab */,
+            Self::Script => t("content.luau_script") /* Luau Script */,
+            Self::Mesh3D => t("content.n_3d_splat") /* 3D / Splat */,
+            Self::Image => t("content.image_sprite") /* Image / Sprite */,
+            Self::Vfx => t("content.vfx_contact") /* VFX / Contact */,
+            Self::Sequence => t("content.sequence") /* Sequence */,
+            Self::Audio => t("common.audio") /* Audio */,
+            Self::Input => t("content.input_map") /* Input Map */,
+            Self::Doc => t("content.markdown_doc") /* Markdown Doc */,
+            Self::Data => t("content.data") /* Data */,
+            Self::Other => t("content.file") /* File */,
         }
     }
 
     pub fn short_tag(self) -> &'static str {
         match self {
-            Self::Folder => "DIR",
-            Self::Scene => "SCENE",
-            Self::Prefab => "PREFAB",
-            Self::Script => "LUAU",
-            Self::Mesh3D => "3D",
-            Self::Image => "IMG",
-            Self::Vfx => "VFX",
-            Self::Sequence => "SEQ",
-            Self::Audio => "AUDIO",
-            Self::Input => "INPUT",
-            Self::Doc => "DOC",
-            Self::Data => "DATA",
-            Self::Other => "FILE",
+            Self::Folder => t("content.dir") /* DIR */,
+            Self::Scene => t("content.scene_2") /* SCENE */,
+            Self::Prefab => t("content.prefab_2") /* PREFAB */,
+            Self::Script => t("content.luau") /* LUAU */,
+            Self::Mesh3D => t("content.n_3d") /* 3D */,
+            Self::Image => t("content.img") /* IMG */,
+            Self::Vfx => t("content.vfx_2") /* VFX */,
+            Self::Sequence => t("content.seq") /* SEQ */,
+            Self::Audio => t("content.audio") /* AUDIO */,
+            Self::Input => t("content.input_2") /* INPUT */,
+            Self::Doc => t("content.doc") /* DOC */,
+            Self::Data => t("content.data_2") /* DATA */,
+            Self::Other => t("content.file_2") /* FILE */,
         }
     }
 
@@ -343,12 +363,12 @@ pub enum NewAssetTemplate {
 impl NewAssetTemplate {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Folder => "New Folder",
-            Self::Scene => "New Scene (.ron)",
-            Self::LuauScript => "New Luau Script (.luau)",
-            Self::VfxRecipe => "New VFX Recipe (.vfx.ron)",
-            Self::Sequence => "New Level Sequence (.seq.ron)",
-            Self::InputAsset => "New Input Config (.input.ron)",
+            Self::Folder => t("content.new_folder") /* New Folder */,
+            Self::Scene => t("content.new_scene_ron") /* New Scene (.ron) */,
+            Self::LuauScript => t("content.new_luau_script_luau") /* New Luau Script (.luau) */,
+            Self::VfxRecipe => t("content.new_vfx_recipe_vfx_ron") /* New VFX Recipe (.vfx.ron) */,
+            Self::Sequence => t("content.new_level_sequence_seq_ron") /* New Level Sequence (.seq.ron) */,
+            Self::InputAsset => t("content.new_input_config_input_ron") /* New Input Config (.input.ron) */,
         }
     }
 
@@ -577,7 +597,7 @@ pub fn draw_content_browser(
             },
             22.0,
         )
-        .on_hover_text("Toggle Sources Folder Tree")
+        .on_hover_text(t("content.toggle_sources_folder_tree") /* Toggle Sources Folder Tree */)
         .clicked()
         {
             state.show_sources_tree = !state.show_sources_tree;
@@ -586,7 +606,7 @@ pub fn draw_content_browser(
         // `+ Add` dropdown (UE5 green accent button)
         ui.add_enabled_ui(writable, |ui| {
             ui.menu_button(
-                egui::RichText::new("+ Add").color(theme::PLAY_GREEN).strong(),
+                egui::RichText::new(t("content.add") /* + Add */).color(theme::PLAY_GREEN).strong(),
                 |ui| {
                     for tpl in [
                         NewAssetTemplate::Folder,
@@ -606,7 +626,7 @@ pub fn draw_content_browser(
                     if ui
                         .add_enabled(
                             can_save_prefab,
-                            egui::Button::new("Save Selected Entity as Prefab..."),
+                            egui::Button::new(t("content.save_selected_entity_as_prefab") /* Save Selected Entity as Prefab... */),
                         )
                         .clicked()
                     {
@@ -631,15 +651,15 @@ pub fn draw_content_browser(
             );
 
             // `Import` directly into current folder
-            if icon_label_button(ui, IconKind::Import, theme::ACCENT_BLUE, "Import", false)
-                .on_hover_text("Copy a 3D/Splat/Audio file directly into the current Content folder")
+            if icon_label_button(ui, IconKind::Import, theme::ACCENT_BLUE, t("content.import") /* Import */, false)
+                .on_hover_text(t("content.copy_3d_splat_audio_file") /* Copy a 3D/Splat/Audio file directly into the current Content folder */)
                 .clicked()
             {
                 if let Some(root) = &project_root {
                     if let Some(src) = rfd::FileDialog::new()
-                        .set_title("Import Asset into Current Content Folder")
+                        .set_title(t("content.import_asset_into_current_content") /* Import Asset into Current Content Folder */)
                         .add_filter(
-                            "SplaX Assets",
+                            t("content.splax_assets") /* SplaX Assets */,
                             &[
                                 "glb", "gltf", "obj", "stl", "skp", "vox", "spz", "ply", "splat",
                                 "spxg2", "fbx", "wav", "ogg", "mp3", "flac", "png",
@@ -655,14 +675,11 @@ pub fn draw_content_browser(
                         match import_file_into_folder(&src, &dest_dir) {
                             Ok(dst) => {
                                 state.mark_dirty();
-                                actions.status_message = Some(format!(
-                                    "Imported '{}' -> {}",
-                                    src.file_name().unwrap_or_default().to_string_lossy(),
-                                    dst.display()
-                                ));
+                                let fname = src.file_name().unwrap_or_default().to_string_lossy();
+                                actions.status_message = Some(tf("content.imported_fname_dst", &[("fname", &fname), ("dst", &dst.display())]) /* Imported '{fname}' -> {dst} */);
                             }
                             Err(e) => {
-                                actions.status_message = Some(format!("Import failed: {e}"));
+                                actions.status_message = Some(tf("content.import_failed_e", &[("e", &e)]) /* Import failed: {e} */);
                             }
                         }
                     }
@@ -675,7 +692,7 @@ pub fn draw_content_browser(
         // Back & Up buttons
         if ui
             .add_enabled(!state.history_back.is_empty(), egui::Button::new("←"))
-            .on_hover_text("Back")
+            .on_hover_text(t("content.back") /* Back */)
             .clicked()
         {
             if let Some(prev) = state.history_back.pop() {
@@ -685,7 +702,7 @@ pub fn draw_content_browser(
         }
         if ui
             .add_enabled(!state.current_dir.is_empty(), egui::Button::new("↑"))
-            .on_hover_text("Parent Folder")
+            .on_hover_text(t("content.parent_folder") /* Parent Folder */)
             .clicked()
         {
             let up = parent_rel(&state.current_dir);
@@ -694,7 +711,7 @@ pub fn draw_content_browser(
 
         // Clickable Breadcrumb Trail (`Content › scripts › abilities`)
         if ui
-            .selectable_label(state.current_dir.is_empty(), "Content")
+            .selectable_label(state.current_dir.is_empty(), t("content.content") /* Content */)
             .clicked()
         {
             state.navigate_to(String::new());
@@ -718,16 +735,25 @@ pub fn draw_content_browser(
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if in_drawer
-                && icon_label_button(ui, IconKind::Pin, theme::ACCENT_BLUE, "Dock in Layout", false)
-                    .on_hover_text("Pin Content Browser into the docked workspace")
-                    .clicked()
+                && icon_label_button(
+                    ui,
+                    IconKind::Pin,
+                    theme::ACCENT_BLUE,
+                    t("content.dock_in_layout") /* Dock in Layout */,
+                    false,
+                )
+                .on_hover_text(t("content.pin_content_browser_into_docked") /* Pin Content Browser into the docked workspace */)
+                .clicked()
             {
                 actions.dock_in_layout = true;
             }
             if !writable {
-                ui.colored_label(theme::WARN_YELLOW, "Read-Only (.splaxpak)");
+                ui.colored_label(
+                    theme::WARN_YELLOW,
+                    t("content.read_only_splaxpak") /* Read-Only (.splaxpak) */,
+                );
             }
-            if ui.small_button("Refresh").clicked() {
+            if ui.small_button(t("content.refresh") /* Refresh */).clicked() {
                 state.mark_dirty();
                 preview_cache.invalidate_all();
             }
@@ -741,7 +767,7 @@ pub fn draw_content_browser(
                 },
                 20.0,
             )
-            .on_hover_text("Toggle Inline Quick Asset Preview Pane")
+            .on_hover_text(t("content.toggle_inline_quick_asset_preview") /* Toggle Inline Quick Asset Preview Pane */)
             .clicked()
             {
                 state.show_preview_pane = !state.show_preview_pane;
@@ -754,7 +780,7 @@ pub fn draw_content_browser(
                 if is_list { theme::ACCENT_BLUE } else { theme::TEXT_SECONDARY },
                 20.0,
             )
-            .on_hover_text("List View")
+            .on_hover_text(t("content.list_view") /* List View */)
             .clicked()
             {
                 state.view_mode = ContentViewMode::List;
@@ -765,7 +791,7 @@ pub fn draw_content_browser(
                 if !is_list { theme::ACCENT_BLUE } else { theme::TEXT_SECONDARY },
                 20.0,
             )
-            .on_hover_text("Card Grid View")
+            .on_hover_text(t("content.card_grid_view") /* Card Grid View */)
             .clicked()
             {
                 state.view_mode = ContentViewMode::Grid;
@@ -776,7 +802,7 @@ pub fn draw_content_browser(
                         .show_value(false)
                         .text(""),
                 )
-                .on_hover_text("Tile Scale");
+                .on_hover_text(t("content.tile_scale") /* Tile Scale */);
             }
         });
     });
@@ -788,13 +814,14 @@ pub fn draw_content_browser(
         ui.add(
             egui::TextEdit::singleline(&mut state.search)
                 .desired_width(160.0)
-                .hint_text("Search Content..."),
+                .hint_text(t("content.search_content") /* Search Content... */),
         );
         if !state.search.is_empty() && ui.small_button("×").clicked() {
             state.search.clear();
         }
         ui.separator();
-        for &(kind_opt, label) in AssetKind::FILTER_CHOICES {
+        for &(kind_opt, _en_label) in AssetKind::FILTER_CHOICES {
+            let label = AssetKind::filter_label(kind_opt);
             let active = state.type_filter == kind_opt;
             let text = if let Some(k) = kind_opt {
                 egui::RichText::new(label)
@@ -937,7 +964,7 @@ fn draw_sources_tree(
                 ui.horizontal(|ui| {
                     draw_inline_icon(ui, 11.0, IconKind::StarFilled, theme::CAT_LIGHT);
                     ui.label(
-                        egui::RichText::new("FAVORITES")
+                        egui::RichText::new(t("content.favorites") /* FAVORITES */)
                             .size(10.5)
                             .color(theme::TEXT_MUTED)
                             .strong(),
@@ -945,7 +972,11 @@ fn draw_sources_tree(
                 });
                 for fav in favs {
                     let is_cur = state.current_dir == fav;
-                    let label = if fav.is_empty() { "Content" } else { fav.rsplit('/').next().unwrap_or(&fav) };
+                    let label = if fav.is_empty() {
+                        t("content.content") /* Content */
+                    } else {
+                        fav.rsplit('/').next().unwrap_or(&fav)
+                    };
                     if draw_folder_tree_row(ui, 0, label, is_cur, false, false, state, &fav, project_root, actions) {
                         state.navigate_to(fav);
                     }
@@ -954,7 +985,7 @@ fn draw_sources_tree(
             }
 
             ui.label(
-                egui::RichText::new("ALL CONTENT")
+                egui::RichText::new(t("content.all_content") /* ALL CONTENT */)
                     .size(10.5)
                     .color(theme::TEXT_MUTED)
                     .strong(),
@@ -964,7 +995,7 @@ fn draw_sources_tree(
             if draw_folder_tree_row(
                 ui,
                 0,
-                "Content (res://)",
+                t("content.content_res") /* Content (res://) */,
                 state.current_dir.is_empty(),
                 root_has_kids,
                 root_open,
@@ -1044,9 +1075,11 @@ fn draw_folder_tree_row(
                 match move_asset_to_folder(root, src_rel, dir_rel) {
                     Ok(new_rel) => {
                         state.mark_dirty();
-                        actions.status_message = Some(format!("Moved asset -> res://{new_rel}"));
+                        actions.status_message = Some(tf("content.moved_asset_res_new_rel", &[("new_rel", &new_rel)]) /* Moved asset -> res://{new_rel} */);
                     }
-                    Err(e) => actions.status_message = Some(format!("Move failed: {e}")),
+                    Err(e) => {
+                        actions.status_message = Some(tf("content.move_failed_e", &[("e", &e)]) /* Move failed: {e} */);
+                    }
                 }
             }
         }
@@ -1094,7 +1127,11 @@ fn draw_folder_tree_row(
     resp.context_menu(|ui| {
         let is_fav = state.favorites.contains(dir_rel);
         if ui
-            .button(if is_fav { "Remove from Favorites" } else { "Add to Favorites" })
+            .button(if is_fav {
+                t("content.remove_from_favorites") /* Remove from Favorites */
+            } else {
+                t("content.add_to_favorites") /* Add to Favorites */
+            })
             .clicked()
         {
             if is_fav {
@@ -1105,7 +1142,7 @@ fn draw_folder_tree_row(
             ui.close_menu();
         }
         if let Some(root) = project_root {
-            if ui.button("Reveal in Explorer").clicked() {
+            if ui.button(t("content.reveal_in_explorer") /* Reveal in Explorer */).clicked() {
                 reveal_in_os_explorer(&root.join(dir_rel));
                 ui.close_menu();
             }
@@ -1175,9 +1212,9 @@ fn draw_asset_pane(
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
                     ui.weak(if global_search {
-                        "No assets match the current filter."
+                        t("content.no_assets_match_current_filter") /* No assets match the current filter. */
                     } else {
-                        "Empty folder — use [+ Add] or [Import] to create assets."
+                        t("content.empty_folder_use_add_import") /* Empty folder — use [+ Add] or [Import] to create assets. */
                     });
                 });
                 return;
@@ -1402,9 +1439,11 @@ fn handle_entry_interaction(
 ) {
     let uri = format!("res://{}", entry.rel_path);
     let hover = if entry.kind == AssetKind::Folder {
-        format!("Folder: {uri} (double-click to open)")
+        tf("content.folder_uri_double_click_open", &[("uri", &uri)]) /* Folder: {uri} (double-click to open) */
     } else {
-        format!("{uri}\nType: {} · Size: {}", entry.kind.label(), format_size(entry.size_bytes))
+        let kind_lbl = entry.kind.label();
+        let size_str = format_size(entry.size_bytes);
+        tf("content.uri_type_kind_lbl_size", &[("uri", &uri), ("kind_lbl", &kind_lbl), ("size_str", &size_str)]) /* {uri}\nType: {kind_lbl} · Size: {size_str} */
     };
     let resp = resp.clone().on_hover_text(hover);
 
@@ -1425,7 +1464,10 @@ fn handle_entry_interaction(
         ui.separator();
 
         if entry.kind != AssetKind::Folder {
-            if ui.button("Inspect in Asset Viewer").clicked() {
+            if ui
+                .button(t("content.inspect_in_asset_viewer") /* Inspect in Asset Viewer */)
+                .clicked()
+            {
                 actions.open_in_viewer = Some(entry.rel_path.clone());
                 ui.close_menu();
             }
@@ -1433,13 +1475,17 @@ fn handle_entry_interaction(
 
         match entry.kind {
             AssetKind::Folder => {
-                if ui.button("Open Folder").clicked() {
+                if ui.button(t("content.open_folder") /* Open Folder */).clicked() {
                     state.navigate_to(entry.rel_path.clone());
                     ui.close_menu();
                 }
                 let is_fav = state.favorites.contains(&entry.rel_path);
                 if ui
-                    .button(if is_fav { "Remove from Favorites" } else { "Add to Favorites" })
+                    .button(if is_fav {
+                        t("content.remove_from_favorites") /* Remove from Favorites */
+                    } else {
+                        t("content.add_to_favorites") /* Add to Favorites */
+                    })
                     .clicked()
                 {
                     if is_fav {
@@ -1451,27 +1497,30 @@ fn handle_entry_interaction(
                 }
             }
             AssetKind::Scene => {
-                if ui.button("Load Scene").clicked() {
+                if ui.button(t("content.load_scene") /* Load Scene */).clicked() {
                     actions.load_scene_uri = Some(uri.clone());
                     ui.close_menu();
                 }
             }
             AssetKind::Prefab => {
-                if ui.button("Spawn into Level").clicked() {
+                if ui.button(t("content.spawn_into_level") /* Spawn into Level */).clicked() {
                     actions.spawn_prefab_uri = Some(uri.clone());
                     ui.close_menu();
                 }
             }
             AssetKind::Mesh3D => {
                 if let Some(root) = project_root {
-                    if ui.button("Import into Current Level").clicked() {
+                    if ui
+                        .button(t("content.import_into_current_level") /* Import into Current Level */)
+                        .clicked()
+                    {
                         actions.import_3d_path = Some(root.join(&entry.rel_path));
                         ui.close_menu();
                     }
                 }
             }
             AssetKind::Script => {
-                if ui.button("Check Luau Syntax").clicked() {
+                if ui.button(t("content.check_luau_syntax") /* Check Luau Syntax */).clicked() {
                     actions.check_script_uri = Some(uri.clone());
                     ui.close_menu();
                 }
@@ -1480,33 +1529,35 @@ fn handle_entry_interaction(
         }
 
         ui.separator();
-        if ui.button("Copy res:// URI").clicked() {
+        if ui.button(t("content.copy_res_uri") /* Copy res:// URI */).clicked() {
             ui.ctx().copy_text(uri.clone());
-            actions.status_message = Some(format!("Copied {uri}"));
+            actions.status_message = Some(tf("content.copied_uri", &[("uri", &uri)]) /* Copied {uri} */);
             ui.close_menu();
         }
         if let Some(root) = project_root {
-            if ui.button("Reveal in Explorer").clicked() {
+            if ui.button(t("content.reveal_in_explorer") /* Reveal in Explorer */).clicked() {
                 reveal_in_os_explorer(&root.join(&entry.rel_path));
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Rename...").clicked() {
+            if ui.button(t("content.rename") /* Rename... */).clicked() {
                 state.rename_prompt = Some((entry.rel_path.clone(), entry.name.clone()));
                 ui.close_menu();
             }
-            if entry.kind != AssetKind::Folder && ui.button("Duplicate").clicked() {
+            if entry.kind != AssetKind::Folder && ui.button(t("content.duplicate") /* Duplicate */).clicked() {
                 match duplicate_asset(root, &entry.rel_path) {
                     Ok(new_rel) => {
                         state.mark_dirty();
-                        actions.status_message = Some(format!("Duplicated -> res://{new_rel}"));
+                        actions.status_message = Some(tf("content.duplicated_res_new_rel", &[("new_rel", &new_rel)]) /* Duplicated -> res://{new_rel} */);
                     }
-                    Err(e) => actions.status_message = Some(format!("Duplicate failed: {e}")),
+                    Err(e) => {
+                        actions.status_message = Some(tf("content.duplicate_failed_e", &[("e", &e)]) /* Duplicate failed: {e} */);
+                    }
                 }
                 ui.close_menu();
             }
             if ui
-                .button(egui::RichText::new("Delete...").color(theme::ERROR_RED))
+                .button(egui::RichText::new(t("content.delete") /* Delete... */).color(theme::ERROR_RED))
                 .clicked()
             {
                 state.delete_confirm = Some(entry.rel_path.clone());
@@ -1543,14 +1594,17 @@ fn draw_crud_modals(
         let mut keep = true;
         let mut submit = false;
         egui::Window::new(tpl.label())
+            .id(egui::Id::new("content_browser_create_modal"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "Location: res://{}/",
-                    if state.current_dir.is_empty() { "" } else { &state.current_dir }
-                ));
+                let dir_str = if state.current_dir.is_empty() {
+                    ""
+                } else {
+                    &state.current_dir
+                };
+                ui.label(tf("content.location_res_dir_str", &[("dir_str", &dir_str)]) /* Location: res://{dir_str}/ */);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut name_draft)
                         .desired_width(240.0),
@@ -1563,10 +1617,10 @@ fn draw_crud_modals(
                     keep = false;
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Create").clicked() {
+                    if ui.button(t("content.create") /* Create */).clicked() {
                         submit = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(t("common.cancel") /* Cancel */).clicked() {
                         keep = false;
                     }
                 });
@@ -1576,9 +1630,11 @@ fn draw_crud_modals(
                 match create_asset_in_folder(root, &state.current_dir, tpl, name_draft.trim()) {
                     Ok(rel) => {
                         state.mark_dirty();
-                        actions.status_message = Some(format!("Created res://{rel}"));
+                        actions.status_message = Some(tf("content.created_res_rel", &[("rel", &rel)]) /* Created res://{rel} */);
                     }
-                    Err(e) => actions.status_message = Some(format!("Create failed: {e}")),
+                    Err(e) => {
+                        actions.status_message = Some(tf("content.create_failed_e", &[("e", &e)]) /* Create failed: {e} */);
+                    }
                 }
             }
         } else if keep {
@@ -1590,12 +1646,13 @@ fn draw_crud_modals(
     if let Some((old_rel, mut new_name)) = state.rename_prompt.take() {
         let mut keep = true;
         let mut submit = false;
-        egui::Window::new("Rename Asset")
+        egui::Window::new(t("content.rename_asset") /* Rename Asset */)
+            .id(egui::Id::new("content_browser_rename_modal"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.small(format!("Current: res://{old_rel}"));
+                ui.small(tf("content.current_res_old_rel", &[("old_rel", &old_rel)]) /* Current: res://{old_rel} */);
                 let resp = ui.add(egui::TextEdit::singleline(&mut new_name).desired_width(240.0));
                 resp.request_focus();
                 if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1605,10 +1662,10 @@ fn draw_crud_modals(
                     keep = false;
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Rename").clicked() {
+                    if ui.button(t("content.rename_2") /* Rename */).clicked() {
                         submit = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(t("common.cancel") /* Cancel */).clicked() {
                         keep = false;
                     }
                 });
@@ -1619,9 +1676,11 @@ fn draw_crud_modals(
                     Ok(new_rel) => {
                         state.mark_dirty();
                         state.selected_rel = Some(new_rel.clone());
-                        actions.status_message = Some(format!("Renamed -> res://{new_rel}"));
+                        actions.status_message = Some(tf("content.renamed_res_new_rel", &[("new_rel", &new_rel)]) /* Renamed -> res://{new_rel} */);
                     }
-                    Err(e) => actions.status_message = Some(format!("Rename failed: {e}")),
+                    Err(e) => {
+                        actions.status_message = Some(tf("content.rename_failed_e", &[("e", &e)]) /* Rename failed: {e} */);
+                    }
                 }
             }
         } else if keep {
@@ -1633,21 +1692,28 @@ fn draw_crud_modals(
     if let Some(target_rel) = state.delete_confirm.take() {
         let mut keep = true;
         let mut confirm = false;
-        egui::Window::new("Confirm Delete")
+        egui::Window::new(t("content.confirm_delete") /* Confirm Delete */)
+            .id(egui::Id::new("content_browser_delete_modal"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(format!("Permanently delete 'res://{target_rel}'?"));
-                ui.weak("This action removes the file/folder from disk.");
+                ui.label(tf("content.permanently_delete_res_target_rel", &[("target_rel", &target_rel)]) /* Permanently delete 'res://{target_rel}'? */);
+                ui.weak(t("content.this_action_removes_file_folder") /* This action removes the file/folder from disk. */);
                 ui.horizontal(|ui| {
                     if ui
-                        .button(egui::RichText::new("Delete").color(theme::ERROR_RED).strong())
+                        .button(
+                            egui::RichText::new(t("content.delete_2") /* Delete */)
+                                .color(theme::ERROR_RED)
+                                .strong(),
+                        )
                         .clicked()
                     {
                         confirm = true;
                     }
-                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if ui.button(t("common.cancel") /* Cancel */).clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
                         keep = false;
                     }
                 });
@@ -1660,9 +1726,11 @@ fn draw_crud_modals(
                         if state.selected_rel.as_deref() == Some(target_rel.as_str()) {
                             state.selected_rel = None;
                         }
-                        actions.status_message = Some(format!("Deleted res://{target_rel}"));
+                        actions.status_message = Some(tf("content.deleted_res_target_rel", &[("target_rel", &target_rel)]) /* Deleted res://{target_rel} */);
                     }
-                    Err(e) => actions.status_message = Some(format!("Delete failed: {e}")),
+                    Err(e) => {
+                        actions.status_message = Some(tf("content.delete_failed_e", &[("e", &e)]) /* Delete failed: {e} */);
+                    }
                 }
             }
         } else if keep {
@@ -1682,7 +1750,7 @@ fn validate_single_name(name: &str) -> Result<String, String> {
         || trimmed.contains('\0')
         || trimmed.contains(':')
     {
-        return Err(format!("Invalid file/folder name: '{name}'"));
+        return Err(tf("content.invalid_file_folder_name_name", &[("name", &name)]) /* Invalid file/folder name: '{name}' */);
     }
     Ok(trimmed.to_string())
 }
@@ -1702,7 +1770,7 @@ pub fn create_asset_in_folder(
     std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
     let target = base.join(&safe_name);
     if target.exists() {
-        return Err(format!("'{}' already exists", target.display()));
+        return Err(tf("content.target_already_exists", &[("target", &target.display())]) /* '{target}' already exists */);
     }
 
     match tpl {
@@ -1765,10 +1833,10 @@ pub fn rename_asset(project_root: &Path, old_rel: &str, new_name: &str) -> Resul
     let src = project_root.join(old_rel);
     let dst = project_root.join(&new_rel);
     if !src.exists() {
-        return Err(format!("Source 'res://{old_rel}' not found"));
+        return Err(tf("content.source_res_old_rel_not", &[("old_rel", &old_rel)]) /* Source 'res://{old_rel}' not found */);
     }
     if dst.exists() {
-        return Err(format!("Destination 'res://{new_rel}' already exists"));
+        return Err(tf("content.destination_res_new_rel_already", &[("new_rel", &new_rel)]) /* Destination 'res://{new_rel}' already exists */);
     }
     std::fs::rename(&src, &dst).map_err(|e| e.to_string())?;
     Ok(new_rel)
@@ -1777,7 +1845,7 @@ pub fn rename_asset(project_root: &Path, old_rel: &str, new_name: &str) -> Resul
 pub fn duplicate_asset(project_root: &Path, rel_path: &str) -> Result<String, String> {
     let src = project_root.join(rel_path);
     if !src.is_file() {
-        return Err("Only files can be duplicated".to_string());
+        return Err(t("content.only_files_can_be_duplicated") /* Only files can be duplicated */.to_string());
     }
     let parent = parent_rel(rel_path);
     let fname = rel_path.rsplit('/').next().unwrap_or(rel_path);
@@ -1802,7 +1870,7 @@ pub fn duplicate_asset(project_root: &Path, rel_path: &str) -> Result<String, St
             return Ok(cand_rel);
         }
     }
-    Err("Too many duplicate copies".to_string())
+    Err(t("content.too_many_duplicate_copies") /* Too many duplicate copies */.to_string())
 }
 
 pub fn move_asset_to_folder(
@@ -1813,7 +1881,7 @@ pub fn move_asset_to_folder(
     let fname = src_rel
         .rsplit('/')
         .next()
-        .ok_or_else(|| "Invalid source path".to_string())?;
+        .ok_or_else(|| t("content.invalid_source_path") /* Invalid source path */.to_string())?;
     let new_rel = if dst_dir_rel.is_empty() {
         fname.to_string()
     } else {
@@ -1825,10 +1893,10 @@ pub fn move_asset_to_folder(
     let src = project_root.join(src_rel);
     let dst = project_root.join(&new_rel);
     if !src.exists() {
-        return Err(format!("Source 'res://{src_rel}' not found"));
+        return Err(tf("content.source_res_src_rel_not", &[("src_rel", &src_rel)]) /* Source 'res://{src_rel}' not found */);
     }
     if dst.exists() {
-        return Err(format!("Destination 'res://{new_rel}' already exists"));
+        return Err(tf("content.destination_res_new_rel_already", &[("new_rel", &new_rel)]) /* Destination 'res://{new_rel}' already exists */);
     }
     if let Some(p) = dst.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
@@ -1839,7 +1907,10 @@ pub fn move_asset_to_folder(
 
 pub fn delete_asset(project_root: &Path, rel_path: &str) -> Result<(), String> {
     if rel_path.trim().is_empty() || rel_path.contains("..") {
-        return Err("Refusing to delete project root or traversal path".to_string());
+        return Err(
+            t("content.refusing_delete_project_root_traversal") /* Refusing to delete project root or traversal path */
+            .to_string(),
+        );
     }
     let target = project_root.join(rel_path);
     if target.is_dir() {
@@ -1847,7 +1918,7 @@ pub fn delete_asset(project_root: &Path, rel_path: &str) -> Result<(), String> {
     } else if target.is_file() {
         std::fs::remove_file(&target).map_err(|e| e.to_string())
     } else {
-        Err(format!("Path 'res://{rel_path}' does not exist"))
+        Err(tf("content.path_res_rel_path_does", &[("rel_path", &rel_path)]) /* Path 'res://{rel_path}' does not exist */)
     }
 }
 
@@ -1855,7 +1926,7 @@ pub fn import_file_into_folder(src: &Path, dest_dir: &Path) -> Result<PathBuf, S
     std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
     let fname = src
         .file_name()
-        .ok_or_else(|| "Invalid source file".to_string())?;
+        .ok_or_else(|| t("content.invalid_source_file") /* Invalid source file */.to_string())?;
     let dst = dest_dir.join(fname);
     std::fs::copy(src, &dst).map_err(|e| e.to_string())?;
 
@@ -1944,7 +2015,9 @@ pub fn save_entity_as_prefab(bp: &EntityBlueprint, out_path: &Path) -> Result<()
     clean.id = None;
     clean.parent = None;
     let txt = ron::ser::to_string_pretty(&clean, ron::ser::PrettyConfig::default())
-        .map_err(|e| format!("Failed serializing prefab: {e}"))?;
+        .map_err(|e| {
+            tf("content.failed_serializing_prefab_e", &[("e", &e)]) /* Failed serializing prefab: {e} */
+        })?;
     std::fs::write(out_path, txt).map_err(|e| e.to_string())
 }
 

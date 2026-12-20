@@ -1,6 +1,7 @@
 //! Reusable Studio `egui` editors for `engine_curve::Curve1D` and `engine_curve::ColorGradient`
 //! (shared across Spline Inspector, M2 VFX Studio, and M3 Sequencer).
 
+use crate::i18n::t;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use engine_curve::{ColorGradient, Curve1D, CurveKey, GradientStop, KeyInterp};
 
@@ -14,19 +15,19 @@ pub fn draw_curve1d_editor(
 ) -> bool {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        if ui.small_button("Const 1").clicked() {
+        if ui.small_button(t("curve.const_1") /* Const 1 */).clicked() {
             *curve = Curve1D::constant(1.0);
             changed = true;
         }
-        if ui.small_button("Linear 1→0").clicked() {
+        if ui.small_button(t("curve.linear_1_0") /* Linear 1→0 */).clicked() {
             *curve = Curve1D::linear(1.0, 0.0);
             changed = true;
         }
-        if ui.small_button("FadeOut").clicked() {
+        if ui.small_button(t("curve.fadeout") /* FadeOut */).clicked() {
             *curve = Curve1D::fade_out();
             changed = true;
         }
-        if ui.small_button("Bell").clicked() {
+        if ui.small_button(t("curve.bell") /* Bell */).clicked() {
             *curve = Curve1D::bell(1.0);
             changed = true;
         }
@@ -161,6 +162,7 @@ pub fn draw_curve1d_editor(
         painter.circle_filled(p, 4.0, col);
         painter.circle_stroke(p, 4.0, Stroke::new(1.0, Color32::from_rgb(20, 24, 32)));
     }
+    resp.on_hover_text(t("curve.drag_keyframe_double_click_add") /* Drag keyframe · Double-click: add keyframe · Right-click: delete */);
     changed
 }
 
@@ -214,7 +216,7 @@ pub fn draw_color_gradient_editor(ui: &mut egui::Ui, grad: &mut ColorGradient) -
         grad.stops.remove(i);
         changed = true;
     }
-    if ui.small_button("+ Stop").clicked() {
+    if ui.small_button(t("curve.stop") /* + Stop */).clicked() {
         grad.stops.push(GradientStop::new(0.5, [255, 200, 90, 255]));
         grad.sanitize();
         changed = true;

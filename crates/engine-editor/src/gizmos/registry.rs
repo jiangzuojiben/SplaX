@@ -3,6 +3,7 @@
 
 use crate::gizmos::GizmoVisibility;
 use crate::gizmos::drawer::GizmoDrawer;
+use crate::i18n::t;
 use engine_debug::{CVarRegistry, CVarValue, DebugDrawQueue};
 use engine_ecs::components::EntityId;
 use engine_ecs::world::GameWorld;
@@ -84,20 +85,20 @@ impl GizmoCategory {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::WorldAxes => "World Axes",
-            Self::Lights => "Lights",
-            Self::Cameras => "Cameras",
-            Self::Gameplay => "Character (KCC)",
-            Self::Triggers => "Trigger Volumes",
-            Self::Navigation => "Navigation",
-            Self::Audio => "Audio",
-            Self::Physics => "Cloth / MPM / Force",
-            Self::Skeleton => "Skeleton & IK",
-            Self::Splines => "Splines",
-            Self::Volumes => "Volumes & SDF",
-            Self::UserDebugDraw => "User DebugDraw",
+            Self::WorldAxes => t("gizmo.cat.world_axes") /* World Axes */,
+            Self::Lights => t("gizmo.cat.lights") /* Lights */,
+            Self::Cameras => t("gizmo.cat.cameras") /* Cameras */,
+            Self::Gameplay => t("gizmo.cat.gameplay") /* Character (KCC) */,
+            Self::Triggers => t("gizmo.cat.triggers") /* Trigger Volumes */,
+            Self::Navigation => t("gizmo.cat.navigation") /* Navigation */,
+            Self::Audio => t("gizmo.cat.audio") /* Audio */,
+            Self::Physics => t("gizmo.cat.physics") /* Cloth / MPM / Force */,
+            Self::Skeleton => t("gizmo.cat.skeleton") /* Skeleton & IK */,
+            Self::Splines => t("gizmo.cat.splines") /* Splines */,
+            Self::Volumes => t("gizmo.cat.volumes") /* Volumes & SDF */,
+            Self::UserDebugDraw => t("gizmo.cat.user_debug_draw") /* User DebugDraw */,
         }
     }
 

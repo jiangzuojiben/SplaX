@@ -4,6 +4,7 @@
 //! Pure editor-side kinematics over `OrbitCamera`'s public fields — zero intrusion into `engine-core`.
 
 use crate::icons::{self, IconKind};
+use crate::i18n::{t, tf};
 use crate::theme;
 use egui::{Color32, CornerRadius, Rect, Stroke, Ui, Vec2, pos2, vec2};
 use engine_core::camera::OrbitCamera;
@@ -257,8 +258,8 @@ pub fn interact_and_draw_fly_camera(
 
     if hud_alpha > 0.01 && viewport_rect.width() >= 220.0 && viewport_rect.height() >= 120.0 {
         let speed_str = format_fly_speed(fly.speed);
-        let speed_label = format!("Fly Preview · {speed_str} m/s");
-        let hints_label = "WASD Move · Q/E Up/Down · Wheel Speed · RMB Look";
+        let speed_label = tf("fly_cam.hud_speed", &[("speed", &speed_str)]) /* Fly Preview · {speed} m/s */;
+        let hints_label = t("fly_cam.hud_hints") /* WASD Move · Q/E Up/Down · Wheel Speed · RMB Look */;
         let frac = fly.speed_log_fraction();
 
         let painter = ui.painter().with_clip_rect(viewport_rect);

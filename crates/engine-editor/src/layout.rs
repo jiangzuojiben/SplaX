@@ -1,5 +1,6 @@
 //! UE5-style Tab Registry, Workspace Layout Presets, Window Menu Toggle & `.splax/studio_layout.ron` Persistence.
 
+use crate::i18n::{t, tf};
 use egui_dock::{DockState, NodeIndex, Split};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -73,31 +74,51 @@ impl EditorTab {
         "Developer & Diagnostics",
     ];
 
+    /// Localized display label for a `MENU_GROUPS` stable ASCII group identifier.
+    pub fn menu_group_label(group: &'static str) -> &'static str {
+        match group {
+            "Core Level Editor" => t("layout.group.core_level_editor") /* Core Level Editor */,
+            "Scene & Lookdev" => t("layout.group.scene_lookdev") /* Scene & Lookdev */,
+            "Cinematics & Animation" => {
+                t("layout.group.cinematics_animation") /* Cinematics & Animation */
+            }
+            "Audio & Input" => t("layout.group.audio_input") /* Audio & Input */,
+            "Developer & Diagnostics" => {
+                t("layout.group.developer_diagnostics") /* Developer & Diagnostics */
+            }
+            other => other,
+        }
+    }
+
     /// Clean, emoji-free UE5 tab title (icons are drawn as crisp vectors in the tab bar / window menu).
     pub fn title(self) -> &'static str {
         match self {
-            EditorTab::Viewport => "Viewport",
-            EditorTab::Runtime => "RunTime",
-            EditorTab::AssetViewer => "Asset Viewer",
-            EditorTab::Hierarchy => "Outliner",
-            EditorTab::SceneList => "Scene List",
-            EditorTab::Inspector => "Details",
-            EditorTab::PlaceActors => "Place Actors",
-            EditorTab::StyleAndPalette => "Style & Palette",
-            EditorTab::GraphicsSettings => "Graphics Settings",
-            EditorTab::WorldSettings => "World Settings",
-            EditorTab::EnvironmentLighting => "Env & Light",
-            EditorTab::PostProcess => "Post Process",
-            EditorTab::ConsoleAndHistory => "Output Log",
-            EditorTab::Profiler => "Profiler",
-            EditorTab::RenderDebugger => "Render Debugger",
-            EditorTab::AgentPipeline => "Agent Harness",
-            EditorTab::Timeline => "Anim Timeline",
-            EditorTab::Sequencer => "Sequencer",
-            EditorTab::AudioMixer => "Audio Mixer",
-            EditorTab::InputDebugger => "Enhanced Input",
-            EditorTab::Character3CTool => "Character 3C Tool",
-            EditorTab::ContentBrowser => "Content Browser",
+            EditorTab::Viewport => t("layout.tab.viewport") /* Viewport */,
+            EditorTab::Runtime => t("layout.tab.runtime") /* RunTime */,
+            EditorTab::AssetViewer => t("layout.tab.asset_viewer") /* Asset Viewer */,
+            EditorTab::Hierarchy => t("layout.tab.outliner") /* Outliner */,
+            EditorTab::SceneList => t("layout.tab.scene_list") /* Scene List */,
+            EditorTab::Inspector => t("layout.tab.details") /* Details */,
+            EditorTab::PlaceActors => t("layout.tab.place_actors") /* Place Actors */,
+            EditorTab::StyleAndPalette => t("layout.tab.style_palette") /* Style & Palette */,
+            EditorTab::GraphicsSettings => {
+                t("layout.tab.graphics_settings") /* Graphics Settings */
+            }
+            EditorTab::WorldSettings => t("layout.tab.world_settings") /* World Settings */,
+            EditorTab::EnvironmentLighting => t("layout.tab.env_light") /* Env & Light */,
+            EditorTab::PostProcess => t("layout.tab.post_process") /* Post Process */,
+            EditorTab::ConsoleAndHistory => t("layout.tab.output_log") /* Output Log */,
+            EditorTab::Profiler => t("layout.tab.profiler") /* Profiler */,
+            EditorTab::RenderDebugger => t("layout.tab.render_debugger") /* Render Debugger */,
+            EditorTab::AgentPipeline => t("layout.tab.agent_harness") /* Agent Harness */,
+            EditorTab::Timeline => t("layout.tab.anim_timeline") /* Anim Timeline */,
+            EditorTab::Sequencer => t("layout.tab.sequencer") /* Sequencer */,
+            EditorTab::AudioMixer => t("layout.tab.audio_mixer") /* Audio Mixer */,
+            EditorTab::InputDebugger => t("layout.tab.enhanced_input") /* Enhanced Input */,
+            EditorTab::Character3CTool => {
+                t("layout.tab.character_3c_tool") /* Character 3C Tool */
+            }
+            EditorTab::ContentBrowser => t("layout.tab.content_browser") /* Content Browser */,
         }
     }
 
@@ -163,23 +184,35 @@ impl WorkspacePreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            WorkspacePreset::DefaultUe5 => "UE5 Default (Level Edit)",
-            WorkspacePreset::ClassicThreeColumn => "Classic 3-Column",
-            WorkspacePreset::CinematicsAndVfx => "Cinematics & VFX",
-            WorkspacePreset::PaintingAndTerrain => "Painting & Terrain",
-            WorkspacePreset::ScriptingAndDebug => "Scripting & Debug",
-            WorkspacePreset::AudioAndMixing => "Audio & Mixing",
+            WorkspacePreset::DefaultUe5 => {
+                t("layout.workspace.ue5_default_level_edit") /* UE5 Default (Level Edit) */
+            }
+            WorkspacePreset::ClassicThreeColumn => {
+                t("layout.workspace.classic_3_column") /* Classic 3-Column */
+            }
+            WorkspacePreset::CinematicsAndVfx => {
+                t("layout.workspace.cinematics_vfx") /* Cinematics & VFX */
+            }
+            WorkspacePreset::PaintingAndTerrain => {
+                t("layout.workspace.painting_terrain") /* Painting & Terrain */
+            }
+            WorkspacePreset::ScriptingAndDebug => {
+                t("layout.workspace.scripting_debug") /* Scripting & Debug */
+            }
+            WorkspacePreset::AudioAndMixing => {
+                t("layout.workspace.audio_mixing") /* Audio & Mixing */
+            }
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            WorkspacePreset::DefaultUe5 => "Maximized Viewport + Top-Right Outliner + Bottom-Right Details (Drawers for Content & Log)",
-            WorkspacePreset::ClassicThreeColumn => "Left Outliner + Center Viewport + Right Details + Bottom Output Log & Content",
-            WorkspacePreset::CinematicsAndVfx => "Viewport + Bottom Sequencer & Timeline + Right Outliner & Details",
-            WorkspacePreset::PaintingAndTerrain => "Viewport + Right Style & Palette / Details / World Settings + Left Place Actors",
-            WorkspacePreset::ScriptingAndDebug => "Viewport + Right Outliner & Details + Bottom Output Log, Profiler & Input",
-            WorkspacePreset::AudioAndMixing => "Viewport + Bottom Audio Mixer & Output Log + Right Outliner & Details",
+            WorkspacePreset::DefaultUe5 => t("layout.workspace_desc.maximized_viewport_top_right_outliner") /* Maximized Viewport + Top-Right Outliner + Bottom-Right Details (Drawers for Content & Log) */,
+            WorkspacePreset::ClassicThreeColumn => t("layout.workspace_desc.left_outliner_center_viewport_right") /* Left Outliner + Center Viewport + Right Details + Bottom Output Log & Content */,
+            WorkspacePreset::CinematicsAndVfx => t("layout.workspace_desc.viewport_bottom_sequencer_timeline_right") /* Viewport + Bottom Sequencer & Timeline + Right Outliner & Details */,
+            WorkspacePreset::PaintingAndTerrain => t("layout.workspace_desc.viewport_right_style_palette_details") /* Viewport + Right Style & Palette / Details / World Settings + Left Place Actors */,
+            WorkspacePreset::ScriptingAndDebug => t("layout.workspace_desc.viewport_right_outliner_details_bottom") /* Viewport + Right Outliner & Details + Bottom Output Log, Profiler & Input */,
+            WorkspacePreset::AudioAndMixing => t("layout.workspace_desc.viewport_bottom_audio_mixer_output") /* Viewport + Bottom Audio Mixer & Output Log + Right Outliner & Details */,
         }
     }
 }
@@ -537,10 +570,10 @@ pub fn save_named_layout(
     raw_name: &str,
 ) -> Result<(String, PathBuf), String> {
     let name = sanitize_layout_name(raw_name).ok_or_else(|| {
-        "Layout name cannot be empty, reserved, or contain invalid filename characters".to_string()
+        (t("layout.err.invalid_name") /* Layout name cannot be empty, reserved, or contain invalid filename characters */).to_string()
     })?;
     let dir = named_layouts_dir(project_root)
-        .ok_or_else(|| "No layout storage directory available".to_string())?;
+        .ok_or_else(|| (t("layout.err.no_storage_dir") /* No layout storage directory available */).to_string())?;
     let path = resolve_named_layout_path(&dir, &name)?;
     save_layout_ron(dock, &path)?;
     // Also persist as active default layout so reopening Studio restores it automatically
@@ -556,12 +589,13 @@ pub fn load_named_layout(
 ) -> Result<DockState<EditorTab>, String> {
     let safe = sanitize_layout_name(name)
         .filter(|s| s == name)
-        .ok_or_else(|| format!("Invalid layout name '{name}'"))?;
+        .ok_or_else(|| tf("layout.err.invalid_layout_name", &[("name", &name)]) /* Invalid layout name '{name}' */)?;
     let dir = named_layouts_dir(project_root)
-        .ok_or_else(|| "No layout storage directory available".to_string())?;
+        .ok_or_else(|| (t("layout.err.no_storage_dir") /* No layout storage directory available */).to_string())?;
     let path = resolve_named_layout_path(&dir, &safe)?;
-    let dock = load_layout_ron(&path)
-        .ok_or_else(|| format!("Failed loading layout from '{}'", path.display()))?;
+    let dock = load_layout_ron(&path).ok_or_else(|| {
+        tf("layout.err.load_failed", &[("path", &path.display())]) /* Failed loading layout from '{path}' */
+    })?;
     if let Some(active_path) = layout_file_path(project_root) {
         let _ = save_layout_ron(&dock, &active_path);
     }
@@ -571,13 +605,14 @@ pub fn load_named_layout(
 pub fn delete_named_layout(project_root: Option<&Path>, name: &str) -> Result<(), String> {
     let safe = sanitize_layout_name(name)
         .filter(|s| s == name)
-        .ok_or_else(|| format!("Invalid layout name '{name}'"))?;
+        .ok_or_else(|| tf("layout.err.invalid_layout_name", &[("name", &name)]) /* Invalid layout name '{name}' */)?;
     let dir = named_layouts_dir(project_root)
-        .ok_or_else(|| "No layout storage directory available".to_string())?;
+        .ok_or_else(|| (t("layout.err.no_storage_dir") /* No layout storage directory available */).to_string())?;
     let path = resolve_named_layout_path(&dir, &safe)?;
     if path.exists() {
-        std::fs::remove_file(&path)
-            .map_err(|e| format!("Failed deleting layout '{}': {e}", path.display()))?;
+        std::fs::remove_file(&path).map_err(|e| {
+            tf("layout.err.delete_failed", &[("path", &path.display()), ("e", &e)]) /* Failed deleting layout '{path}': {e} */
+        })?;
     }
     Ok(())
 }

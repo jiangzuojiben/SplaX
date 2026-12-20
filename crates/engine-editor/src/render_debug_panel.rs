@@ -1,5 +1,6 @@
 //! UE5-style Hierarchical `View Mode` Menu, Unity/UE5 `Render Debugger` Panel & Viewport Debug Overlays.
 
+use crate::i18n::{debug_quad_preset_label, debug_quad_quadrant_labels, debug_view_category_label, debug_view_label, debug_view_short_label, t, tf};
 use crate::theme;
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
 use engine_render_config::render_settings::{
@@ -33,6 +34,43 @@ fn push_debug_config_cmd(commands_out: &mut CommandVec, cfg: RenderDebugConfig) 
         },
         None,
     ));
+}
+
+fn translate_legend_label(en: &'static str) -> &'static str {
+    match en {
+        "0 Lights" => t("render_debug.n_0_lights") /* 0 Lights */,
+        "1-2 Lights" => t("render_debug.n_1_2_lights") /* 1-2 Lights */,
+        "3-5 Lights" => t("render_debug.n_3_5_lights") /* 3-5 Lights */,
+        "6-10 Lights" => t("render_debug.n_6_10_lights") /* 6-10 Lights */,
+        "12+ Hotspot" => t("render_debug.n_12_hotspot") /* 12+ Hotspot */,
+        "Cascade 0 (Near)" => t("render_debug.cascade_0_near") /* Cascade 0 (Near) */,
+        "Cascade 1 (Far)" => t("render_debug.cascade_1_far") /* Cascade 1 (Far) */,
+        "Outside CSM" => t("render_debug.outside_csm") /* Outside CSM */,
+        "Too Dark (<0.02)" => t("render_debug.too_dark_0_02") /* Too Dark (<0.02) */,
+        "Physically Valid" => t("render_debug.physically_valid") /* Physically Valid */,
+        "Too Bright (>0.90)" => t("render_debug.too_bright_0_90") /* Too Bright (>0.90) */,
+        "DefaultLit" => t("render_debug.defaultlit") /* DefaultLit */,
+        "Subsurface" => t("render_debug.subsurface") /* Subsurface */,
+        "Foliage" => t("render_debug.foliage") /* Foliage */,
+        "ClearCoat" => t("render_debug.clearcoat") /* ClearCoat */,
+        "Cloth" => t("render_debug.cloth") /* Cloth */,
+        "Unlit" => t("common.unlit") /* Unlit */,
+        "VolMedia" => t("render_debug.volmedia") /* VolMedia */,
+        "-4 EV (Shadow)" => t("render_debug.n_4_ev_shadow") /* -4 EV (Shadow) */,
+        "0 EV (18% Mid)" => t("render_debug.n_0_ev_18_mid") /* 0 EV (18% Mid) */,
+        "+6 EV (Clip)" => t("render_debug.n_6_ev_clip") /* +6 EV (Clip) */,
+        "NaN / Inf Detected!" => t("render_debug.nan_inf_detected") /* NaN / Inf Detected! */,
+        "Finite (Clean)" => t("render_debug.finite_clean") /* Finite (Clean) */,
+        "Fuel (Grass)" => t("render_debug.chem_fuel") /* Fuel (Grass) */,
+        "Oil Slick" => t("render_debug.chem_oil") /* Oil Slick */,
+        "Water (Wet)" => t("render_debug.chem_water") /* Water (Wet) */,
+        "Frost / Ice" => t("render_debug.chem_frost") /* Frost / Ice */,
+        "Fire / Heat" => t("render_debug.chem_fire") /* Fire / Heat */,
+        "Char / Ash" => t("render_debug.chem_char") /* Char / Ash */,
+        "Electric Arc" => t("render_debug.chem_electric") /* Electric Arc */,
+        "Metal Cond." => t("render_debug.chem_metal") /* Metal Cond. */,
+        other => other,
+    }
 }
 
 /// Handle UE5-inspired View Mode hotkeys (`Alt+1..6`) when no text box owns keyboard focus.
@@ -82,10 +120,13 @@ pub fn draw_viewport_view_mode_menu(
     let dv = settings.debug_view;
     let cmp = settings.debug_config.compare_mode;
     let btn_label = match cmp {
-        DebugCompareMode::Single => format!("View: {} ▾", dv.short_label()),
-        DebugCompareMode::SplitScreen => format!("Split: Final | {} ▾", dv.short_label()),
+        DebugCompareMode::Single => tf("render_debug.view_dv", &[("dv", &debug_view_short_label(dv))]) /* View: {dv} ▾ */,
+        DebugCompareMode::SplitScreen => tf("render_debug.split_final_dv", &[("dv", &debug_view_short_label(dv))]) /* Split: Final | {dv} ▾ */,
         DebugCompareMode::QuadOverview => {
-            format!("2×2: {} ▾", settings.debug_config.quad_preset.label())
+            format!(
+                "2×2: {} ▾",
+                debug_quad_preset_label(settings.debug_config.quad_preset)
+            )
         }
     };
 
@@ -102,7 +143,7 @@ pub fn draw_viewport_view_mode_menu(
 
         // Quick Compare Mode bar at top of View Mode menu
         ui.label(
-            egui::RichText::new("COMPARE MODE")
+            egui::RichText::new(t("render_debug.compare_mode") /* COMPARE MODE */)
                 .size(9.5)
                 .strong()
                 .color(theme::TEXT_MUTED),
@@ -111,7 +152,10 @@ pub fn draw_viewport_view_mode_menu(
             let mut cfg = settings.debug_config.clone();
             let mut cfg_changed = false;
             if ui
-                .selectable_label(cfg.compare_mode == DebugCompareMode::Single, "Single")
+                .selectable_label(
+                    cfg.compare_mode == DebugCompareMode::Single,
+                    t("render_debug.single") /* Single */,
+                )
                 .clicked()
             {
                 cfg.compare_mode = DebugCompareMode::Single;
@@ -120,9 +164,9 @@ pub fn draw_viewport_view_mode_menu(
             if ui
                 .selectable_label(
                     cfg.compare_mode == DebugCompareMode::SplitScreen,
-                    "Split A/B",
+                    t("render_debug.split_a_b") /* Split A/B */,
                 )
-                .on_hover_text("Left: Final Composite | Right: Selected Debug View")
+                .on_hover_text(t("render_debug.left_final_composite_right_selected") /* Left: Final Composite | Right: Selected Debug View */)
                 .clicked()
             {
                 cfg.compare_mode = DebugCompareMode::SplitScreen;
@@ -132,8 +176,11 @@ pub fn draw_viewport_view_mode_menu(
                 cfg_changed = true;
             }
             if ui
-                .selectable_label(cfg.compare_mode == DebugCompareMode::QuadOverview, "2×2 Quad")
-                .on_hover_text("Single-frame 4-quadrant diagnostic overview")
+                .selectable_label(
+                    cfg.compare_mode == DebugCompareMode::QuadOverview,
+                    t("render_debug.n_2_2_quad") /* 2×2 Quad */,
+                )
+                .on_hover_text(t("render_debug.single_frame_4_quadrant_diagnostic") /* Single-frame 4-quadrant diagnostic overview */)
                 .clicked()
             {
                 cfg.compare_mode = DebugCompareMode::QuadOverview;
@@ -150,7 +197,7 @@ pub fn draw_viewport_view_mode_menu(
                     if ui
                         .selectable_label(
                             settings.debug_config.quad_preset == preset,
-                            preset.label(),
+                            debug_quad_preset_label(preset),
                         )
                         .clicked()
                     {
@@ -168,10 +215,11 @@ pub fn draw_viewport_view_mode_menu(
         // 6 Categorized Submenus (UE5 View Mode hierarchy)
         for &cat in DebugViewCategory::ALL {
             let cat_active = dv.category() == cat;
+            let cat_label = debug_view_category_label(cat);
             let cat_text = if cat_active {
-                egui::RichText::new(format!("• {}", cat.label())).color(theme::ACCENT_BLUE)
+                egui::RichText::new(format!("• {cat_label}")).color(theme::ACCENT_BLUE)
             } else {
-                egui::RichText::new(cat.label())
+                egui::RichText::new(cat_label)
             };
             ui.menu_button(cat_text, |ui| {
                 ui.set_min_width(210.0);
@@ -190,7 +238,7 @@ pub fn draw_viewport_view_mode_menu(
                         _ => "",
                     };
                     let row = ui.add(
-                        egui::Button::new(mode.label())
+                        egui::Button::new(debug_view_label(mode))
                             .selected(selected)
                             .shortcut_text(shortcut),
                     );
@@ -204,14 +252,18 @@ pub fn draw_viewport_view_mode_menu(
 
         ui.separator();
         if ui
-            .button("Open Render Debugger...")
-            .on_hover_text("Lighting Show Flags, Material Overrides, Split/Quad & EV Controls")
+            .button(t("render_debug.open_render_debugger") /* Open Render Debugger... */)
+            .on_hover_text(t("render_debug.lighting_show_flags_material_overrides") /* Lighting Show Flags, Material Overrides, Split/Quad & EV Controls */)
             .clicked()
         {
             open_debugger = true;
             ui.close_menu();
         }
-        if active_non_default && ui.button("Reset to Final Lit").clicked() {
+        if active_non_default
+            && ui
+                .button(t("render_debug.reset_to_final_lit") /* Reset to Final Lit */)
+                .clicked()
+        {
             push_debug_view_cmd(commands_out, DebugView::Final);
             push_debug_config_cmd(commands_out, RenderDebugConfig::default());
             ui.close_menu();
@@ -235,26 +287,23 @@ pub fn draw_render_debugger_panel(
 
     // Top Summary Header
     ui.horizontal_wrapped(|ui| {
-        ui.strong("Render Debugger");
+        ui.strong(t("render_debug.render_debugger") /* Render Debugger */);
         ui.separator();
         ui.label(
-            egui::RichText::new(format!("View: {}", settings.debug_view.label()))
-                .color(theme::ACCENT_BLUE)
-                .size(11.5),
+            egui::RichText::new(tf("render_debug.view_debug_view", &[("debug_view", &debug_view_label(settings.debug_view))]) /* View: {debug_view} */)
+            .color(theme::ACCENT_BLUE)
+            .size(11.5),
         );
         ui.separator();
         ui.label(
-            egui::RichText::new(format!(
-                "RG: {} live / {} culled",
-                graph_stats.live_passes, graph_stats.culled_passes
-            ))
+            egui::RichText::new(tf("render_debug.rg_live_passes_live_culled", &[("live_passes", &graph_stats.live_passes), ("culled_passes", &graph_stats.culled_passes)]) /* RG: {live_passes} live / {culled_passes} culled */)
             .color(theme::TEXT_SECONDARY)
             .size(11.0),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .small_button("Reset All")
-                .on_hover_text("Restore Final Lit view, all Show Flags ON, and clear Material Overrides")
+                .small_button(t("common.reset_all") /* Reset All */)
+                .on_hover_text(t("render_debug.restore_final_lit_view_all") /* Restore Final Lit view, all Show Flags ON, and clear Material Overrides */)
                 .clicked()
             {
                 push_debug_view_cmd(commands_out, DebugView::Final);
@@ -268,14 +317,21 @@ pub fn draw_render_debugger_panel(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // 1. Compare Mode (Single / Split-Screen / 2x2 Quad Overview)
-            egui::CollapsingHeader::new("Compare Mode (Split-Screen & 2×2 Quad)")
+            egui::CollapsingHeader::new(t("render_debug.compare_mode_split_screen_2") /* Compare Mode (Split-Screen & 2×2 Quad) */)
+                .id_salt("Compare Mode (Split-Screen & 2×2 Quad)")
                 .default_open(true)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for (mode, label) in [
-                            (DebugCompareMode::Single, "Single"),
-                            (DebugCompareMode::SplitScreen, "Split-Screen (A/B)"),
-                            (DebugCompareMode::QuadOverview, "2×2 Quad Overview"),
+                            (DebugCompareMode::Single, t("render_debug.single") /* Single */),
+                            (
+                                DebugCompareMode::SplitScreen,
+                                t("render_debug.split_screen_a_b") /* Split-Screen (A/B) */,
+                            ),
+                            (
+                                DebugCompareMode::QuadOverview,
+                                t("render_debug.n_2_2_quad_overview") /* 2×2 Quad Overview */,
+                            ),
                         ] {
                             if ui.selectable_label(cfg.compare_mode == mode, label).clicked() {
                                 cfg.compare_mode = mode;
@@ -290,7 +346,7 @@ pub fn draw_render_debugger_panel(
                     });
                     if cfg.compare_mode == DebugCompareMode::SplitScreen {
                         ui.horizontal(|ui| {
-                            ui.label("Split X:");
+                            ui.label(t("render_debug.split_x") /* Split X: */);
                             cfg_changed |= ui
                                 .add(egui::Slider::new(&mut cfg.split_x, 0.05..=0.95).fixed_decimals(2))
                                 .changed();
@@ -301,10 +357,13 @@ pub fn draw_render_debugger_panel(
                         });
                     } else if cfg.compare_mode == DebugCompareMode::QuadOverview {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("Preset:");
+                            ui.label(t("render_debug.preset") /* Preset: */);
                             for &preset in DebugQuadPreset::ALL {
                                 if ui
-                                    .selectable_label(cfg.quad_preset == preset, preset.label())
+                                    .selectable_label(
+                                        cfg.quad_preset == preset,
+                                        debug_quad_preset_label(preset),
+                                    )
                                     .clicked()
                                 {
                                     cfg.quad_preset = preset;
@@ -312,12 +371,9 @@ pub fn draw_render_debugger_panel(
                                 }
                             }
                         });
-                        let labels = cfg.quad_preset.quadrant_labels();
+                        let labels = debug_quad_quadrant_labels(cfg.quad_preset);
                         ui.label(
-                            egui::RichText::new(format!(
-                                "TL: {}  |  TR: {}  |  BL: {}  |  BR: {}",
-                                labels[0], labels[1], labels[2], labels[3]
-                            ))
+                            egui::RichText::new(tf("render_debug.tl_labels_0_tr_labels", &[("labels_0", &labels[0]), ("labels_1", &labels[1]), ("labels_2", &labels[2]), ("labels_3", &labels[3])]) /* TL: {labels_0}  |  TR: {labels_1}  |  BL: {labels_2}  |  BR: {labels_3} */)
                             .size(10.5)
                             .color(theme::TEXT_SECONDARY),
                         );
@@ -327,17 +383,18 @@ pub fn draw_render_debugger_panel(
             ui.add_space(4.0);
 
             // 2. Lighting Show Flags (10 real-time GPU toggles)
-            egui::CollapsingHeader::new("Lighting Show Flags")
+            egui::CollapsingHeader::new(t("render_debug.lighting_show_flags") /* Lighting Show Flags */)
+                .id_salt("Lighting Show Flags")
                 .default_open(true)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("All On").clicked() {
+                        if ui.small_button(t("render_debug.all_on") /* All On */).clicked() {
                             cfg.show_flags = RenderShowFlags::default();
                             cfg_changed = true;
                         }
                         if ui
-                            .small_button("Direct Only")
-                            .on_hover_text("Keep Sun + Local Lights; disable Sky IBL, VCT, World 3D RC, SSR")
+                            .small_button(t("render_debug.direct_only") /* Direct Only */)
+                            .on_hover_text(t("render_debug.keep_sun_local_lights_disable") /* Keep Sun + Local Lights; disable Sky IBL, VCT, World 3D RC, SSR */)
                             .clicked()
                         {
                             cfg.show_flags = RenderShowFlags {
@@ -355,8 +412,8 @@ pub fn draw_render_debugger_panel(
                             cfg_changed = true;
                         }
                         if ui
-                            .small_button("Indirect Only")
-                            .on_hover_text("Disable Sun + Local Lights; keep Sky IBL, VCT, World 3D RC, SSR")
+                            .small_button(t("render_debug.indirect_only") /* Indirect Only */)
+                            .on_hover_text(t("render_debug.disable_sun_local_lights_keep") /* Disable Sun + Local Lights; keep Sky IBL, VCT, World 3D RC, SSR */)
                             .clicked()
                         {
                             cfg.show_flags = RenderShowFlags {
@@ -380,41 +437,60 @@ pub fn draw_render_debugger_panel(
                         .spacing([14.0, 4.0])
                         .show(ui, |ui| {
                             cfg_changed |= ui
-                                .checkbox(&mut cfg.show_flags.direct_sun, "Direct Sun")
-                                .changed();
-                            cfg_changed |= ui
-                                .checkbox(&mut cfg.show_flags.local_lights, "Local Lights")
-                                .changed();
-                            ui.end_row();
-                            cfg_changed |= ui
-                                .checkbox(&mut cfg.show_flags.sky_ibl, "Sky IBL (SH+Spec)")
-                                .changed();
-                            cfg_changed |= ui
-                                .checkbox(&mut cfg.show_flags.surfel_vct, "Surfel VCT GI")
-                                .changed();
-                            ui.end_row();
-                            cfg_changed |= ui
-                                .checkbox(&mut cfg.show_flags.world_rc, "World 3D RC")
-                                .on_hover_text(
-                                    "Toggle World-Space 3D Radiance Cascades (Surfel Clipmap VCT); when off, skips world_rc_pass and falls back to 5-cone VCT while keeping Hi-Z SSR active",
+                                .checkbox(
+                                    &mut cfg.show_flags.direct_sun,
+                                    t("render_debug.direct_sun") /* Direct Sun */,
                                 )
                                 .changed();
                             cfg_changed |= ui
-                                .checkbox(&mut cfg.show_flags.ssr, "Hi-Z SSR")
+                                .checkbox(
+                                    &mut cfg.show_flags.local_lights,
+                                    t("render_debug.local_lights") /* Local Lights */,
+                                )
                                 .changed();
                             ui.end_row();
                             cfg_changed |= ui
-                                .checkbox(&mut cfg.show_flags.hybrid_ao, "Hybrid AO")
+                                .checkbox(
+                                    &mut cfg.show_flags.sky_ibl,
+                                    t("render_debug.sky_ibl_sh_spec") /* Sky IBL (SH+Spec) */,
+                                )
                                 .changed();
                             cfg_changed |= ui
-                                .checkbox(&mut cfg.show_flags.emissive, "Emissive")
+                                .checkbox(
+                                    &mut cfg.show_flags.surfel_vct,
+                                    t("render_debug.near_gi_ssilvb") /* Near GI (SSILVB) */,
+                                )
                                 .changed();
                             ui.end_row();
                             cfg_changed |= ui
-                                .checkbox(&mut cfg.show_flags.bloom, "Bloom")
+                                .checkbox(
+                                    &mut cfg.show_flags.world_rc,
+                                    t("render_debug.world_3d_rc") /* World 3D RC */,
+                                )
+                                .on_hover_text(t("render_debug.toggle_world_space_3d_radiance") /* Toggle World-Space 3D Radiance Cascades (Option 2B GI); when off, skips world_rc_pass while keeping near SSILVB and Hi-Z SSR active */)
                                 .changed();
                             cfg_changed |= ui
-                                .checkbox(&mut cfg.show_flags.volumetrics, "Volumetrics")
+                                .checkbox(&mut cfg.show_flags.ssr, t("render_debug.hi_z_ssr") /* Hi-Z SSR */)
+                                .changed();
+                            ui.end_row();
+                            cfg_changed |= ui
+                                .checkbox(
+                                    &mut cfg.show_flags.hybrid_ao,
+                                    t("render_debug.hybrid_ao") /* Hybrid AO */,
+                                )
+                                .changed();
+                            cfg_changed |= ui
+                                .checkbox(&mut cfg.show_flags.emissive, t("render_debug.emissive") /* Emissive */)
+                                .changed();
+                            ui.end_row();
+                            cfg_changed |= ui
+                                .checkbox(&mut cfg.show_flags.bloom, t("render_debug.bloom") /* Bloom */)
+                                .changed();
+                            cfg_changed |= ui
+                                .checkbox(
+                                    &mut cfg.show_flags.volumetrics,
+                                    t("render_debug.volumetrics") /* Volumetrics */,
+                                )
                                 .changed();
                             ui.end_row();
                         });
@@ -423,20 +499,24 @@ pub fn draw_render_debugger_panel(
             ui.add_space(4.0);
 
             // 3. Material Overrides & Exposure Meter
-            egui::CollapsingHeader::new("Material Overrides & Exposure")
+            egui::CollapsingHeader::new(t("render_debug.material_overrides_exposure") /* Material Overrides & Exposure */)
+                .id_salt("Material Overrides & Exposure")
                 .default_open(true)
                 .show(ui, |ui| {
                     cfg_changed |= ui
                         .checkbox(
                             &mut cfg.override_neutral_albedo,
-                            "Neutral Albedo (0.18 Mid-Grey)",
+                            t("render_debug.neutral_albedo_0_18_mid") /* Neutral Albedo (0.18 Mid-Grey) */,
                         )
-                        .on_hover_text("Overrides all surface base colors to neutral 18% reflectance")
+                        .on_hover_text(t("render_debug.overrides_all_surface_base_colors") /* Overrides all surface base colors to neutral 18% reflectance */)
                         .changed();
 
                     ui.horizontal(|ui| {
                         let mut ro_on = cfg.override_roughness.is_some();
-                        if ui.checkbox(&mut ro_on, "Force Roughness").changed() {
+                        if ui
+                            .checkbox(&mut ro_on, t("render_debug.force_roughness") /* Force Roughness */)
+                            .changed()
+                        {
                             cfg.override_roughness = if ro_on { Some(0.5) } else { None };
                             cfg_changed = true;
                         }
@@ -449,7 +529,10 @@ pub fn draw_render_debugger_panel(
 
                     ui.horizontal(|ui| {
                         let mut mo_on = cfg.override_metallic.is_some();
-                        if ui.checkbox(&mut mo_on, "Force Metallic").changed() {
+                        if ui
+                            .checkbox(&mut mo_on, t("render_debug.force_metallic") /* Force Metallic */)
+                            .changed()
+                        {
                             cfg.override_metallic = if mo_on { Some(1.0) } else { None };
                             cfg_changed = true;
                         }
@@ -462,7 +545,7 @@ pub fn draw_render_debugger_panel(
 
                     if settings.debug_view == DebugView::FalseColorExposure {
                         ui.horizontal(|ui| {
-                            ui.label("False Color EV Bias:");
+                            ui.label(t("render_debug.false_color_ev_bias") /* False Color EV Bias: */);
                             cfg_changed |= ui
                                 .add(
                                     egui::Slider::new(&mut cfg.ev_bias, -4.0..=4.0).suffix(" EV"),
@@ -475,10 +558,8 @@ pub fn draw_render_debugger_panel(
             ui.add_space(4.0);
 
             // 4. Categorized Diagnostic View Quick Selector
-            egui::CollapsingHeader::new(format!(
-                "View Modes ({} Diagnostic Views)",
-                DebugView::ALL.len()
-            ))
+            egui::CollapsingHeader::new(tf("render_debug.view_modes_all_count_diagnostic", &[("all_count", &(DebugView::ALL.len()))]) /* View Modes ({all_count} Diagnostic Views) */)
+                .id_salt("View Modes")
                 .default_open(true)
                 .show(ui, |ui| {
                     for &cat in DebugViewCategory::ALL {
@@ -488,7 +569,7 @@ pub fn draw_render_debugger_panel(
                                 | DebugViewCategory::IndirectGi
                                 | DebugViewCategory::GBufferMaterial
                         );
-                        egui::CollapsingHeader::new(cat.label())
+                        egui::CollapsingHeader::new(debug_view_category_label(cat))
                             .id_salt(("render_debugger_cat", cat as u8))
                             .default_open(default_open)
                             .show(ui, |ui| {
@@ -499,8 +580,8 @@ pub fn draw_render_debugger_panel(
                                         }
                                         let sel = settings.debug_view == mode;
                                         if ui
-                                            .selectable_label(sel, mode.short_label())
-                                            .on_hover_text(mode.label())
+                                            .selectable_label(sel, debug_view_short_label(mode))
+                                            .on_hover_text(debug_view_label(mode))
                                             .clicked()
                                         {
                                             push_debug_view_cmd(commands_out, mode);
@@ -513,34 +594,19 @@ pub fn draw_render_debugger_panel(
 
             // 5. RenderGraph Diagnostics (Passes, Transient Pool & BindGroup Cache)
             ui.add_space(4.0);
-            egui::CollapsingHeader::new("RenderGraph Diagnostics")
+            egui::CollapsingHeader::new(t("render_debug.rendergraph_diagnostics") /* RenderGraph Diagnostics */)
+                .id_salt("RenderGraph Diagnostics")
                 .default_open(false)
                 .show(ui, |ui| {
-                    ui.small(format!(
-                        "Passes: {} live / {} culled (total {})",
-                        graph_stats.live_passes, graph_stats.culled_passes, graph_stats.total_passes
-                    ));
-                    ui.small(format!(
-                        "Pool: {} tex ({} reused, {} aliased), {} buf",
-                        pool_stats.pooled_textures,
-                        pool_stats.textures_reused_this_frame,
-                        pool_stats.textures_aliased_this_frame,
-                        pool_stats.pooled_buffers
-                    ));
-                    ui.small(format!(
-                        "BindCache: {} entries | {} hits / {} misses",
-                        bind_cache_stats.entries, bind_cache_stats.hits, bind_cache_stats.misses
-                    ));
+                    ui.small(tf("render_debug.passes_live_passes_live_culled", &[("live_passes", &graph_stats.live_passes), ("culled_passes", &graph_stats.culled_passes), ("total_passes", &graph_stats.total_passes)]) /* Passes: {live_passes} live / {culled_passes} culled (total {total_passes}) */);
+                    ui.small(tf("render_debug.pool_pooled_textures_tex_textures", &[("pooled_textures", &pool_stats.pooled_textures), ("textures_reused_this", &pool_stats.textures_reused_this_frame), ("textures_aliased_thi", &pool_stats.textures_aliased_this_frame), ("pooled_buffers", &pool_stats.pooled_buffers)]) /* Pool: {pooled_textures} tex ({textures_reused_this} reused, {textures_aliased_thi} aliased), {pooled_buffers} buf */);
+                    ui.small(tf("render_debug.bindcache_entries_entries_hits_hits", &[("entries", &bind_cache_stats.entries), ("hits", &bind_cache_stats.hits), ("misses", &bind_cache_stats.misses)]) /* BindCache: {entries} entries | {hits} hits / {misses} misses */);
                     if !graph_stats.live_pass_names.is_empty()
                         || !graph_stats.culled_pass_names.is_empty()
                     {
                         ui.separator();
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Live ({}): {}",
-                                graph_stats.live_passes,
-                                graph_stats.live_pass_names.join(", ")
-                            ))
+                            egui::RichText::new(tf("render_debug.live_live_passes_join", &[("live_passes", &graph_stats.live_passes), ("join", &(graph_stats.live_pass_names.join(", ")))]) /* Live ({live_passes}): {join} */)
                             .size(10.5)
                             .color(theme::TEXT_PRIMARY),
                         );
@@ -555,11 +621,7 @@ pub fn draw_render_debugger_panel(
                                     .collect()
                             };
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "Auto-Culled ({}): {}",
-                                    graph_stats.culled_passes,
-                                    unique_culled.join(", ")
-                                ))
+                                egui::RichText::new(tf("render_debug.auto_culled_culled_passes_join", &[("culled_passes", &graph_stats.culled_passes), ("join", &(unique_culled.join(", ")))]) /* Auto-Culled ({culled_passes}): {join} */)
                                 .size(10.5)
                                 .color(theme::TEXT_MUTED),
                             );
@@ -653,10 +715,10 @@ pub fn draw_viewport_debug_overlays(
         // Left / Right side badges
         draw_pill(
             viewport_rect.left_top() + egui::vec2(8.0, 8.0),
-            "Final Lit",
+            t("render_debug.final_lit") /* Final Lit */,
             egui::Color32::from_rgb(235, 240, 250),
         );
-        let right_label = dv.short_label();
+        let right_label = debug_view_short_label(dv);
         let right_galley = painter.layout_no_wrap(
             right_label.to_string(),
             egui::FontId::proportional(11.0),
@@ -672,7 +734,7 @@ pub fn draw_viewport_debug_overlays(
 
     // 2. 2×2 Quad Overview quadrant corner badges
     if cmp == DebugCompareMode::QuadOverview {
-        let labels = settings.debug_config.quad_preset.quadrant_labels();
+        let labels = debug_quad_quadrant_labels(settings.debug_config.quad_preset);
         let mid_x = viewport_rect.center().x;
         let mid_y = viewport_rect.center().y;
         let origins = [
@@ -692,7 +754,7 @@ pub fn draw_viewport_debug_overlays(
         let row_h = 15.0;
         let pad = 7.0;
         let title_h = 16.0;
-        let box_w = 178.0;
+        let box_w = 192.0;
         let box_h = pad * 2.0 + title_h + (legend.len() as f32) * row_h;
         let rect = egui::Rect::from_min_size(
             egui::pos2(viewport_rect.left() + 8.0, viewport_rect.bottom() - box_h - 8.0),
@@ -707,7 +769,7 @@ pub fn draw_viewport_debug_overlays(
                 egui::StrokeKind::Inside,
             );
             let title = painter.layout_no_wrap(
-                dv.short_label().to_string(),
+                debug_view_short_label(dv).to_string(),
                 egui::FontId::proportional(11.0),
                 theme::ACCENT_BLUE,
             );
@@ -728,7 +790,7 @@ pub fn draw_viewport_debug_overlays(
                     egui::StrokeKind::Inside,
                 );
                 let g = painter.layout_no_wrap(
-                    entry.label.to_string(),
+                    translate_legend_label(entry.label).to_string(),
                     egui::FontId::proportional(10.5),
                     egui::Color32::from_rgb(225, 230, 240),
                 );
@@ -755,14 +817,14 @@ pub fn draw_viewport_debug_overlays(
                 .corner_radius(3.0)
                 .inner_margin(egui::Margin::symmetric(6, 2))
                 .show(&mut child_ui, |ui| {
-                    if ui.small_button("Reset").clicked() {
+                    if ui.small_button(t("common.reset") /* Reset */).clicked() {
                         push_debug_config_cmd(commands_out, RenderDebugConfig::default());
                         consumed = true;
                     }
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new("Debug Overrides Active")
+                                egui::RichText::new(t("render_debug.debug_overrides_active") /* Debug Overrides Active */)
                                     .size(10.5)
                                     .color(egui::Color32::from_rgb(255, 212, 118)),
                             )
@@ -778,4 +840,38 @@ pub fn draw_viewport_debug_overlays(
     }
 
     consumed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{current_language, set_language, UiLanguage};
+
+    #[test]
+    fn all_debug_view_legend_labels_are_localized_in_zh_cn() {
+        let prev = current_language();
+        set_language(UiLanguage::ZhCn);
+        let mut checked = 0usize;
+        for dv in DebugView::ALL {
+            for entry in dv.legend() {
+                checked += 1;
+                if matches!(entry.label, "-2 EV" | "+2 EV" | "+4 EV") {
+                    continue;
+                }
+                let zh = translate_legend_label(entry.label);
+                assert_ne!(
+                    zh, entry.label,
+                    "DebugView::{dv:?} legend label `{}` fell through untranslated in ZhCn",
+                    entry.label
+                );
+            }
+        }
+        assert!(
+            checked >= 25,
+            "expected at least 25 legend entries across DebugView::ALL (including ChemistryField), got {checked}"
+        );
+        // Verify ChemistryField specifically has 8 localized legend labels.
+        assert_eq!(DebugView::ChemistryField.legend().len(), 8);
+        set_language(prev);
+    }
 }

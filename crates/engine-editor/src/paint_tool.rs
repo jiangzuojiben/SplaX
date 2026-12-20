@@ -8,6 +8,7 @@
 //!   any SDF, CSG, SpriteExtrude, Terrain, DestructibleVoxel, or external Splat asset.
 //! - Clicking in `Eyedropper` mode samples the nearest splat's RGB, PBR slot, footprint, and ramp.
 
+use crate::i18n::{footprint_shape_label, t, tf};
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
 use engine_render_config::render_settings::FootprintShape;
@@ -41,12 +42,12 @@ pub enum SplatPaintSubTool {
 impl SplatPaintSubTool {
     pub fn label(self) -> &'static str {
         match self {
-            SplatPaintSubTool::Brush => "🖌 Brush",
-            SplatPaintSubTool::FlowBrush => "〰 Flow (S.brush)",
-            SplatPaintSubTool::SculptInflate => "🫧 Inflate",
-            SplatPaintSubTool::SculptErase => "✂ Erase",
-            SplatPaintSubTool::Decal => "🔖 Decal",
-            SplatPaintSubTool::Eyedropper => "💧 Eyedropper",
+            SplatPaintSubTool::Brush => t("paint.brush") /* 🖌 Brush */,
+            SplatPaintSubTool::FlowBrush => t("paint.flow_s_brush") /* 〰 Flow (S.brush) */,
+            SplatPaintSubTool::SculptInflate => t("paint.inflate") /* 🫧 Inflate */,
+            SplatPaintSubTool::SculptErase => t("paint.erase") /* ✂ Erase */,
+            SplatPaintSubTool::Decal => t("paint.decal") /* 🔖 Decal */,
+            SplatPaintSubTool::Eyedropper => t("paint.eyedropper") /* 💧 Eyedropper */,
         }
     }
 }
@@ -156,32 +157,56 @@ pub struct SplatPaintInteractionOut {
 
 fn paint_slot_label(slot: Option<u8>) -> &'static str {
     match slot {
-        None => "Keep Slot",
-        Some(0) => "0: Base Mat",
-        Some(1) => "1: Matte Paint",
-        Some(2) => "2: Brushed Gold",
-        Some(3) => "3: Emissive Rune",
-        Some(4) => "4: Frosted Crystal",
-        Some(5) => "5: Velvet Moss",
-        Some(_) => "Custom Slot",
+        None => t("paint.keep_slot") /* Keep Slot */,
+        Some(0) => t("paint.n_0_base_mat") /* 0: Base Mat */,
+        Some(1) => t("paint.n_1_matte_paint") /* 1: Matte Paint */,
+        Some(2) => t("paint.n_2_brushed_gold") /* 2: Brushed Gold */,
+        Some(3) => t("paint.n_3_emissive_rune") /* 3: Emissive Rune */,
+        Some(4) => t("paint.n_4_frosted_crystal") /* 4: Frosted Crystal */,
+        Some(5) => t("paint.n_5_velvet_moss") /* 5: Velvet Moss */,
+        Some(_) => t("paint.custom_slot") /* Custom Slot */,
+    }
+}
+
+fn paint_preset_name_label(name: &str) -> &str {
+    match name {
+        "Matte Paint" => t("paint.matte_paint") /* Matte Paint */,
+        "Brushed Gold" => t("paint.brushed_gold") /* Brushed Gold */,
+        "Emissive Rune" => t("paint.emissive_rune") /* Emissive Rune */,
+        "Frosted Crystal" => t("paint.frosted_crystal") /* Frosted Crystal */,
+        "Velvet Moss" => t("paint.velvet_moss") /* Velvet Moss */,
+        other => other,
     }
 }
 
 fn blend_label(b: PaintBlendMode) -> &'static str {
     match b {
-        PaintBlendMode::Mix => "Mix",
-        PaintBlendMode::Replace => "Replace",
-        PaintBlendMode::Multiply => "Multiply",
-        PaintBlendMode::Add => "Add",
-        PaintBlendMode::Erase => "Erase",
+        PaintBlendMode::Mix => t("paint.mix") /* Mix */,
+        PaintBlendMode::Replace => t("paint.replace") /* Replace */,
+        PaintBlendMode::Multiply => t("paint.multiply") /* Multiply */,
+        PaintBlendMode::Add => t("paint.add") /* Add */,
+        PaintBlendMode::Erase => t("paint.erase_2") /* Erase */,
     }
 }
 
 fn falloff_label(f: PaintFalloff) -> &'static str {
     match f {
-        PaintFalloff::Soft => "Soft",
-        PaintFalloff::Hard => "Hard",
-        PaintFalloff::PixelDither => "Pixel Dither",
+        PaintFalloff::Soft => t("paint.soft") /* Soft */,
+        PaintFalloff::Hard => t("paint.hard") /* Hard */,
+        PaintFalloff::PixelDither => t("paint.pixel_dither") /* Pixel Dither */,
+    }
+}
+
+fn builtin_stamp_label(stamp: BuiltInStamp) -> &'static str {
+    match stamp {
+        BuiltInStamp::Star => t("paint.star") /* Star */,
+        BuiltInStamp::Rune => t("paint.rune") /* Rune */,
+        BuiltInStamp::Skull => t("paint.skull") /* Skull */,
+        BuiltInStamp::Heart => t("paint.heart") /* Heart */,
+        BuiltInStamp::Crack => t("paint.crack") /* Crack */,
+        BuiltInStamp::Moss => t("paint.moss") /* Moss */,
+        BuiltInStamp::Target => t("paint.target") /* Target */,
+        BuiltInStamp::Stripe => t("paint.stripe") /* Stripe */,
     }
 }
 
@@ -198,12 +223,12 @@ pub fn draw_splat_paint_toolbar(
     tool.sanitize();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        ui.strong("🎨 Splat Paint:");
+        ui.strong(t("paint.splat_paint") /* 🎨 Splat Paint: */);
 
         if is_playing {
             ui.colored_label(
                 egui::Color32::from_rgb(245, 195, 75),
-                "Edit-mode only — click Stop to paint splats.",
+                t("paint.edit_mode_only_click_stop") /* Edit-mode only — click Stop to paint splats. */,
             );
             return;
         }
@@ -241,12 +266,14 @@ pub fn draw_splat_paint_toolbar(
                     [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)];
                 for c in choices {
                     let text = match c {
-                        None => "Keep Slot".to_string(),
-                        Some(0) => "0: Base Mat".to_string(),
+                        None => t("paint.keep_slot") /* Keep Slot */.to_string(),
+                        Some(0) => t("paint.n_0_base_mat") /* 0: Base Mat */.to_string(),
                         Some(k) => default_pal
                             .get((k - 1) as usize)
-                            .map(|p| format!("{k}: {}", p.name))
-                            .unwrap_or_else(|| format!("Slot {k}")),
+                            .map(|p| format!("{k}: {}", paint_preset_name_label(&p.name)))
+                            .unwrap_or_else(|| {
+                                tf("paint.slot_k", &[("k", &k)]) /* Slot {k} */
+                            }),
                     };
                     if ui.selectable_label(tool.material_slot == c, text).clicked() {
                         tool.material_slot = c;
@@ -256,13 +283,13 @@ pub fn draw_splat_paint_toolbar(
 
         match tool.sub_tool {
             SplatPaintSubTool::Brush | SplatPaintSubTool::FlowBrush => {
-                ui.label("R");
+                ui.label(t("paint.r") /* R */);
                 ui.add(
                     egui::Slider::new(&mut tool.radius, PAINT_RADIUS_MIN..=PAINT_RADIUS_MAX)
                         .max_decimals(2)
                         .clamping(egui::SliderClamping::Always),
                 );
-                ui.label("Op");
+                ui.label(t("paint.op") /* Op */);
                 ui.add(
                     egui::Slider::new(&mut tool.opacity, 0.05..=1.0)
                         .max_decimals(2)
@@ -270,7 +297,7 @@ pub fn draw_splat_paint_toolbar(
                 );
                 egui::ComboBox::from_id_salt("splat_paint_blend")
                     .selected_text(blend_label(tool.blend))
-                    .width(74.0)
+                    .width(84.0)
                     .show_ui(ui, |ui| {
                         for b in [
                             PaintBlendMode::Replace,
@@ -284,7 +311,7 @@ pub fn draw_splat_paint_toolbar(
                     });
                 egui::ComboBox::from_id_salt("splat_paint_falloff")
                     .selected_text(falloff_label(tool.falloff))
-                    .width(86.0)
+                    .width(92.0)
                     .show_ui(ui, |ui| {
                         for f in [
                             PaintFalloff::Soft,
@@ -294,22 +321,25 @@ pub fn draw_splat_paint_toolbar(
                             ui.selectable_value(&mut tool.falloff, f, falloff_label(f));
                         }
                     });
-                ui.weak("(LMB drag paint, Esc cancel, RMB pan)");
+                ui.weak(t("paint.lmb_drag_paint_esc_cancel") /* (LMB drag paint, Esc cancel, RMB pan) */);
             }
             SplatPaintSubTool::SculptInflate | SplatPaintSubTool::SculptErase => {
                 ui.add(
                     egui::Slider::new(&mut tool.radius, PAINT_RADIUS_MIN..=PAINT_RADIUS_MAX)
-                        .text("Radius"),
+                        .text(t("common.radius") /* Radius */),
                 );
-                ui.add(egui::Slider::new(&mut tool.opacity, 0.05..=1.0).text("Strength"));
-                ui.weak("(LMB drag to non-destructively sculpt / erase splats)");
+                ui.add(
+                    egui::Slider::new(&mut tool.opacity, 0.05..=1.0)
+                        .text(t("common.strength") /* Strength */),
+                );
+                ui.weak(t("paint.lmb_drag_non_destructively_sculpt") /* (LMB drag to non-destructively sculpt / erase splats) */);
             }
             SplatPaintSubTool::Decal => {
                 egui::ComboBox::from_id_salt("splat_paint_stamp")
                     .selected_text(if tool.decal_uri.is_some() {
-                        "Custom PNG"
+                        t("paint.custom_png") /* Custom PNG */
                     } else {
-                        tool.decal_stamp.label()
+                        builtin_stamp_label(tool.decal_stamp)
                     })
                     .width(105.0)
                     .show_ui(ui, |ui| {
@@ -317,7 +347,7 @@ pub fn draw_splat_paint_toolbar(
                             if ui
                                 .selectable_label(
                                     tool.decal_uri.is_none() && tool.decal_stamp == st,
-                                    st.label(),
+                                    builtin_stamp_label(st),
                                 )
                                 .clicked()
                             {
@@ -326,33 +356,33 @@ pub fn draw_splat_paint_toolbar(
                             }
                         }
                     });
-                if ui.small_button("📂 PNG...").clicked() {
+                if ui.small_button(t("paint.png") /* 📂 PNG... */).clicked() {
                     if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("PNG Image", &["png"])
+                        .add_filter(t("common.png_image") /* PNG Image */, &["png"])
                         .pick_file()
                     {
                         tool.decal_uri = Some(p.to_string_lossy().replace('\\', "/"));
                     }
                 }
-                ui.label("Size");
+                ui.label(t("paint.size") /* Size */);
                 ui.add(
                     egui::Slider::new(&mut tool.decal_size, DECAL_SIZE_MIN..=DECAL_SIZE_MAX)
                         .max_decimals(2)
                         .clamping(egui::SliderClamping::Always),
                 );
-                ui.checkbox(&mut tool.decal_pixel_nearest, "Crisp");
-                ui.weak("(LMB click to stamp decal)");
+                ui.checkbox(&mut tool.decal_pixel_nearest, t("paint.crisp") /* Crisp */);
+                ui.weak(t("paint.lmb_click_to_stamp_decal") /* (LMB click to stamp decal) */);
             }
             SplatPaintSubTool::Eyedropper => {
-                ui.weak("(LMB click any painted/baked splat to sample color & PBR slot)");
+                ui.weak(t("paint.lmb_click_any_painted_baked") /* (LMB click any painted/baked splat to sample color & PBR slot) */);
             }
         }
 
         if tool.ramp_id.is_some() || tool.footprint.is_some() {
             ui.separator();
             if ui
-                .small_button("↺ Keep Fp/Ramp")
-                .on_hover_text("Clear eyedropper-sampled Footprint/Ramp override so strokes preserve base splat style")
+                .small_button(t("paint.keep_fp_ramp") /* ↺ Keep Fp/Ramp */)
+                .on_hover_text(t("paint.clear_eyedropper_sampled_footprint_ramp") /* Clear eyedropper-sampled Footprint/Ramp override so strokes preserve base splat style */)
                 .clicked()
             {
                 tool.ramp_id = None;
@@ -363,8 +393,8 @@ pub fn draw_splat_paint_toolbar(
         if let Some(eid) = selected_entity {
             ui.separator();
             if ui
-                .small_button("🧹 Clear Paint")
-                .on_hover_text("Clear SplatPaintLayerComp ops on selected entity (Undoable)")
+                .small_button(t("paint.clear_paint") /* 🧹 Clear Paint */)
+                .on_hover_text(t("paint.clear_splatpaintlayercomp_ops_selected_entit") /* Clear SplatPaintLayerComp ops on selected entity (Undoable) */)
                 .clicked()
             {
                 commands_out.push((EngineCommand::SplatPaintClear { entity: eid }, None));
@@ -717,10 +747,8 @@ pub fn interact_and_draw_splat_paint(
                     tool.footprint = Some(fp);
                     tool.material_slot = if slot <= 16 { Some(slot as u8) } else { None };
                     tool.sub_tool = SplatPaintSubTool::Brush;
-                    out.sampled_status = Some(format!(
-                        "Eyedropper sampled RGB({},{},{}) slot={slot} fp={fp:?}",
-                        rgb[0], rgb[1], rgb[2]
-                    ));
+                    let fp_lbl = footprint_shape_label(fp);
+                    out.sampled_status = Some(tf("paint.eyedropper_sampled_rgb_r_g", &[("r", &rgb[0]), ("g", &rgb[1]), ("b", &rgb[2]), ("slot", &slot), ("fp_lbl", &fp_lbl)]) /* Eyedropper sampled RGB({r},{g},{b}) slot={slot} fp={fp_lbl} */);
                 }
             }
         }

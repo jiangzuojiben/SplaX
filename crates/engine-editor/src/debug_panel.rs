@@ -1,5 +1,6 @@
 //! Studio Enhanced Console (LogHub + CVar Command Bar) & `📊 Profiler` Dock Panel (`2B`).
 
+use crate::i18n::{t, tf};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use engine_command::command::{CommandSource, EngineCommand};
 use engine_debug::{
@@ -82,19 +83,19 @@ pub fn draw_enhanced_console_panel(
 ) {
     // Row 1: Hot-Reload + Reload Scripts + Checkpoints
     ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut host.reloader.enabled, "Hot-Reload");
+        ui.checkbox(&mut host.reloader.enabled, t("debug.hot_reload") /* Hot-Reload */);
         ui.small(&host.reloader.last_status);
         ui.separator();
         if ui
-            .small_button("🔄 Reload Scripts")
-            .on_hover_text("Hot-reload all Luau scripts under scripts/")
+            .small_button(t("debug.reload_scripts") /* 🔄 Reload Scripts */)
+            .on_hover_text(t("debug.hot_reload_all_luau_scripts") /* Hot-reload all Luau scripts under scripts/ */)
             .clicked()
         {
             commands_out.push((EngineCommand::ScriptReload { module: None }, None));
         }
         ui.separator();
         ui.add(egui::TextEdit::singleline(checkpoint_name).desired_width(100.0));
-        if ui.small_button("Save CP").clicked() {
+        if ui.small_button(t("debug.save_cp") /* Save CP */).clicked() {
             commands_out.push((
                 EngineCommand::Checkpoint {
                     name: checkpoint_name.clone(),
@@ -102,7 +103,7 @@ pub fn draw_enhanced_console_panel(
                 None,
             ));
         }
-        if ui.small_button("Rollback").clicked() {
+        if ui.small_button(t("debug.rollback") /* Rollback */).clicked() {
             commands_out.push((
                 EngineCommand::Rollback {
                     name: checkpoint_name.clone(),
@@ -130,57 +131,61 @@ pub fn draw_enhanced_console_panel(
     ui.horizontal_wrapped(|ui| {
         ui.toggle_value(
             &mut state.show_error,
-            RichText::new(format!("ERR ({n_err})")).color(Color32::from_rgb(255, 95, 95)),
+            RichText::new(tf("debug.err_n_err", &[("n_err", &n_err)]) /* ERR ({n_err}) */)
+            .color(Color32::from_rgb(255, 95, 95)),
         );
         ui.toggle_value(
             &mut state.show_warn,
-            RichText::new(format!("WRN ({n_wrn})")).color(Color32::from_rgb(250, 200, 75)),
+            RichText::new(tf("debug.wrn_n_wrn", &[("n_wrn", &n_wrn)]) /* WRN ({n_wrn}) */)
+            .color(Color32::from_rgb(250, 200, 75)),
         );
         ui.toggle_value(
             &mut state.show_info,
-            RichText::new(format!("INF ({n_inf})")).color(Color32::from_rgb(120, 225, 160)),
+            RichText::new(tf("debug.inf_n_inf", &[("n_inf", &n_inf)]) /* INF ({n_inf}) */)
+            .color(Color32::from_rgb(120, 225, 160)),
         );
         ui.toggle_value(
             &mut state.show_debug,
-            RichText::new(format!("DBG ({n_dbg})")).color(Color32::from_rgb(130, 195, 255)),
+            RichText::new(tf("debug.dbg_n_dbg", &[("n_dbg", &n_dbg)]) /* DBG ({n_dbg}) */)
+            .color(Color32::from_rgb(130, 195, 255)),
         );
-        ui.toggle_value(&mut state.show_trace, "TRC");
-        ui.toggle_value(&mut state.show_command_history, "History");
-        ui.checkbox(&mut state.collapse_duplicates, "Collapse");
+        ui.toggle_value(&mut state.show_trace, t("debug.trc") /* TRC */);
+        ui.toggle_value(&mut state.show_command_history, t("debug.history") /* History */);
+        ui.checkbox(&mut state.collapse_duplicates, t("debug.collapse") /* Collapse */);
 
         let cat_label = state
             .category_filter
-            .map(|c| c.as_str())
-            .unwrap_or("All Cats");
+            .map(log_category_label)
+            .unwrap_or_else(|| t("debug.all_cats") /* All Cats */);
         egui::ComboBox::from_id_salt("console_cat_filter")
             .width(86.0)
             .selected_text(cat_label)
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.category_filter, None, "All Cats");
+                ui.selectable_value(&mut state.category_filter, None, t("debug.all_cats") /* All Cats */);
                 for c in LogCategory::ALL {
-                    ui.selectable_value(&mut state.category_filter, Some(c), c.as_str());
+                    ui.selectable_value(&mut state.category_filter, Some(c), log_category_label(c));
                 }
             });
 
         ui.add(
             egui::TextEdit::singleline(&mut state.search_text)
                 .desired_width(120.0)
-                .hint_text("Search logs..."),
+                .hint_text(t("debug.search_logs") /* Search logs... */),
         );
 
-        if ui.small_button("Clear").clicked() {
+        if ui.small_button(t("debug.clear") /* Clear */).clicked() {
             hub.clear();
         }
-        if ui.small_button("Export .jsonl").clicked() {
+        if ui.small_button(t("debug.export_jsonl") /* Export .jsonl */).clicked() {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("JSON Lines Log", &["jsonl", "log"])
+                .add_filter(t("debug.json_lines_log") /* JSON Lines Log */, &["jsonl", "log"])
                 .set_file_name("splax_logs.jsonl")
                 .save_file()
             {
                 match hub.export_jsonl(&path) {
                     Ok(n) => {
                         state.last_exec_ok = true;
-                        state.last_exec_output = format!("Exported {n} records -> {}", path.display());
+                        state.last_exec_output = tf("debug.exported_n_records_path", &[("n", &n), ("path", &path.display())]) /* Exported {n} records -> {path} */;
                     }
                     Err(e) => {
                         state.last_exec_ok = false;
@@ -205,12 +210,14 @@ pub fn draw_enhanced_console_panel(
             .show_rows(ui, row_h, recent.len(), |ui, row_range| {
                 for entry in &recent[row_range] {
                     let (tag, color) = match entry.source {
-                        CommandSource::Ui => ("[User]", Color32::from_rgb(100, 210, 255)),
+                        CommandSource::Ui => (t("debug.user") /* [User] */, Color32::from_rgb(100, 210, 255)),
                         CommandSource::Rpc | CommandSource::Cli | CommandSource::Agent => {
-                            ("[Agent]", Color32::from_rgb(255, 190, 80))
+                            (t("debug.agent") /* [Agent] */, Color32::from_rgb(255, 190, 80))
                         }
                         CommandSource::Ptc => ("[PTC]", Color32::from_rgb(195, 145, 255)),
-                        CommandSource::Replay => ("[Replay]", Color32::from_rgb(180, 140, 255)),
+                        CommandSource::Replay => {
+                            (t("debug.replay") /* [Replay] */, Color32::from_rgb(180, 140, 255))
+                        }
                     };
                     ui.horizontal(|ui| {
                         ui.colored_label(color, tag);
@@ -265,9 +272,9 @@ pub fn draw_enhanced_console_panel(
                     };
                     ui.horizontal(|ui| {
                         ui.small(RichText::new(format!("#{}", r.seq)).weak().monospace());
-                        ui.colored_label(color, format!("[{}]", r.level.short_tag()));
+                        ui.colored_label(color, format!("[{}]", log_level_short_tag(r.level)));
                         ui.label(
-                            RichText::new(format!("[{}]", r.category.as_str()))
+                            RichText::new(format!("[{}]", log_category_label(r.category)))
                                 .small()
                                 .color(Color32::from_rgb(175, 185, 210)),
                         );
@@ -309,9 +316,9 @@ pub fn draw_enhanced_console_panel(
         let resp = ui.add(
             egui::TextEdit::singleline(&mut state.console_input)
                 .desired_width((ui.available_width() - 68.0).max(120.0))
-                .hint_text("CVar command (e.g. time.scale 0.25 | r.debug_view normals | help)"),
+                .hint_text(t("debug.cvar_command_e_g_time") /* CVar command (e.g. time.scale 0.25 | r.debug_view normals | help) */),
         );
-        let run_clicked = ui.small_button("Run").clicked()
+        let run_clicked = ui.small_button(t("debug.run") /* Run */).clicked()
             || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
         if run_clicked && !state.console_input.trim().is_empty() {
             let line = state.console_input.clone();
@@ -340,41 +347,47 @@ pub fn draw_profiler_debug_panel(
     let stats = host.profiler.stats();
     ui.horizontal_wrapped(|ui| {
         let mut prof_on = host.profiler.enabled;
-        if ui.checkbox(&mut prof_on, "Profiler").changed() {
+        if ui.checkbox(&mut prof_on, t("debug.profiler") /* Profiler */).changed() {
             let _ = host.debug_cvars.set("prof.enabled", CVarValue::Bool(prof_on));
             host.sync_debug_cvars();
         }
         ui.label(
-            RichText::new(format!(
-                "FPS: {:.1} | Avg: {:.2}ms | P50: {:.2}ms | P95: {:.2}ms | Max: {:.2}ms",
-                stats.fps_avg,
-                stats.frame_ms_avg,
-                stats.frame_ms_p50,
-                stats.frame_ms_p95,
-                stats.frame_ms_max
-            ))
+            RichText::new(tf("debug.fps_fps_avg_avg_frame", &[("fps_avg", &format!("{:.1}", stats.fps_avg)), ("frame_ms_avg", &format!("{:.2}", stats.frame_ms_avg)), ("frame_ms_p50", &format!("{:.2}", stats.frame_ms_p50)), ("frame_ms_p95", &format!("{:.2}", stats.frame_ms_p95)), ("frame_ms_max", &format!("{:.2}", stats.frame_ms_max))]) /* FPS: {fps_avg} | Avg: {frame_ms_avg}ms | P50: {frame_ms_p50}ms | P95: {frame_ms_p95}ms | Max: {frame_ms_max}ms */)
             .monospace()
             .strong()
             .color(Color32::from_rgb(140, 225, 255)),
         );
-        if ui.small_button("Clear").clicked() {
+        if ui.small_button(t("debug.clear") /* Clear */).clicked() {
             host.profiler.clear();
         }
-        if ui.small_button("📈 Export Chrome Trace").clicked() {
+        if ui
+            .small_button(t("debug.export_chrome_trace") /* 📈 Export Chrome Trace */)
+            .clicked()
+        {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Chrome / Perfetto Trace JSON", &["json"])
+                .add_filter(
+                    t("debug.chrome_perfetto_trace_json") /* Chrome / Perfetto Trace JSON */,
+                    &["json"],
+                )
                 .set_file_name("splax_trace.json")
                 .save_file()
             {
                 match host.profiler.export_chrome_trace(&path) {
-                    Ok(n) => state.profiler_status = format!("Exported {n} trace events -> {}", path.display()),
-                    Err(e) => state.profiler_status = format!("Export failed: {e}"),
+                    Ok(n) => {
+                        state.profiler_status = tf("debug.exported_n_trace_events_path", &[("n", &n), ("path", &path.display())]) /* Exported {n} trace events -> {path} */;
+                    }
+                    Err(e) => {
+                        state.profiler_status = tf("debug.export_failed_e", &[("e", &e)]) /* Export failed: {e} */;
+                    }
                 }
             }
         }
-        if ui.small_button("📦 Export Debug Bundle").clicked() {
+        if ui
+            .small_button(t("debug.export_debug_bundle") /* 📦 Export Debug Bundle */)
+            .clicked()
+        {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Debug Bundle JSON", &["json"])
+                .add_filter(t("debug.debug_bundle_json") /* Debug Bundle JSON */, &["json"])
                 .set_file_name("splax_debug_bundle.json")
                 .save_file()
             {
@@ -383,8 +396,12 @@ pub fn draw_profiler_debug_panel(
                     .map_err(|e| e.to_string())
                     .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()))
                 {
-                    Ok(()) => state.profiler_status = format!("Saved debug bundle -> {}", path.display()),
-                    Err(e) => state.profiler_status = format!("Save failed: {e}"),
+                    Ok(()) => {
+                        state.profiler_status = tf("debug.saved_debug_bundle_path", &[("path", &path.display())]) /* Saved debug bundle -> {path} */;
+                    }
+                    Err(e) => {
+                        state.profiler_status = tf("debug.save_failed_e", &[("e", &e)]) /* Save failed: {e} */;
+                    }
                 }
             }
         }
@@ -401,14 +418,14 @@ pub fn draw_profiler_debug_panel(
     egui::ScrollArea::vertical().id_salt("profiler_debug_scroll").show(ui, |ui| {
         ui.columns(2, |cols| {
             // Left: Stage Breakdown + DebugDraw toggles
-            cols[0].heading("Per-Stage CPU Timings");
+            cols[0].heading(t("debug.per_stage_cpu_timings") /* Per-Stage CPU Timings */);
             egui::Grid::new("prof_stages_grid")
                 .striped(true)
                 .show(&mut cols[0], |ui| {
-                    ui.strong("Stage");
-                    ui.strong("Avg");
+                    ui.strong(t("debug.stage") /* Stage */);
+                    ui.strong(t("debug.avg") /* Avg */);
                     ui.strong("P95");
-                    ui.strong("Max");
+                    ui.strong(t("debug.max") /* Max */);
                     ui.end_row();
                     for s in &stats.stages {
                         ui.label(&s.name);
@@ -420,16 +437,17 @@ pub fn draw_profiler_debug_panel(
                 });
 
             cols[0].add_space(8.0);
-            cols[0].heading(format!("Studio 3D DebugDraw ({})", host.debug_draw.len()));
+            let dd_len = host.debug_draw.len();
+            cols[0].heading(tf("debug.studio_3d_debugdraw_dd_len", &[("dd_len", &dd_len)]) /* Studio 3D DebugDraw ({dd_len}) */);
             cols[0].horizontal_wrapped(|ui| {
                 for (cvar, label) in [
-                    ("debug.draw", "Master"),
-                    ("debug.draw.kcc", "KCC"),
-                    ("debug.draw.nav", "Nav"),
-                    ("debug.draw.triggers", "Triggers"),
-                    ("debug.draw.audio", "Audio"),
-                    ("debug.draw.volumes", "Volumes"),
-                    ("debug.draw.camera", "Camera"),
+                    ("debug.draw", t("debug.master") /* Master */),
+                    ("debug.draw.kcc", t("debug.kcc") /* KCC */),
+                    ("debug.draw.nav", t("debug.nav") /* Nav */),
+                    ("debug.draw.triggers", t("debug.triggers") /* Triggers */),
+                    ("debug.draw.audio", t("common.audio") /* Audio */),
+                    ("debug.draw.volumes", t("debug.volumes") /* Volumes */),
+                    ("debug.draw.camera", t("common.camera") /* Camera */),
                 ] {
                     let mut v = host.debug_cvars.get_bool(cvar, false);
                     if ui.checkbox(&mut v, label).changed() {
@@ -437,20 +455,20 @@ pub fn draw_profiler_debug_panel(
                         host.sync_debug_cvars();
                     }
                 }
-                if ui.small_button("Clear Draw").clicked() {
+                if ui.small_button(t("debug.clear_draw") /* Clear Draw */).clicked() {
                     host.debug_draw.clear();
                 }
             });
 
             // Right: Live CVar Table
             cols[1].horizontal(|ui| {
-                ui.heading("CVars");
+                ui.heading(t("debug.cvars") /* CVars */);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.cvar_filter)
                         .desired_width(110.0)
-                        .hint_text("Filter..."),
+                        .hint_text(t("debug.filter") /* Filter... */),
                 );
-                if ui.small_button("Reset All").clicked() {
+                if ui.small_button(t("common.reset_all") /* Reset All */).clicked() {
                     host.debug_cvars.reset_all();
                     host.sync_debug_cvars();
                 }
@@ -519,7 +537,8 @@ pub fn draw_profiler_debug_panel(
 fn draw_frame_time_bars(ui: &mut egui::Ui, host: &EngineHost) {
     let h = 68.0;
     let w = ui.available_width().max(180.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    resp.on_hover_text(t("debug.frame_time_histogram_green_16") /* Frame Time histogram (green 16.7ms / 60fps, orange 33.3ms / 30fps) */);
     let painter = ui.painter();
     painter.rect_filled(rect, 4.0, Color32::from_rgb(20, 22, 28));
 
@@ -559,5 +578,36 @@ fn draw_frame_time_bars(ui: &mut egui::Ui, host: &EngineHost) {
             Color32::from_rgb(250, 90, 90)
         };
         painter.rect_filled(bar_rect, 0.0, col);
+    }
+}
+
+fn log_level_short_tag(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Trace => t("debug.trc") /* TRC */,
+        LogLevel::Debug => t("debug.dbg") /* DBG */,
+        LogLevel::Info => t("debug.inf") /* INF */,
+        LogLevel::Warn => t("debug.wrn") /* WRN */,
+        LogLevel::Error => t("debug.err") /* ERR */,
+    }
+}
+
+fn log_category_label(cat: LogCategory) -> &'static str {
+    match cat {
+        LogCategory::Engine => t("debug.engine") /* engine */,
+        LogCategory::Render => t("debug.render") /* render */,
+        LogCategory::Physics => t("debug.physics") /* physics */,
+        LogCategory::Volume => t("debug.volume") /* volume */,
+        LogCategory::Audio => t("debug.audio") /* audio */,
+        LogCategory::Input => t("debug.input") /* input */,
+        LogCategory::Gameplay => t("debug.gameplay") /* gameplay */,
+        LogCategory::Script => t("debug.script") /* script */,
+        LogCategory::Gas => t("debug.gas") /* gas */,
+        LogCategory::Scene => t("debug.scene") /* scene */,
+        LogCategory::Assets => t("debug.assets") /* assets */,
+        LogCategory::Ui => t("debug.ui") /* ui */,
+        LogCategory::Vfs => t("debug.vfs") /* vfs */,
+        LogCategory::Rpc => t("debug.rpc") /* rpc */,
+        LogCategory::Editor => t("debug.editor") /* editor */,
+        LogCategory::Game => t("debug.game") /* game */,
     }
 }

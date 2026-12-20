@@ -1,6 +1,7 @@
 //! Dockable `Scene List` panel UI: search, built-in & custom groups, drag-to-group,
 //! double-click inline rename, and multi-open scene actions.
 
+use crate::i18n::{t, tf};
 use crate::icons::{IconKind, draw_inline_icon, paint_icon};
 use crate::scene_list::groups::{GROUP_ID_DEFAULT, GROUP_ID_WHITEBOX, SceneGroupKind};
 use crate::scene_list::scanner::{SceneIndexEntry, format_bytes_short};
@@ -87,31 +88,36 @@ pub fn draw_scene_list_panel(
         ui.add(
             egui::TextEdit::singleline(&mut state.search)
                 .desired_width(search_w)
-                .hint_text("Search scenes..."),
+                .hint_text(t("scene_list.search_hint") /* Search scenes... */),
         );
         if !state.search.is_empty() && ui.small_button("×").clicked() {
             state.search.clear();
         }
         if ui
-            .add_enabled(!is_playing, egui::Button::new("+ Scene").small())
-            .on_hover_text("Create a new scene from template")
+            .add_enabled(
+                !is_playing,
+                egui::Button::new(t("scene_list.new_scene_btn") /* + Scene */).small(),
+            )
+            .on_hover_text(t("scene_list.new_scene_tip") /* Create a new scene from template */)
             .clicked()
         {
             state.open_new_scene_dialog();
         }
         if ui
-            .small_button("+ Group")
-            .on_hover_text("Create a custom scene group")
+            .small_button(t("scene_list.new_group_btn") /* + Group */)
+            .on_hover_text(t("scene_list.new_group_tip") /* Create a custom scene group */)
             .clicked()
         {
-            let created = state.groups.create_custom_group("New Group");
+            let created = state
+                .groups
+                .create_custom_group(t("scene_list.new_group_default_name") /* New Group */);
             state.save_groups(project_root.as_deref());
             state.collapsed_groups.remove(&created.id);
             state.begin_group_rename(created.id, created.name);
         }
         if ui
             .small_button("↻")
-            .on_hover_text("Rescan project scenes/")
+            .on_hover_text(t("scene_list.rescan_tip") /* Rescan project scenes/ */)
             .clicked()
         {
             state.dirty_rescan = true;
@@ -124,7 +130,10 @@ pub fn draw_scene_list_panel(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         let all_selected = state.group_filter.is_none();
-        if ui.selectable_label(all_selected, "All").clicked() {
+        if ui
+            .selectable_label(all_selected, t("common.all") /* All */)
+            .clicked()
+        {
             state.group_filter = None;
         }
         for g in &groups_desc {
@@ -345,16 +354,26 @@ pub fn draw_scene_list_panel(
                         } else {
                             NewSceneTemplate::BasicLitStage
                         };
-                        if ui.button("New Scene in This Group...").clicked() {
+                        if ui
+                            .button(t("scene_list.new_scene_in_group") /* New Scene in This Group... */)
+                            .clicked()
+                        {
                             new_scene_for_group = Some((g.id.clone(), default_tpl));
                             ui.close_menu();
                         }
                     }
-                    if ui.button("Rename Group").clicked() {
+                    if ui
+                        .button(t("scene_list.rename_group") /* Rename Group */)
+                        .clicked()
+                    {
                         state.begin_group_rename(g.id.clone(), g.name.clone());
                         ui.close_menu();
                     }
-                    if g.deletable && ui.button("Delete Group").clicked() {
+                    if g.deletable
+                        && ui
+                            .button(t("scene_list.delete_group") /* Delete Group */)
+                            .clicked()
+                    {
                         group_to_delete = Some(g.id.clone());
                         ui.close_menu();
                     }
@@ -369,7 +388,7 @@ pub fn draw_scene_list_panel(
                     ui.horizontal(|ui| {
                         ui.add_space(28.0);
                         ui.label(
-                            egui::RichText::new("Empty — drag a scene here or right-click to add")
+                            egui::RichText::new(t("scene_list.empty_group_hint") /* Empty — drag a scene here or right-click to add */)
                                 .size(10.0)
                                 .italics()
                                 .color(theme::TEXT_MUTED),
@@ -452,9 +471,17 @@ pub fn draw_scene_list_panel(
                     // Right-side status badges (format / open / active / dirty)
                     let mut right_cursor = row_rect.right() - 6.0;
                     let badge_text = if is_active {
-                        if is_dirty { "ACTIVE *" } else { "ACTIVE" }
+                        if is_dirty {
+                            t("scene_list.badge.active_dirty") /* ACTIVE * */
+                        } else {
+                            t("scene_list.badge.active") /* ACTIVE */
+                        }
                     } else if is_open_bg {
-                        if is_dirty { "OPEN *" } else { "OPEN" }
+                        if is_dirty {
+                            t("scene_list.badge.open_dirty") /* OPEN * */
+                        } else {
+                            t("scene_list.badge.open") /* OPEN */
+                        }
                     } else {
                         entry.format_badge
                     };
@@ -557,15 +584,12 @@ pub fn draw_scene_list_panel(
                     // Hover tooltip + context menu
                     let size_str = format_bytes_short(entry.size_bytes);
                     let tip = if size_str.is_empty() {
-                        format!(
-                            "{}\nDouble-click to open (multi-scene) • Drag onto a group to move",
-                            entry.rel_path
-                        )
+                        tf("scene_list.row_tip_no_size", &[("path", &entry.rel_path)]) /* {path}\nDouble-click to open (multi-scene) • Drag onto a group to move */
                     } else {
-                        format!(
-                            "{} ({size_str})\nDouble-click to open (multi-scene) • Drag onto a group to move",
-                            entry.rel_path
-                        )
+                        tf(
+                            "scene_list.row_tip_with_size",
+                            &[("path", &entry.rel_path), ("size", &size_str)],
+                        ) /* {path} ({size})\nDouble-click to open (multi-scene) • Drag onto a group to move */
                     };
 
                     row_resp.on_hover_text(tip).context_menu(|ui| {
@@ -579,9 +603,9 @@ pub fn draw_scene_list_panel(
 
                         if !is_playing {
                             let open_label = if open_match.is_some() {
-                                "Switch to Open Scene"
+                                t("scene_list.switch_to_open") /* Switch to Open Scene */
                             } else {
-                                "Open Scene (Add Card)"
+                                t("scene_list.open_scene_add_card") /* Open Scene (Add Card) */
                             };
                             if ui.button(open_label).clicked() {
                                 dispatch_open_scene_entry(
@@ -594,7 +618,11 @@ pub fn draw_scene_list_panel(
                                 );
                                 ui.close_menu();
                             }
-                            if !is_active && ui.button("Replace Active Scene").clicked() {
+                            if !is_active
+                                && ui
+                                    .button(t("scene_list.replace_active_scene") /* Replace Active Scene */)
+                                    .clicked()
+                            {
                                 dispatch_open_scene_entry(
                                     &entry,
                                     true,
@@ -608,12 +636,12 @@ pub fn draw_scene_list_panel(
                             ui.separator();
                         }
 
-                        if ui.button("Rename (F2)").clicked() {
+                        if ui.button(t("outliner.rename_f2") /* Rename (F2) */).clicked() {
                             state.begin_scene_rename(scene_key.clone(), display_name.clone());
                             ui.close_menu();
                         }
 
-                        ui.menu_button("Move to Group", |ui| {
+                        ui.menu_button(t("scene_list.move_to_group") /* Move to Group */, |ui| {
                             for target_g in &groups_desc {
                                 let cur = target_g.id == g.id;
                                 if ui.selectable_label(cur, &target_g.name).clicked() {
@@ -625,7 +653,10 @@ pub fn draw_scene_list_panel(
                         });
 
                         if entry.abs_path.is_some() && !is_playing {
-                            if ui.button("Duplicate Scene...").clicked() {
+                            if ui
+                                .button(t("scene_list.duplicate_scene") /* Duplicate Scene... */)
+                                .clicked()
+                            {
                                 state.duplicate_name = format!("{}_copy", entry.stem);
                                 state.duplicate_source = Some(entry.clone());
                                 ui.close_menu();
@@ -633,7 +664,10 @@ pub fn draw_scene_list_panel(
                         }
 
                         if !entry.res_uri.is_empty() && entry.res_uri.starts_with("res://") {
-                            if ui.button("Set as Startup Scene").clicked() {
+                            if ui
+                                .button(t("scene_list.set_startup_scene") /* Set as Startup Scene */)
+                                .clicked()
+                            {
                                 actions.set_startup_scene_uri = Some(entry.res_uri.clone());
                                 ui.close_menu();
                             }
@@ -643,7 +677,7 @@ pub fn draw_scene_list_panel(
                             ui.separator();
                             if ui
                                 .button(
-                                    egui::RichText::new("Delete Scene File...")
+                                    egui::RichText::new(t("scene_list.delete_scene_file") /* Delete Scene File... */)
                                         .color(Color32::from_rgb(235, 96, 96)),
                                 )
                                 .clicked()
@@ -706,9 +740,10 @@ pub fn draw_scene_list_panel(
                 state.group_filter = None;
             }
             state.save_groups(project_root.as_deref());
-            actions.status_message = Some(format!(
-                "Deleted group '{deleted_name}' (scenes moved back to '{GROUP_ID_DEFAULT}')"
-            ));
+            actions.status_message = Some(tf(
+                "scene_list.status.deleted_group",
+                &[("name", &deleted_name), ("default_group", &GROUP_ID_DEFAULT)],
+            ) /* Deleted group '{name}' (scenes moved back to '{default_group}') */);
         }
     }
 }

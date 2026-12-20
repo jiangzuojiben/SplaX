@@ -5,6 +5,7 @@
 //! active loading step, and a hairline bottom progress bar.
 
 use egui::{Color32, Mesh, Rect, pos2, vec2};
+use engine_editor::i18n::t;
 use engine_gpu::context::GpuContext;
 use std::sync::Arc;
 use std::time::Instant;
@@ -82,12 +83,12 @@ impl SplashStage {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::GpuAndWindow => "Initializing WebGPU...",
-            Self::ProjectAndVfs => "Loading project & VFS...",
-            Self::RendererAndScene => "Compiling pipelines & scene...",
-            Self::ScriptsAndIpc => "Loading Luau VM & IPC...",
-            Self::WorkspaceAndUi => "Preparing workspace...",
-            Self::Ready => "Ready",
+            Self::GpuAndWindow => t("studio.splash.gpu_and_window") /* Initializing WebGPU... */,
+            Self::ProjectAndVfs => t("studio.splash.project_and_vfs") /* Loading project & VFS... */,
+            Self::RendererAndScene => t("studio.splash.renderer_and_scene") /* Compiling pipelines & scene... */,
+            Self::ScriptsAndIpc => t("studio.splash.scripts_and_ipc") /* Loading Luau VM & IPC... */,
+            Self::WorkspaceAndUi => t("studio.splash.workspace_and_ui") /* Preparing workspace... */,
+            Self::Ready => t("studio.splash.ready") /* Ready */,
         }
     }
 }

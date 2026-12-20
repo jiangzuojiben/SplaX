@@ -2,6 +2,7 @@
 //! Translate axes/planes, Rotate rings, Scale axes/uniform handle, snapping, and Spline knot drag.
 
 use crate::gizmos::drawer::{Projector, draw_arrow_2d};
+use crate::i18n::t;
 use engine_command::command::EngineCommand;
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_ecs::components::{EntityId, GlobalTransform, Name, Parent, Transform};
@@ -19,9 +20,9 @@ pub enum GizmoMode {
 impl GizmoMode {
     pub fn label(self) -> &'static str {
         match self {
-            GizmoMode::Translate => "Move (W)",
-            GizmoMode::Rotate => "Rotate (E)",
-            GizmoMode::Scale => "Scale (R)",
+            GizmoMode::Translate => t("gizmo.mode.move_w") /* Move (W) */,
+            GizmoMode::Rotate => t("gizmo.mode.rotate_e") /* Rotate (E) */,
+            GizmoMode::Scale => t("gizmo.mode.scale_r") /* Scale (R) */,
         }
     }
 }
@@ -36,8 +37,8 @@ pub enum GizmoSpace {
 impl GizmoSpace {
     pub fn label(self) -> &'static str {
         match self {
-            GizmoSpace::World => "World",
-            GizmoSpace::Local => "Local",
+            GizmoSpace::World => t("gizmo.space.world") /* World */,
+            GizmoSpace::Local => t("gizmo.space.local") /* Local */,
         }
     }
 

@@ -3,6 +3,7 @@
 
 use crate::actor_catalog::actor_catalog;
 use crate::gizmos::GizmoSystem;
+use crate::i18n::{t, tf};
 use crate::theme;
 use crate::viewport_tools::icons_local::{RailIcon, paint_rail_icon};
 use crate::viewport_tools::overlay::draw_ray_target_preview;
@@ -174,9 +175,9 @@ pub fn draw_and_interact_level_rail(
 
                     // Collapse / expand rail button
                     let collapse_tip = if state.collapsed {
-                        "Expand Level-Design Tool Rail"
+                        t("level_tools.expand_rail") /* Expand Level-Design Tool Rail */
                     } else {
-                        "Collapse Level-Design Tool Rail"
+                        t("level_tools.collapse_rail") /* Collapse Level-Design Tool Rail */
                     };
                     let (cr, cresp) = ui.allocate_exact_size(vec2(18.0, 14.0), Sense::click());
                     if cresp.hovered() {
@@ -214,7 +215,7 @@ pub fn draw_and_interact_level_rail(
                         ray_place_on,
                         has_sel,
                         Color32::from_rgb(76, 196, 255),
-                        "Raycast Snap Place (Ctrl+W: snap to cursor now; click to toggle continuous Ray-Place)",
+                        t("level_tools.ray_place_tip") /* Raycast Snap Place (Ctrl+W: snap to cursor now; click to toggle continuous Ray-Place) */,
                     )
                     .clicked()
                     {
@@ -234,7 +235,7 @@ pub fn draw_and_interact_level_rail(
                         stamp_on,
                         stamp_enabled,
                         Color32::from_rgb(82, 224, 152),
-                        "Ray Stamp Brush — Left-click viewport to stamp clones of selected entity or chosen Actor template (Ctrl+Shift+W: instant ray-clone)",
+                        t("level_tools.ray_stamp_tip") /* Ray Stamp Brush — Left-click viewport to stamp clones of selected entity or chosen Actor template (Ctrl+Shift+W: instant ray-clone) */,
                     )
                     .clicked()
                     {
@@ -255,7 +256,7 @@ pub fn draw_and_interact_level_rail(
                         false,
                         has_sel,
                         theme::ACCENT_BLUE,
-                        "Drop to Surface (End) — snaps entity bottom flush onto surface underneath",
+                        t("level_tools.snap_ground_tip") /* Drop to Surface (End) — snaps entity bottom flush onto surface underneath */,
                     )
                     .clicked()
                     {
@@ -276,17 +277,17 @@ pub fn draw_and_interact_level_rail(
                         state.align_normal,
                         true,
                         Color32::from_rgb(95, 210, 255),
-                        "Align to Surface Normal — tilt entity +Y to match hit slope normal",
+                        t("level_tools.align_normal_tip") /* Align to Surface Normal — tilt entity +Y to match hit slope normal */,
                     )
                     .clicked()
                     {
                         state.align_normal = !state.align_normal;
                     }
 
-                    let snap_tip = format!(
-                        "Toggle Grid Snap ({:.2}m) — Shift+Click to snap selected entity to grid now",
-                        gizmos.snap.grid_step
-                    );
+                    let snap_tip = tf(
+                        "level_tools.grid_snap_tip",
+                        &[("step", &format!("{:.2}", gizmos.snap.grid_step))],
+                    ) /* Toggle Grid Snap ({step}m) — Shift+Click to snap selected entity to grid now */;
                     if rail_icon_button(
                         ui,
                         RailIcon::Magnet,
@@ -320,7 +321,7 @@ pub fn draw_and_interact_level_rail(
                         false,
                         has_sel,
                         theme::ACCENT_BLUE,
-                        "Level Upright (Pitch/Roll = 0°; Shift+Click resets full rotation)",
+                        t("level_tools.level_upright_tip") /* Level Upright (Pitch/Roll = 0°; Shift+Click resets full rotation) */,
                     )
                     .clicked()
                     {
@@ -341,7 +342,7 @@ pub fn draw_and_interact_level_rail(
                         false,
                         has_sel,
                         Color32::from_rgb(198, 138, 255),
-                        "Randomize Natural Variation (Yaw + Scale Jitter + Optional Tilt)",
+                        t("level_tools.randomize_tip") /* Randomize Natural Variation (Yaw + Scale Jitter + Optional Tilt) */,
                     )
                     .clicked()
                     {
@@ -365,7 +366,7 @@ pub fn draw_and_interact_level_rail(
                         state.drawer_open,
                         true,
                         theme::ACCENT_BLUE,
-                        "Open / Close Level-Design Tool Options Drawer",
+                        t("level_tools.drawer_tip") /* Open / Close Level-Design Tool Options Drawer */,
                     )
                     .clicked()
                     {
@@ -410,7 +411,7 @@ pub fn draw_and_interact_level_rail(
                             Color32::from_rgb(76, 196, 255),
                         );
                         ui.label(
-                            egui::RichText::new("Level-Design Tools")
+                            egui::RichText::new(t("level_tools.drawer_title") /* Level-Design Tools */)
                                 .strong()
                                 .size(12.0),
                         );
@@ -421,11 +422,11 @@ pub fn draw_and_interact_level_rail(
                     let current_brush_label = state
                         .active_place_template_id
                         .and_then(find_actor_template)
-                        .map(|tmpl| tmpl.label)
-                        .unwrap_or("Selected Entity");
+                        .map(|tmpl| tmpl.display_label())
+                        .unwrap_or(t("level_tools.selected_entity") /* Selected Entity */);
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Stamp Source")
+                            egui::RichText::new(t("level_tools.stamp_source") /* Stamp Source */)
                                 .size(10.5)
                                 .color(theme::TEXT_SECONDARY),
                         );
@@ -436,7 +437,7 @@ pub fn draw_and_interact_level_rail(
                                 if ui
                                     .selectable_label(
                                         state.active_place_template_id.is_none(),
-                                        "Selected Entity",
+                                        t("level_tools.selected_entity") /* Selected Entity */,
                                     )
                                     .clicked()
                                 {
@@ -446,13 +447,13 @@ pub fn draw_and_interact_level_rail(
                                 for tmpl in actor_catalog() {
                                     let is_sel =
                                         state.active_place_template_id == Some(tmpl.id);
-                                    if ui.selectable_label(is_sel, tmpl.label).clicked() {
+                                    if ui.selectable_label(is_sel, tmpl.display_label()).clicked() {
                                         state.set_stamp_template(tmpl.id);
                                         out.request_select_gizmo_tab = true;
-                                        out.status_message = Some(format!(
-                                            "Ray Stamp Brush set to '{}' — click in Viewport to place (RMB / Esc to exit)",
-                                            tmpl.label
-                                        ));
+                                        out.status_message = Some(tf(
+                                            "level_tools.status_brush_selected",
+                                            &[("name", &tmpl.display_label())],
+                                        ) /* Ray Stamp Brush set to '{name}' — click in Viewport to place (RMB / Esc to exit) */);
                                     }
                                 }
                             });
@@ -461,7 +462,7 @@ pub fn draw_and_interact_level_rail(
 
                     // Rotation step selector + 180° flip
                     ui.label(
-                        egui::RichText::new("Rotation Step ([ / ])")
+                        egui::RichText::new(t("level_tools.rot_step_label") /* Rotation Step ([ / ]) */)
                             .size(10.5)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -475,7 +476,7 @@ pub fn draw_and_interact_level_rail(
                         }
                         if ui
                             .add_enabled(has_sel, egui::Button::new("180°").small())
-                            .on_hover_text("Flip Selected 180° around Y")
+                            .on_hover_text(t("level_tools.flip_180_tip") /* Flip Selected 180° around Y */)
                             .clicked()
                         {
                             if let Some(eid) = selected_entity {
@@ -488,7 +489,7 @@ pub fn draw_and_interact_level_rail(
 
                     // Scale step selector + 1× reset + keep bottom grounded
                     ui.label(
-                        egui::RichText::new("Scale Step (- / =)")
+                        egui::RichText::new(t("level_tools.scale_step_label") /* Scale Step (- / =) */)
                             .size(10.5)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -502,7 +503,7 @@ pub fn draw_and_interact_level_rail(
                         }
                         if ui
                             .add_enabled(has_sel, egui::Button::new("1×").small())
-                            .on_hover_text("Reset Scale to (1, 1, 1)")
+                            .on_hover_text(t("level_tools.reset_scale_tip") /* Reset Scale to (1, 1, 1) */)
                             .clicked()
                         {
                             if let Some(eid) = selected_entity {
@@ -516,13 +517,16 @@ pub fn draw_and_interact_level_rail(
                             }
                         }
                     });
-                    ui.checkbox(&mut state.keep_bottom_on_scale, "Anchor bottom when scaling");
+                    ui.checkbox(
+                        &mut state.keep_bottom_on_scale,
+                        t("level_tools.keep_bottom_on_scale") /* Anchor bottom when scaling */,
+                    );
                     ui.add_space(4.0);
 
                     // Surface snapping offset & Grid step
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Surface Offset")
+                            egui::RichText::new(t("level_tools.surface_offset") /* Surface Offset */)
                                 .size(10.5)
                                 .color(theme::TEXT_SECONDARY),
                         );
@@ -537,7 +541,7 @@ pub fn draw_and_interact_level_rail(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         ui.label(
-                            egui::RichText::new("Grid")
+                            egui::RichText::new(t("level_tools.grid_step") /* Grid */)
                                 .size(10.5)
                                 .color(theme::TEXT_SECONDARY),
                         );
@@ -553,15 +557,21 @@ pub fn draw_and_interact_level_rail(
 
                     // Natural scatter / randomize settings
                     ui.label(
-                        egui::RichText::new("Random / Stamp Variation")
+                        egui::RichText::new(t("level_tools.variation_header") /* Random / Stamp Variation */)
                             .size(10.5)
                             .color(theme::TEXT_SECONDARY),
                     );
-                    ui.checkbox(&mut state.stamp_randomize, "Auto-randomize on Stamp");
-                    ui.checkbox(&mut state.random_yaw, "Random Yaw (0°..360°)");
+                    ui.checkbox(
+                        &mut state.stamp_randomize,
+                        t("level_tools.stamp_randomize") /* Auto-randomize on Stamp */,
+                    );
+                    ui.checkbox(
+                        &mut state.random_yaw,
+                        t("level_tools.random_yaw") /* Random Yaw (0°..360°) */,
+                    );
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Scale Jitter")
+                            egui::RichText::new(t("level_tools.scale_jitter") /* Scale Jitter */)
                                 .size(10.5)
                                 .color(theme::TEXT_SECONDARY),
                         );
@@ -581,7 +591,7 @@ pub fn draw_and_interact_level_rail(
                     });
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Organic Tilt")
+                            egui::RichText::new(t("level_tools.tilt_jitter") /* Organic Tilt */)
                                 .size(10.5)
                                 .color(theme::TEXT_SECONDARY),
                         );
@@ -599,7 +609,10 @@ pub fn draw_and_interact_level_rail(
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if ui
-                            .add_enabled(has_sel, egui::Button::new("Snap Grid").small())
+                            .add_enabled(
+                                has_sel,
+                                egui::Button::new(t("level_tools.snap_grid_now") /* Snap Grid */).small(),
+                            )
                             .clicked()
                         {
                             if let Some(eid) = selected_entity {
@@ -612,7 +625,10 @@ pub fn draw_and_interact_level_rail(
                             }
                         }
                         if ui
-                            .add_enabled(has_sel, egui::Button::new("Reset Rot").small())
+                            .add_enabled(
+                                has_sel,
+                                egui::Button::new(t("level_tools.reset_rot_btn") /* Reset Rot */).small(),
+                            )
                             .clicked()
                         {
                             if let Some(eid) = selected_entity {
@@ -629,7 +645,7 @@ pub fn draw_and_interact_level_rail(
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(
-                            "Ctrl+W Ray · Ctrl+Shift+W Clone · End Drop · [/] Yaw · -/= Scale",
+                            t("level_tools.hotkeys_hint") /* Ctrl+W Ray · Ctrl+Shift+W Clone · End Drop · [/] Yaw · -/= Scale */,
                         )
                         .size(9.5)
                         .color(theme::TEXT_MUTED),
@@ -825,11 +841,11 @@ pub fn draw_and_interact_level_rail(
                 let (accent, badge) = match state.active_mode {
                     LevelToolMode::RayPlace => (
                         Color32::from_rgb(76, 196, 255),
-                        "Ray Snap (LMB / RMB exit)",
+                        t("level_tools.mode_ray_place_badge") /* Ray Snap (LMB / RMB exit) */,
                     ),
                     LevelToolMode::RayStamp => (
                         Color32::from_rgb(82, 224, 152),
-                        "Ray Stamp (LMB / RMB exit)",
+                        t("level_tools.mode_ray_stamp_badge") /* Ray Stamp (LMB / RMB exit) */,
                     ),
                     LevelToolMode::None => (theme::ACCENT_BLUE, ""),
                 };

@@ -1,5 +1,6 @@
 pub mod components_ui;
 
+use crate::i18n::{UiLanguage, t, t_lang, tf};
 use engine_anim::{AnimInspectSnapshot, AnimPlayerComp, SkeletonComp};
 use engine_assets::codecs::{AssetFormat, GltfExportMode};
 use engine_audio::{
@@ -216,14 +217,35 @@ impl ComponentCategory {
 
     pub fn label(self) -> &'static str {
         match self {
-            ComponentCategory::RenderingGeometry => "Rendering & Geometry",
-            ComponentCategory::LightingAtmosphere => "Lighting & Atmosphere",
-            ComponentCategory::PhysicsDestruction => "Physics & Destruction",
-            ComponentCategory::TerrainWorld => "Terrain & World",
-            ComponentCategory::GameplayAi => "Gameplay & AI",
-            ComponentCategory::Audio => "Audio",
-            ComponentCategory::VfxCurvesCinematics => "VFX, Curves & Cinematics",
-            ComponentCategory::UiInputScripting => "UI, Input & Scripting",
+            ComponentCategory::RenderingGeometry => t("inspector.cat.rendering_geometry") /* Rendering & Geometry */,
+            ComponentCategory::LightingAtmosphere => t("inspector.cat.lighting_atmosphere") /* Lighting & Atmosphere */,
+            ComponentCategory::PhysicsDestruction => t("inspector.cat.physics_destruction") /* Physics & Destruction */,
+            ComponentCategory::TerrainWorld => t("inspector.cat.terrain_world") /* Terrain & World */,
+            ComponentCategory::GameplayAi => t("inspector.cat.gameplay_ai") /* Gameplay & AI */,
+            ComponentCategory::Audio => t("inspector.cat.audio") /* Audio */,
+            ComponentCategory::VfxCurvesCinematics => {
+                t("inspector.cat.vfx_curves_cinematics") /* VFX, Curves & Cinematics */
+            }
+            ComponentCategory::UiInputScripting => {
+                t("inspector.cat.ui_input_scripting") /* UI, Input & Scripting */
+            }
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            ComponentCategory::RenderingGeometry => t_lang(UiLanguage::EnUs, "inspector.cat.rendering_geometry") /* Rendering & Geometry */,
+            ComponentCategory::LightingAtmosphere => t_lang(UiLanguage::EnUs, "inspector.cat.lighting_atmosphere") /* Lighting & Atmosphere */,
+            ComponentCategory::PhysicsDestruction => t_lang(UiLanguage::EnUs, "inspector.cat.physics_destruction") /* Physics & Destruction */,
+            ComponentCategory::TerrainWorld => t_lang(UiLanguage::EnUs, "inspector.cat.terrain_world") /* Terrain & World */,
+            ComponentCategory::GameplayAi => t_lang(UiLanguage::EnUs, "inspector.cat.gameplay_ai") /* Gameplay & AI */,
+            ComponentCategory::Audio => t_lang(UiLanguage::EnUs, "inspector.cat.audio") /* Audio */,
+            ComponentCategory::VfxCurvesCinematics => {
+                t_lang(UiLanguage::EnUs, "inspector.cat.vfx_curves_cinematics") /* VFX, Curves & Cinematics */
+            }
+            ComponentCategory::UiInputScripting => {
+                t_lang(UiLanguage::EnUs, "inspector.cat.ui_input_scripting") /* UI, Input & Scripting */
+            }
         }
     }
 
@@ -316,6 +338,35 @@ pub fn component_category(type_id: &str) -> ComponentCategory {
     }
 }
 
+/// Localized display title for any registered `ComponentInspector`.
+/// Maps inspector-specific aliases (`splat_asset_ref`, `procedural_sdf`, etc.) to canonical
+/// ECS component IDs handled by `crate::i18n::component_display_title`.
+fn inspector_display_title(insp: &dyn ComponentInspector) -> &'static str {
+    let type_id = insp.type_id();
+    if type_id == "transform" {
+        return t("inspector.header.transform") /* Transform */;
+    }
+    let canonical = match type_id {
+        "splat_asset_ref" => "splat_asset",
+        "procedural_sdf" => "sdf",
+        "pixel_material" => "material",
+        "cloth_sheet" => "cloth",
+        "procedural_anim" => "anim",
+        other => other,
+    };
+    crate::i18n::component_display_title(canonical, insp.title())
+}
+
+fn inspector_matches_query(insp: &dyn ComponentInspector, query_lower: &str) -> bool {
+    let cat = component_category(insp.type_id());
+    let display_title = inspector_display_title(insp);
+    display_title.to_lowercase().contains(query_lower)
+        || insp.title().to_ascii_lowercase().contains(query_lower)
+        || insp.type_id().to_ascii_lowercase().contains(query_lower)
+        || cat.label().to_lowercase().contains(query_lower)
+        || cat.label_en().to_ascii_lowercase().contains(query_lower)
+}
+
 /// Draw the full UE5-style Entity Details panel
 /// (Header + Search Bar + Tags/Parent + Categorized Component Cards + `+ Add Component`).
 pub fn draw_entity_inspector(
@@ -333,8 +384,8 @@ pub fn draw_entity_inspector(
     let Some(sel_id) = *selected_entity else {
         ui.vertical_centered(|ui| {
             ui.add_space(16.0);
-            ui.label("Select an entity in Hierarchy or click inside the Viewport.");
-            ui.small("Tip: Use [+ Add Component] to assemble SDF, MPM, Light, Camera, GAS, or Luau Script nodes.");
+            ui.label(t("inspector.header.select_entity_hierarchy_click_inside") /* Select an entity in Hierarchy or click inside the Viewport. */);
+            ui.small(t("inspector.header.tip_use_add_component_assemble") /* Tip: Use [+ Add Component] to assemble SDF, MPM, Light, Camera, GAS, or Luau Script nodes. */);
         });
         return;
     };
@@ -576,7 +627,7 @@ pub fn draw_entity_inspector(
                             );
                             ui.colored_label(
                                 crate::theme::PLAY_GREEN,
-                                "PLAY MODE — Inspecting live simulation (Stop to edit)",
+                                t("inspector.header.play_mode_inspecting_live_simulation") /* PLAY MODE — Inspecting live simulation (Stop to edit) */,
                             );
                         });
                     });
@@ -595,7 +646,7 @@ pub fn draw_entity_inspector(
                             let mut active = bp.active;
                             let active_resp = ui
                                 .checkbox(&mut active, "")
-                                .on_hover_text("Toggle Node Active (cascades to children)");
+                                .on_hover_text(t("inspector.header.toggle_node_active_cascades_children") /* Toggle Node Active (cascades to children) */);
                             if !is_playing && active_resp.changed() {
                                 commands_out.push((
                                     EngineCommand::PatchEntity {
@@ -647,7 +698,7 @@ pub fn draw_entity_inspector(
                                         crate::theme::ERROR_RED,
                                         20.0,
                                     )
-                                    .on_hover_text("Delete Entity (Del)")
+                                    .on_hover_text(t("inspector.header.delete_entity_del") /* Delete Entity (Del) */)
                                     .clicked()
                                 {
                                     commands_out
@@ -656,8 +707,8 @@ pub fn draw_entity_inspector(
                                 }
                                 if !is_playing
                                     && ui
-                                        .small_button("Dup")
-                                        .on_hover_text("Duplicate Entity (Ctrl+D)")
+                                        .small_button(t("inspector.header.dup") /* Dup */)
+                                        .on_hover_text(t("inspector.header.duplicate_entity_ctrl_d") /* Duplicate Entity (Ctrl+D) */)
                                         .clicked()
                                 {
                                     let mut dup = bp.clone();
@@ -683,12 +734,12 @@ pub fn draw_entity_inspector(
                     if bp.active && !active_in_hierarchy {
                         ui.colored_label(
                             crate::theme::PAUSE_AMBER,
-                            "Inactive in hierarchy (an ancestor node is disabled)",
+                            t("inspector.header.inactive_hierarchy_ancestor_node_disabled") /* Inactive in hierarchy (an ancestor node is disabled) */,
                         );
                     } else if !bp.active {
                         ui.colored_label(
                             crate::theme::TEXT_MUTED,
-                            "Node is disabled (excluded from baking, raycast & MPM physics)",
+                            t("inspector.header.node_disabled_excluded_from_baking") /* Node is disabled (excluded from baking, raycast & MPM physics) */,
                         );
                     }
 
@@ -698,10 +749,11 @@ pub fn draw_entity_inspector(
                         // Parent selector (cycle-safe!)
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("Parent")
+                                egui::RichText::new(t("inspector.header.parent") /* Parent */)
                                     .size(11.5)
                                     .color(crate::theme::TEXT_MUTED),
                             );
+                            let root_label = t("inspector.header.root") /* (Root) */;
                             let parent_label = match bp.parent {
                                 Some(pid) => world
                                     .hecs_entity(pid)
@@ -713,7 +765,7 @@ pub fn draw_entity_inspector(
                                             .map(|n| format!("#{} {}", pid.0, n.0))
                                     })
                                     .unwrap_or_else(|| format!("#{}", pid.0)),
-                                None => "(Root)".to_string(),
+                                None => root_label.to_string(),
                             };
                             let mut next_parent: Option<Option<EntityId>> = None;
                             egui::ComboBox::from_id_salt(("parent_combo", sel_id.0))
@@ -721,7 +773,7 @@ pub fn draw_entity_inspector(
                                 .width(175.0)
                                 .show_ui(ui, |ui| {
                                     if ui
-                                        .selectable_label(bp.parent.is_none(), "(Root)")
+                                        .selectable_label(bp.parent.is_none(), root_label)
                                         .clicked()
                                         && bp.parent.is_some()
                                     {
@@ -766,7 +818,7 @@ pub fn draw_entity_inspector(
                         // Tags bar (editable pills)
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                egui::RichText::new("Tags")
+                                egui::RichText::new(t("inspector.header.tags") /* Tags */)
                                     .size(11.5)
                                     .color(crate::theme::TEXT_MUTED),
                             );
@@ -774,7 +826,7 @@ pub fn draw_entity_inspector(
                             for (idx, tag) in bp.tags.iter().enumerate() {
                                 if ui
                                     .small_button(format!("{tag} x"))
-                                    .on_hover_text("Click to remove tag")
+                                    .on_hover_text(t("inspector.header.click_to_remove_tag") /* Click to remove tag */)
                                     .clicked()
                                 {
                                     remove_idx = Some(idx);
@@ -798,7 +850,7 @@ pub fn draw_entity_inspector(
                             }
                             let tag_resp = ui.add(
                                 egui::TextEdit::singleline(&mut ui_state.new_tag_draft)
-                                    .hint_text("+ tag")
+                                    .hint_text(t("inspector.header.tag") /* + tag */)
                                     .desired_width(64.0),
                             );
                             let add_clicked = ui.small_button("+").clicked();
@@ -851,13 +903,13 @@ pub fn draw_entity_inspector(
                 let search_w = (ui.available_width() - if !is_playing { 92.0 } else { 24.0 }).max(70.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut ui_state.component_search)
-                        .hint_text("Search Details...")
+                        .hint_text(t("inspector.header.search_details") /* Search Details... */)
                         .desired_width(search_w),
                 );
                 if !ui_state.component_search.is_empty()
                     && ui
                         .small_button("x")
-                        .on_hover_text("Clear search")
+                        .on_hover_text(t("common.clear_search") /* Clear search */)
                         .clicked()
                 {
                     ui_state.component_search.clear();
@@ -867,7 +919,7 @@ pub fn draw_entity_inspector(
                 if !is_playing && !missing_components.is_empty() {
                     let next_kind = (world.entity_count() as u16 + 20).min(60000);
                     ui.menu_button(
-                        egui::RichText::new("+ Add")
+                        egui::RichText::new(t("common.add") /* + Add */)
                             .strong()
                             .color(crate::theme::PLAY_GREEN),
                         |ui| {
@@ -888,21 +940,15 @@ pub fn draw_entity_inspector(
             ui.add_space(5.0);
 
             // ── 2. Modular Component Cards (UE5 color-accented, vector-icon headers) ──
-            let filter_q = ui_state.component_search.trim().to_ascii_lowercase();
+            let filter_q = ui_state.component_search.trim().to_lowercase();
             let mut shown_cards = 0usize;
 
             for insp in inspectors {
                 if !insp.is_present(&bp) {
                     continue;
                 }
-                if !filter_q.is_empty() {
-                    let cat_label = component_category(insp.type_id()).label().to_ascii_lowercase();
-                    if !insp.title().to_ascii_lowercase().contains(&filter_q)
-                        && !insp.type_id().to_ascii_lowercase().contains(&filter_q)
-                        && !cat_label.contains(&filter_q)
-                    {
-                        continue;
-                    }
+                if !filter_q.is_empty() && !inspector_matches_query(insp.as_ref(), &filter_q) {
+                    continue;
                 }
                 shown_cards += 1;
 
@@ -910,6 +956,7 @@ pub fn draw_entity_inspector(
                 let mut edit_out = ComponentEditOut::default();
                 let (icon_kind, accent_color) =
                     crate::icons::component_icon_and_color(insp.type_id());
+                let display_title = inspector_display_title(insp.as_ref());
 
                 let frame_resp = egui::Frame::new()
                     .fill(crate::theme::BG_CARD)
@@ -941,7 +988,7 @@ pub fn draw_entity_inspector(
                                     )
                                     .frame(false),
                                 )
-                                .on_hover_text("Expand / Collapse")
+                                .on_hover_text(t("inspector.header.expand_collapse") /* Expand / Collapse */)
                                 .clicked()
                             {
                                 state.toggle(ui);
@@ -950,7 +997,7 @@ pub fn draw_entity_inspector(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new(insp.title())
+                                        egui::RichText::new(display_title)
                                             .strong()
                                             .color(crate::theme::TEXT_PRIMARY),
                                     )
@@ -973,7 +1020,7 @@ pub fn draw_entity_inspector(
                                             )
                                             .frame(false),
                                         )
-                                        .on_hover_text(format!("Remove {}", insp.title()))
+                                        .on_hover_text(tf("inspector.header.remove_display_title", &[("display_title", &display_title)]) /* Remove {display_title} */)
                                         .clicked()
                                 {
                                     remove_clicked = true;
@@ -1025,8 +1072,8 @@ pub fn draw_entity_inspector(
                 ui.vertical_centered(|ui| {
                     ui.add_space(12.0);
                     ui.label(
-                        egui::RichText::new(format!("No components match \"{}\"", filter_q))
-                            .color(crate::theme::TEXT_MUTED),
+                        egui::RichText::new(tf("inspector.header.no_components_match_filter_q", &[("filter_q", &filter_q)]) /* No components match "{filter_q}" */)
+                        .color(crate::theme::TEXT_MUTED),
                     );
                 });
             }
@@ -1044,7 +1091,7 @@ pub fn draw_entity_inspector(
                 let next_kind = (world.entity_count() as u16 + 20).min(60000);
                 ui.vertical_centered(|ui| {
                     ui.menu_button(
-                        egui::RichText::new("+ Add Component")
+                        egui::RichText::new(t("inspector.header.add_component") /* + Add Component */)
                             .strong()
                             .color(crate::theme::ACCENT_BLUE),
                         |ui| {
@@ -1083,29 +1130,24 @@ fn draw_add_component_menu(
         );
         ui.add(
             egui::TextEdit::singleline(search_buf)
-                .hint_text("Filter components...")
+                .hint_text(t("inspector.header.filter_components") /* Filter components... */)
                 .desired_width(180.0),
         );
     });
     ui.separator();
 
-    let query = search_buf.trim().to_ascii_lowercase();
+    let query = search_buf.trim().to_lowercase();
     if !query.is_empty() {
         let mut matches = 0usize;
         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
             for insp in missing_components {
-                let cat = component_category(insp.type_id());
-                if !insp.title().to_ascii_lowercase().contains(&query)
-                    && !insp.type_id().to_ascii_lowercase().contains(&query)
-                    && !cat.label().to_ascii_lowercase().contains(&query)
-                {
+                if !inspector_matches_query(insp.as_ref(), &query) {
                     continue;
                 }
                 matches += 1;
                 let (icon_kind, color) = crate::icons::component_icon_and_color(insp.type_id());
-                if crate::icons::icon_label_button(ui, icon_kind, color, insp.title(), false)
-                    .clicked()
-                {
+                let title = inspector_display_title(insp.as_ref());
+                if crate::icons::icon_label_button(ui, icon_kind, color, title, false).clicked() {
                     commands_out.push((
                         EngineCommand::PatchEntity {
                             id: sel_id,
@@ -1118,7 +1160,7 @@ fn draw_add_component_menu(
                 }
             }
             if matches == 0 {
-                ui.weak("No matching components");
+                ui.weak(t("inspector.header.no_matching_components") /* No matching components */);
             }
         });
     } else {
@@ -1138,14 +1180,9 @@ fn draw_add_component_menu(
                     for insp in items {
                         let (icon_kind, color) =
                             crate::icons::component_icon_and_color(insp.type_id());
-                        if crate::icons::icon_label_button(
-                            ui,
-                            icon_kind,
-                            color,
-                            insp.title(),
-                            false,
-                        )
-                        .clicked()
+                        let title = inspector_display_title(insp.as_ref());
+                        if crate::icons::icon_label_button(ui, icon_kind, color, title, false)
+                            .clicked()
                         {
                             commands_out.push((
                                 EngineCommand::PatchEntity {

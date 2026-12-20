@@ -1,5 +1,6 @@
 //! Scene lifecycle modals: New Scene Wizard, Unsaved Changes Guard, Duplicate Scene, Delete Scene.
 
+use crate::i18n::{t, tf};
 use crate::scene_list::groups::{GROUP_ID_DEFAULT, SceneGroupKind};
 use crate::scene_list::scanner::sanitize_scene_file_stem;
 use crate::scene_list::templates::NewSceneTemplate;
@@ -37,7 +38,7 @@ pub fn draw_scene_lifecycle_modals(
             state.new_scene_target_group = GROUP_ID_DEFAULT.to_string();
         }
 
-        egui::Window::new("New Scene")
+        egui::Window::new(t("scene_list.dialog.new_scene_title") /* New Scene */)
             .id(egui::Id::new("splax_new_scene_modal"))
             .open(&mut keep_open)
             .collapsible(false)
@@ -49,7 +50,7 @@ pub fn draw_scene_lifecycle_modals(
                     .num_columns(2)
                     .spacing([10.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("Scene Name:");
+                        ui.label(t("scene_list.dialog.scene_name") /* Scene Name: */);
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut state.new_scene_name)
                                 .desired_width(260.0),
@@ -59,7 +60,7 @@ pub fn draw_scene_lifecycle_modals(
                         }
                         ui.end_row();
 
-                        ui.label("Target Group:");
+                        ui.label(t("scene_list.dialog.target_group") /* Target Group: */);
                         let cur_group_label = assignable_groups
                             .iter()
                             .find(|(id, _)| id == &state.new_scene_target_group)
@@ -79,7 +80,7 @@ pub fn draw_scene_lifecycle_modals(
                             });
                         ui.end_row();
 
-                        ui.label("Subfolder (optional):");
+                        ui.label(t("scene_list.dialog.subfolder_optional") /* Subfolder (optional): */);
                         ui.add(
                             egui::TextEdit::singleline(&mut state.new_scene_subfolder)
                                 .desired_width(260.0)
@@ -89,7 +90,7 @@ pub fn draw_scene_lifecycle_modals(
                     });
 
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Scene Template:").strong());
+                ui.label(egui::RichText::new(t("scene_list.dialog.scene_template") /* Scene Template: */).strong());
                 ui.add_space(2.0);
                 for &tpl in NewSceneTemplate::ALL {
                     let selected = state.new_scene_template == tpl;
@@ -129,7 +130,7 @@ pub fn draw_scene_lifecycle_modals(
                 ui.add_space(4.0);
                 ui.checkbox(
                     &mut state.new_scene_save_now,
-                    "Save new .ron scene file to project scenes/ immediately",
+                    t("scene_list.dialog.save_now_checkbox") /* Save new .ron scene file to project scenes/ immediately */,
                 );
 
                 if state.new_scene_save_now {
@@ -144,7 +145,7 @@ pub fn draw_scene_lifecycle_modals(
                         format!("{}/{sub}/{stem}.ron", host.project.manifest.paths.scenes)
                     };
                     ui.label(
-                        egui::RichText::new(format!("Target: {preview_rel}"))
+                        egui::RichText::new(tf("scene_list.dialog.target_preview", &[("path", &preview_rel)]) /* Target: {path} */)
                             .size(10.5)
                             .color(theme::TEXT_MUTED),
                     );
@@ -153,12 +154,12 @@ pub fn draw_scene_lifecycle_modals(
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button(egui::RichText::new("Create Scene").strong())
+                        .button(egui::RichText::new(t("scene_list.dialog.create_scene") /* Create Scene */).strong())
                         .clicked()
                     {
                         create_clicked = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(t("common.cancel") /* Cancel */).clicked() {
                         cancel_clicked = true;
                     }
                 });
@@ -204,9 +205,9 @@ pub fn draw_scene_lifecycle_modals(
         let is_revert = pending.is_revert();
 
         egui::Window::new(if is_revert {
-            "Revert Scene from Disk?"
+            t("scene_list.dialog.revert_title") /* Revert Scene from Disk? */
         } else {
-            "Unsaved Scene Changes"
+            t("scene_list.dialog.unsaved_title") /* Unsaved Scene Changes */
         })
         .id(egui::Id::new("splax_unsaved_scene_guard_modal"))
         .open(&mut keep_open)
@@ -217,17 +218,13 @@ pub fn draw_scene_lifecycle_modals(
         .show(ctx, |ui| {
             let target_desc = pending.summary_label();
             if is_revert {
-                ui.label(format!(
-                    "You have unsaved edits. Are you sure you want to {target_desc}? All unsaved changes will be discarded."
-                ));
+                ui.label(tf("scene_list.dialog.revert_body", &[("action", &target_desc)]) /* You have unsaved edits. Are you sure you want to {action}? All unsaved changes will be discarded. */);
             } else {
-                ui.label(format!(
-                    "There are unsaved changes before you {target_desc}."
-                ));
+                ui.label(tf("scene_list.dialog.unsaved_body", &[("action", &target_desc)]) /* There are unsaved changes before you {action}. */);
                 ui.add_space(3.0);
                 ui.label(
                     egui::RichText::new(
-                        "If saving fails or is cancelled, the current scene will remain open so no edits are lost.",
+                        t("scene_list.dialog.unsaved_safety_hint") /* If saving fails or is cancelled, the current scene will remain open so no edits are lost. */,
                     )
                     .size(10.5)
                     .color(theme::TEXT_MUTED),
@@ -239,7 +236,7 @@ pub fn draw_scene_lifecycle_modals(
                 if !is_revert
                     && ui
                         .button(
-                            egui::RichText::new("Save & Continue")
+                            egui::RichText::new(t("scene_list.dialog.save_and_continue") /* Save & Continue */)
                                 .strong()
                                 .color(theme::ACCENT_BLUE),
                         )
@@ -248,9 +245,9 @@ pub fn draw_scene_lifecycle_modals(
                     save_and_continue = true;
                 }
                 let discard_label = if is_revert {
-                    "Discard Changes & Revert"
+                    t("scene_list.dialog.discard_and_revert") /* Discard Changes & Revert */
                 } else {
-                    "Discard & Continue"
+                    t("scene_list.dialog.discard_and_continue") /* Discard & Continue */
                 };
                 if ui
                     .button(egui::RichText::new(discard_label).color(theme::PAUSE_AMBER))
@@ -258,7 +255,7 @@ pub fn draw_scene_lifecycle_modals(
                 {
                     discard_and_continue = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(t("common.cancel") /* Cancel */).clicked() {
                     cancel = true;
                 }
             });
@@ -281,7 +278,7 @@ pub fn draw_scene_lifecycle_modals(
         let mut do_dup = false;
         let mut cancel = false;
 
-        egui::Window::new("Duplicate Scene")
+        egui::Window::new(t("scene_list.dialog.duplicate_title") /* Duplicate Scene */)
             .id(egui::Id::new("splax_duplicate_scene_modal"))
             .open(&mut keep_open)
             .collapsible(false)
@@ -289,10 +286,10 @@ pub fn draw_scene_lifecycle_modals(
             .default_width(380.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(format!("Source: {}", src.rel_path));
+                ui.label(tf("scene_list.dialog.source_path", &[("path", &src.rel_path)]) /* Source: {path} */);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label("New Name:");
+                    ui.label(t("scene_list.dialog.new_name") /* New Name: */);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut state.duplicate_name)
                             .desired_width(240.0),
@@ -304,10 +301,13 @@ pub fn draw_scene_lifecycle_modals(
                 ui.add_space(8.0);
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(egui::RichText::new("Duplicate").strong()).clicked() {
+                    if ui
+                        .button(egui::RichText::new(t("scene_list.dialog.duplicate_btn") /* Duplicate */).strong())
+                        .clicked()
+                    {
                         do_dup = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(t("common.cancel") /* Cancel */).clicked() {
                         cancel = true;
                     }
                 });
@@ -323,10 +323,10 @@ pub fn draw_scene_lifecycle_modals(
                 let parent = src_path.parent().unwrap_or_else(|| Path::new("."));
                 let dst_path = parent.join(format!("{new_stem}.{ext}"));
                 if dst_path.exists() {
-                    actions.status_message = Some(format!(
-                        "Duplicate failed: '{}' already exists",
-                        dst_path.display()
-                    ));
+                    actions.status_message = Some(tf(
+                        "scene_list.status.duplicate_exists",
+                        &[("path", &dst_path.display())],
+                    ) /* Duplicate failed: '{path}' already exists */);
                 } else {
                     match std::fs::copy(src_path, &dst_path) {
                         Ok(_) => {
@@ -340,17 +340,21 @@ pub fn draw_scene_lifecycle_modals(
                                 }
                             }
                             state.dirty_rescan = true;
-                            actions.status_message =
-                                Some(format!("Duplicated scene -> {}", dst_path.display()));
+                            actions.status_message = Some(tf(
+                                "scene_list.status.duplicated",
+                                &[("path", &dst_path.display())],
+                            ) /* Duplicated scene -> {path} */);
                         }
                         Err(e) => {
-                            actions.status_message = Some(format!("Duplicate failed: {e}"));
+                            actions.status_message =
+                                Some(tf("scene_list.status.duplicate_failed", &[("e", &e)]) /* Duplicate failed: {e} */);
                         }
                     }
                 }
             } else {
-                actions.status_message =
-                    Some("Built-in presets without a disk file cannot be duplicated directly".into());
+                actions.status_message = Some(
+                    (t("scene_list.status.builtin_cannot_duplicate") /* Built-in presets without a disk file cannot be duplicated directly */).to_string(),
+                );
             }
             state.duplicate_source = None;
         } else if cancel || !keep_open {
@@ -364,7 +368,7 @@ pub fn draw_scene_lifecycle_modals(
         let mut do_del = false;
         let mut cancel = false;
 
-        egui::Window::new("Delete Scene File?")
+        egui::Window::new(t("scene_list.dialog.delete_title") /* Delete Scene File? */)
             .id(egui::Id::new("splax_delete_scene_modal"))
             .open(&mut keep_open)
             .collapsible(false)
@@ -372,12 +376,12 @@ pub fn draw_scene_lifecycle_modals(
             .default_width(380.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "Permanently delete '{}' from disk?",
-                    target.rel_path
-                ));
+                ui.label(tf(
+                    "scene_list.dialog.delete_confirm_body",
+                    &[("path", &target.rel_path)],
+                ) /* Permanently delete '{path}' from disk? */);
                 ui.label(
-                    egui::RichText::new("This action cannot be undone.")
+                    egui::RichText::new(t("scene_list.dialog.cannot_undo") /* This action cannot be undone. */)
                         .size(10.5)
                         .color(theme::PAUSE_AMBER),
                 );
@@ -386,7 +390,7 @@ pub fn draw_scene_lifecycle_modals(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button(
-                            egui::RichText::new("Delete File")
+                            egui::RichText::new(t("scene_list.dialog.delete_file_btn") /* Delete File */)
                                 .strong()
                                 .color(Color32::from_rgb(235, 96, 96)),
                         )
@@ -394,7 +398,7 @@ pub fn draw_scene_lifecycle_modals(
                     {
                         do_del = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(t("common.cancel") /* Cancel */).clicked() {
                         cancel = true;
                     }
                 });
@@ -406,10 +410,14 @@ pub fn draw_scene_lifecycle_modals(
                     Ok(()) => {
                         state.dirty_rescan = true;
                         actions.deleted_scene_path = Some(p.clone());
-                        actions.status_message = Some(format!("Deleted scene '{}'", target.rel_path));
+                        actions.status_message = Some(tf(
+                            "scene_list.status.deleted",
+                            &[("path", &target.rel_path)],
+                        ) /* Deleted scene '{path}' */);
                     }
                     Err(e) => {
-                        actions.status_message = Some(format!("Delete failed: {e}"));
+                        actions.status_message =
+                            Some(tf("scene_list.status.delete_failed", &[("e", &e)]) /* Delete failed: {e} */);
                     }
                 }
             }

@@ -5,6 +5,7 @@
 //! and Content Browser `.luau` script drag-and-drop attachment.
 
 use crate::actor_catalog::{ActorCategory, actor_catalog};
+use crate::i18n::{t, tf};
 use crate::icons::{IconKind, draw_inline_icon, paint_icon, small_icon_button};
 use crate::scene_list::{PendingSceneTransition, SceneListActions, SceneListUiState};
 use crate::scene_workspace::OpenSceneSummary;
@@ -67,14 +68,14 @@ impl OutlinerTypeFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All Types",
-            Self::Lights => "Lights",
-            Self::Cameras => "Cameras",
-            Self::Geometry => "Geometry / Terrain",
-            Self::Physics => "Physics / Destruct",
-            Self::VfxAndSplines => "VFX / Splines / Seq",
-            Self::Audio => "Audio",
-            Self::Scripts => "Scripts",
+            Self::All => t("outliner.all_types") /* All Types */,
+            Self::Lights => t("outliner.lights") /* Lights */,
+            Self::Cameras => t("outliner.cameras") /* Cameras */,
+            Self::Geometry => t("outliner.geometry_terrain") /* Geometry / Terrain */,
+            Self::Physics => t("outliner.physics_destruct") /* Physics / Destruct */,
+            Self::VfxAndSplines => t("outliner.vfx_splines_seq") /* VFX / Splines / Seq */,
+            Self::Audio => t("outliner.audio") /* Audio */,
+            Self::Scripts => t("outliner.scripts") /* Scripts */,
         }
     }
 }
@@ -684,7 +685,7 @@ fn draw_outliner_background_scene_bar(
 
     if slot.dirty {
         let unsaved_galley = ui.painter().layout_no_wrap(
-            "Unsaved".to_string(),
+            (t("outliner.unsaved_badge") /* Unsaved */).to_string(),
             egui::FontId::proportional(9.5),
             theme::PAUSE_AMBER,
         );
@@ -760,18 +761,24 @@ fn draw_outliner_background_scene_bar(
     }
 
     let tip = if close_hovered {
-        "Close scene"
+        t("outliner.close_scene_tip") /* Close scene */
     } else {
-        "Click to switch to this scene (unsaved edits preserved)"
+        t("outliner.switch_bg_scene_tip") /* Click to switch to this scene (unsaved edits preserved) */
     };
     resp.on_hover_text(tip).context_menu(|ui| {
         ui.label(egui::RichText::new(&slot.name).strong());
         ui.separator();
-        if !is_playing && ui.button("Switch to Scene").clicked() {
+        if !is_playing
+            && ui
+                .button(t("outliner.switch_to_scene") /* Switch to Scene */)
+                .clicked()
+        {
             scene_list_actions.switch_open_scene = Some(slot.id);
             ui.close_menu();
         }
-        if !is_playing && ui.button("Close").clicked() {
+        if !is_playing
+            && ui.button(t("common.close") /* Close */).clicked()
+        {
             if slot.dirty {
                 scene_list_state.pending_confirm = Some(PendingSceneTransition::CloseOpenScene {
                     id: slot.id,
@@ -782,7 +789,12 @@ fn draw_outliner_background_scene_bar(
             }
             ui.close_menu();
         }
-        if !is_playing && open_count > 1 && ui.button("Close Other Open Scenes").clicked() {
+        if !is_playing
+            && open_count > 1
+            && ui
+                .button(t("outliner.close_other_open_scenes") /* Close Other Open Scenes */)
+                .clicked()
+        {
             scene_list_actions.close_other_open_scenes = Some(slot.id);
             ui.close_menu();
         }
@@ -833,7 +845,11 @@ fn draw_outliner_active_scene_card(
     let cy = card_rect.center().y;
 
     // 1. Close button
-    let close_label = if *active_collapsed { "×" } else { "Close" };
+    let close_label = if *active_collapsed {
+        "×"
+    } else {
+        t("common.close") /* Close */
+    };
     let close_w = if *active_collapsed {
         18.0_f32
     } else {
@@ -855,7 +871,7 @@ fn draw_outliner_active_scene_card(
     right_cursor = btn_close_rect.left() - 4.0;
 
     // 2. Save As button
-    let save_as_label = "Save As";
+    let save_as_label = t("menu.save_as") /* Save As */;
     let save_as_w = (ui
         .painter()
         .layout_no_wrap(
@@ -874,7 +890,7 @@ fn draw_outliner_active_scene_card(
     right_cursor = btn_save_as_rect.left() - 4.0;
 
     // 3. Save button
-    let save_label = "Save";
+    let save_label = t("common.save") /* Save */;
     let save_w = (ui
         .painter()
         .layout_no_wrap(
@@ -986,7 +1002,7 @@ fn draw_outliner_active_scene_card(
         } else if click_pos.is_some_and(|p| btn_save_as_rect.contains(p)) {
             if let Some(p) = rfd::FileDialog::new()
                 .set_file_name(format!("{}.ron", crate::scene_list::sanitize_scene_file_stem(&slot.name)))
-                .add_filter("RON Scene", &["ron"])
+                .add_filter(t("menu.ron_scene") /* RON Scene */, &["ron"])
                 .save_file()
             {
                 scene_list_actions.save_scene_as_ron = Some(p);
@@ -999,13 +1015,13 @@ fn draw_outliner_active_scene_card(
     }
 
     let hover_tip = if close_hov {
-        "Close active scene".to_string()
+        (t("outliner.close_active_scene_tip") /* Close active scene */).to_string()
     } else if save_as_hov {
-        "Save active scene as .ron...".to_string()
+        (t("outliner.save_active_scene_as_tip") /* Save active scene as .ron... */).to_string()
     } else if save_hov {
-        "Save active scene (Ctrl+S)".to_string()
+        (t("outliner.save_active_scene_tip") /* Save active scene (Ctrl+S) */).to_string()
     } else {
-        format!("{subtitle}\nClick card header to collapse/expand entity tree")
+        tf("outliner.active_card_hover_tip", &[("subtitle", &subtitle)]) /* {subtitle}\nClick card header to collapse/expand entity tree */
     };
 
     card_resp.on_hover_text(hover_tip).context_menu(|ui| {
@@ -1016,21 +1032,32 @@ fn draw_outliner_active_scene_card(
                 .color(theme::TEXT_MUTED),
         );
         ui.separator();
-        if ui.button("Save Scene   (Ctrl+S)").clicked() {
+        if ui
+            .button(t("menu.save_scene_ctrl_s") /* Save Scene   (Ctrl+S) */)
+            .clicked()
+        {
             scene_list_actions.save_current_scene = true;
             ui.close_menu();
         }
-        if ui.button("Save Scene As .ron...").clicked() {
+        if ui
+            .button(t("menu.save_scene_as_ron") /* Save Scene As .ron... */)
+            .clicked()
+        {
             if let Some(p) = rfd::FileDialog::new()
                 .set_file_name(format!("{}.ron", crate::scene_list::sanitize_scene_file_stem(&slot.name)))
-                .add_filter("RON Scene", &["ron"])
+                .add_filter(t("menu.ron_scene") /* RON Scene */, &["ron"])
                 .save_file()
             {
                 scene_list_actions.save_scene_as_ron = Some(p);
             }
             ui.close_menu();
         }
-        if !is_playing && slot.path.is_some() && ui.button("Revert Scene from Disk").clicked() {
+        if !is_playing
+            && slot.path.is_some()
+            && ui
+                .button(t("menu.revert_scene_from_disk") /* Revert Scene from Disk */)
+                .clicked()
+        {
             if slot.dirty {
                 scene_list_state.pending_confirm = Some(PendingSceneTransition::RevertScene);
             } else {
@@ -1039,7 +1066,11 @@ fn draw_outliner_active_scene_card(
             ui.close_menu();
         }
         ui.separator();
-        if !is_playing && ui.button("Close Scene").clicked() {
+        if !is_playing
+            && ui
+                .button(t("menu.close_scene") /* Close Scene */)
+                .clicked()
+        {
             if slot.dirty {
                 scene_list_state.pending_confirm = Some(PendingSceneTransition::CloseOpenScene {
                     id: slot.id,
@@ -1050,7 +1081,12 @@ fn draw_outliner_active_scene_card(
             }
             ui.close_menu();
         }
-        if !is_playing && open_count > 1 && ui.button("Close Other Open Scenes").clicked() {
+        if !is_playing
+            && open_count > 1
+            && ui
+                .button(t("outliner.close_other_open_scenes") /* Close Other Open Scenes */)
+                .clicked()
+        {
             scene_list_actions.close_other_open_scenes = Some(slot.id);
             ui.close_menu();
         }
@@ -1081,22 +1117,28 @@ pub fn draw_world_outliner(
             draw_inline_icon(ui, 24.0, IconKind::Scene, theme::TEXT_MUTED);
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new("No Scene Open")
+                egui::RichText::new(t("outliner.no_scene_open") /* No Scene Open */)
                     .strong()
                     .size(13.0)
                     .color(theme::TEXT_PRIMARY),
             );
             ui.label(
-                egui::RichText::new("Create a new scene or open one from Scene List.")
+                egui::RichText::new(t("outliner.no_scene_open_hint") /* Create a new scene or open one from Scene List. */)
                     .size(11.0)
                     .color(theme::TEXT_MUTED),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("+ New Scene...").clicked() {
+                if ui
+                    .button(t("outliner.new_scene_btn") /* + New Scene... */)
+                    .clicked()
+                {
                     scene_list_state.open_new_scene_dialog();
                 }
-                if ui.button("Open Scene List").clicked() {
+                if ui
+                    .button(t("menu.open_scene_list") /* Open Scene List */)
+                    .clicked()
+                {
                     actions.open_scene_list = true;
                 }
             });
@@ -1114,7 +1156,7 @@ pub fn draw_world_outliner(
         ui.add(
             egui::TextEdit::singleline(&mut state.search)
                 .desired_width(search_w)
-                .hint_text("Search Outliner..."),
+                .hint_text(t("outliner.search_outliner") /* Search Outliner... */),
         );
         if !state.search.is_empty() && ui.small_button("×").clicked() {
             state.search.clear();
@@ -1138,7 +1180,7 @@ pub fn draw_world_outliner(
                 );
             })
             .response
-            .on_hover_text("Quick Add Actor");
+            .on_hover_text(t("outliner.quick_add_actor") /* Quick Add Actor */);
         });
     });
 
@@ -1152,7 +1194,7 @@ pub fn draw_world_outliner(
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(format!("{} Open Scenes", open_scenes.len()))
+                egui::RichText::new(tf("outliner.open_scenes_count", &[("count", &open_scenes.len())]) /* {count} Open Scenes */)
                     .size(10.0)
                     .strong()
                     .color(theme::TEXT_MUTED),
@@ -1206,22 +1248,22 @@ pub fn draw_world_outliner(
         if state.multi_selected.len() >= 2 && !is_playing {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("{} selected:", state.multi_selected.len()))
+                    egui::RichText::new(tf("outliner.state_multi_selected_len_selected", &[("len", &state.multi_selected.len())]) /* {len} selected: */)
                         .size(11.0)
                         .strong()
                         .color(theme::ACCENT_BLUE),
                 );
                 if ui
-                    .small_button("⊕ CSG Union")
-                    .on_hover_text("Group selected SDF entities into a 1-click CSG Union container")
+                    .small_button(t("outliner.csg_union") /* ⊕ CSG Union */)
+                    .on_hover_text(t("outliner.group_selected_sdf_entities_into_1") /* Group selected SDF entities into a 1-click CSG Union container */)
                     .clicked()
                 {
                     actions.create_csg_group =
                         Some((state.multi_selected.clone(), engine_splat::sdf::CsgOp::Union));
                 }
                 if ui
-                    .small_button("⊖ CSG Sub")
-                    .on_hover_text("Group selected entities with second+ subtracting from first")
+                    .small_button(t("outliner.csg_sub") /* ⊖ CSG Sub */)
+                    .on_hover_text(t("outliner.group_selected_entities_with_second_subtracting") /* Group selected entities with second+ subtracting from first */)
                     .clicked()
                 {
                     actions.create_csg_group = Some((
@@ -1230,8 +1272,8 @@ pub fn draw_world_outliner(
                     ));
                 }
                 if ui
-                    .small_button("⊗ CSG Intersect")
-                    .on_hover_text("Group selected entities with CSG Intersection")
+                    .small_button(t("outliner.csg_intersect") /* ⊗ CSG Intersect */)
+                    .on_hover_text(t("outliner.group_selected_entities_with_csg_intersection") /* Group selected entities with CSG Intersection */)
                     .clicked()
                 {
                     actions.create_csg_group = Some((
@@ -1241,7 +1283,7 @@ pub fn draw_world_outliner(
                 }
                 if ui
                     .small_button("×")
-                    .on_hover_text("Clear multi-selection")
+                    .on_hover_text(t("outliner.clear_multi_selection") /* Clear multi-selection */)
                     .clicked()
                 {
                     state.multi_selected.clear();
@@ -1259,14 +1301,14 @@ pub fn draw_world_outliner(
         ui.painter().text(
             pos2(hdr_rect.left() + 8.0, hdr_rect.center().y),
             egui::Align2::LEFT_CENTER,
-            format!("Item Label ({entity_count})"),
+            tf("outliner.item_label_entity_count", &[("entity_count", &entity_count)]) /* Item Label ({entity_count}) */,
             egui::FontId::proportional(11.0),
             theme::TEXT_MUTED,
         );
         ui.painter().text(
             pos2(hdr_rect.right() - 28.0, hdr_rect.center().y),
             egui::Align2::RIGHT_CENTER,
-            "Type",
+            t("common.type") /* Type */,
             egui::FontId::proportional(11.0),
             theme::TEXT_MUTED,
         );
@@ -1604,7 +1646,11 @@ fn draw_outliner_row(
         };
         if !is_playing
             && small_icon_button(ui, eye_kind, eye_col, 18.0)
-                .on_hover_text(if ent_active { "Hide Entity" } else { "Show Entity" })
+                .on_hover_text(if ent_active {
+                    t("outliner.hide_entity") /* Hide Entity */
+                } else {
+                    t("outliner.show_entity") /* Show Entity */
+                })
                 .clicked()
         {
             commands_out.push((
@@ -1635,17 +1681,23 @@ fn draw_outliner_row(
     row_resp.context_menu(|ui| {
         ui.label(egui::RichText::new(format!("#{} {}", id.0, ent_name)).strong());
         ui.separator();
-        if ui.button("Focus in Viewport (F)").clicked() {
+        if ui
+            .button(t("outliner.focus_in_viewport_f") /* Focus in Viewport (F) */)
+            .clicked()
+        {
             *selected_entity = Some(id);
             actions.focus_selected = true;
             ui.close_menu();
         }
         ui.add_enabled_ui(!is_playing, |ui| {
-            if ui.button("Rename (F2)").clicked() {
+            if ui.button(t("outliner.rename_f2") /* Rename (F2) */).clicked() {
                 state.renaming = Some((id, ent_name.clone()));
                 ui.close_menu();
             }
-            if ui.button("Duplicate (Ctrl+D)").clicked() {
+            if ui
+                .button(t("outliner.duplicate_ctrl_d") /* Duplicate (Ctrl+D) */)
+                .clicked()
+            {
                 if let Some(mut bp) = host.state.world.export_blueprint(id) {
                     bp.id = None;
                     bp.name = format!("{}_Copy", bp.name);
@@ -1654,7 +1706,10 @@ fn draw_outliner_row(
                 }
                 ui.close_menu();
             }
-            if ui.button("Create Child Empty").clicked() {
+            if ui
+                .button(t("outliner.create_child_empty") /* Create Child Empty */)
+                .clicked()
+            {
                 commands_out.push((
                     EngineCommand::SpawnEntity {
                         blueprint: EntityBlueprint {
@@ -1667,7 +1722,11 @@ fn draw_outliner_row(
                 ));
                 ui.close_menu();
             }
-            if ent_parent.is_some() && ui.button("Unparent to Root").clicked() {
+            if ent_parent.is_some()
+                && ui
+                    .button(t("outliner.unparent_to_root") /* Unparent to Root */)
+                    .clicked()
+            {
                 commands_out.push((
                     EngineCommand::PatchEntity {
                         id,
@@ -1682,20 +1741,26 @@ fn draw_outliner_row(
                 ui.close_menu();
             }
             if ui
-                .button("❄ Freeze to .spxg2 Asset")
-                .on_hover_text("Bake this procedural/CSG entity into a lightweight streaming .spxg2 asset")
+                .button(t("outliner.freeze_spxg2_asset") /* ❄ Freeze to .spxg2 Asset */)
+                .on_hover_text(t("outliner.bake_this_procedural_csg_entity_into") /* Bake this procedural/CSG entity into a lightweight streaming .spxg2 asset */)
                 .clicked()
             {
                 actions.freeze_to_spxg2 = Some(id);
                 ui.close_menu();
             }
-            if ui.button("Save as Prefab...").clicked() {
+            if ui
+                .button(t("outliner.save_as_prefab") /* Save as Prefab... */)
+                .clicked()
+            {
                 actions.save_prefab_entity = Some(id);
                 ui.close_menu();
             }
             ui.separator();
             if ui
-                .button(egui::RichText::new("Delete (Del)").color(theme::ERROR_RED))
+                .button(
+                    egui::RichText::new(t("outliner.delete_del") /* Delete (Del) */)
+                        .color(theme::ERROR_RED),
+                )
                 .clicked()
             {
                 commands_out.push((EngineCommand::DeleteEntity { id }, None));
@@ -1722,23 +1787,29 @@ pub fn draw_quick_add_actor_menu_contents(
         ui.add(
             egui::TextEdit::singleline(search)
                 .desired_width(200.0)
-                .hint_text("Search Actors..."),
+                .hint_text(t("outliner.search_actors") /* Search Actors... */),
         );
     });
     ui.separator();
 
-    let needle = search.trim().to_ascii_lowercase();
+    let needle = search.trim().to_lowercase();
     egui::ScrollArea::vertical()
         .max_height(360.0)
         .show(ui, |ui| {
             let catalog = actor_catalog();
             if !needle.is_empty() {
                 let mut hits = 0usize;
-                for t in catalog {
-                    if t.matches_query(&needle) {
+                for tmpl in catalog {
+                    if tmpl.matches_query(&needle) {
                         hits += 1;
-                        if draw_actor_menu_row(ui, t.icon, t.category.color(), t.label, t.tooltip) {
-                            let bp = (t.build)(entity_count, selected_entity);
+                        if draw_actor_menu_row(
+                            ui,
+                            tmpl.icon,
+                            tmpl.category.color(),
+                            tmpl.display_label(),
+                            tmpl.display_description(),
+                        ) {
+                            let bp = (tmpl.build)(entity_count, selected_entity);
                             commands_out.push((EngineCommand::SpawnEntity { blueprint: bp }, None));
                             search.clear();
                             ui.close_menu();
@@ -1746,15 +1817,21 @@ pub fn draw_quick_add_actor_menu_contents(
                     }
                 }
                 if hits == 0 {
-                    ui.weak("No matching actors.");
+                    ui.weak(t("place_actors.no_matching") /* No matching actors. */);
                 }
             } else {
                 for &cat in ActorCategory::ALL {
                     ui.menu_button(cat.label(), |ui| {
                         ui.set_min_width(200.0);
-                        for t in catalog.iter().filter(|a| a.category == cat) {
-                            if draw_actor_menu_row(ui, t.icon, cat.color(), t.label, t.tooltip) {
-                                let bp = (t.build)(entity_count, selected_entity);
+                        for tmpl in catalog.iter().filter(|a| a.category == cat) {
+                            if draw_actor_menu_row(
+                                ui,
+                                tmpl.icon,
+                                cat.color(),
+                                tmpl.display_label(),
+                                tmpl.display_description(),
+                            ) {
+                                let bp = (tmpl.build)(entity_count, selected_entity);
                                 commands_out.push((EngineCommand::SpawnEntity { blueprint: bp }, None));
                                 ui.close_menu();
                             }

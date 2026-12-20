@@ -1,5 +1,6 @@
 //! Studio Project Workflow UI: Content Browser dock tab & Project Settings / Pack `.splaxpak` modal.
 
+use crate::i18n::{draw_language_selector_row, user_preferences_path, t, tf};
 use engine_command::command::{CommandSource, EngineCommand};
 use engine_ecs::world::EntityBlueprint;
 use engine_runtime::host::EngineHost;
@@ -22,11 +23,11 @@ pub enum ContentCategory {
 impl ContentCategory {
     pub fn label(self) -> &'static str {
         match self {
-            ContentCategory::Scenes => "🗺 Scenes",
-            ContentCategory::Prefabs => "📦 Prefabs",
-            ContentCategory::Scripts => "📜 Scripts",
-            ContentCategory::Assets => "🗿 Assets",
-            ContentCategory::Audio => "🔊 Audio",
+            ContentCategory::Scenes => t("project.scenes") /* 🗺 Scenes */,
+            ContentCategory::Prefabs => t("project.prefabs") /* 📦 Prefabs */,
+            ContentCategory::Scripts => t("project.scripts") /* 📜 Scripts */,
+            ContentCategory::Assets => t("project.assets") /* 🗿 Assets */,
+            ContentCategory::Audio => t("project.audio") /* 🔊 Audio */,
         }
     }
 
@@ -75,32 +76,41 @@ pub fn draw_project_toolbar_menu(
     host: &mut EngineHost,
     state: &mut ProjectUiState,
 ) {
-    ui.menu_button("📁 Project", |ui| {
-        ui.label(format!("Active: {}", host.project.manifest.name));
+    ui.menu_button(t("project.project") /* 📁 Project */, |ui| {
+        ui.label(tf("project.active_name", &[("name", &host.project.manifest.name)]) /* Active: {name} */);
         if let Some(root) = host.project.vfs.project_root() {
             ui.small(root.display().to_string());
         }
         ui.separator();
 
-        if ui.button("📂 Open Project (splax.project.ron)...").clicked() {
+        if ui
+            .button(t("project.open_project_splax_project_ron") /* 📂 Open Project (splax.project.ron)... */)
+            .clicked()
+        {
             ui.close_menu();
             if let Some(dir) = rfd::FileDialog::new()
-                .set_title("Open SplaX Project Folder")
+                .set_title(t("project.open_splax_project_folder") /* Open SplaX Project Folder */)
                 .pick_folder()
             {
                 state.pending_open_project = Some(dir);
             }
         }
 
-        if ui.button("⚙ Project Settings...").clicked() {
+        if ui
+            .button(t("project.project_editor_settings") /* ⚙ Project & Editor Settings... */)
+            .clicked()
+        {
             ui.close_menu();
             state.show_settings_modal = true;
         }
 
-        if ui.button("📦 Pack Game (.splaxpak)...").clicked() {
+        if ui
+            .button(t("project.pack_game_splaxpak") /* 📦 Pack Game (.splaxpak)... */)
+            .clicked()
+        {
             ui.close_menu();
             if let Some(out) = rfd::FileDialog::new()
-                .set_title("Pack Shipping .splaxpak")
+                .set_title(t("project.pack_shipping_splaxpak") /* Pack Shipping .splaxpak */)
                 .add_filter("SplaX Pak", &["splaxpak"])
                 .set_file_name("game.splaxpak")
                 .save_file()
@@ -109,7 +119,10 @@ pub fn draw_project_toolbar_menu(
             }
         }
 
-        if ui.button("📘 Regenerate Luau Type Stubs (.d.luau)").clicked() {
+        if ui
+            .button(t("project.regenerate_luau_type_stubs_d") /* 📘 Regenerate Luau Type Stubs (.d.luau) */)
+            .clicked()
+        {
             ui.close_menu();
             if let Some(root) = host.project.vfs.project_root() {
                 let types_dir = root.join(".splax").join("types");
@@ -131,16 +144,16 @@ pub fn draw_project_toolbar_menu(
                     });
                 match res {
                     Ok(()) => {
-                        host.status_message =
-                            "Regenerated .splax/types/splax.d.luau & .luaurc".into();
+                        host.status_message = t("project.regenerated_splax_types_splax_d") /* Regenerated .splax/types/splax.d.luau & .luaurc */
+                        .into();
                     }
                     Err(e) => {
-                        host.status_message = format!("Failed to write Luau stubs: {e}");
+                        host.status_message = tf("project.failed_write_luau_stubs_e", &[("e", &e)]) /* Failed to write Luau stubs: {e} */;
                     }
                 }
             } else {
-                host.status_message =
-                    "Cannot write Luau stubs into a read-only .splaxpak project".into();
+                host.status_message = t("project.cannot_write_luau_stubs_into") /* Cannot write Luau stubs into a read-only .splaxpak project */
+                .into();
             }
         }
     });
@@ -171,7 +184,7 @@ pub fn draw_content_browser_panel(
         ui.add(
             egui::TextEdit::singleline(&mut state.filter)
                 .desired_width(140.0)
-                .hint_text("Filter..."),
+                .hint_text(t("project.filter") /* Filter... */),
         );
     });
     ui.separator();
@@ -193,17 +206,17 @@ pub fn draw_content_browser_panel(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match state.category {
                         ContentCategory::Scenes => {
-                            if ui.small_button("Load").clicked() {
+                            if ui.small_button(t("project.load") /* Load */).clicked() {
                                 state.pending_load_scene_uri = Some(uri.clone());
                             }
                         }
                         ContentCategory::Prefabs => {
-                            if ui.small_button("Spawn").clicked() {
+                            if ui.small_button(t("project.spawn") /* Spawn */).clicked() {
                                 state.pending_instantiate_prefab_uri = Some(uri.clone());
                             }
                         }
                         ContentCategory::Scripts => {
-                            if ui.small_button("Check").clicked() {
+                            if ui.small_button(t("project.check") /* Check */).clicked() {
                                 state.pending_check_script_uri = Some(uri.clone());
                             }
                         }
@@ -213,12 +226,12 @@ pub fn draw_content_browser_panel(
             });
         }
         if shown == 0 {
-            ui.weak(format!("(No files under res://{dir}/)"));
+            ui.weak(tf("project.no_files_under_res_dir", &[("dir", &dir)]) /* (No files under res://{dir}/) */);
         }
     });
 }
 
-/// Draw the Project Settings modal window (`splax.project.ron` editor).
+/// Draw the Project & Editor Settings modal window (Language preference + `splax.project.ron` editor).
 pub fn draw_project_settings_modal(
     ctx: &egui::Context,
     host: &mut EngineHost,
@@ -228,43 +241,72 @@ pub fn draw_project_settings_modal(
         return;
     }
     let mut open = state.show_settings_modal;
-    egui::Window::new("⚙ Project Settings (splax.project.ron)")
+    let project_root = host.project.vfs.project_root().map(std::path::Path::to_path_buf);
+    egui::Window::new(t("project.project_editor_settings_splax_project") /* Project & Editor Settings (splax.project.ron) */)
+        .id(egui::Id::new("splax_project_settings_modal"))
         .open(&mut open)
         .resizable(true)
-        .default_width(440.0)
+        .default_width(470.0)
         .show(ctx, |ui| {
+            // ── Editor Preferences (Language) ──
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.strong(t("project.editor_preferences") /* Editor Preferences */);
+                    ui.add_space(4.0);
+                    if let Some(new_lang) =
+                        draw_language_selector_row(ui, project_root.as_deref())
+                    {
+                        host.status_message = tf("project.interface_language_switched_native_label", &[("native_label", &new_lang.native_label())]) /* Interface language switched to: {native_label} */;
+                    }
+                    ui.small(
+                        egui::RichText::new(t("project.takes_effect_immediately_persists_automatica") /* Takes effect immediately and persists automatically across Studio and Agent Harness. */)
+                        .weak(),
+                    );
+                    if let Some(p) = user_preferences_path() {
+                        ui.small(
+                            egui::RichText::new(format!("{} {}", t("project.config") /* Config: */, p.display()))
+                                .weak(),
+                        );
+                    }
+                });
+
+            ui.add_space(6.0);
+            ui.strong(t("project.project_manifest_splax_project_ron") /* Project Manifest (splax.project.ron) */);
+            ui.add_space(4.0);
+
             let m = &mut host.project.manifest;
             egui::Grid::new("proj_settings_grid")
                 .num_columns(2)
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label("Project Name");
+                    ui.label(t("project.project_name") /* Project Name */);
                     ui.text_edit_singleline(&mut m.name);
                     ui.end_row();
 
-                    ui.label("Startup Scene");
+                    ui.label(t("project.startup_scene") /* Startup Scene */);
                     ui.text_edit_singleline(&mut m.startup_scene);
                     ui.end_row();
 
-                    ui.label("Window Title");
+                    ui.label(t("project.window_title") /* Window Title */);
                     ui.text_edit_singleline(&mut m.window.title);
                     ui.end_row();
 
-                    ui.label("Window Size");
+                    ui.label(t("project.window_size") /* Window Size */);
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut m.window.width).range(320..=3840));
-                        ui.label("x");
+                        ui.label("×");
                         ui.add(egui::DragValue::new(&mut m.window.height).range(200..=2160));
                     });
                     ui.end_row();
 
-                    ui.label("Window Fullscreen");
-                    ui.checkbox(&mut m.window.fullscreen, "Fullscreen");
+                    ui.label(t("project.window_fullscreen") /* Window Fullscreen */);
+                    ui.checkbox(&mut m.window.fullscreen, t("project.fullscreen") /* Fullscreen */);
                     ui.end_row();
                 });
 
             ui.separator();
-            ui.strong("Autoload Singletons (persist across ctx.scene.load)");
+            ui.strong(t("project.autoload_singletons_persist_across_ctx") /* Autoload Singletons (persist across ctx.scene.load) */);
             let mut remove_idx: Option<usize> = None;
             for (idx, a) in m.scripts.autoloads.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
@@ -282,7 +324,7 @@ pub fn draw_project_settings_modal(
                     egui::TextEdit::singleline(&mut state.new_autoload_input)
                         .hint_text("autoloads/game_manager"),
                 );
-                if ui.button("+ Add Autoload").clicked() {
+                if ui.button(t("project.add_autoload") /* + Add Autoload */).clicked() {
                     let s = state.new_autoload_input.trim().to_string();
                     if !s.is_empty() && !m.scripts.autoloads.contains(&s) {
                         m.scripts.autoloads.push(s);
@@ -293,24 +335,29 @@ pub fn draw_project_settings_modal(
 
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("💾 Save splax.project.ron").clicked() {
+                if ui
+                    .button(t("project.save_splax_project_ron") /* Save splax.project.ron */)
+                    .clicked()
+                {
                     if let Some(root) = host.project.vfs.project_root() {
                         let path = root.join(PROJECT_MANIFEST_FILENAME);
                         match host.project.manifest.save_ron(&path) {
                             Ok(()) => {
                                 host.scripts
                                     .set_autoload_modules(&host.project.manifest.scripts.autoloads);
-                                host.status_message = format!("Saved {}", path.display());
+                                let disp = path.display().to_string();
+                                host.status_message = tf("project.saved_disp", &[("disp", &disp)]) /* Saved {disp} */;
                             }
                             Err(e) => {
-                                host.status_message = format!("Save manifest error: {e}");
+                                host.status_message = tf("project.save_manifest_error_e", &[("e", &e)]) /* Save manifest error: {e} */;
                             }
                         }
                     } else {
-                        host.status_message = "Read-only .splaxpak project cannot save manifest".into();
+                        host.status_message = t("project.read_only_splaxpak_project_cannot") /* Read-only .splaxpak project cannot save manifest */
+                        .into();
                     }
                 }
-                if ui.button("Close").clicked() {
+                if ui.button(t("project.close") /* Close */).clicked() {
                     state.show_settings_modal = false;
                 }
             });

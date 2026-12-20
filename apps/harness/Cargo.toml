@@ -9,6 +9,7 @@ name = "splax-harness"
 path = "src/main.rs"
 
 [dependencies]
+engine-core.workspace = true
 engine-pipeline.workspace = true
 engine-command.workspace = true
 engine-scene.workspace = true

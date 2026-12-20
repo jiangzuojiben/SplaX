@@ -10,6 +10,7 @@ pub mod looks_tool;
 pub mod scopes_tool;
 
 use crate::canvas_view::ImageTextureCache;
+use crate::i18n::t;
 use engine_pipeline::{MasterLightRigPreset, ShowLookPreset, WorkflowNodeDef};
 use std::path::{Path, PathBuf};
 
@@ -17,9 +18,23 @@ use std::path::{Path, PathBuf};
 #[derive(Copy, Clone, Debug)]
 pub struct CanvasToolSpec {
     pub id: &'static str,
-    pub title: &'static str,
-    pub subtitle: &'static str,
-    pub category: &'static str,
+    title_fn: fn() -> &'static str,
+    subtitle_fn: fn() -> &'static str,
+    category_fn: fn() -> &'static str,
+}
+
+impl CanvasToolSpec {
+    pub fn title(&self) -> &'static str {
+        (self.title_fn)()
+    }
+
+    pub fn subtitle(&self) -> &'static str {
+        (self.subtitle_fn)()
+    }
+
+    pub fn category(&self) -> &'static str {
+        (self.category_fn)()
+    }
 }
 
 /// Built-in registry of declarative Canvas Tool IDs usable in `.workflow.json` (`canvas_tools`)
@@ -27,69 +42,91 @@ pub struct CanvasToolSpec {
 pub const BUILTIN_CANVAS_TOOLS: &[CanvasToolSpec] = &[
     CanvasToolSpec {
         id: "color_scopes",
-        title: "Tool · 4-Panel Video Scopes",
-        subtitle: "Luma Waveform / RGB Parade / Vectorscope + Skin I-Line / Histogram",
-        category: "Color Grading",
+        title_fn: || t("harness.tools.color_scopes.title") /* Tool · 4-Panel Video Scopes */,
+        subtitle_fn: || {
+            t("harness.tools.color_scopes.subtitle") /* Luma Waveform / RGB Parade / Vectorscope + Skin I-Line / Histogram */
+        },
+        category_fn: || t("harness.tools.cat.color_grading") /* Color Grading */,
     },
     CanvasToolSpec {
         id: "cube_lut_io",
-        title: "Tool · .cube 3D LUT Deck",
-        subtitle: "Import .cube directly into GPU 32^3 LUT / Export 33^3 .cube",
-        category: "Color Grading",
+        title_fn: || t("harness.tools.cube_lut_io.title") /* Tool · .cube 3D LUT Deck */,
+        subtitle_fn: || {
+            t("harness.tools.cube_lut_io.subtitle") /* Import .cube directly into GPU 32^3 LUT / Export 33^3 .cube */
+        },
+        category_fn: || t("harness.tools.cat.color_grading") /* Color Grading */,
     },
     CanvasToolSpec {
         id: "grading_baseline",
-        title: "Tool · DI Pipeline Baseline",
-        subtitle: "Lock ACEScg + Manual EV100 + Capture Ungraded Before & Scopes",
-        category: "Color Grading",
+        title_fn: || t("harness.tools.grading_baseline.title") /* Tool · DI Pipeline Baseline */,
+        subtitle_fn: || {
+            t("harness.tools.grading_baseline.subtitle") /* Lock ACEScg + Manual EV100 + Capture Ungraded Before & Scopes */
+        },
+        category_fn: || t("harness.tools.cat.color_grading") /* Color Grading */,
     },
     CanvasToolSpec {
         id: "grading_qc",
-        title: "Tool · DI Grading QC Audit",
-        subtitle: "Zero NaN, single-channel gamut clipping, dynamic range & Ref drift",
-        category: "Color Grading",
+        title_fn: || t("harness.tools.grading_qc.title") /* Tool · DI Grading QC Audit */,
+        subtitle_fn: || {
+            t("harness.tools.grading_qc.subtitle") /* Zero NaN, single-channel gamut clipping, dynamic range & Ref drift */
+        },
+        category_fn: || t("harness.tools.cat.color_grading") /* Color Grading */,
     },
     CanvasToolSpec {
         id: "show_look_preset",
-        title: "Tool · Show Look Presets",
-        subtitle: "Save / apply cross-shot Show Look (.look.json) presets",
-        category: "Presets",
+        title_fn: || t("harness.tools.show_look_preset.title") /* Tool · Show Look Presets */,
+        subtitle_fn: || {
+            t("harness.tools.show_look_preset.subtitle") /* Save / apply cross-shot Show Look (.look.json) presets */
+        },
+        category_fn: || t("harness.tools.cat.presets") /* Presets */,
     },
     CanvasToolSpec {
         id: "lighting_baseline",
-        title: "Tool · Lighting Baseline",
-        subtitle: "Lock Manual EV100 / ACES + Capture Before Baseline",
-        category: "Lighting",
+        title_fn: || t("harness.tools.lighting_baseline.title") /* Tool · Lighting Baseline */,
+        subtitle_fn: || {
+            t("harness.tools.lighting_baseline.subtitle") /* Lock Manual EV100 / ACES + Capture Before Baseline */
+        },
+        category_fn: || t("harness.tools.cat.lighting") /* Lighting */,
     },
     CanvasToolSpec {
         id: "lookdev_balls",
-        title: "Tool · Lookdev 18% Grey & Chrome",
-        subtitle: "Spawn / remove calibrated 18% Matte Grey & Mirror Chrome spheres",
-        category: "Lighting",
+        title_fn: || t("harness.tools.lookdev_balls.title") /* Tool · Lookdev 18% Grey & Chrome */,
+        subtitle_fn: || {
+            t("harness.tools.lookdev_balls.subtitle") /* Spawn / remove calibrated 18% Matte Grey & Mirror Chrome spheres */
+        },
+        category_fn: || t("harness.tools.cat.lighting") /* Lighting */,
     },
     CanvasToolSpec {
         id: "clay_pass",
-        title: "Tool · Clay (LightingOnly) Pass",
-        subtitle: "Capture diffuse white-clay lighting-only form study",
-        category: "Lighting",
+        title_fn: || t("harness.tools.clay_pass.title") /* Tool · Clay (LightingOnly) Pass */,
+        subtitle_fn: || {
+            t("harness.tools.clay_pass.subtitle") /* Capture diffuse white-clay lighting-only form study */
+        },
+        category_fn: || t("harness.tools.cat.lighting") /* Lighting */,
     },
     CanvasToolSpec {
         id: "lighting_aov",
-        title: "Tool · 3x3 Lighting AOV Sheet",
-        subtitle: "Capture 3x3 Lighting / GI / Material AOV contact sheet",
-        category: "Lighting",
+        title_fn: || t("harness.tools.lighting_aov.title") /* Tool · 3x3 Lighting AOV Sheet */,
+        subtitle_fn: || {
+            t("harness.tools.lighting_aov.subtitle") /* Capture 3x3 Lighting / GI / Material AOV contact sheet */
+        },
+        category_fn: || t("harness.tools.cat.lighting") /* Lighting */,
     },
     CanvasToolSpec {
         id: "lighting_qc",
-        title: "Tool · Lighting QC Audit",
-        subtitle: "Style-agnostic Grey Ball / Hero readability / light budget audit",
-        category: "Lighting",
+        title_fn: || t("harness.tools.lighting_qc.title") /* Tool · Lighting QC Audit */,
+        subtitle_fn: || {
+            t("harness.tools.lighting_qc.subtitle") /* Style-agnostic Grey Ball / Hero readability / light budget audit */
+        },
+        category_fn: || t("harness.tools.cat.lighting") /* Lighting */,
     },
     CanvasToolSpec {
         id: "light_rig_preset",
-        title: "Tool · Master Light Rig Presets",
-        subtitle: "Save / apply portable Master Light Rig (.lightrig.json) presets",
-        category: "Presets",
+        title_fn: || t("harness.tools.light_rig_preset.title") /* Tool · Master Light Rig Presets */,
+        subtitle_fn: || {
+            t("harness.tools.light_rig_preset.subtitle") /* Save / apply portable Master Light Rig (.lightrig.json) presets */
+        },
+        category_fn: || t("harness.tools.cat.presets") /* Presets */,
     },
 ];
 
@@ -224,7 +261,8 @@ pub fn draw_inline_canvas_tools(
                     if ui
                         .add_enabled(
                             connected,
-                            egui::Button::new("Lock ACEScg + Before").small(),
+                            egui::Button::new(t("harness.tools.lock_acescg_before") /* Lock ACEScg + Before */)
+                                .small(),
                         )
                         .clicked()
                     {
@@ -235,7 +273,10 @@ pub fn draw_inline_canvas_tools(
                 }
                 "color_scopes" => {
                     if ui
-                        .add_enabled(connected, egui::Button::new("4-Panel Scopes").small())
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(t("harness.tools.n_4_panel_scopes") /* 4-Panel Scopes */).small(),
+                        )
                         .clicked()
                     {
                         out_actions.push(HarnessToolAction::CaptureColorScopes {
@@ -245,12 +286,15 @@ pub fn draw_inline_canvas_tools(
                 }
                 "cube_lut_io" => {
                     if ui
-                        .add_enabled(connected, egui::Button::new("Import .cube...").small())
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(t("harness.tools.import_cube") /* Import .cube... */).small(),
+                        )
                         .clicked()
                     {
                         if let Some(p) = rfd::FileDialog::new()
-                            .set_title("Import Iridas / DaVinci .cube 3D LUT")
-                            .add_filter("3D LUT (.cube)", &["cube"])
+                            .set_title(t("harness.tools.import_iridas_davinci_cube_3d") /* Import Iridas / DaVinci .cube 3D LUT */)
+                            .add_filter(t("harness.tools.n_3d_lut_cube") /* 3D LUT (.cube) */, &["cube"])
                             .pick_file()
                         {
                             let s = p.display().to_string();
@@ -263,13 +307,16 @@ pub fn draw_inline_canvas_tools(
                         }
                     }
                     if ui
-                        .add_enabled(connected, egui::Button::new("Export 33³ .cube").small())
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(t("harness.tools.export_33_cube") /* Export 33³ .cube */).small(),
+                        )
                         .clicked()
                     {
                         if let Some(p) = rfd::FileDialog::new()
-                            .set_title("Export 33^3 .cube 3D LUT")
+                            .set_title(t("harness.tools.export_33_3_cube_3d") /* Export 33^3 .cube 3D LUT */)
                             .set_file_name("show_grade_33.cube")
-                            .add_filter("3D LUT (.cube)", &["cube"])
+                            .add_filter(t("harness.tools.n_3d_lut_cube") /* 3D LUT (.cube) */, &["cube"])
                             .save_file()
                         {
                             out_actions.push(HarnessToolAction::ExportCubeLut {
@@ -281,7 +328,10 @@ pub fn draw_inline_canvas_tools(
                 }
                 "grading_qc" => {
                     if ui
-                        .add_enabled(connected, egui::Button::new("Grading Audit").small())
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(t("harness.tools.grading_audit") /* Grading Audit */).small(),
+                        )
                         .clicked()
                     {
                         out_actions.push(HarnessToolAction::RunGradingAudit);
@@ -289,7 +339,10 @@ pub fn draw_inline_canvas_tools(
                 }
                 "show_look_preset" => {
                     if ui
-                        .add_enabled(connected, egui::Button::new("Save Show Look").small())
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(t("harness.tools.save_show_look") /* Save Show Look */).small(),
+                        )
                         .clicked()
                     {
                         out_actions.push(HarnessToolAction::SaveColorLook {
@@ -307,7 +360,8 @@ pub fn draw_inline_canvas_tools(
                     if ui
                         .add_enabled(
                             connected,
-                            egui::Button::new("Lock EV100/ACES + Before").small(),
+                            egui::Button::new(t("harness.tools.lock_ev100_aces_before") /* Lock EV100/ACES + Before */)
+                            .small(),
                         )
                         .clicked()
                     {
@@ -318,13 +372,20 @@ pub fn draw_inline_canvas_tools(
                 }
                 "lookdev_balls" => {
                     if ui
-                        .add_enabled(connected, egui::Button::new("+ Lookdev Balls").small())
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(t("harness.tools.lookdev_balls") /* + Lookdev Balls */).small(),
+                        )
+                        .on_hover_text(t("harness.tools.spawn_calibrated_18_matte_grey") /* Spawn calibrated 18% Matte Grey & Mirror Chrome spheres */)
                         .clicked()
                     {
                         out_actions.push(HarnessToolAction::LookdevRig { action: "spawn" });
                     }
                     if ui
-                        .add_enabled(connected, egui::Button::new("- Remove Balls").small())
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(t("harness.tools.remove_balls") /* - Remove Balls */).small(),
+                        )
                         .clicked()
                     {
                         out_actions.push(HarnessToolAction::LookdevRig { action: "remove" });
@@ -332,33 +393,42 @@ pub fn draw_inline_canvas_tools(
                 }
                 "clay_pass" => {
                     if ui
-                        .add_enabled(connected, egui::Button::new("Capture Clay").small())
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(t("harness.tools.capture_clay") /* Capture Clay */).small(),
+                        )
                         .clicked()
                     {
                         out_actions.push(HarnessToolAction::CapturePassArtifact {
                             node_id: Some(node_def.id.clone()),
                             kind: "clay_pass",
-                            title: "Clay (LightingOnly)",
+                            title: t("harness.tools.clay_lightingonly") /* Clay (LightingOnly) */,
                             pass: "lighting_only",
                         });
                     }
                 }
                 "lighting_aov" => {
                     if ui
-                        .add_enabled(connected, egui::Button::new("3x3 Lighting AOV").small())
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(t("common.n_3x3_lighting_aov") /* 3x3 Lighting AOV */).small(),
+                        )
                         .clicked()
                     {
                         out_actions.push(HarnessToolAction::CapturePassArtifact {
                             node_id: Some(node_def.id.clone()),
                             kind: "lighting_aov_sheet",
-                            title: "3x3 Lighting AOV",
+                            title: t("common.n_3x3_lighting_aov") /* 3x3 Lighting AOV */,
                             pass: "lighting_aov_sheet",
                         });
                     }
                 }
                 "lighting_qc" => {
                     if ui
-                        .add_enabled(connected, egui::Button::new("Lighting Audit").small())
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(t("harness.tools.lighting_audit") /* Lighting Audit */).small(),
+                        )
                         .clicked()
                     {
                         out_actions.push(HarnessToolAction::RunLightingAudit);
@@ -366,7 +436,10 @@ pub fn draw_inline_canvas_tools(
                 }
                 "light_rig_preset" => {
                     if ui
-                        .add_enabled(connected, egui::Button::new("Save Master Rig").small())
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(t("harness.tools.save_master_rig") /* Save Master Rig */).small(),
+                        )
                         .clicked()
                     {
                         out_actions.push(HarnessToolAction::SaveLightRig {
@@ -461,22 +534,22 @@ pub fn draw_tools_workspace(
     let mut actions = Vec::new();
 
     ui.horizontal(|ui| {
-        ui.heading("Modular Harness Tools");
+        ui.heading(t("harness.tools.modular_harness_tools") /* Modular Harness Tools */);
         ui.separator();
         ui.selectable_value(
             &mut state.active_module,
             ToolModuleTab::ScopesAndLut,
-            "Video Scopes & .cube LUT",
+            t("harness.tools.video_scopes_cube_lut") /* Video Scopes & .cube LUT */,
         );
         ui.selectable_value(
             &mut state.active_module,
             ToolModuleTab::LookdevAndLighting,
-            "Lookdev & Lighting QC",
+            t("harness.tools.lookdev_lighting_qc") /* Lookdev & Lighting QC */,
         );
         ui.selectable_value(
             &mut state.active_module,
             ToolModuleTab::LooksAndRigs,
-            "Show Looks & Light Rigs",
+            t("harness.tools.show_looks_light_rigs") /* Show Looks & Light Rigs */,
         );
     });
     ui.separator();
