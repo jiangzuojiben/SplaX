@@ -44,6 +44,11 @@ pub struct RuntimeSpatialProbeSnapshot {
     /// Shared per-display-frame atomic probe counter owned by `EngineHost` so `on_frame`, `on_tick`,
     /// `on_late_frame`, Native, and Web all enforce ONE combined 16-probe display-frame budget.
     pub calls_used: Arc<AtomicU32>,
+    /// Lightweight read-only world surface snapshot for Web WASM `ctx.contact.resolve_surface` parity.
+    pub entity_surfaces: HashMap<u64, String>,
+    pub terrains: Vec<(u64, Mat4, engine_terrain::TerrainComp)>,
+    pub chem_fields: Vec<(u64, engine_chemistry::EnvironmentFieldComp)>,
+    pub custom_providers: Vec<Arc<dyn engine_contact::SurfaceProvider>>,
 }
 
 impl RuntimeSpatialProbeSnapshot {
@@ -51,6 +56,8 @@ impl RuntimeSpatialProbeSnapshot {
         world: &GameWorld,
         cache: Arc<WorldSpatialCache>,
         calls_used: Arc<AtomicU32>,
+        custom_providers: Vec<Arc<dyn engine_contact::SurfaceProvider>>,
+        metallic_fallback: Option<(f32, &str)>,
     ) -> Arc<Self> {
         let mut children_map = HashMap::new();
         for (_, (&id, ch)) in world
@@ -62,12 +69,100 @@ impl RuntimeSpatialProbeSnapshot {
                 children_map.insert(id.0, ch.0.iter().map(|c| c.0).collect());
             }
         }
+        let mut entity_surfaces = HashMap::new();
+        for (_, (&id, sm)) in world
+            .ecs
+            .query::<(&EntityId, &engine_contact::SurfaceMaterialComp)>()
+            .iter()
+        {
+            let s = sm.material.trim();
+            if !s.is_empty() {
+                entity_surfaces.insert(id.0, s.to_ascii_lowercase());
+            }
+        }
+        for (_, (&id, pm)) in world.ecs.query::<(&EntityId, &PixelMaterialComp)>().iter() {
+            if entity_surfaces.contains_key(&id.0) {
+                continue;
+            }
+            if let Some(ref s) = pm.surface_material {
+                let t = s.trim();
+                if !t.is_empty() {
+                    entity_surfaces.insert(id.0, t.to_ascii_lowercase());
+                    continue;
+                }
+            }
+            if let Some((thr, surf)) = metallic_fallback {
+                if pm.metallic >= thr {
+                    entity_surfaces.insert(id.0, surf.to_string());
+                }
+            }
+        }
+        let mut terrains: Vec<(u64, Mat4, engine_terrain::TerrainComp)> = world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &engine_terrain::TerrainComp)>()
+            .iter()
+            .filter_map(|(_, (&id, &eff, &gt, tc))| eff.0.then(|| (id.0, gt.0, tc.clone())))
+            .collect();
+        terrains.sort_unstable_by_key(|(id, _, _)| *id);
+        let mut chem_fields: Vec<(u64, engine_chemistry::EnvironmentFieldComp)> = world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &engine_chemistry::EnvironmentFieldComp)>()
+            .iter()
+            .filter_map(|(_, (&id, &eff, ef))| eff.0.then(|| (id.0, ef.clone())))
+            .collect();
+        chem_fields.sort_unstable_by_key(|(id, _)| *id);
+
         Arc::new(Self {
             cache,
             children_map,
             call_gen: NEXT_PROBE_CALL_GEN.fetch_add(1, Ordering::Relaxed),
             calls_used,
+            entity_surfaces,
+            terrains,
+            chem_fields,
+            custom_providers,
         })
+    }
+
+    /// Resolve world surface material at `pos` with optional `entity_hint` matching Native 5-level priority.
+    pub fn resolve_surface(&self, pos: [f32; 3], entity_hint: Option<u64>) -> String {
+        for prov in &self.custom_providers {
+            if let Some(mat) = prov.resolve_surface(pos, entity_hint) {
+                let t = mat.trim();
+                if !t.is_empty() {
+                    return t.to_ascii_lowercase();
+                }
+            }
+        }
+        for (_, ef) in &self.chem_fields {
+            if let Some(ref grid) = ef.runtime_grid {
+                let sample = grid.sample_world(pos[0], pos[2]);
+                if sample.cell.frost > 0.35 {
+                    return "ice".into();
+                } else if sample.cell.moisture > 0.45 {
+                    return "water".into();
+                } else if sample.cell.oil > 0.35 {
+                    return "oil".into();
+                }
+            }
+        }
+        if let Some(eid) = entity_hint {
+            if let Some(mat) = self.entity_surfaces.get(&eid) {
+                if !mat.is_empty() {
+                    return mat.clone();
+                }
+            }
+        }
+        for (_, gt, tc) in &self.terrains {
+            let sample = tc.sample_world(*gt, pos[0], pos[2]);
+            if sample.is_underwater {
+                return "water".into();
+            }
+            if let Some(layer) = tc.effective_biomes_slice().get(sample.biome_id as usize) {
+                return layer.effective_surface_material().into();
+            }
+        }
+        "stone".into()
     }
 
     fn collect_ignore_subtrees(&self, roots: &[u64]) -> HashSet<EntityId> {
@@ -192,6 +287,47 @@ pub fn probe_active_spring_arm_snapshot(
         collision_mask,
         ignore_entities,
     )
+}
+
+/// Synchronous read-only entry point for Web WASM/JS `globalThis.__splaxSpatialCast` (`ctx.world.raycast`
+/// & `ctx.world.sphere_cast`), using the exact same `WorldSpatialCache` SDF/Terrain/subtree/tag solver as Native!
+pub fn cast_active_spatial_snapshot(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+    radius: f32,
+    ignore_entities: &[u64],
+    ignore_subtrees: &[u64],
+    ignore_tags: &[String],
+) -> Option<(Option<u64>, [f32; 3], [f32; 3], f32)> {
+    let snap = ACTIVE_PROBE_SNAPSHOT.with(|slot| slot.borrow().clone())?;
+    let ign_ents: Vec<EntityId> = ignore_entities.iter().copied().map(EntityId).collect();
+    let ign_subs: Vec<EntityId> = ignore_subtrees.iter().copied().map(EntityId).collect();
+    let ignore = snap
+        .cache
+        .expand_exclusions(&ign_ents, &ign_subs, ignore_tags);
+    snap.cache
+        .sphere_cast_detailed(
+            Vec3::from(origin),
+            Vec3::from(dir),
+            max_dist,
+            radius.max(0.0),
+            &ignore,
+        )
+        .map(|h| {
+            (
+                Some(h.entity_id.0),
+                h.pos.to_array(),
+                h.normal.to_array(),
+                h.distance,
+            )
+        })
+}
+
+/// Synchronous read-only entry point for Web WASM/JS `globalThis.__splaxResolveSurface` (`ctx.contact.resolve_surface`).
+pub fn resolve_active_surface_snapshot(pos: [f32; 3], entity_hint: Option<u64>) -> Option<String> {
+    let snap = ACTIVE_PROBE_SNAPSHOT.with(|slot| slot.borrow().clone())?;
+    Some(snap.resolve_surface(pos, entity_hint))
 }
 
 struct CachedSequenceEntry {
@@ -1079,10 +1215,18 @@ impl EngineHost {
         world: &GameWorld,
     ) -> ProbeSnapshotGuard {
         let cache = self.ensure_play_spatial_cache(world);
+        let metallic_fb = self
+            .contacts
+            .registry
+            .metallic_fallback()
+            .map(|(thr, s)| (thr, s.to_string()));
+        let metallic_fb_ref = metallic_fb.as_ref().map(|(thr, s)| (*thr, s.as_str()));
         let snap = RuntimeSpatialProbeSnapshot::build(
             world,
             cache,
             Arc::clone(&self.frame_probe_calls),
+            self.contacts.custom_providers.clone(),
+            metallic_fb_ref,
         );
         self.scripts
             .set_spring_arm_probe_provider(Some(snap.clone() as Arc<dyn SpringArmProbeProvider>));

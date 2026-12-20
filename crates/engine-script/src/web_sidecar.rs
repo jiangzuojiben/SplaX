@@ -19,9 +19,24 @@ use engine_gas::{
 };
 use engine_vfs::Vfs;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+const MAX_WEB_PENDING_EVENTS_PER_TICK: usize = 128;
+const MAX_WEB_PENDING_EVENTS_QUEUE: usize = 256;
+const DEFAULT_WEB_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_WEB_INTERRUPT_LIMIT: u64 = 200_000;
+const DEFAULT_WEB_MAX_STEP_MS: u32 = 50;
+
+fn parse_pose_mode_strict(mode: Option<&str>) -> Option<PoseOverrideMode> {
+    match mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("replace") => Some(PoseOverrideMode::Replace),
+        Some("additive") | Some("add") => Some(PoseOverrideMode::Additive),
+        _ => None,
+    }
+}
 
 #[derive(Serialize)]
 struct SidecarBoneDto {
@@ -35,6 +50,7 @@ struct SidecarBoneDto {
 #[derive(Serialize)]
 struct SidecarEntityDto {
     id: u64,
+    active: bool,
     name: String,
     tags: Vec<String>,
     children: Vec<u64>,
@@ -268,6 +284,9 @@ pub struct LuauRuntime {
     audio_bus_peaks_db: HashMap<String, f32>,
     pending_events: Vec<GameplayEvent>,
     next_audio_playing_id: u32,
+    memory_limit_bytes: Cell<usize>,
+    interrupt_limit: Cell<u64>,
+    max_step_ms: Cell<u32>,
     pub logs: Vec<ScriptLogEntry>,
 }
 
@@ -291,6 +310,9 @@ impl LuauRuntime {
             audio_bus_peaks_db: HashMap::new(),
             pending_events: Vec::new(),
             next_audio_playing_id: 1,
+            memory_limit_bytes: Cell::new(DEFAULT_WEB_MEMORY_LIMIT_BYTES),
+            interrupt_limit: Cell::new(DEFAULT_WEB_INTERRUPT_LIMIT),
+            max_step_ms: Cell::new(DEFAULT_WEB_MAX_STEP_MS),
             logs: Vec::new(),
         })
     }
@@ -326,7 +348,10 @@ impl LuauRuntime {
         self.hot_reload_enabled = enabled;
     }
 
-    pub fn set_memory_limit_bytes(&self, _bytes: usize) {}
+    pub fn set_memory_limit_bytes(&self, bytes: usize) {
+        self.memory_limit_bytes
+            .set(bytes.clamp(64 * 1024, 256 * 1024 * 1024));
+    }
 
     pub fn set_rng_seed(&mut self, seed: u64) {
         self.rng_seed = seed;
@@ -371,7 +396,9 @@ impl LuauRuntime {
 
     pub fn set_spatial_query_factory(&mut self, _factory: Option<crate::spatial::SpatialQueryFactory>) {}
 
-    pub fn set_interrupt_limit(&self, _limit: u64) {}
+    pub fn set_interrupt_limit(&self, limit: u64) {
+        self.interrupt_limit.set(limit.clamp(1_000, 10_000_000));
+    }
 
     pub fn register_inline_module(
         &mut self,
@@ -393,8 +420,14 @@ impl LuauRuntime {
         }
     }
 
-    pub fn check_syntax(&self, _source: &str, _chunk_name: &str) -> Result<(), String> {
-        Ok(())
+    pub fn check_syntax(&self, source: &str, chunk_name: &str) -> Result<(), String> {
+        #[cfg(all(target_arch = "wasm32", feature = "web-luau-sidecar"))]
+        {
+            if let Some(err) = Self::call_sidecar_check_syntax(source, chunk_name) {
+                return Err(err);
+            }
+        }
+        crate::aot_js::transpile_luau_module_to_js(chunk_name, source).map(|_| ())
     }
 
     pub fn reset_for_play(&mut self) {
@@ -441,7 +474,22 @@ impl LuauRuntime {
     }
 
     pub fn send_gameplay_event(&mut self, event: GameplayEvent) {
+        if self.pending_events.len() >= MAX_WEB_PENDING_EVENTS_QUEUE {
+            let overflow = self.pending_events.len() + 1 - MAX_WEB_PENDING_EVENTS_QUEUE;
+            self.pending_events.drain(0..overflow);
+            if self.logs.len() < 16 {
+                self.push_log(
+                    ScriptLogLevel::Warn,
+                    "web_sidecar",
+                    format!("Web pending gameplay event queue reached cap ({MAX_WEB_PENDING_EVENTS_QUEUE}); dropped oldest {overflow} event(s)"),
+                );
+            }
+        }
         self.pending_events.push(event);
+    }
+
+    pub fn pending_event_count(&self) -> usize {
+        self.pending_events.len()
     }
 
     pub fn logs(&self) -> &[ScriptLogEntry] {
@@ -582,12 +630,13 @@ impl LuauRuntime {
         }
     }
 
-    fn collect_entities(world: &GameWorld) -> Vec<SidecarEntityDto> {
+    fn collect_entities(&self, world: &GameWorld) -> Vec<SidecarEntityDto> {
         world
             .entity_ids()
             .iter()
             .copied()
             .map(|id| {
+                let active = world.is_effective_active(id);
                 let tf = world
                     .get_comp::<Transform>(id)
                     .map(|r| (*r).clone())
@@ -682,6 +731,7 @@ impl LuauRuntime {
                     });
                 SidecarEntityDto {
                     id: id.0,
+                    active,
                     name,
                     tags,
                     children,
@@ -709,18 +759,45 @@ impl LuauRuntime {
         self.contact_registry = reg;
     }
 
-    fn build_contact_sync_extra(&mut self) -> serde_json::Value {
+    fn build_step_extra(&mut self, include_events: bool) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "limits".into(),
+            serde_json::json!({
+                "memory_limit_bytes": self.memory_limit_bytes.get(),
+                "interrupt_limit": self.interrupt_limit.get(),
+                "max_step_ms": self.max_step_ms.get(),
+            }),
+        );
         if let Some(ref reg) = self.contact_registry {
             let ver = reg.version();
             if ver != self.last_synced_contact_version {
                 self.last_synced_contact_version = ver;
-                return serde_json::json!({
-                    "contact_matrix_version": ver,
-                    "contact_layers": reg.snapshot_layers(),
-                });
+                map.insert("contact_matrix_version".into(), serde_json::json!(ver));
+                map.insert(
+                    "contact_layers".into(),
+                    serde_json::to_value(reg.snapshot_layers()).unwrap_or(serde_json::Value::Null),
+                );
             }
         }
-        serde_json::Value::Null
+        if include_events && !self.pending_events.is_empty() {
+            let take_n = self.pending_events.len().min(MAX_WEB_PENDING_EVENTS_PER_TICK);
+            let drained: Vec<GameplayEvent> = self.pending_events.drain(0..take_n).collect();
+            let ev_dtos: Vec<serde_json::Value> = drained
+                .into_iter()
+                .map(|ev| {
+                    serde_json::json!({
+                        "tag": ev.tag.0,
+                        "instigator": ev.instigator,
+                        "target": ev.target,
+                        "magnitude": ev.magnitude,
+                        "payload": ev.payload,
+                    })
+                })
+                .collect();
+            map.insert("gameplay_events".into(), serde_json::Value::Array(ev_dtos));
+        }
+        serde_json::Value::Object(map)
     }
 
     /// Parse a sidecar JSON envelope and apply commands one-by-one so one malformed command
@@ -1067,15 +1144,13 @@ impl LuauRuntime {
                     mode,
                     weight,
                 } => {
-                    let valid = pos.as_ref().is_none_or(&all_finite3)
+                    let mode_opt = parse_pose_mode_strict(mode.as_deref());
+                    let valid = mode_opt.is_some()
+                        && pos.as_ref().is_none_or(&all_finite3)
                         && rot_deg.as_ref().is_none_or(&all_finite3)
                         && scale.as_ref().is_none_or(&all_finite3)
                         && weight.is_none_or(|w| w.is_finite());
-                    if valid {
-                        let mode_enum = match mode.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
-                            Some("additive") | Some("add") => PoseOverrideMode::Additive,
-                            _ => PoseOverrideMode::Replace,
-                        };
+                    if let (true, Some(mode_enum)) = (valid, mode_opt) {
                         let eid = EntityId(entity);
                         if let Some(e) = world.hecs_entity(eid) {
                             if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
@@ -1104,6 +1179,7 @@ impl LuauRuntime {
                     let all_valid = entries.len() <= MAX_POSE_BATCH_BONES
                         && entries.iter().all(|en| {
                             !en.bone.trim().is_empty()
+                                && parse_pose_mode_strict(en.mode.as_deref()).is_some()
                                 && en.pos.as_ref().is_none_or(&all_finite3)
                                 && en.rot_deg.as_ref().is_none_or(&all_finite3)
                                 && en.scale.as_ref().is_none_or(&all_finite3)
@@ -1114,14 +1190,10 @@ impl LuauRuntime {
                         if let Some(e) = world.hecs_entity(eid) {
                             if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
                                 for en in entries {
-                                    let mode_enum = match en
-                                        .mode
-                                        .as_deref()
-                                        .map(|s| s.to_ascii_lowercase())
-                                        .as_deref()
-                                    {
-                                        Some("additive") | Some("add") => PoseOverrideMode::Additive,
-                                        _ => PoseOverrideMode::Replace,
+                                    let Some(mode_enum) =
+                                        parse_pose_mode_strict(en.mode.as_deref())
+                                    else {
+                                        continue;
                                     };
                                     sk.set_bone_pose_override_by_name(
                                         &en.bone,
@@ -1495,13 +1567,13 @@ impl LuauRuntime {
         keys_just_pressed: &HashSet<String>,
     ) -> ScriptStepOutput {
         self.ensure_modules_synced(world);
-        let entities = Self::collect_entities(world);
+        let entities = self.collect_entities(world);
         for e in &entities {
-            if e.script_path.is_some() {
+            if e.active && e.script_path.is_some() {
                 self.initialized_entities.insert(EntityId(e.id));
             }
         }
-        let extra = self.build_contact_sync_extra();
+        let extra = self.build_step_extra(true);
         let payload = SidecarTickPayload {
             phase: "physics_tick",
             dt,
@@ -1529,7 +1601,8 @@ impl LuauRuntime {
         keys_just_pressed: &HashSet<String>,
     ) -> ScriptStepOutput {
         self.ensure_modules_synced(world);
-        let extra = self.build_contact_sync_extra();
+        let entities = self.collect_entities(world);
+        let extra = self.build_step_extra(false);
         let payload = SidecarTickPayload {
             phase: "frame",
             dt,
@@ -1538,7 +1611,7 @@ impl LuauRuntime {
             keys_just_pressed,
             snapshot: &self.runtime_snapshot,
             autoloads: &self.autoload_modules,
-            entities: Self::collect_entities(world),
+            entities,
             extra,
         };
         if let Some(res) = self.invoke_sidecar_step(&payload) {
@@ -1557,7 +1630,8 @@ impl LuauRuntime {
         keys_just_pressed: &HashSet<String>,
     ) -> ScriptStepOutput {
         self.ensure_modules_synced(world);
-        let extra = self.build_contact_sync_extra();
+        let entities = self.collect_entities(world);
+        let extra = self.build_step_extra(false);
         let payload = SidecarTickPayload {
             phase: "late_frame",
             dt,
@@ -1566,7 +1640,7 @@ impl LuauRuntime {
             keys_just_pressed,
             snapshot: &self.runtime_snapshot,
             autoloads: &self.autoload_modules,
-            entities: Self::collect_entities(world),
+            entities,
             extra,
         };
         if let Some(res) = self.invoke_sidecar_step(&payload) {
@@ -1578,23 +1652,106 @@ impl LuauRuntime {
 
     pub fn dispatch_gameplay_cue(
         &mut self,
-        _world: &mut GameWorld,
-        _cue: GameplayCueEvent,
-        _sim_time: f32,
+        world: &mut GameWorld,
+        cue: GameplayCueEvent,
+        sim_time: f32,
     ) -> ScriptStepOutput {
-        ScriptStepOutput::default()
+        if self.cue_handler_modules.is_empty() {
+            return ScriptStepOutput::default();
+        }
+        self.ensure_modules_synced(world);
+        for norm in self.cue_handler_modules.clone() {
+            if !self.registered_in_sidecar.contains(&norm) {
+                if let Some(src) = self.resolve_module_source(&norm) {
+                    self.push_module_to_sidecar(&norm, &src);
+                    self.registered_in_sidecar.insert(norm);
+                }
+            }
+        }
+        let entities = self.collect_entities(world);
+        let empty = HashSet::new();
+        let mut extra = self.build_step_extra(false);
+        if let Some(obj) = extra.as_object_mut() {
+            obj.insert(
+                "cue_handlers".into(),
+                serde_json::json!(self.cue_handler_modules),
+            );
+            obj.insert(
+                "cue".into(),
+                serde_json::json!({
+                    "tag": cue.cue_tag.0,
+                    "op": format!("{:?}", cue.op).to_ascii_lowercase(),
+                    "target": cue.target_entity,
+                    "instigator": cue.source_entity,
+                    "magnitude": cue.magnitude,
+                    "position": cue.position,
+                    "payload": cue.payload,
+                }),
+            );
+        }
+        let payload = SidecarTickPayload {
+            phase: "gameplay_cue",
+            dt: 0.0,
+            sim_time,
+            keys_pressed: &empty,
+            keys_just_pressed: &empty,
+            snapshot: &self.runtime_snapshot,
+            autoloads: &self.autoload_modules,
+            entities,
+            extra,
+        };
+        if let Some(res) = self.invoke_sidecar_step(&payload) {
+            self.apply_sidecar_result(world, res)
+        } else {
+            ScriptStepOutput::default()
+        }
     }
 
     pub fn dispatch_trigger_events(
         &mut self,
-        _world: &mut GameWorld,
-        _events: &[TriggerEvent],
-        _dt: f32,
-        _sim_time: f32,
-        _keys_pressed: &HashSet<String>,
-        _keys_just_pressed: &HashSet<String>,
+        world: &mut GameWorld,
+        events: &[TriggerEvent],
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
     ) -> ScriptStepOutput {
-        ScriptStepOutput::default()
+        if events.is_empty() {
+            return ScriptStepOutput::default();
+        }
+        self.ensure_modules_synced(world);
+        let entities = self.collect_entities(world);
+        let mut extra = self.build_step_extra(false);
+        if let Some(obj) = extra.as_object_mut() {
+            let trig_dtos: Vec<serde_json::Value> = events
+                .iter()
+                .map(|ev| {
+                    serde_json::json!({
+                        "kind": format!("{:?}", ev.kind).to_ascii_lowercase(),
+                        "trigger_entity": ev.trigger_id,
+                        "other_entity": ev.other_id,
+                        "dt": ev.dt,
+                    })
+                })
+                .collect();
+            obj.insert("trigger_events".into(), serde_json::Value::Array(trig_dtos));
+        }
+        let payload = SidecarTickPayload {
+            phase: "trigger_events",
+            dt,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            snapshot: &self.runtime_snapshot,
+            autoloads: &self.autoload_modules,
+            entities,
+            extra,
+        };
+        if let Some(res) = self.invoke_sidecar_step(&payload) {
+            self.apply_sidecar_result(world, res)
+        } else {
+            ScriptStepOutput::default()
+        }
     }
 
     pub fn notify_play_stop(&mut self, _world: &mut GameWorld, _sim_time: f32) -> ScriptStepOutput {
@@ -1619,6 +1776,7 @@ impl LuauRuntime {
     ) -> ScriptStepOutput {
         self.ensure_modules_synced(world);
         let empty = HashSet::new();
+        let entities = self.collect_entities(world);
         let payload = SidecarTickPayload {
             phase: "scene_loaded",
             dt: 0.0,
@@ -1627,7 +1785,7 @@ impl LuauRuntime {
             keys_just_pressed: &empty,
             snapshot: &self.runtime_snapshot,
             autoloads: &self.autoload_modules,
-            entities: Self::collect_entities(world),
+            entities,
             extra: serde_json::json!({ "scene_uri": scene_uri }),
         };
         if let Some(res) = self.invoke_sidecar_step(&payload) {
@@ -1653,6 +1811,7 @@ impl LuauRuntime {
         if depth >= 6 {
             return;
         }
+        let entities = self.collect_entities(world);
         let payload = SidecarTickPayload {
             phase: "bus_event",
             dt,
@@ -1661,7 +1820,7 @@ impl LuauRuntime {
             keys_just_pressed,
             snapshot: &self.runtime_snapshot,
             autoloads: &self.autoload_modules,
-            entities: Self::collect_entities(world),
+            entities,
             extra: serde_json::json!({ "topic": topic, "payload": payload_val }),
         };
         if let Some(res) = self.invoke_sidecar_step(&payload) {
@@ -1745,6 +1904,23 @@ impl LuauRuntime {
     fn call_sidecar_reset(&self, _keep_autoloads: bool, _seed: u64) {}
 
     #[cfg(all(target_arch = "wasm32", feature = "web-luau-sidecar"))]
+    fn call_sidecar_check_syntax(source: &str, chunk_name: &str) -> Option<String> {
+        use wasm_bindgen::{JsCast, JsValue};
+        let global = js_sys::global();
+        let bridge =
+            js_sys::Reflect::get(&global, &JsValue::from_str("__splaxLuauBridge")).ok()?;
+        if bridge.is_undefined() || bridge.is_null() {
+            return None;
+        }
+        let func = js_sys::Reflect::get(&bridge, &JsValue::from_str("checkSyntax")).ok()?;
+        let f = func.dyn_ref::<js_sys::Function>()?;
+        let res = f
+            .call2(&bridge, &JsValue::from_str(source), &JsValue::from_str(chunk_name))
+            .ok()?;
+        res.as_string().filter(|s| !s.is_empty())
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "web-luau-sidecar"))]
     fn invoke_sidecar_step(&self, payload: &SidecarTickPayload<'_>) -> Option<SidecarCommandResult> {
         use wasm_bindgen::{JsCast, JsValue};
         let global = js_sys::global();
@@ -1782,14 +1958,14 @@ mod web_sidecar_tests {
         let raw_json = r#"{
             "commands": [
                 {
-                    "op": "camera_set_look_pose",
+                    "op": "camera_set_virtual_pose",
                     "entity": 42,
                     "eye": [0.0, 2.0, 5.0],
                     "target": [0.0, 1.5, 0.0],
-                    "fov_deg": 65.0
+                    "fov_y_deg": 65.0
                 },
                 {
-                    "op": "camera_set_look_pose",
+                    "op": "camera_set_virtual_pose",
                     "entity": 42,
                     "eye": [0.0, 2.0],
                     "target": [0.0, 1.5, 0.0]
@@ -1822,6 +1998,79 @@ mod web_sidecar_tests {
             err_logs.len() >= 2,
             "Expected isolated error logs for malformed vector & unknown op, got {:?}",
             out.logs
+        );
+    }
+
+    #[test]
+    fn web_sidecar_h04_h05_m08_bounded_events_syntax_limits_and_strict_pose_mode() {
+        let mut rt = LuauRuntime::new("scripts").expect("web sidecar runtime");
+        let mut world = GameWorld::new(SceneMeta::default());
+
+        // H05: syntax check & limit propagation
+        assert!(rt.check_syntax("local M = {}\nreturn M", "ok").is_ok());
+        assert!(rt.check_syntax("if true then", "bad").is_err());
+        rt.set_memory_limit_bytes(16 * 1024 * 1024);
+        rt.set_interrupt_limit(12_345);
+        let extra0 = rt.build_step_extra(false);
+        assert_eq!(extra0["limits"]["interrupt_limit"], 12_345);
+        assert_eq!(extra0["limits"]["memory_limit_bytes"], 16 * 1024 * 1024);
+
+        // H04: 1,000 queued events remain strictly bounded <= 256 and drain <= 128 per tick
+        for i in 0..1_000u64 {
+            rt.send_gameplay_event(GameplayEvent {
+                tag: GameplayTag::new("contact.dispatched"),
+                instigator: i,
+                target: 0,
+                magnitude: 1.0,
+                payload: serde_json::json!({ "idx": i }),
+            });
+            assert!(rt.pending_event_count() <= MAX_WEB_PENDING_EVENTS_QUEUE);
+        }
+        let ex1 = rt.build_step_extra(true);
+        let batch1 = ex1["gameplay_events"].as_array().expect("events drained");
+        assert_eq!(batch1.len(), MAX_WEB_PENDING_EVENTS_PER_TICK);
+        let ex2 = rt.build_step_extra(true);
+        let batch2 = ex2["gameplay_events"].as_array().expect("events drained 2");
+        assert_eq!(batch2.len(), MAX_WEB_PENDING_EVENTS_PER_TICK);
+        assert_eq!(rt.pending_event_count(), 0);
+
+        // M08: Unknown pose mode rejects single and entire pose batch atomically
+        let rig_id = world.spawn_blueprint(EntityBlueprint {
+            name: "Rig".into(),
+            ..Default::default()
+        });
+        if let Some(he) = world.hecs_entity(rig_id) {
+            let mut sk = SkeletonComp::default();
+            sk.rig.bones.push(engine_anim::BoneDef {
+                name: "Arm".into(),
+                parent: None,
+                rest_pos: [0.0; 3],
+                rest_rot_deg: [0.0; 3],
+                rest_scale: [1.0; 3],
+                ..Default::default()
+            });
+            sk.pose_overrides.resize(1, None);
+            let _ = world.ecs.insert_one(he, sk);
+        }
+        let bad_batch = serde_json::json!({
+            "commands": [
+                {
+                    "op": "anim_set_pose_batch",
+                    "entity": rig_id.0,
+                    "entries": [
+                        { "bone": "Arm", "pos": [1.0, 2.0, 3.0], "mode": "replace" },
+                        { "bone": "Arm", "pos": [4.0, 5.0, 6.0], "mode": "bogus_mode" }
+                    ]
+                }
+            ],
+            "logs": []
+        })
+        .to_string();
+        let _ = rt.apply_sidecar_json(&mut world, &bad_batch);
+        let sk_after_bad = world.get_comp::<SkeletonComp>(rig_id).unwrap();
+        assert!(
+            sk_after_bad.pose_overrides[0].is_none(),
+            "M08: invalid mode in batch must atomically reject entire batch"
         );
     }
 }

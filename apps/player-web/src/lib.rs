@@ -182,6 +182,66 @@ mod web_app {
         }
     }
 
+    /// Synchronous WASM callback installed at `globalThis.__splaxSpatialCast` for exact Native-parity
+    /// `ctx.world.raycast` and `ctx.world.sphere_cast` against `WorldSpatialCache`.
+    #[wasm_bindgen]
+    pub fn splax_spatial_cast_wasm(
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        max_dist: f32,
+        radius: f32,
+        filter_json: &str,
+    ) -> JsValue {
+        #[derive(serde::Deserialize, Default)]
+        struct FilterDto {
+            #[serde(default)]
+            ignore_entities: Vec<u64>,
+            #[serde(default)]
+            ignore_subtrees: Vec<u64>,
+            #[serde(default)]
+            ignore_tags: Vec<String>,
+        }
+        let f: FilterDto = serde_json::from_str(filter_json).unwrap_or_default();
+        match engine_runtime::cinematics_bridge::cast_active_spatial_snapshot(
+            [ox, oy, oz],
+            [dx, dy, dz],
+            max_dist,
+            radius,
+            &f.ignore_entities,
+            &f.ignore_subtrees,
+            &f.ignore_tags,
+        ) {
+            Some((ent, pos, normal, distance)) => {
+                let json = serde_json::json!({
+                    "entity": ent,
+                    "pos": pos,
+                    "normal": normal,
+                    "distance": distance,
+                });
+                JsValue::from_str(&json.to_string())
+            }
+            None => JsValue::UNDEFINED,
+        }
+    }
+
+    /// Synchronous WASM callback installed at `globalThis.__splaxResolveSurface` for Native-parity
+    /// `ctx.contact.resolve_surface` (chemistry + terrain water/biome + entity surface).
+    #[wasm_bindgen]
+    pub fn splax_resolve_surface_wasm(x: f32, y: f32, z: f32, entity_opt: JsValue) -> JsValue {
+        let eid = entity_opt
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v as u64);
+        match engine_runtime::cinematics_bridge::resolve_active_surface_snapshot([x, y, z], eid) {
+            Some(mat) => JsValue::from_str(&mat),
+            None => JsValue::UNDEFINED,
+        }
+    }
+
     struct WebPlayerApp {
         canvas_id: String,
         pak_bytes: Option<Vec<u8>>,
@@ -1005,6 +1065,20 @@ mod web_app {
         });
         set_global_js_prop("__splaxProbeSpringArm", probe_cb.into_js_value());
 
+        let cast_cb = Closure::<dyn Fn(js_sys::Array) -> JsValue>::new(|args: js_sys::Array| {
+            let f = |i: u32| args.get(i).as_f64().unwrap_or(0.0) as f32;
+            let filter_json = args.get(8).as_string().unwrap_or_default();
+            splax_spatial_cast_wasm(f(0), f(1), f(2), f(3), f(4), f(5), f(6), f(7), &filter_json)
+        });
+        set_global_js_prop("__splaxSpatialCast", cast_cb.into_js_value());
+
+        let surface_cb =
+            Closure::<dyn Fn(js_sys::Array) -> JsValue>::new(|args: js_sys::Array| {
+                let f = |i: u32| args.get(i).as_f64().unwrap_or(0.0) as f32;
+                splax_resolve_surface_wasm(f(0), f(1), f(2), args.get(3))
+            });
+        set_global_js_prop("__splaxResolveSurface", surface_cb.into_js_value());
+
         let app = WebPlayerApp {
             canvas_id,
             pak_bytes: Some(pak_bytes),
@@ -1030,4 +1104,7 @@ mod web_app {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use web_app::{splax_probe_spring_arm_wasm, start_web_player};
+pub use web_app::{
+    splax_probe_spring_arm_wasm, splax_resolve_surface_wasm, splax_spatial_cast_wasm,
+    start_web_player,
+};
