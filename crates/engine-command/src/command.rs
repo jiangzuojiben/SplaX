@@ -1,5 +1,8 @@
 use engine_anim::{AnimParamValue, BoneMask, LayerBlendMode};
-use engine_core::camera::{OrbitCamera, ProjectionMode};
+use engine_core::camera::{
+    MAX_CAMERA_DISTANCE, MAX_CAMERA_ORTHO_HALF_HEIGHT, MAX_CAMERA_PITCH_RAD, OrbitCamera,
+    ProjectionMode,
+};
 use engine_core::dirty::DirtyFlags;
 use engine_render_config::render_settings::{
     ColorManagementSettings, DebugView, DitherMode, EdgeSupersampleMode, FootprintShape,
@@ -72,16 +75,21 @@ impl CameraPatch {
             cam.yaw = y;
         }
         if let Some(p) = self.pitch {
-            cam.pitch = p.clamp(-1.48, 1.48);
+            cam.pitch = p.clamp(-MAX_CAMERA_PITCH_RAD, MAX_CAMERA_PITCH_RAD);
         }
         if let Some(d) = self.distance {
-            cam.distance = d.clamp(0.5, 120.0);
+            if d.is_finite() {
+                cam.distance = d.clamp(0.5, MAX_CAMERA_DISTANCE);
+                cam.sync_clip_planes();
+            }
         }
         if let Some(fov) = self.fov_y_deg {
             cam.fov_y_deg = fov.clamp(10.0, 120.0);
         }
         if let Some(hh) = self.ortho_half_height {
-            cam.ortho_half_height = hh.clamp(0.2, 60.0);
+            if hh.is_finite() {
+                cam.ortho_half_height = hh.clamp(0.2, MAX_CAMERA_ORTHO_HALF_HEIGHT);
+            }
         }
         if let Some(proj) = self.projection {
             cam.projection = proj;
@@ -803,5 +811,54 @@ mod tests {
         assert_eq!(s.pipeline_mode, StylizationPipelineMode::None);
         assert!(!s.outline_enabled);
         assert!(!s.bayer_alpha_dither);
+    }
+
+    #[test]
+    fn camera_patch_supports_large_scale_distance_and_syncs_clip_planes() {
+        let mut cam = OrbitCamera::new_isometric();
+        // Conventional small distance preserves 0.1 / 120.0 defaults
+        CameraPatch {
+            distance: Some(12.0),
+            ortho_half_height: Some(5.0),
+            ..Default::default()
+        }
+        .apply_to(&mut cam);
+        assert_eq!(cam.distance, 12.0);
+        assert_eq!(cam.ortho_half_height, 5.0);
+        assert_eq!(cam.near, 0.1);
+        assert_eq!(cam.far, 120.0);
+
+        // Large whitebox distance expands both far AND near cleanly (preventing 140,000x ratio)
+        CameraPatch {
+            distance: Some(4000.0),
+            ortho_half_height: Some(2000.0),
+            ..Default::default()
+        }
+        .apply_to(&mut cam);
+        assert_eq!(cam.distance, MAX_CAMERA_DISTANCE);
+        assert_eq!(cam.ortho_half_height, MAX_CAMERA_ORTHO_HALF_HEIGHT);
+        assert_eq!(cam.far, 14_000.0);
+        assert!((cam.near - 1.75).abs() < 1e-4);
+        assert!(cam.far / cam.near <= 8000.5);
+
+        // Patching back to close-up distance shrinks near to prevent clipping target
+        CameraPatch {
+            distance: Some(1.0),
+            ..Default::default()
+        }
+        .apply_to(&mut cam);
+        assert_eq!(cam.distance, 1.0);
+        assert_eq!(cam.far, 14_000.0);
+        assert!((cam.near - 0.2).abs() < 1e-4);
+
+        // Non-finite distance / ortho values are ignored
+        CameraPatch {
+            distance: Some(f32::NAN),
+            ortho_half_height: Some(f32::INFINITY),
+            ..Default::default()
+        }
+        .apply_to(&mut cam);
+        assert_eq!(cam.distance, 1.0);
+        assert_eq!(cam.ortho_half_height, MAX_CAMERA_ORTHO_HALF_HEIGHT);
     }
 }

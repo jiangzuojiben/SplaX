@@ -492,6 +492,8 @@ struct UndoRecord {
     source: CommandSource,
     label: String,
     coalesce_key: Option<String>,
+    before_rev: u64,
+    after_rev: u64,
     before: StateSnapshot,
     after: StateSnapshot,
 }
@@ -503,6 +505,8 @@ pub struct CommandBus {
     checkpoints: HashMap<String, StateSnapshot>,
     log_entries: Vec<HistoryEntryInfo>,
     next_id: u64,
+    current_revision: u64,
+    next_revision: u64,
     max_history: usize,
     preset_loader: Option<PresetLoaderFn>,
 }
@@ -521,6 +525,8 @@ impl CommandBus {
             checkpoints: HashMap::new(),
             log_entries: Vec::new(),
             next_id: 1,
+            current_revision: 0,
+            next_revision: 1,
             max_history: 128,
             preset_loader: None,
         }
@@ -541,6 +547,21 @@ impl CommandBus {
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    /// Monotonic document state revision for unsaved-change tracking (Godot 4 `UndoRedo::get_version` model).
+    /// Undo/Redo restores the exact prior/next state revision; coalesced edits, post-undo branches,
+    /// and bounded history eviction never cause false-clean or false-dirty collisions.
+    pub fn document_revision(&self) -> u64 {
+        self.current_revision
+    }
+
+    /// Break coalescing on the top undo record (e.g., at a Save boundary) so subsequent
+    /// slider/gizmo edits push a fresh undo entry rather than merging across the save point.
+    pub fn break_coalescing(&mut self) {
+        if let Some(top) = self.undo_stack.last_mut() {
+            top.coalesce_key = None;
+        }
     }
 
     pub fn recent_log(&self) -> &[HistoryEntryInfo] {
@@ -675,6 +696,8 @@ impl CommandBus {
                         source,
                         label,
                         coalesce_key: None,
+                        before_rev: 0,
+                        after_rev: 0,
                         before,
                         after,
                     });
@@ -790,6 +813,8 @@ impl CommandBus {
                         source,
                         label: format!("Rollback '{name}'"),
                         coalesce_key: None,
+                        before_rev: 0,
+                        after_rev: 0,
                         before,
                         after,
                     });
@@ -928,22 +953,27 @@ impl CommandBus {
             // Only coalesce if redo_stack is empty so post-Undo edits properly start a new branch
             if let Some(ck) = coalesce_key {
                 if self.redo_stack.is_empty() {
-                    if let Some(top) = self.undo_stack.last_mut() {
-                        if top.coalesce_key.as_deref() == Some(ck) && top.source == source {
-                            top.after = after;
-                            top.label = label.clone();
-                            return Ok((
-                                CommandReceipt {
-                                    command_id: top.id,
-                                    source,
-                                    label: label.clone(),
-                                    dirty_bits: total_dirty.bits(),
-                                    affected_entity: last_entity,
-                                    message: format!("OK: {label}"),
-                                },
-                                total_dirty,
-                            ));
-                        }
+                    let can_merge = self.undo_stack.last().is_some_and(|top| {
+                        top.coalesce_key.as_deref() == Some(ck) && top.source == source
+                    });
+                    if can_merge {
+                        let next_rev = self.alloc_revision();
+                        let top = self.undo_stack.last_mut().expect("checked non-empty");
+                        top.after = after;
+                        top.after_rev = next_rev;
+                        top.label = label.clone();
+                        self.current_revision = next_rev;
+                        return Ok((
+                            CommandReceipt {
+                                command_id: top.id,
+                                source,
+                                label: label.clone(),
+                                dirty_bits: total_dirty.bits(),
+                                affected_entity: last_entity,
+                                message: format!("OK: {label}"),
+                            },
+                            total_dirty,
+                        ));
                     }
                 }
             }
@@ -958,6 +988,8 @@ impl CommandBus {
                 source,
                 label: label.clone(),
                 coalesce_key: coalesce_key.map(|s| s.to_string()),
+                before_rev: 0,
+                after_rev: 0,
                 before,
                 after,
             });
@@ -989,6 +1021,7 @@ impl CommandBus {
         for _ in 0..steps {
             if let Some(rec) = self.undo_stack.pop() {
                 dirty |= state.restore_undo_snapshot(&rec.before);
+                self.current_revision = rec.before_rev;
                 self.redo_stack.push(rec);
                 undone += 1;
             } else {
@@ -1025,6 +1058,7 @@ impl CommandBus {
         for _ in 0..steps {
             if let Some(rec) = self.redo_stack.pop() {
                 dirty |= state.restore_undo_snapshot(&rec.after);
+                self.current_revision = rec.after_rev;
                 self.undo_stack.push(rec);
                 redone += 1;
             } else {
@@ -1056,8 +1090,17 @@ impl CommandBus {
         id
     }
 
-    fn push_undo(&mut self, rec: UndoRecord) {
+    fn alloc_revision(&mut self) -> u64 {
+        let rev = self.next_revision;
+        self.next_revision = self.next_revision.saturating_add(1);
+        rev
+    }
+
+    fn push_undo(&mut self, mut rec: UndoRecord) {
         self.redo_stack.clear();
+        rec.before_rev = self.current_revision;
+        rec.after_rev = self.alloc_revision();
+        self.current_revision = rec.after_rev;
         self.push_log(rec.id, rec.source, rec.label.clone(), true);
         self.undo_stack.push(rec);
         if self.undo_stack.len() > self.max_history {
@@ -4853,5 +4896,291 @@ mod tests {
         bus.execute(&mut state, CommandSource::Ui, EngineCommand::Redo { steps: 1 }, None)
             .unwrap();
         assert_eq!(state.active_palette().name, "PICO-8");
+    }
+
+    #[test]
+    fn document_revision_tracks_undo_redo_coalesce_eviction_and_non_persistent_cmds() {
+        let mut state = EngineState::new_default();
+        let mut bus = CommandBus::new();
+
+        // 1. Initial clean revision & non-persistent / dry-run / failed commands keep revision untouched
+        let rev0 = bus.document_revision();
+        assert_eq!(rev0, 0);
+
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::FrameCamera, None)
+            .unwrap();
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::Checkpoint {
+                name: "init".into(),
+            },
+            None,
+        )
+        .unwrap();
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::SetSimControl {
+                control: SimControl::Play,
+            },
+            None,
+        )
+        .unwrap();
+        let mut dry_policy = crate::tool_registry::ExecutionPolicy::default();
+        dry_policy.dry_run = true;
+        bus.execute_with_policy(
+            &mut state,
+            CommandSource::Agent,
+            EngineCommand::SetRenderSettings {
+                patch: RenderSettingsPatch {
+                    splat_scale: Some(2.0),
+                    ..Default::default()
+                },
+            },
+            None,
+            &dry_policy,
+        )
+        .unwrap();
+        assert!(
+            bus.execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::DeleteEntity {
+                    id: EntityId(999_999),
+                },
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            bus.document_revision(),
+            rev0,
+            "non-undoable, dry_run, and failed commands must not change document_revision"
+        );
+
+        // 2. Undo/Redo exact revision restoration + post-undo branch non-collision
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::SetRenderSettings {
+                patch: RenderSettingsPatch {
+                    splat_scale: Some(1.5),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+        let rev1 = bus.document_revision();
+        assert_ne!(rev1, rev0);
+
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(bus.document_revision(), rev0, "Undo must restore exact pre-edit revision");
+
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Redo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(bus.document_revision(), rev1, "Redo must restore exact post-edit revision");
+
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .unwrap();
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::SetRenderSettings {
+                patch: RenderSettingsPatch {
+                    splat_scale: Some(1.8),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+        let rev_branch = bus.document_revision();
+        assert_ne!(rev_branch, rev0);
+        assert_ne!(rev_branch, rev1, "post-undo branch must never collide with discarded revision");
+
+        // 3. Coalesced edit after a save checkpoint MUST mark document dirty (no false clean!)
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::SetRenderSettings {
+                patch: RenderSettingsPatch {
+                    splat_scale: Some(1.1),
+                    ..Default::default()
+                },
+            },
+            Some("slider:splat_scale"),
+        )
+        .unwrap();
+        let saved_mid_drag = bus.document_revision();
+        let depth_before_coalesce = bus.undo_stack.len();
+
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::SetRenderSettings {
+                patch: RenderSettingsPatch {
+                    splat_scale: Some(1.6),
+                    ..Default::default()
+                },
+            },
+            Some("slider:splat_scale"),
+        )
+        .unwrap();
+        assert_eq!(
+            bus.undo_stack.len(),
+            depth_before_coalesce,
+            "coalesced drag still collapses into 1 undo record"
+        );
+        assert_ne!(
+            bus.document_revision(),
+            saved_mid_drag,
+            "post-save coalesced edit must bump document_revision"
+        );
+        // Undoing past the mid-drag save restores rev_branch (not saved_mid_drag)
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(bus.document_revision(), rev_branch);
+        assert_ne!(bus.document_revision(), saved_mid_drag);
+
+        // 4. break_coalescing at a save boundary starts a fresh undo entry so Undo returns to saved state
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::SetRenderSettings {
+                patch: RenderSettingsPatch {
+                    splat_scale: Some(1.25),
+                    ..Default::default()
+                },
+            },
+            Some("slider:splat_scale"),
+        )
+        .unwrap();
+        let saved_clean = bus.document_revision();
+        bus.break_coalescing();
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::SetRenderSettings {
+                patch: RenderSettingsPatch {
+                    splat_scale: Some(1.75),
+                    ..Default::default()
+                },
+            },
+            Some("slider:splat_scale"),
+        )
+        .unwrap();
+        assert_ne!(bus.document_revision(), saved_clean);
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(
+            bus.document_revision(),
+            saved_clean,
+            "Undo after break_coalescing must return directly to the saved revision"
+        );
+        assert!((state.settings.splat_scale - 1.25).abs() < 1e-5);
+
+        // 5. Rollback & run_atomic_transaction update revision on commit, preserve on dry_run/error
+        let rev_before_rb = bus.document_revision();
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::Rollback {
+                name: "init".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_ne!(bus.document_revision(), rev_before_rb);
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(bus.document_revision(), rev_before_rb);
+
+        let _ = bus.run_atomic_transaction(
+            &mut state,
+            CommandSource::Ptc,
+            "tx_dry",
+            true,
+            |s| {
+                s.settings.splat_scale = 2.5;
+                let mut d = DirtySet::default();
+                d.flags |= DirtyFlags::VIRTUAL_SIZE;
+                Ok(((), d))
+            },
+        );
+        assert_eq!(bus.document_revision(), rev_before_rb);
+        let _ = bus.run_atomic_transaction::<(), _>(
+            &mut state,
+            CommandSource::Ptc,
+            "tx_err",
+            false,
+            |s| {
+                s.settings.splat_scale = 2.5;
+                Err("boom".into())
+            },
+        );
+        assert_eq!(bus.document_revision(), rev_before_rb);
+        bus.run_atomic_transaction(
+            &mut state,
+            CommandSource::Ptc,
+            "tx_ok",
+            false,
+            |s| {
+                s.settings.splat_scale = 2.2;
+                let mut d = DirtySet::default();
+                d.flags |= DirtyFlags::VIRTUAL_SIZE;
+                Ok(((), d))
+            },
+        )
+        .unwrap();
+        assert_ne!(bus.document_revision(), rev_before_rb);
+
+        // 6. Bounded history eviction (> max_history = 128) causes neither false-dirty nor false-clean
+        let mut bus2 = CommandBus::new();
+        let mut state2 = EngineState::new_default();
+        let initial_rev = bus2.document_revision();
+        let mut saved_at_128 = 0u64;
+        for i in 1..=135u32 {
+            bus2.execute(
+                &mut state2,
+                CommandSource::Ui,
+                EngineCommand::SetRenderSettings {
+                    patch: RenderSettingsPatch {
+                        splat_scale: Some(0.5 + (i as f32) * 0.01),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+            if i == 128 {
+                saved_at_128 = bus2.document_revision();
+            }
+        }
+        assert_eq!(bus2.undo_stack.len(), 128);
+        // Undo 7 steps from 135 -> back to exact state 128 (even though oldest 7 records were evicted!)
+        bus2.execute(&mut state2, CommandSource::Ui, EngineCommand::Undo { steps: 7 }, None)
+            .unwrap();
+        assert_eq!(
+            bus2.document_revision(),
+            saved_at_128,
+            "undoing back to saved state after eviction must NOT report false dirty"
+        );
+        // Undo all remaining entries -> stops at post-edit-#7 state, NOT initial_rev (0)!
+        bus2.execute(
+            &mut state2,
+            CommandSource::Ui,
+            EngineCommand::Undo { steps: 200 },
+            None,
+        )
+        .unwrap();
+        assert!(!bus2.can_undo());
+        assert_ne!(
+            bus2.document_revision(),
+            initial_rev,
+            "exhausting evicted undo_stack must NOT report false clean against initial state"
+        );
     }
 }

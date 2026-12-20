@@ -50,6 +50,15 @@ pub fn halton_jitter_23(frame_index: u32) -> [f32; 2] {
     halton_jitter_23_cycle(frame_index, 16)
 }
 
+/// Shared pitch limit (`±84.8°`) used across orbit, FPS free-look, `CameraPatch`, and scene cameras.
+pub const MAX_CAMERA_PITCH_RAD: f32 = 1.48;
+/// Maximum interactive orbit/patch distance for large architectural levels / whiteboxes (meters).
+pub const MAX_CAMERA_DISTANCE: f32 = 4000.0;
+/// Maximum interactive orthographic half-height for large levels (meters).
+pub const MAX_CAMERA_ORTHO_HALF_HEIGHT: f32 = 2000.0;
+/// Safe far-plane ceiling strictly below the renderer's 50,000m WGSL sky/background depth sentinel.
+pub const MAX_CAMERA_FAR: f32 = 45_000.0;
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct OrbitCamera {
     #[schemars(with = "[f32; 3]")]
@@ -104,14 +113,66 @@ impl OrbitCamera {
 
     pub fn frame_bounds(&mut self, center: Vec3, radius: f32) {
         self.target = center;
-        let r = radius.max(0.6);
-        self.distance = r * 2.75;
+        let r = if radius.is_finite() {
+            radius.max(0.6)
+        } else {
+            0.6
+        };
+        self.distance = (r * 2.75).min(MAX_CAMERA_FAR * 0.5);
         self.ortho_half_height = r * 1.15;
+        // Scale clip planes for large architectural levels / whiteboxes (100m–4000m+)
+        // while keeping normal scenes (< 20m radius) at the exact 0.1 / 120.0 defaults.
+        let required_far = self.distance + r * 4.0;
+        self.far = required_far.clamp(120.0, MAX_CAMERA_FAR);
+        self.sync_near_plane();
+    }
+
+    /// Keep `far` covering the active orbit distance (capped safely below the GPU sky sentinel)
+    /// and dynamically adjust `near` so macro views preserve depth precision while close-up
+    /// inspection never clips the target.
+    pub fn sync_clip_planes(&mut self) {
+        let needed_far = (self.distance * 3.5).max(120.0);
+        if !self.far.is_finite() || self.far < needed_far {
+            self.far = needed_far;
+        }
+        self.far = self.far.clamp(120.0, MAX_CAMERA_FAR);
+        self.sync_near_plane();
+    }
+
+    fn sync_near_plane(&mut self) {
+        let far_based_near = if self.far > 400.0 {
+            (self.far / 8000.0).clamp(0.1, 2.0)
+        } else {
+            0.1
+        };
+        let dist_cap = (self.distance * 0.2).max(0.1);
+        self.near = far_based_near.min(dist_cap).max(0.1);
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.yaw -= dx * 0.0075;
-        self.pitch = (self.pitch + dy * 0.0075).clamp(-1.48, 1.48);
+        self.pitch = (self.pitch + dy * 0.0075).clamp(-MAX_CAMERA_PITCH_RAD, MAX_CAMERA_PITCH_RAD);
+    }
+
+    /// Unity Scene View style first-person free-look: rotates yaw/pitch in place around the
+    /// camera's current `eye_position()`, shifting `target` along the new forward ray.
+    pub fn fps_look(&mut self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let eye = self.eye_position();
+        self.yaw -= dx * 0.0055;
+        self.pitch = (self.pitch + dy * 0.0055).clamp(-MAX_CAMERA_PITCH_RAD, MAX_CAMERA_PITCH_RAD);
+        let (forward, _, _) = self.basis();
+        self.target = eye + forward * self.distance;
+    }
+
+    /// Translate both the camera eye and orbit target together in world space (free-fly preview).
+    pub fn fly_translate(&mut self, delta: Vec3) {
+        if !delta.is_finite() {
+            return;
+        }
+        self.target += delta;
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32, viewport_h: f32) {
@@ -128,8 +189,10 @@ impl OrbitCamera {
 
     pub fn zoom(&mut self, scroll_delta: f32) {
         let factor = (1.0 - scroll_delta * 0.12).clamp(0.5, 1.8);
-        self.distance = (self.distance * factor).clamp(1.2, 80.0);
-        self.ortho_half_height = (self.ortho_half_height * factor).clamp(0.5, 35.0);
+        self.distance = (self.distance * factor).clamp(0.5, MAX_CAMERA_DISTANCE);
+        self.ortho_half_height =
+            (self.ortho_half_height * factor).clamp(0.2, MAX_CAMERA_ORTHO_HALF_HEIGHT);
+        self.sync_clip_planes();
     }
 
     pub fn basis(&self) -> (Vec3, Vec3, Vec3) {
@@ -419,5 +482,147 @@ mod tests {
         let j32 = halton_jitter_23_cycle(32, 32);
         assert_eq!(j0, j32);
         assert!(j0[0] > -0.5 && j0[0] < 0.5 && j0[1] > -0.5 && j0[1] < 0.5);
+    }
+
+    #[test]
+    fn fps_look_keeps_eye_position_fixed_and_turns_intuitively() {
+        let mut cam = OrbitCamera::new_isometric();
+        cam.set_perspective_preset();
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let eye_before = cam.eye_position();
+        let (_, right_before, _) = cam.basis();
+
+        cam.fps_look(20.0, -15.0);
+        let eye_after = cam.eye_position();
+        assert!(
+            (eye_after - eye_before).length() < 1e-4,
+            "fps_look must rotate around eye_position without translating eye"
+        );
+        let (fwd_after, _, _) = cam.basis();
+        assert!(
+            fwd_after.dot(right_before) > 0.0,
+            "dragging mouse right must turn forward toward right"
+        );
+        assert!(
+            fwd_after.y > 0.0,
+            "dragging mouse up (dy < 0) must pitch forward upward"
+        );
+
+        // Pitch limit matches orbit() / CameraPatch (±MAX_CAMERA_PITCH_RAD)
+        cam.fps_look(0.0, 10_000.0);
+        assert_eq!(cam.pitch, MAX_CAMERA_PITCH_RAD);
+        cam.fps_look(0.0, -20_000.0);
+        assert_eq!(cam.pitch, -MAX_CAMERA_PITCH_RAD);
+
+        // Non-finite input must be ignored cleanly
+        let target_before_nan = cam.target;
+        let yaw_before_nan = cam.yaw;
+        cam.fps_look(f32::NAN, f32::INFINITY);
+        cam.fly_translate(Vec3::new(f32::NAN, 1.0, 0.0));
+        assert_eq!(cam.target, target_before_nan);
+        assert_eq!(cam.yaw, yaw_before_nan);
+
+        // fly_translate shifts eye and target identically while keeping distance invariant
+        let eye_pre_fly = cam.eye_position();
+        let dist_pre_fly = cam.distance;
+        let delta = Vec3::new(1.5, -0.5, 2.25);
+        cam.fly_translate(delta);
+        assert!((cam.eye_position() - (eye_pre_fly + delta)).length() < 1e-4);
+        assert_eq!(cam.distance, dist_pre_fly);
+    }
+
+    #[test]
+    fn adaptive_clip_planes_preserve_small_defaults_and_scale_for_large_whiteboxes() {
+        // 1. Conventional small scenes stay on exact 0.1 / 120.0 defaults
+        let mut small = OrbitCamera::new_isometric();
+        small.frame_bounds(Vec3::ZERO, 3.0);
+        assert_eq!(small.near, 0.1);
+        assert_eq!(small.far, 120.0);
+        small.zoom(1.0);
+        assert_eq!(small.near, 0.1);
+        assert_eq!(small.far, 120.0);
+
+        // 2. Large architectural levels (100m - 2000m radius) expand far & near safely
+        for radius in [100.0_f32, 500.0, 2000.0, 10_000.0] {
+            let mut cam = OrbitCamera::new_isometric();
+            cam.frame_bounds(Vec3::ZERO, radius);
+            assert!(
+                cam.far <= MAX_CAMERA_FAR,
+                "far={} must stay below 50,000m GPU sky sentinel",
+                cam.far
+            );
+            assert!(
+                cam.far > cam.distance,
+                "target at distance={} must remain inside far={}",
+                cam.distance,
+                cam.far
+            );
+            assert!(
+                cam.near >= 0.1 && cam.near <= 2.0,
+                "near={} out of expected range for radius={radius}",
+                cam.near
+            );
+            if cam.far <= 16_000.0 {
+                assert!(
+                    cam.far / cam.near <= 8000.5,
+                    "depth ratio far/near={} exceeded 8000 for radius={radius}",
+                    cam.far / cam.near
+                );
+            }
+        }
+
+        // 3. Zooming out to 4000m expands far/near, and zooming back in pulls near down without clipping target
+        let mut cam = OrbitCamera::new_isometric();
+        cam.distance = 3500.0;
+        cam.zoom(-10.0); // zooms out to max clamp 4000.0
+        assert_eq!(cam.distance, MAX_CAMERA_DISTANCE);
+        assert_eq!(cam.far, 14_000.0);
+        assert!((cam.near - 1.75).abs() < 1e-4);
+
+        // Zoom all the way in to 0.5m close-up inspection
+        for _ in 0..40 {
+            cam.zoom(5.0);
+        }
+        assert_eq!(cam.distance, 0.5);
+        assert_eq!(
+            cam.far, 14_000.0,
+            "far should remain wide so distant level walls stay visible"
+        );
+        assert!(
+            cam.near <= 0.15 && cam.near < cam.distance,
+            "near={} must pull back to avoid clipping target at distance={}",
+            cam.near,
+            cam.distance
+        );
+    }
+
+    #[test]
+    fn orbit_camera_ron_and_json_serialization_roundtrip_remains_compatible() {
+        // Legacy RON payload without optional `roll_rad` and with custom near/far (e.g. cornell_box)
+        let legacy_ron = r#"(
+            target: (0.0, 0.5, 0.0),
+            yaw: 0.7853982,
+            pitch: 0.6154797,
+            distance: 9.0,
+            fov_y_deg: 42.0,
+            ortho_half_height: 3.1,
+            near: 0.1,
+            far: 60.0,
+            projection: perspective,
+            pixel_snap: false,
+            auto_turntable: false,
+            turntable_speed: 0.45,
+        )"#;
+        let parsed: OrbitCamera = ron::from_str(legacy_ron).expect("legacy RON must deserialize");
+        assert_eq!(parsed.roll_rad, 0.0);
+        assert_eq!(parsed.near, 0.1);
+        assert_eq!(parsed.far, 60.0);
+
+        let json = serde_json::to_string(&parsed).expect("serialize JSON");
+        let roundtrip: OrbitCamera = serde_json::from_str(&json).expect("deserialize JSON");
+        assert_eq!(roundtrip.near, 0.1);
+        assert_eq!(roundtrip.far, 60.0);
+        assert_eq!(roundtrip.projection, ProjectionMode::Perspective);
     }
 }
