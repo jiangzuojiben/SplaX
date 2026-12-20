@@ -1,12 +1,14 @@
 pub mod actor_catalog;
 pub mod asset_preview;
 pub mod audio_panel;
+pub mod bookmarks;
 pub mod content_browser;
 pub mod curve_ui;
 pub mod debug_panel;
 pub mod environment_panel;
 pub mod fonts;
 pub mod gizmos;
+pub mod gm_console;
 pub mod graphics_settings_panel;
 pub mod i18n;
 pub mod icons;

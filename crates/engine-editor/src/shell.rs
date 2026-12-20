@@ -9,7 +9,10 @@ use crate::debug_panel::{
     DebugPanelUiState, draw_enhanced_console_panel, draw_profiler_debug_panel,
 };
 use crate::environment_panel::{EnvironmentPanelState, draw_environment_panel};
-use crate::gizmos::{GizmoMode, GizmoSystem, GizmoVisibility};
+use crate::gizmos::{GizmoFrameResult, GizmoMode, GizmoSystem, GizmoVisibility};
+use crate::gm_console::{
+    GmConsoleState, GmDeferredActions, dispatch_gm_actions, draw_gm_console_overlay,
+};
 use crate::icons::{self, IconKind};
 use crate::input_panel::{InputPanelUiState, draw_input_panel};
 use crate::graphics_settings_panel::draw_graphics_settings_panel;
@@ -240,6 +243,8 @@ pub struct EditorFrameOutput {
     pub cancel_paint_preview: bool,
     pub launch_external_harness: bool,
     pub scene_list_actions: SceneListActions,
+    pub gm_actions: GmDeferredActions,
+    pub gm_overlay_drawn: bool,
 }
 
 pub struct EditorShell {
@@ -284,6 +289,8 @@ pub struct EditorShell {
     pub show_shortcuts_modal: bool,
     pub saved_gizmo_visibility: Option<GizmoVisibility>,
     pub import_dialog: crate::import_dialog::ImportDialogState,
+    pub gm_console: GmConsoleState,
+    was_playing: bool,
 }
 
 impl EditorShell {
@@ -330,6 +337,8 @@ impl EditorShell {
             show_shortcuts_modal: false,
             saved_gizmo_visibility: None,
             import_dialog: crate::import_dialog::ImportDialogState::default(),
+            gm_console: GmConsoleState::default(),
+            was_playing: false,
         }
     }
 
@@ -553,6 +562,21 @@ impl EditorShell {
         let wants_kb = ctx.wants_keyboard_input();
         let is_playing = host.mode.is_playing();
 
+        // Play-mode `~` / Backtick toggle for Runtime GM Command Console (zero invasiveness to Studio host)
+        if is_playing && (self.gm_console.open || !wants_kb) {
+            let toggle_gm = ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Backtick)
+                    || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Backtick)
+            });
+            if toggle_gm {
+                self.gm_console.toggle();
+                return;
+            }
+        }
+        if self.gm_console.open {
+            return;
+        }
+
         // Ctrl+Space (UE5 Content Drawer), Ctrl+P (Command Palette), and F5 (Play/Stop) work cleanly unless typing
         let (
             ctrl_space,
@@ -732,6 +756,15 @@ impl EditorShell {
             .map(|rel| self.cached_related_assets(host, &rel))
             .unwrap_or_default();
 
+        // Detect Play -> Edit exit cleanly (covers Toolbar Stop, Menu Stop, RPC Stop, or scene reload)
+        let is_playing_now = host.mode.is_playing();
+        if self.was_playing && !is_playing_now {
+            self.gm_console.on_exit_play();
+            self.gizmos.on_exit_play(&mut host.debug_cvars);
+            host.sync_debug_cvars();
+        }
+        self.was_playing = is_playing_now;
+
         // Global UE5 Editor shortcuts (before input forwarding so Ctrl+Space / Ctrl+P / F5 stay responsive)
         self.handle_global_shortcuts(ctx, host, &mut out);
 
@@ -743,6 +776,7 @@ impl EditorShell {
         if ((host.mode.is_playing() && self.runtime_view.focused) || listening_rebind)
             && !ctx.wants_keyboard_input()
             && !self.command_palette_open
+            && !self.gm_console.open
         {
             sync_egui_keys_to_input(ctx, &mut host.input);
             if listening_rebind && !host.mode.is_playing() {
@@ -962,6 +996,7 @@ impl EditorShell {
             viewport_tool_tab: &mut self.viewport_tool_tab,
             gizmos: &mut self.gizmos,
             saved_gizmo_visibility: &mut self.saved_gizmo_visibility,
+            gm_console: &mut self.gm_console,
             splat_paint: &mut self.splat_paint,
             terrain_brush: &mut self.terrain_brush,
             chem_brush: &mut self.chem_brush,
@@ -1003,8 +1038,19 @@ impl EditorShell {
         }
         out.runtime_focused = self.runtime_view.focused;
 
-        // ── 5. Floating UE5 Content Drawer (`Ctrl+Space`) ──
+        // ── 5. Floating UE5 Content Drawer (`Ctrl+Space`) & GM Console fallback ──
         let screen_rect = ctx.screen_rect();
+        if host.mode.is_playing() && self.gm_console.open && !out.gm_overlay_drawn {
+            draw_gm_console_overlay(
+                ctx,
+                screen_rect,
+                &mut self.gm_console,
+                &mut self.gizmos,
+                host,
+                self.selected_entity,
+                &mut out.gm_actions,
+            );
+        }
         if self.content_drawer_open {
             let drawer_h = (screen_rect.height() * 0.40).clamp(260.0, 440.0);
             let mut drawer_actions = ContentBrowserActions::default();
@@ -1466,6 +1512,7 @@ impl EditorShell {
         self.terrain_brush = TerrainBrushUiState::default();
         self.chem_brush = ChemBrushState::default();
         self.destruct_tool = DestructToolState::default();
+        self.gm_console.on_exit_play();
     }
 
     fn save_active_scene_to_path(
@@ -2388,6 +2435,16 @@ impl EditorShell {
             host.clear_edit_animation_preview(device, queue);
         }
 
+        // Dispatch deferred Runtime GM Console actions (teleport / timeScale / CVar / reload)
+        dispatch_gm_actions(
+            out.gm_actions,
+            &mut self.gm_console,
+            &mut self.gizmos,
+            host,
+            device,
+            queue,
+        );
+
         if let Some((u, v)) = out.pick_scene_uv {
             let pick = host.renderer.pick_virtual_uv_for(
                 engine_render::ViewportId::Primary,
@@ -3193,6 +3250,7 @@ struct StudioTabViewer<'a> {
     viewport_tool_tab: &'a mut ViewportToolTab,
     gizmos: &'a mut GizmoSystem,
     saved_gizmo_visibility: &'a mut Option<GizmoVisibility>,
+    gm_console: &'a mut GmConsoleState,
     splat_paint: &'a mut SplatPaintToolState,
     terrain_brush: &'a mut TerrainBrushUiState,
     chem_brush: &'a mut ChemBrushState,
@@ -3681,39 +3739,51 @@ impl StudioTabViewer<'_> {
 
             ui.separator();
 
-            if ui
-                .button(self.gizmos.visibility.label())
-                .on_hover_text("Cycle 3D Viewport Component Gizmos (Off / Selected / All)")
-                .clicked()
-            {
-                *self.saved_gizmo_visibility = None;
-                self.gizmos.visibility = self.gizmos.visibility.next();
-            }
-
-            let game_view_on = self.saved_gizmo_visibility.is_some();
-            if icons::icon_label_button(
+            let is_playing_bar = self.host.mode.is_playing();
+            self.gizmos.draw_gizmos_dropdown_ui(
                 ui,
-                if game_view_on {
-                    IconKind::EyeOff
-                } else {
-                    IconKind::Eye
-                },
-                if game_view_on {
-                    theme::ACCENT_BLUE
-                } else {
-                    theme::TEXT_SECONDARY
-                },
-                "Game View",
-                game_view_on,
-            )
-            .on_hover_text("Toggle Game View — Hide/Show all Viewport Gizmos (G)")
-            .clicked()
-            {
-                if let Some(prev) = self.saved_gizmo_visibility.take() {
-                    self.gizmos.visibility = prev;
-                } else {
-                    *self.saved_gizmo_visibility = Some(self.gizmos.visibility);
-                    self.gizmos.visibility = GizmoVisibility::Off;
+                is_playing_bar,
+                self.saved_gizmo_visibility,
+                &mut self.host.debug_cvars,
+            );
+
+            if is_playing_bar {
+                if ui
+                    .toggle_value(&mut self.gm_console.open, "GM (~)")
+                    .on_hover_text(
+                        "Toggle Runtime GM Command Console (~) with autocomplete, CVar passthrough & showGizmos",
+                    )
+                    .changed()
+                    && self.gm_console.open
+                {
+                    self.gm_console.focus_input_next_frame = true;
+                }
+            } else {
+                let game_view_on = self.saved_gizmo_visibility.is_some();
+                if icons::icon_label_button(
+                    ui,
+                    if game_view_on {
+                        IconKind::EyeOff
+                    } else {
+                        IconKind::Eye
+                    },
+                    if game_view_on {
+                        theme::ACCENT_BLUE
+                    } else {
+                        theme::TEXT_SECONDARY
+                    },
+                    "Game View",
+                    game_view_on,
+                )
+                .on_hover_text("Toggle Game View — Hide/Show all Viewport Gizmos (G)")
+                .clicked()
+                {
+                    if let Some(prev) = self.saved_gizmo_visibility.take() {
+                        self.gizmos.visibility = prev;
+                    } else {
+                        *self.saved_gizmo_visibility = Some(self.gizmos.visibility);
+                        self.gizmos.visibility = GizmoVisibility::Off;
+                    }
                 }
             }
 
@@ -3850,26 +3920,57 @@ impl StudioTabViewer<'_> {
         } else {
             &self.host.edit_anim_preview_bones
         };
-        let gizmo_res = self.gizmos.draw_and_interact(
-            ui,
-            resp.rect,
-            &eff_cam,
-            scene_vsize,
-            self.host.active_world(),
-            *self.selected_entity,
-            allow_translate_drag,
-            if previewing_game_cam { active_cam_id } else { None },
-            preview_bones,
-            &mut self.out.commands,
-        );
-        // Studio-only 3D Debug Draw overlay (2B: never drawn on splax-player or offline render PNGs)
-        self.gizmos.draw_debug_draw_queue(
-            ui,
-            resp.rect,
-            &eff_cam,
-            scene_vsize,
-            &self.host.debug_draw,
-        );
+        let gizmo_res = if is_playing {
+            // Play-mode Unity-style Runtime 3D Gizmo overlay (isolated from Edit gizmos)
+            self.gizmos.draw_runtime_overlay(
+                ui,
+                resp.rect,
+                &eff_cam,
+                scene_vsize,
+                self.host.active_world(),
+                *self.selected_entity,
+                if previewing_game_cam { active_cam_id } else { None },
+                &self.host.debug_draw,
+                &self.host.debug_cvars,
+            );
+            if self.gm_console.open {
+                draw_gm_console_overlay(
+                    ui.ctx(),
+                    resp.rect,
+                    self.gm_console,
+                    self.gizmos,
+                    self.host,
+                    *self.selected_entity,
+                    &mut self.out.gm_actions,
+                );
+                self.out.gm_overlay_drawn = true;
+            }
+            GizmoFrameResult {
+                consumed_pointer: self.gm_console.open,
+            }
+        } else {
+            let res = self.gizmos.draw_and_interact(
+                ui,
+                resp.rect,
+                &eff_cam,
+                scene_vsize,
+                self.host.active_world(),
+                *self.selected_entity,
+                allow_translate_drag,
+                if previewing_game_cam { active_cam_id } else { None },
+                preview_bones,
+                &mut self.out.commands,
+            );
+            // Studio-only 3D Debug Draw overlay (2B: never drawn on splax-player or offline render PNGs)
+            self.gizmos.draw_debug_draw_queue(
+                ui,
+                resp.rect,
+                &eff_cam,
+                scene_vsize,
+                &self.host.debug_draw,
+            );
+            res
+        };
 
         let mut open_render_debugger = false;
         let debug_overlay_consumed = draw_viewport_debug_overlays(
