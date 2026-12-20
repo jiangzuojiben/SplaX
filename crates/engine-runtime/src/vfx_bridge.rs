@@ -520,22 +520,34 @@ impl EngineHost {
         }
         let ticks = self.pending_vfx_ticks;
         self.pending_vfx_ticks = 0;
+        let rem_cin = self.pending_cinematics_ticks;
+        self.pending_cinematics_ticks = 0;
         let dt = self.pending_sim_dt;
-        if ticks > 0 {
-            for _ in 0..ticks {
-                self.step_sequencers_and_camera_brain(device, queue, dt);
-                self.step_vfx_cpu_only(dt);
+        if ticks > 0 || rem_cin > 0 {
+            let max_n = ticks.max(rem_cin);
+            for i in 0..max_n {
+                if i < rem_cin {
+                    self.step_sequencers_and_camera_brain(device, queue, dt);
+                }
+                if i < ticks {
+                    self.step_vfx_cpu_only(dt);
+                }
             }
+            // Top up remaining sub-tick accumulator tail for camera ledger before render (144Hz/240Hz smooth curve).
+            self.reconcile_camera_subframe_tail();
             // Upload unified live overlay ONCE per frame after advancing all fixed ticks
             self.upload_unified_play_overlay(device, queue);
-        } else if !self.vfx.instances.is_empty()
-            || !self.vfx.system_instances.is_empty()
-            || self.vfx.particle_count() > 0
-            || self.vfx.lightning_bolt_count() > 0
-            || self.vfx.contact_mark_count() > 0
-        {
-            // Keep live overlay synced even on paused/render-only frames after RPC spawns
-            self.upload_unified_play_overlay(device, queue);
+        } else {
+            self.reconcile_camera_subframe_tail();
+            if !self.vfx.instances.is_empty()
+                || !self.vfx.system_instances.is_empty()
+                || self.vfx.particle_count() > 0
+                || self.vfx.lightning_bolt_count() > 0
+                || self.vfx.contact_mark_count() > 0
+            {
+                // Keep live overlay synced even on paused/render-only frames after RPC spawns
+                self.upload_unified_play_overlay(device, queue);
+            }
         }
     }
 

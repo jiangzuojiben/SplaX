@@ -73,6 +73,32 @@ impl EnhancedInputSnapshot {
     }
 }
 
+/// Per-frame quota cap on synchronous `ctx.world.probe_spring_arm` queries from scripts
+/// (shared identically between Native `mlua` and Web WASM/JS backends to prevent runaway loops).
+pub const MAX_SPRING_ARM_PROBES_PER_FRAME: u32 = 16;
+
+/// Dependency-inverted read-only spatial probe injected by `engine-runtime` (L3) into `engine-script` (L2.5)
+/// so Luau scripts can invoke `WorldSpatialCache::probe_spring_arm_safe_center_dist` without `engine-script`
+/// ever depending on `engine-scene`!
+pub trait SpringArmProbeProvider: Send + Sync {
+    fn probe_spring_arm(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        probe_radius: f32,
+        collision_mask: u32,
+        ignore_entities: &[u64],
+    ) -> Option<f32>;
+}
+
+fn default_cam_forward_xz() -> [f32; 2] {
+    [0.0, -1.0]
+}
+fn default_cam_right_xz() -> [f32; 2] {
+    [1.0, 0.0]
+}
+
 /// Live per-frame input, camera, viewport, UI-click & scene snapshot pushed by `EngineHost`
 /// into `LuauRuntime` so `ctx.input.*`, `ctx.camera.*`, `ctx.ui.was_clicked`, and `ctx.scene.current`
 /// stay synchronized across both Native `mlua` and Web Luau Sidecar runtimes.
@@ -84,8 +110,12 @@ pub struct ScriptRuntimeSnapshot {
     pub mouse_wheel: f32,
     pub mouse_pressed: [bool; 3],
     pub mouse_just_pressed: [bool; 3],
+    /// Effective OS/browser cursor lock state (read-only to scripts via `ctx.input.is_cursor_locked()`).
     #[serde(default)]
     pub cursor_locked: bool,
+    /// One-shot host click gesture consumed to capture/re-lock the cursor (`ctx.input.was_cursor_capture_clicked()`).
+    #[serde(default)]
+    pub cursor_capture_clicked: bool,
     pub input_actions: InputActionMap,
     pub enhanced_input: EnhancedInputSnapshot,
     pub cvar_snapshot: HashMap<String, String>,
@@ -93,6 +123,12 @@ pub struct ScriptRuntimeSnapshot {
     pub camera_eye: [f32; 3],
     pub camera_target: [f32; 3],
     pub camera_fov_deg: f32,
+    /// Unshaken horizontal forward basis `[fx, fz]` from the winning active camera.
+    #[serde(default = "default_cam_forward_xz")]
+    pub camera_forward_xz: [f32; 2],
+    /// Unshaken horizontal right basis `[rx, rz]` from the winning active camera.
+    #[serde(default = "default_cam_right_xz")]
+    pub camera_right_xz: [f32; 2],
     pub viewport_size: [u32; 2],
     pub clicked_ui_nodes: Vec<String>,
     pub current_scene_uri: String,
@@ -108,6 +144,7 @@ impl Default for ScriptRuntimeSnapshot {
             mouse_pressed: [false; 3],
             mouse_just_pressed: [false; 3],
             cursor_locked: false,
+            cursor_capture_clicked: false,
             input_actions: InputActionMap::default(),
             enhanced_input: EnhancedInputSnapshot::default(),
             cvar_snapshot: HashMap::new(),
@@ -115,6 +152,8 @@ impl Default for ScriptRuntimeSnapshot {
             camera_eye: [0.0, 2.0, 6.0],
             camera_target: [0.0, 0.0, 0.0],
             camera_fov_deg: 45.0,
+            camera_forward_xz: default_cam_forward_xz(),
+            camera_right_xz: default_cam_right_xz(),
             viewport_size: [640, 360],
             clicked_ui_nodes: Vec::new(),
             current_scene_uri: String::new(),

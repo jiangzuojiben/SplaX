@@ -54,6 +54,7 @@ pub const BRIDGE_FEAT_AUDIO: u32 = 1 << 16;
 pub const BRIDGE_FEAT_DEBUG: u32 = 1 << 17;
 pub const BRIDGE_FEAT_SCENE: u32 = 1 << 18;
 pub const BRIDGE_FEAT_SPATIAL: u32 = 1 << 19;
+pub const BRIDGE_FEAT_SPRING_PROBE: u32 = 1 << 20;
 pub const BRIDGE_FEAT_ALL: u32 = u32::MAX;
 
 /// Conservatively scan Luau module source ONCE at load time to detect which `FrameBridge`
@@ -63,8 +64,15 @@ pub fn scan_source_bridge_features(source: &str) -> u32 {
         return BRIDGE_FEAT_ALL;
     }
     let mut f = 0u32;
+    if source.contains("probe_spring_arm") {
+        f |= BRIDGE_FEAT_SPRING_PROBE;
+    }
     if source.contains("world") {
-        f |= BRIDGE_FEAT_WORLD;
+        // Avoid triggering a full-world ECS entity snapshot when a script ONLY calls `ctx.world.probe_spring_arm`.
+        let stripped = source.replace("world.probe_spring_arm", "");
+        if stripped.contains("world") {
+            f |= BRIDGE_FEAT_WORLD;
+        }
     }
     if source.contains("gas") || source.contains("commit_ability") || source.contains("task") {
         f |= BRIDGE_FEAT_GAS;
@@ -174,6 +182,7 @@ pub struct FrameBridge {
     pub mouse_just_pressed: [bool; 3],
     pub cursor_locked: bool,
     pub spatial_query: Option<std::sync::Arc<dyn SpatialQueryProvider>>,
+    pub cursor_capture_clicked: bool,
     pub input_actions: engine_vfs::InputActionMap,
     pub enhanced_input: EnhancedInputSnapshot,
     pub cvar_snapshot: HashMap<String, String>,
@@ -182,6 +191,10 @@ pub struct FrameBridge {
     pub camera_eye: [f32; 3],
     pub camera_target: [f32; 3],
     pub camera_fov_deg: f32,
+    pub camera_forward_xz: [f32; 2],
+    pub camera_right_xz: [f32; 2],
+    pub spring_arm_probe: Option<std::sync::Arc<dyn crate::snapshot::SpringArmProbeProvider>>,
+    pub spring_arm_probe_calls: u32,
     pub viewport_size: [u32; 2],
     pub clicked_ui_nodes: Vec<String>,
     pub current_scene_uri: String,
@@ -599,6 +612,7 @@ impl FrameBridge {
             mouse_just_pressed: [false; 3],
             cursor_locked: false,
             spatial_query: None,
+            cursor_capture_clicked: false,
             input_actions: engine_vfs::InputActionMap::default(),
             enhanced_input: EnhancedInputSnapshot::default(),
             cvar_snapshot: HashMap::new(),
@@ -607,6 +621,10 @@ impl FrameBridge {
             camera_eye: [0.0, 2.0, 6.0],
             camera_target: [0.0, 0.0, 0.0],
             camera_fov_deg: 45.0,
+            camera_forward_xz: [0.0, -1.0],
+            camera_right_xz: [1.0, 0.0],
+            spring_arm_probe: None,
+            spring_arm_probe_calls: 0,
             viewport_size: [640, 360],
             clicked_ui_nodes: Vec::new(),
             current_scene_uri: String::new(),

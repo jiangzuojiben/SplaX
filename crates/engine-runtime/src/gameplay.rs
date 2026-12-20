@@ -220,17 +220,26 @@ fn mark_entity_and_descendants_dirty(
     }
 }
 
-fn camera_horizontal_basis(cam: &OrbitCamera, move_basis_yaw_override: Option<f32>) -> ([f32; 2], [f32; 2]) {
+pub(crate) fn camera_horizontal_basis(
+    cam: &OrbitCamera,
+    move_basis_yaw_override: Option<f32>,
+) -> ([f32; 2], [f32; 2]) {
     if let Some(yaw_deg) = move_basis_yaw_override.filter(|v| v.is_finite()) {
         let (sy, cy) = yaw_deg.to_radians().sin_cos();
         let fwd = [-sy, -cy];
         let right = [-fwd[1], fwd[0]];
         return (fwd, right);
     }
-    let eye = cam.eye_position();
-    let mut fwd = Vec3::new(cam.target.x - eye.x, 0.0, cam.target.z - eye.z);
+    let (fwd3, _, _) = cam.basis();
+    let mut fwd = Vec3::new(fwd3.x, 0.0, fwd3.z);
     if fwd.length_squared() < 1e-6 {
-        fwd = Vec3::new(0.0, 0.0, -1.0);
+        // Fallback smoothly to camera yaw when looking nearly straight down/up (even at distance == 0).
+        let sy = cam.yaw.sin();
+        let cy = cam.yaw.cos();
+        fwd = Vec3::new(-sy, 0.0, -cy).normalize_or_zero();
+        if fwd.length_squared() < 1e-6 {
+            fwd = Vec3::new(0.0, 0.0, -1.0);
+        }
     } else {
         fwd = fwd.normalize();
     }

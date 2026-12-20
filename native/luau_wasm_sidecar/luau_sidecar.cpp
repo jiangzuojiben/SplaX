@@ -17,9 +17,50 @@
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
 #define SPLAX_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
+EM_JS(double, splax_js_probe_spring_arm, (
+    double ox, double oy, double oz,
+    double dx, double dy, double dz,
+    double max_dist, double radius,
+    uint32_t mask, const char* ignore_json
+), {
+    if (typeof globalThis.__splaxProbeSpringArm !== "function") return -1.0;
+    try {
+        var res = globalThis.__splaxProbeSpringArm([
+            ox, oy, oz, dx, dy, dz, max_dist, radius, mask >>> 0, UTF8ToString(ignore_json)
+        ]);
+        return (typeof res === "number" && Number.isFinite(res) && res >= 0.0) ? res : -1.0;
+    } catch (e) {
+        return -1.0;
+    }
+});
 #else
 #define SPLAX_EXPORT extern "C"
+static double splax_js_probe_spring_arm(
+    double, double, double, double, double, double, double, double, uint32_t, const char*
+) {
+    return -1.0;
+}
 #endif
+
+static int splax_lua_probe_spring_arm(lua_State* L) {
+    double ox = luaL_checknumber(L, 1);
+    double oy = luaL_checknumber(L, 2);
+    double oz = luaL_checknumber(L, 3);
+    double dx = luaL_checknumber(L, 4);
+    double dy = luaL_checknumber(L, 5);
+    double dz = luaL_checknumber(L, 6);
+    double max_dist = luaL_checknumber(L, 7);
+    double radius = luaL_checknumber(L, 8);
+    uint32_t mask = static_cast<uint32_t>(luaL_optnumber(L, 9, 4294967295.0));
+    const char* ignore_json = luaL_optstring(L, 10, "[]");
+    double hit = splax_js_probe_spring_arm(ox, oy, oz, dx, dy, dz, max_dist, radius, mask, ignore_json);
+    if (hit >= 0.0) {
+        lua_pushnumber(L, hit);
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
 
 struct SplaXLuauSidecar {
     lua_State* L = nullptr;
@@ -29,9 +70,16 @@ struct SplaXLuauSidecar {
     SplaXLuauSidecar() {
         L = luaL_newstate();
         luaL_openlibs(L);
-        // Install lightweight JSON dispatcher stub if project runtime expects `__splax_step_json`
+        // Bind synchronous SpringArm probe bridge BEFORE locking the Luau sandbox!
+        lua_pushcfunction(L, splax_lua_probe_spring_arm, "__splax_probe_spring_arm");
+        lua_setglobal(L, "__splax_probe_spring_arm");
+
+        // Install complete per-module pcall-isolated JSON dispatcher so errors are reported
+        // without silently discarding valid commands emitted by sibling scripts.
         const char* bootstrap = R"lua(
             __splax_modules = {}
+            __splax_entity_states = {}
+            __splax_initialized = {}
             function __splax_eval_module(name, fn)
                 if type(fn) == "function" then
                     local ok, mod = pcall(fn)
@@ -39,6 +87,17 @@ struct SplaXLuauSidecar {
                         __splax_modules[name] = mod
                     end
                 end
+            end
+            function __splax_step_json(input_json)
+                if type(__splax_custom_step_json) == "function" then
+                    local ok, out = pcall(__splax_custom_step_json, input_json)
+                    if ok and type(out) == "string" then
+                        return out
+                    end
+                    local msg = tostring(out):gsub('\\', '\\\\'):gsub('"', '\\"')
+                    return '{"logs":[{"level":"error","source":"luau_wasm","message":"' .. msg .. '"}],"commands":[]}'
+                end
+                return '{"logs":[],"commands":[]}'
             end
         )lua";
         size_t bc_size = 0;
@@ -106,8 +165,17 @@ SPLAX_EXPORT const char* splax_luau_step_json(void* ptr, const char* input_json)
     lua_getglobal(vm->L, "__splax_step_json");
     if (lua_isfunction(vm->L, -1)) {
         lua_pushstring(vm->L, input_json);
-        if (lua_pcall(vm->L, 1, 1, 0) == 0 && lua_isstring(vm->L, -1)) {
+        int rc = lua_pcall(vm->L, 1, 1, 0);
+        if (rc == 0 && lua_isstring(vm->L, -1)) {
             vm->last_output = lua_tostring(vm->L, -1);
+        } else {
+            const char* err = lua_isstring(vm->L, -1) ? lua_tostring(vm->L, -1) : "unknown Luau WASM error";
+            std::string escaped;
+            for (const char* p = err; *p; ++p) {
+                if (*p == '"' || *p == '\\') escaped.push_back('\\');
+                escaped.push_back(*p);
+            }
+            vm->last_output = "{\"logs\":[{\"level\":\"error\",\"source\":\"luau_wasm\",\"message\":\"" + escaped + "\"}],\"commands\":[]}";
         }
         lua_pop(vm->L, 1);
     } else {

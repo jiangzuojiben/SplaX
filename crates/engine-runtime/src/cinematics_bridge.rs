@@ -16,14 +16,172 @@ use engine_ecs::components::{
     PointLightComp, RectLightComp, SpotLightComp, Tags, Transform,
 };
 use engine_ecs::world::GameWorld;
-use crate::script_shim::{ScriptCameraAction, ScriptSequenceAction};
+use crate::script_shim::{
+    MAX_SPRING_ARM_PROBES_PER_FRAME, ScriptCameraAction, ScriptSequenceAction,
+    SpringArmProbeProvider,
+};
+use engine_scene::spatial::WorldSpatialCache;
 use engine_splat::PixelMaterialComp;
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
+
+static NEXT_PROBE_CALL_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Immutable read-only spatial probe snapshot published into `ACTIVE_PROBE_SNAPSHOT` (and injected
+/// into `LuauRuntime`) before entering any script hook. Allows both Native `mlua` and Web WASM/JS
+/// synchronous callbacks to query `WorldSpatialCache` without re-borrowing `&mut EngineHost` or
+/// retaining stale references after script exit!
+pub struct RuntimeSpatialProbeSnapshot {
+    pub cache: Arc<WorldSpatialCache>,
+    pub children_map: HashMap<u64, Vec<u64>>,
+    pub call_gen: u64,
+    pub calls_used: AtomicU32,
+}
+
+impl RuntimeSpatialProbeSnapshot {
+    pub fn build(world: &GameWorld, cache: Arc<WorldSpatialCache>) -> Arc<Self> {
+        let mut children_map = HashMap::new();
+        for (_, (&id, ch)) in world
+            .ecs
+            .query::<(&EntityId, &engine_ecs::components::Children)>()
+            .iter()
+        {
+            if !ch.0.is_empty() {
+                children_map.insert(id.0, ch.0.iter().map(|c| c.0).collect());
+            }
+        }
+        Arc::new(Self {
+            cache,
+            children_map,
+            call_gen: NEXT_PROBE_CALL_GEN.fetch_add(1, Ordering::Relaxed),
+            calls_used: AtomicU32::new(0),
+        })
+    }
+
+    fn collect_ignore_subtrees(&self, roots: &[u64]) -> HashSet<EntityId> {
+        let mut visited = HashSet::with_capacity(roots.len() * 4);
+        let mut stack: Vec<u64> = roots.to_vec();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(EntityId(id)) {
+                continue;
+            }
+            if let Some(children) = self.children_map.get(&id) {
+                for &c in children {
+                    if !visited.contains(&EntityId(c)) {
+                        stack.push(c);
+                    }
+                }
+            }
+        }
+        visited
+    }
+
+    /// Execute a quota-enforced probe against this immutable snapshot (used by Web WASM/JS callbacks).
+    pub fn probe_with_quota(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        probe_radius: f32,
+        collision_mask: u32,
+        ignore_entities: &[u64],
+    ) -> Option<f32> {
+        let prev = self.calls_used.fetch_add(1, Ordering::Relaxed);
+        if prev >= MAX_SPRING_ARM_PROBES_PER_FRAME {
+            return None;
+        }
+        self.probe_spring_arm(
+            origin,
+            dir,
+            max_dist,
+            probe_radius,
+            collision_mask,
+            ignore_entities,
+        )
+    }
+}
+
+impl SpringArmProbeProvider for RuntimeSpatialProbeSnapshot {
+    fn probe_spring_arm(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        probe_radius: f32,
+        collision_mask: u32,
+        ignore_entities: &[u64],
+    ) -> Option<f32> {
+        let ignore = self.collect_ignore_subtrees(ignore_entities);
+        self.cache.probe_spring_arm_safe_center_dist(
+            Vec3::from(origin),
+            Vec3::from(dir),
+            max_dist,
+            probe_radius,
+            collision_mask,
+            &ignore,
+        )
+    }
+}
+
+thread_local! {
+    static ACTIVE_PROBE_SNAPSHOT: RefCell<Option<Arc<RuntimeSpatialProbeSnapshot>>> =
+        const { RefCell::new(None) };
+}
+
+/// RAII guard publishing `ACTIVE_PROBE_SNAPSHOT` for the duration of a script hook call and
+/// automatically revoking it on drop (including unwind), guaranteeing zero stale references!
+pub struct ProbeSnapshotGuard {
+    expected_gen: u64,
+}
+
+impl ProbeSnapshotGuard {
+    pub fn install(snapshot: Arc<RuntimeSpatialProbeSnapshot>) -> Self {
+        let expected_gen = snapshot.call_gen;
+        ACTIVE_PROBE_SNAPSHOT.with(|slot| {
+            *slot.borrow_mut() = Some(snapshot);
+        });
+        Self { expected_gen }
+    }
+}
+
+impl Drop for ProbeSnapshotGuard {
+    fn drop(&mut self) {
+        ACTIVE_PROBE_SNAPSHOT.with(|slot| {
+            let mut b = slot.borrow_mut();
+            if b.as_ref().is_some_and(|s| s.call_gen == self.expected_gen) {
+                *b = None;
+            }
+        });
+    }
+}
+
+/// Synchronous read-only entry point for Web WASM/JS `globalThis.__splaxProbeSpringArm` callbacks.
+/// Reads ONLY the independently published `ACTIVE_PROBE_SNAPSHOT` (never re-borrows `&mut EngineHost`),
+/// enforces the per-frame 16-query quota, and returns `None` outside an active script hook!
+pub fn probe_active_spring_arm_snapshot(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+    probe_radius: f32,
+    collision_mask: u32,
+    ignore_entities: &[u64],
+) -> Option<f32> {
+    let snap = ACTIVE_PROBE_SNAPSHOT.with(|slot| slot.borrow().clone())?;
+    snap.probe_with_quota(
+        origin,
+        dir,
+        max_dist,
+        probe_radius,
+        collision_mask,
+        ignore_entities,
+    )
+}
 
 struct CachedSequenceEntry {
     mtime: Option<SystemTime>,
@@ -846,6 +1004,36 @@ impl EngineHost {
                 });
             }
         }
+    }
+
+    /// Obtain a clean cached `Arc<WorldSpatialCache>` for Play mode (O(1) `Arc::clone` when clean;
+    /// reuses unchanged `Arc<HeightfieldGrid>` allocations on rebuild).
+    pub(crate) fn ensure_play_spatial_cache(&mut self, world: &GameWorld) -> Arc<WorldSpatialCache> {
+        if !self.play_spatial_cache_dirty {
+            if let Some(ref cached) = self.play_spatial_cache {
+                return Arc::clone(cached);
+            }
+        }
+        let rebuilt = Arc::new(WorldSpatialCache::build_reusing(
+            world,
+            self.play_spatial_cache.as_deref(),
+        ));
+        self.play_spatial_cache = Some(Arc::clone(&rebuilt));
+        self.play_spatial_cache_dirty = false;
+        rebuilt
+    }
+
+    /// Build & install an immutable `RuntimeSpatialProbeSnapshot` for the duration of a script hook,
+    /// returning an RAII guard that automatically revokes the active slot on drop.
+    pub(crate) fn publish_probe_snapshot_for_world(
+        &mut self,
+        world: &GameWorld,
+    ) -> ProbeSnapshotGuard {
+        let cache = self.ensure_play_spatial_cache(world);
+        let snap = RuntimeSpatialProbeSnapshot::build(world, cache);
+        self.scripts
+            .set_spring_arm_probe_provider(Some(snap.clone() as Arc<dyn SpringArmProbeProvider>));
+        ProbeSnapshotGuard::install(snap)
     }
 
     /// Step `CameraBrainRuntime` against `world` (collecting active `VirtualCameraComp`s,

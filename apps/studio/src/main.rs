@@ -5,7 +5,7 @@ use engine_editor::shell::EditorShell;
 use engine_editor::viewport::EditorViewport;
 use engine_gpu::context::GpuContext;
 use engine_runtime::host::{
-    AnchorViewportPolicy, EngineHost, ExtractPolicy, ViewportId, ViewportRenderRequest,
+    AnchorViewportPolicy, EngineHost, EngineMode, ExtractPolicy, ViewportId, ViewportRenderRequest,
 };
 use engine_runtime::ipc::IpcServer;
 use splash::{
@@ -17,10 +17,12 @@ use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 const STUDIO_WINDOW_TITLE: &str = "SplaX Studio — Agent-Native Pixel Gaussian Splat Engine";
 const STUDIO_DEFAULT_LOGICAL_WIDTH: f64 = 1440.0;
@@ -117,6 +119,12 @@ struct StudioState {
     egui_state: egui_winit::State,
 
     modifiers: ModifiersState,
+    cursor_locked: bool,
+    window_focused: bool,
+    swallow_capture_release: Option<MouseButton>,
+    needs_silent_cursor_resync: bool,
+    last_viewport_rect_px: Option<[f32; 4]>,
+    last_cursor_px: [f32; 2],
     last_frame: Instant,
 }
 
@@ -197,6 +205,12 @@ impl StudioState {
             egui_ctx,
             egui_state,
             modifiers: ModifiersState::empty(),
+            cursor_locked: false,
+            window_focused: true,
+            swallow_capture_release: None,
+            needs_silent_cursor_resync: false,
+            last_viewport_rect_px: None,
+            last_cursor_px: [0.0, 0.0],
             last_frame: Instant::now(),
         }
     }
@@ -210,17 +224,177 @@ impl StudioState {
         self.surface.configure(&self.gpu.device, &self.surface_config);
     }
 
+    fn sync_cursor_lock(&mut self, want_locked: bool) {
+        let (play_w, play_h) = if self.editor.runtime_view.focused {
+            (self.runtime_viewport.width, self.runtime_viewport.height)
+        } else {
+            (self.scene_viewport.width, self.scene_viewport.height)
+        };
+        if want_locked == self.cursor_locked {
+            self.host.input.cursor_locked = self.cursor_locked;
+            if self.cursor_locked {
+                self.host
+                    .input
+                    .set_mouse_pos_silent(play_w as f32 * 0.5, play_h as f32 * 0.5);
+            }
+            return;
+        }
+        if want_locked {
+            let grabbed = self
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok();
+            if grabbed {
+                self.cursor_locked = true;
+                self.host.input.cursor_locked = true;
+                self.window.set_cursor_visible(false);
+                self.host
+                    .input
+                    .set_mouse_pos_silent(play_w as f32 * 0.5, play_h as f32 * 0.5);
+            } else {
+                let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+                self.window.set_cursor_visible(true);
+                self.cursor_locked = false;
+                self.host.input.cursor_locked = false;
+                self.editor.play_cursor_captured = false;
+            }
+        } else {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
+            self.cursor_locked = false;
+            self.host.input.cursor_locked = false;
+            self.needs_silent_cursor_resync = true;
+        }
+    }
+
+    fn cursor_in_play_viewport(&self) -> bool {
+        let Some([x0, y0, x1, y1]) = self.last_viewport_rect_px else {
+            return false;
+        };
+        let [cx, cy] = self.last_cursor_px;
+        cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1
+    }
+
     fn handle_event(&mut self, event: &WindowEvent) -> bool {
+        // Paired release swallow for a consumed cursor-capture click (never reaches egui or gameplay).
+        if let WindowEvent::MouseInput {
+            state: ElementState::Released,
+            button,
+            ..
+        } = event
+        {
+            if self.swallow_capture_release == Some(*button) {
+                self.swallow_capture_release = None;
+                return false;
+            }
+        }
+
+        // Unified pre-tick Play input routing when OS cursor lock is engaged:
+        // keep pointer events out of Studio egui chrome and route straight to `host.input`.
+        if self.cursor_locked && self.host.mode.is_playing() {
+            match event {
+                WindowEvent::MouseInput { state, button, .. } => {
+                    let pressed = *state == ElementState::Pressed;
+                    match button {
+                        MouseButton::Left => self.host.input.set_mouse_button(0, pressed),
+                        MouseButton::Right => self.host.input.set_mouse_button(1, pressed),
+                        MouseButton::Middle => self.host.input.set_mouse_button(2, pressed),
+                        _ => {}
+                    }
+                    return false;
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let s = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => *y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.02,
+                    };
+                    self.host.input.add_mouse_wheel(s);
+                    return false;
+                }
+                WindowEvent::CursorMoved { .. } => {
+                    return false;
+                }
+                WindowEvent::KeyboardInput {
+                    event:
+                        KeyEvent {
+                            physical_key: PhysicalKey::Code(KeyCode::Escape),
+                            state: ElementState::Pressed,
+                            repeat: false,
+                            ..
+                        },
+                    ..
+                } => {
+                    self.sync_cursor_lock(false);
+                    self.editor.play_cursor_captured = false;
+                    self.host.input.press_key("escape");
+                    return false;
+                }
+                _ => {}
+            }
+        } else if matches!(self.host.mode, EngineMode::Play { paused: false }) {
+            match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.last_cursor_px = [position.x as f32, position.y as f32];
+                    if self.needs_silent_cursor_resync {
+                        self.needs_silent_cursor_resync = false;
+                        self.host
+                            .input
+                            .set_mouse_pos_silent(position.x as f32, position.y as f32);
+                    } else if self.cursor_in_play_viewport() {
+                        self.host
+                            .input
+                            .set_mouse_pos(position.x as f32, position.y as f32);
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button,
+                    ..
+                } => {
+                    if self.window_focused
+                        && !self.egui_ctx.wants_keyboard_input()
+                        && self.cursor_in_play_viewport()
+                        && (self.host.input.cursor_lock_requested
+                            || self.host.input.cursor_relock_on_next_click)
+                    {
+                        self.host.input.cursor_relock_on_next_click = false;
+                        self.swallow_capture_release = Some(*button);
+                        self.editor.play_cursor_captured = true;
+                        self.sync_cursor_lock(true);
+                        if self.cursor_locked {
+                            self.host.input.cursor_lock_requested = true;
+                        }
+                        self.host.input.record_cursor_capture_click();
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        } else if let WindowEvent::CursorMoved { position, .. } = event {
+            self.last_cursor_px = [position.x as f32, position.y as f32];
+        }
+
         let _ = self.egui_state.on_window_event(&self.window, event);
         match event {
             WindowEvent::CloseRequested => {
+                self.sync_cursor_lock(false);
                 let _ = self
                     .editor
                     .save_project_layout(self.host.project.vfs.project_root());
                 return true;
             }
             WindowEvent::Resized(s) => self.resize(*s),
-            WindowEvent::Focused(false) => self.host.input.clear_all(),
+            WindowEvent::Focused(focused) => {
+                self.window_focused = *focused;
+                if !focused {
+                    self.sync_cursor_lock(false);
+                    self.editor.play_cursor_captured = false;
+                    self.swallow_capture_release = None;
+                    self.host.input.clear_transient_input();
+                    self.host.input.cursor_relock_on_next_click = false;
+                }
+            }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::DroppedFile(path) => {
                 let ext = path
@@ -321,6 +495,12 @@ impl StudioState {
         } else {
             (self.scene_viewport.width, self.scene_viewport.height)
         };
+
+        let want_pre_lock = self.window_focused
+            && matches!(self.host.mode, EngineMode::Play { paused: false })
+            && self.editor.play_cursor_captured
+            && self.host.input.cursor_lock_requested;
+        self.sync_cursor_lock(want_pre_lock);
         let _ticks = self.host.tick_frame(
             &self.gpu.device,
             &self.gpu.queue,
@@ -529,9 +709,24 @@ impl StudioState {
         output.present();
 
         // 4. Apply CommandBus actions & RT5 Scene picking cleanly after present
+        self.last_viewport_rect_px = editor_out.viewport_rect_px;
+        let want_from_editor = editor_out.want_runtime_cursor_lock;
         let launch_harness = editor_out.launch_external_harness;
         self.editor
             .apply_output(&self.gpu.device, &self.gpu.queue, &mut self.host, editor_out);
+        // Immediately sync cursor lock AFTER Stop/Pause/CommandBus execution so Play -> Edit
+        // restores the OS cursor on the exact same frame with zero 1-frame delay!
+        let still_unpaused_play = matches!(self.host.mode, EngineMode::Play { paused: false });
+        if !still_unpaused_play {
+            self.editor.play_cursor_captured = false;
+        }
+        self.sync_cursor_lock(
+            self.window_focused
+                && still_unpaused_play
+                && want_from_editor
+                && self.editor.play_cursor_captured
+                && self.host.input.cursor_lock_requested,
+        );
         if launch_harness {
             let pid = std::process::id().to_string();
             let proj_root = self.host.harness_workspace_root();
@@ -938,6 +1133,21 @@ impl ApplicationHandler<AppEvent> for StudioApp {
                 }
                 if state.handle_event(&event) {
                     event_loop.exit();
+                }
+            }
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            if let StartupPhase::Running(state) = &mut self.phase {
+                if state.cursor_locked && state.host.mode.is_playing() {
+                    state.host.input.add_mouse_delta(dx as f32, dy as f32);
                 }
             }
         }

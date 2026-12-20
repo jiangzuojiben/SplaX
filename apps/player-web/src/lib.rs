@@ -30,13 +30,16 @@ mod web_app {
     use engine_input::{GamepadButton, TouchPhase};
     use engine_runtime::host::EngineHost;
     use engine_vfs::{MemoryUserStorage, ProjectContext, UserStorage};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
+    use std::rc::Rc;
     use std::sync::Arc;
     use wasm_bindgen::prelude::*;
     use winit::application::ApplicationHandler;
     use winit::dpi::PhysicalSize;
-    use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+    use winit::event::{
+        DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+    };
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
     use winit::keyboard::{KeyCode, PhysicalKey};
     use winit::platform::web::{EventLoopExtWebSys, WindowAttributesExtWebSys};
@@ -149,6 +152,36 @@ mod web_app {
         InitFailed(String),
     }
 
+    /// Synchronous WASM callback installed at `globalThis.__splaxProbeSpringArm`.
+    /// Reads ONLY the independently published `ACTIVE_PROBE_SNAPSHOT` (never re-borrows `&mut EngineHost`),
+    /// enforcing the per-frame 16-query quota and automatic expiry outside script hooks.
+    #[wasm_bindgen]
+    pub fn splax_probe_spring_arm_wasm(
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        max_dist: f32,
+        probe_radius: f32,
+        collision_mask: u32,
+        ignore_json: &str,
+    ) -> JsValue {
+        let ignore: Vec<u64> = serde_json::from_str(ignore_json).unwrap_or_default();
+        match engine_runtime::cinematics_bridge::probe_active_spring_arm_snapshot(
+            [ox, oy, oz],
+            [dx, dy, dz],
+            max_dist,
+            probe_radius,
+            collision_mask,
+            &ignore,
+        ) {
+            Some(d) if d.is_finite() => JsValue::from_f64(d as f64),
+            _ => JsValue::UNDEFINED,
+        }
+    }
+
     struct WebPlayerApp {
         canvas_id: String,
         pak_bytes: Option<Vec<u8>>,
@@ -157,6 +190,11 @@ mod web_app {
         window: Option<Arc<Window>>,
         ready: Option<ReadyPayload>,
         audio_unlocked: bool,
+        pointer_lock_active: Rc<Cell<bool>>,
+        window_focused: bool,
+        swallow_capture_release: Option<MouseButton>,
+        needs_silent_cursor_resync: bool,
+        _pointer_lock_closures: Vec<Closure<dyn FnMut()>>,
         lmb: bool,
         rmb: bool,
         last_cursor: Option<(f64, f64)>,
@@ -416,6 +454,33 @@ mod web_app {
 
             Self::poll_web_gamepads(&mut st.host);
             Self::sync_web_video_elements(&mut st.host, &st.gpu.device, &st.gpu.queue);
+
+            // Reconcile effective browser Pointer Lock state & release stale/late locks on unfocus or unlock request.
+            let browser_locked = self.pointer_lock_active.get();
+            if browser_locked
+                && (!self.window_focused
+                    || st.free_orbit_camera
+                    || !st.host.input.cursor_lock_requested)
+            {
+                if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                    doc.exit_pointer_lock();
+                }
+                self.pointer_lock_active.set(false);
+                st.host.input.cursor_locked = false;
+                self.needs_silent_cursor_resync = true;
+            } else {
+                if !browser_locked && st.host.input.cursor_locked {
+                    self.needs_silent_cursor_resync = true;
+                }
+                st.host.input.cursor_locked = browser_locked;
+                if browser_locked {
+                    st.host.input.set_mouse_pos_silent(
+                        st.surface_config.width as f32 * 0.5,
+                        st.surface_config.height as f32 * 0.5,
+                    );
+                }
+            }
+
             let _ = st.host.tick_frame(
                 &st.gpu.device,
                 &st.gpu.queue,
@@ -617,7 +682,31 @@ mod web_app {
                 WindowEvent::MouseInput { state, button, .. } => {
                     self.unlock_audio_if_needed();
                     let pressed = state == ElementState::Pressed;
+                    if !pressed && self.swallow_capture_release == Some(button) {
+                        self.swallow_capture_release = None;
+                        return;
+                    }
                     if let Some(ref mut st) = self.ready {
+                        let currently_locked = self.pointer_lock_active.get();
+                        if pressed
+                            && self.window_focused
+                            && !st.free_orbit_camera
+                            && !currently_locked
+                            && (st.host.input.cursor_lock_requested
+                                || st.host.input.cursor_relock_on_next_click)
+                        {
+                            st.host.input.cursor_relock_on_next_click = false;
+                            st.host.input.cursor_lock_requested = true;
+                            self.swallow_capture_release = Some(button);
+                            st.host.input.record_cursor_capture_click();
+                            if let Some(canvas) = web_sys::window()
+                                .and_then(|w| w.document())
+                                .and_then(|d| d.get_element_by_id(&self.canvas_id))
+                            {
+                                canvas.request_pointer_lock();
+                            }
+                            return;
+                        }
                         match button {
                             MouseButton::Left => {
                                 self.lmb = pressed;
@@ -649,9 +738,18 @@ mod web_app {
                 WindowEvent::CursorMoved { position, .. } => {
                     let prev = self.last_cursor.replace((position.x, position.y));
                     if let Some(ref mut st) = self.ready {
-                        st.host
-                            .input
-                            .set_mouse_pos(position.x as f32, position.y as f32);
+                        if !self.pointer_lock_active.get() {
+                            if self.needs_silent_cursor_resync {
+                                self.needs_silent_cursor_resync = false;
+                                st.host
+                                    .input
+                                    .set_mouse_pos_silent(position.x as f32, position.y as f32);
+                            } else {
+                                st.host
+                                    .input
+                                    .set_mouse_pos(position.x as f32, position.y as f32);
+                            }
+                        }
                         let (dx, dy) = prev
                             .map(|(px, py)| ((position.x - px) as f32, (position.y - py) as f32))
                             .unwrap_or((0.0, 0.0));
@@ -722,7 +820,41 @@ mod web_app {
                         }
                     }
                 }
+                WindowEvent::Focused(focused) => {
+                    self.window_focused = focused;
+                    if !focused {
+                        self.lmb = false;
+                        self.rmb = false;
+                        self.swallow_capture_release = None;
+                        if self.pointer_lock_active.get() {
+                            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                                doc.exit_pointer_lock();
+                            }
+                            self.pointer_lock_active.set(false);
+                        }
+                        if let Some(ref mut st) = self.ready {
+                            st.host.input.clear_transient_input();
+                            st.host.input.cursor_lock_requested = false;
+                            st.host.input.cursor_relock_on_next_click = false;
+                        }
+                    }
+                }
                 _ => {}
+            }
+        }
+
+        fn device_event(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            _device_id: DeviceId,
+            event: DeviceEvent,
+        ) {
+            if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+                if self.pointer_lock_active.get() {
+                    if let Some(ref mut st) = self.ready {
+                        st.host.input.add_mouse_delta(dx as f32, dy as f32);
+                    }
+                }
             }
         }
 
@@ -821,6 +953,58 @@ mod web_app {
         event_loop.set_control_flow(ControlFlow::Poll);
         let proxy = event_loop.create_proxy();
 
+        let pointer_lock_active = Rc::new(Cell::new(false));
+        let mut pointer_lock_closures: Vec<Closure<dyn FnMut()>> = Vec::new();
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            let cid = canvas_id.clone();
+            let flag = pointer_lock_active.clone();
+            let on_change = Closure::<dyn FnMut()>::new(move || {
+                let locked = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.pointer_lock_element())
+                    .map(|el| el.id() == cid)
+                    .unwrap_or(false);
+                flag.set(locked);
+            });
+            let _ = doc.add_event_listener_with_callback(
+                "pointerlockchange",
+                on_change.as_ref().unchecked_ref(),
+            );
+            pointer_lock_closures.push(on_change);
+
+            let flag_err = pointer_lock_active.clone();
+            let on_err = Closure::<dyn FnMut()>::new(move || {
+                flag_err.set(false);
+            });
+            let _ = doc.add_event_listener_with_callback(
+                "pointerlockerror",
+                on_err.as_ref().unchecked_ref(),
+            );
+            pointer_lock_closures.push(on_err);
+        }
+
+        // Register synchronous read-only SpringArm probe bridge on `globalThis.__splaxProbeSpringArm`
+        // accepting a single 10-element JS Array `[ox, oy, oz, dx, dy, dz, max_dist, radius, mask, ignore_json]`
+        // (within wasm-bindgen WasmClosure arity limits and 100% CSP-safe without `new Function`).
+        let probe_cb = Closure::<dyn Fn(js_sys::Array) -> JsValue>::new(|args: js_sys::Array| {
+            let f = |i: u32| args.get(i).as_f64().unwrap_or(0.0) as f32;
+            let mask = args.get(8).as_f64().map(|v| v as u32).unwrap_or(u32::MAX);
+            let ignore_json = args.get(9).as_string().unwrap_or_default();
+            splax_probe_spring_arm_wasm(
+                f(0),
+                f(1),
+                f(2),
+                f(3),
+                f(4),
+                f(5),
+                f(6),
+                f(7),
+                mask,
+                &ignore_json,
+            )
+        });
+        set_global_js_prop("__splaxProbeSpringArm", probe_cb.into_js_value());
+
         let app = WebPlayerApp {
             canvas_id,
             pak_bytes: Some(pak_bytes),
@@ -829,6 +1013,11 @@ mod web_app {
             window: None,
             ready: None,
             audio_unlocked: false,
+            pointer_lock_active,
+            window_focused: true,
+            swallow_capture_release: None,
+            needs_silent_cursor_resync: false,
+            _pointer_lock_closures: pointer_lock_closures,
             lmb: false,
             rmb: false,
             last_cursor: None,
@@ -841,4 +1030,4 @@ mod web_app {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use web_app::start_web_player;
+pub use web_app::{splax_probe_spring_arm_wasm, start_web_player};

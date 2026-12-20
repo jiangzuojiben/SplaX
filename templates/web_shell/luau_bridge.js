@@ -887,9 +887,19 @@ export class LuauWebRuntime {
     const sourceTag = { value: "luau" };
     const keysDown = new Set((req.keys_pressed || []).map((k) => String(k).toLowerCase()));
     const keysJust = new Set((req.keys_just_pressed || []).map((k) => String(k).toLowerCase()));
-    const clicked = new Set((req.snapshot && req.snapshot.clicked_ui_nodes) || []);
-    const inputMap = (req.snapshot && req.snapshot.input_actions) || {};
+    const snap = req.snapshot || {};
+    const keysReleased = new Set((snap.keys_just_released || []).map((k) => String(k).toLowerCase()));
+    const clicked = new Set(snap.clicked_ui_nodes || []);
+    const inputMap = snap.input_actions || {};
     const entitiesById = new Map((req.entities || []).map((e) => [Number(e.id), e]));
+    const parseMouseBtn = (b) => {
+      if (typeof b === "number") return b >= 0 && b < 3 ? b : -1;
+      const s = String(b || "").toLowerCase();
+      if (s === "left" || s === "lmb" || s === "mouse_left") return 0;
+      if (s === "right" || s === "rmb" || s === "mouse_right") return 1;
+      if (s === "middle" || s === "mmb" || s === "mouse_middle") return 2;
+      return -1;
+    };
 
     const actionDown = (act) => {
       const binds = inputMap[act] || defaultActionKeys(act);
@@ -986,13 +996,16 @@ export class LuauWebRuntime {
       return best;
     };
 
-    const makeCtx = (ownerId, sourceName, persistentBus) => ({
+    const makeCtx = (ownerId, sourceName, persistentBus, paramsObj, selfObj) => ({
       owner: ownerId,
       dt: req.dt || 0,
       sim_time: req.sim_time || 0,
+      params: paramsObj || {},
+      self_state: selfObj || {},
       game_state: this.gameState,
       log: (msg) => logs.push({ level: "info", source: sourceName, message: String(msg) }),
       warn: (msg) => logs.push({ level: "warn", source: sourceName, message: String(msg) }),
+      error: (msg) => logs.push({ level: "error", source: sourceName, message: String(msg) }),
       world: {
         get_pos: (eid) => {
           const ent = entitiesById.get(Number(eid));
@@ -1007,15 +1020,15 @@ export class LuauWebRuntime {
           return ent ? __vecToLua(ent.scale) : undefined;
         },
         translate: (eid, delta) =>
-          commands.push({ op: "translate", entity: Number(eid), delta: __toVec3(delta) }),
+          commands.push({ op: "translate", source: sourceName, entity: Number(eid), delta: __toVec3(delta) }),
         set_pos: (eid, pos) =>
-          commands.push({ op: "set_pos", entity: Number(eid), pos: __toVec3(pos) }),
+          commands.push({ op: "set_pos", source: sourceName, entity: Number(eid), pos: __toVec3(pos) }),
         set_rot: (eid, rot) =>
-          commands.push({ op: "set_rot", entity: Number(eid), rot_deg: __toVec3(rot) }),
+          commands.push({ op: "set_rot", source: sourceName, entity: Number(eid), rot_deg: __toVec3(rot) }),
         set_scale: (eid, sc) =>
-          commands.push({ op: "set_scale", entity: Number(eid), scale: __toVec3(sc, [1, 1, 1]) }),
+          commands.push({ op: "set_scale", source: sourceName, entity: Number(eid), scale: __toVec3(sc, [1, 1, 1]) }),
         set_group_active: (tag, active) =>
-          commands.push({ op: "set_group_active", tag: String(tag), active: Boolean(active) }),
+          commands.push({ op: "set_group_active", source: sourceName, tag: String(tag), active: Boolean(active) }),
         find_by_name: (name) => {
           const ent = (req.entities || []).find((e) => e.name === String(name));
           return ent ? Number(ent.id) : undefined;
@@ -1026,40 +1039,69 @@ export class LuauWebRuntime {
         },
         raycast: (origin, dir, maxDist, opts) => castWorld(origin, dir, maxDist, 0, opts),
         sphere_cast: (origin, dir, maxDist, radius, opts) => castWorld(origin, dir, maxDist, radius, opts),
-        destroy: (eid) => commands.push({ op: "destroy_entity", entity: Number(eid) }),
+        probe_spring_arm: (origin, dir, maxDist, probeRadius, opts) => {
+          if (typeof globalThis.__splaxProbeSpringArm !== "function") return undefined;
+          const o = __toVec3(origin);
+          const d = __toVec3(dir, [0, 0, -1]);
+          const mask = opts && opts.collision_mask !== undefined ? (Number(opts.collision_mask) >>> 0) : 0xFFFFFFFF;
+          const ignoreList = [];
+          if (opts && opts.ignore_entities) {
+            const n = __len(opts.ignore_entities);
+            if (n > 0) for (let i = 1; i <= n; i++) ignoreList.push(Number(opts.ignore_entities[i]));
+            else if (Array.isArray(opts.ignore_entities)) for (const x of opts.ignore_entities) ignoreList.push(Number(x));
+          } else if (opts && opts.ignore_entity !== undefined) {
+            ignoreList.push(Number(opts.ignore_entity));
+          }
+          try {
+            const res = globalThis.__splaxProbeSpringArm([
+              o[0], o[1], o[2], d[0], d[1], d[2],
+              Number(maxDist ?? 10), Number(probeRadius ?? 0.22),
+              mask, JSON.stringify(ignoreList),
+            ]);
+            return typeof res === "number" && Number.isFinite(res) ? res : undefined;
+          } catch (e) {
+            logs.push({ level: "warn", source: sourceName, message: `probe_spring_arm: ${e?.message || e}` });
+            return undefined;
+          }
+        },
+        destroy: (eid) => commands.push({ op: "destroy_entity", source: sourceName, entity: Number(eid) }),
         spawn_prefab: (uri, opts) =>
           commands.push({
             op: "spawn_prefab",
+            source: sourceName,
             uri: String(uri),
             pos: opts && opts.pos ? __toVec3(opts.pos) : null,
             name: opts && opts.name ? String(opts.name) : null,
           }),
       },
       input: {
+        is_pressed: (k) => keysDown.has(String(k).toLowerCase()),
+        just_pressed: (k) => keysJust.has(String(k).toLowerCase()),
+        just_released: (k) => keysReleased.has(String(k).toLowerCase()),
         is_key_down: (k) => keysDown.has(String(k).toLowerCase()),
         is_pressed: (k) => keysDown.has(String(k).toLowerCase()),
         was_key_just_pressed: (k) => keysJust.has(String(k).toLowerCase()),
-        just_pressed: (k) => keysJust.has(String(k).toLowerCase()),
         action_pressed: actionDown,
         is_action_pressed: actionDown,
         action_just_pressed: actionJust,
         action_axis: (neg, pos) => (actionDown(pos) ? 1 : 0) - (actionDown(neg) ? 1 : 0),
-        mouse_pos: () => __tbl([Number(mousePos[0] ?? 0), Number(mousePos[1] ?? 0)]),
-        mouse_delta: () => __tbl([Number(mouseDelta[0] ?? 0), Number(mouseDelta[1] ?? 0)]),
-        mouse_wheel: () => mouseWheel,
-        mouse_pressed: (btn) => {
-          const idx = parseMouseBtn(btn);
-          return idx !== null ? Boolean(mousePressed[idx]) : false;
+        mouse_pos: () => __tbl(snap.mouse_pos || [0, 0]),
+        mouse_delta: () => __tbl(snap.mouse_delta || [0, 0]),
+        mouse_wheel: () => Number(snap.mouse_wheel || 0),
+        mouse_pressed: (b) => {
+          const i = parseMouseBtn(b);
+          return i !== null && i >= 0 ? Boolean((snap.mouse_pressed || [])[i]) : false;
         },
-        mouse_just_pressed: (btn) => {
-          const idx = parseMouseBtn(btn);
-          return idx !== null ? Boolean(mouseJust[idx]) : false;
+        mouse_just_pressed: (b) => {
+          const i = parseMouseBtn(b);
+          return i !== null && i >= 0 ? Boolean((snap.mouse_just_pressed || [])[i]) : false;
         },
-        set_cursor_locked: (locked) => {
-          cursorLocked = Boolean(locked);
-          commands.push({ op: "set_cursor_locked", locked: cursorLocked });
-        },
-        is_cursor_locked: () => cursorLocked,
+        set_cursor_locked: (locked) =>
+          commands.push({ op: "set_cursor_locked", source: sourceName, locked: Boolean(locked) }),
+        is_cursor_locked: () => Boolean(snap.cursor_locked),
+        was_cursor_capture_clicked: () => Boolean(snap.cursor_capture_clicked),
+        arm_cursor_capture_on_next_click: (armed) =>
+          commands.push({ op: "arm_cursor_capture_on_next_click", source: sourceName, armed: Boolean(armed) }),
       },
       ui: {
         set_text: (nodeId, text) =>
@@ -1119,9 +1161,37 @@ export class LuauWebRuntime {
           commands.push({ op: "anim_set_param", entity: Number(eid), param: String(param), value: Number(val) }),
       },
       camera: {
+        get_pos: () => __vecToLua(snap.camera_eye || [0, 2, 6]),
+        set_pose: (pos, rotOpt, entOpt) =>
+          commands.push({
+            op: "camera_set_pose",
+            source: sourceName,
+            entity: entOpt !== undefined && entOpt !== null ? Number(entOpt) : null,
+            pos: __toVec3(pos),
+            rot_deg: rotOpt ? __toVec3(rotOpt) : null,
+          }),
+        look_at: (target, entOpt) =>
+          commands.push({
+            op: "camera_look_at",
+            source: sourceName,
+            entity: entOpt !== undefined && entOpt !== null ? Number(entOpt) : null,
+            target: __toVec3(target),
+          }),
+        set_fov: (fovDeg, entOpt) =>
+          commands.push({
+            op: "camera_set_fov",
+            source: sourceName,
+            entity: entOpt !== undefined && entOpt !== null ? Number(entOpt) : null,
+            fov_deg: Number(fovDeg),
+          }),
+        get_basis_xz: () => ({
+          forward: __tbl(snap.camera_forward_xz || [0, -1]),
+          right: __tbl(snap.camera_right_xz || [1, 0]),
+        }),
         shake: (amplitude, duration, frequency) =>
           commands.push({
             op: "camera_shake",
+            source: sourceName,
             amplitude: Number(amplitude),
             duration: Number(duration),
             frequency: frequency ? Number(frequency) : 24.0,
@@ -1229,10 +1299,11 @@ export class LuauWebRuntime {
       },
     });
 
-    const invokeHook = (mod, selfTbl, fnName, args) => {
+    // Match native `vm.rs` hook convention: `(ctx, self, ...extra)`!
+    const invokeHook = (mod, ctx, selfTbl, fnName, extraArgs) => {
       if (!mod || typeof mod[fnName] !== "function") return;
       try {
-        mod[fnName](selfTbl, ...args);
+        mod[fnName](ctx, selfTbl, ...(extraArgs || []));
       } catch (err) {
         logs.push({ level: "error", source: sourceTag.value, message: `${fnName}: ${err?.message || err}` });
       }
@@ -1246,13 +1317,15 @@ export class LuauWebRuntime {
         this.initializedAutoloads.add(modName);
         const st = {};
         this.autoloadStates.set(modName, st);
-        invokeHook(mod, st, "on_ready", [makeCtx(0, modName, true)]);
+        const ctx = makeCtx(0, modName, true, {}, st);
+        invokeHook(mod, ctx, st, "on_ready", []);
       }
       const st = this.autoloadStates.get(modName) || {};
-      if (req.phase === "physics_tick") invokeHook(mod, st, "on_physics_tick", [makeCtx(0, modName, true), req.dt || 0]);
-      else if (req.phase === "frame") invokeHook(mod, st, "on_frame", [makeCtx(0, modName, true), req.dt || 0]);
-      else if (req.phase === "late_frame") invokeHook(mod, st, "on_late_frame", [makeCtx(0, modName, true), req.dt || 0]);
-      else if (req.phase === "scene_loaded") invokeHook(mod, st, "on_scene_loaded", [makeCtx(0, modName, true), req.extra?.scene_uri || ""]);
+      const ctx = makeCtx(0, modName, true, {}, st);
+      if (req.phase === "physics_tick") invokeHook(mod, ctx, st, "on_physics_tick", [req.dt || 0]);
+      else if (req.phase === "frame") invokeHook(mod, ctx, st, "on_frame", [req.dt || 0]);
+      else if (req.phase === "late_frame") invokeHook(mod, ctx, st, "on_late_frame", [req.dt || 0]);
+      else if (req.phase === "scene_loaded") invokeHook(mod, ctx, st, "on_scene_loaded", [req.extra?.scene_uri || ""]);
     }
 
     for (const ent of req.entities || []) {
@@ -1260,19 +1333,21 @@ export class LuauWebRuntime {
       sourceTag.value = ent.script_path;
       const mod = this._compileModule(ent.script_path, logs, sourceTag);
       if (!mod) continue;
-      const ctx = makeCtx(ent.id, ent.script_path, false);
+      const paramsObj = ent.params && typeof ent.params === "object" ? ent.params : {};
       if (!this.initializedEntities.has(ent.id)) {
         this.initializedEntities.add(ent.id);
         const st = { id: Number(ent.id), name: ent.name || "" };
-        if (ent.params && typeof ent.params === "object") Object.assign(st, ent.params);
+        Object.assign(st, paramsObj);
         this.entityStates.set(ent.id, st);
-        invokeHook(mod, st, "on_ready", [ctx]);
+        const ctx = makeCtx(ent.id, ent.script_path, false, paramsObj, st);
+        invokeHook(mod, ctx, st, "on_ready", []);
       }
       const st = this.entityStates.get(ent.id);
-      if (req.phase === "physics_tick") invokeHook(mod, st, "on_physics_tick", [ctx, req.dt || 0]);
-      else if (req.phase === "frame") invokeHook(mod, st, "on_frame", [ctx, req.dt || 0]);
-      else if (req.phase === "late_frame") invokeHook(mod, st, "on_late_frame", [ctx, req.dt || 0]);
-      else if (req.phase === "scene_loaded") invokeHook(mod, st, "on_scene_loaded", [ctx, req.extra?.scene_uri || ""]);
+      const ctx = makeCtx(ent.id, ent.script_path, false, paramsObj, st);
+      if (req.phase === "physics_tick") invokeHook(mod, ctx, st, "on_physics_tick", [req.dt || 0]);
+      else if (req.phase === "frame") invokeHook(mod, ctx, st, "on_frame", [req.dt || 0]);
+      else if (req.phase === "late_frame") invokeHook(mod, ctx, st, "on_late_frame", [req.dt || 0]);
+      else if (req.phase === "scene_loaded") invokeHook(mod, ctx, st, "on_scene_loaded", [req.extra?.scene_uri || ""]);
     }
 
     return JSON.stringify({ logs, commands });

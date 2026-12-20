@@ -241,6 +241,10 @@ pub struct EditorFrameOutput {
     pub viewport_hovered: bool,
     pub runtime_hovered: bool,
     pub runtime_focused: bool,
+    /// Physical pixel rect `[min_x, min_y, max_x, max_y]` of the active 3D Play viewport for host cursor capture.
+    pub viewport_rect_px: Option<[f32; 4]>,
+    /// True when the Studio host should engage OS cursor lock for Play mode.
+    pub want_runtime_cursor_lock: bool,
     pub focus_tab: Option<EditorTab>,
     pub open_in_viewer: Option<String>,
     pub preview_actions: AssetPreviewActions,
@@ -302,6 +306,8 @@ pub struct EditorShell {
     pub gm_console: GmConsoleState,
     was_playing: bool,
     pub viewport_tools: ViewportToolsPlugin,
+    /// Studio permission gate: true once the user clicks the Play viewport while a script requests cursor lock.
+    pub play_cursor_captured: bool,
 }
 
 impl EditorShell {
@@ -353,6 +359,7 @@ impl EditorShell {
             gm_console: GmConsoleState::default(),
             was_playing: false,
             viewport_tools: ViewportToolsPlugin::default(),
+            play_cursor_captured: false,
         }
     }
 
@@ -814,10 +821,23 @@ impl EditorShell {
                 host.input.clear_edge_triggers();
                 host.enhanced_input.clear_edge_triggers();
             }
+        } else if host.mode.is_playing() {
+            // Preserve logic-layer `cursor_lock_requested` when Studio UI temporarily takes focus.
+            host.input.clear_transient_input();
         } else {
+            self.play_cursor_captured = false;
             host.input.clear_all();
             host.enhanced_input.raw.clear_all();
         }
+        let is_unpaused_play = matches!(host.mode, engine_runtime::host::EngineMode::Play { paused: false });
+        if !is_unpaused_play || !host.input.cursor_lock_requested {
+            self.play_cursor_captured = false;
+        }
+        out.want_runtime_cursor_lock = is_unpaused_play
+            && self.play_cursor_captured
+            && host.input.cursor_lock_requested
+            && !ctx.wants_keyboard_input()
+            && !self.command_palette_open;
 
         // Ensure the active scene is tracked in the multi-scene workspace
         self.scene_list_ui.ensure_scanned(host);
@@ -3952,6 +3972,14 @@ impl StudioTabViewer<'_> {
             self.runtime_view.focused = false;
             self.runtime_view.dragging_inside = false;
         }
+        if self.out.viewport_rect_px.is_none() {
+            self.out.viewport_rect_px = Some([
+                resp.rect.min.x * ppp,
+                resp.rect.min.y * ppp,
+                resp.rect.max.x * ppp,
+                resp.rect.max.y * ppp,
+            ]);
+        }
 
         // 3D Viewport Component Gizmo overlays + interactive XYZ Translate handles (Edit mode only)
         let splat_paint_active =
@@ -4514,6 +4542,12 @@ transform: Transform {
             .sense(egui::Sense::click_and_drag());
         let resp = ui.put(content_rect, img);
         self.out.runtime_hovered = resp.hovered();
+        self.out.viewport_rect_px = Some([
+            resp.rect.min.x * ppp,
+            resp.rect.min.y * ppp,
+            resp.rect.max.x * ppp,
+            resp.rect.max.y * ppp,
+        ]);
 
         // Subtle focus highlight border during Play mode when RunTime owns gameplay input
         if is_playing && self.runtime_view.focused {
@@ -4945,7 +4979,7 @@ fn egui_key_to_name(key: egui::Key) -> Option<&'static str> {
 fn sync_egui_keys_to_input(ctx: &egui::Context, input: &mut engine_core::input::InputState) {
     ctx.input(|i| {
         if !i.focused {
-            input.clear_all();
+            input.clear_transient_input();
             return;
         }
         // Catch sub-frame fast taps (press + release within a single UI frame)
@@ -4979,6 +5013,11 @@ fn sync_egui_keys_to_input(ctx: &egui::Context, input: &mut engine_core::input::
             input.press_key("ctrl");
         } else if input.is_pressed("ctrl") {
             input.release_key("ctrl");
+        }
+        if i.modifiers.alt {
+            input.press_key("alt");
+        } else if input.is_pressed("alt") {
+            input.release_key("alt");
         }
     });
 }

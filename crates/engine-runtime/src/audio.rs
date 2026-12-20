@@ -447,15 +447,19 @@ pub fn step_play_audio_tick(
     let mut listener_id: u64 = 1;
     let mut listener_tr = {
         let eye = eff_cam.eye_position();
-        let fwd = (eff_cam.target - eye).normalize_or_zero();
+        let (fwd, _, up) = eff_cam.basis();
         AudioTransform3D {
             pos: eye.to_array(),
-            forward: if fwd.length_squared() > 1e-6 {
+            forward: if fwd.is_finite() && fwd.length_squared() > 1e-6 {
                 fwd.to_array()
             } else {
                 [0.0, 0.0, -1.0]
             },
-            up: [0.0, 1.0, 0.0],
+            up: if up.is_finite() && up.length_squared() > 1e-6 {
+                up.to_array()
+            } else {
+                [0.0, 1.0, 0.0]
+            },
             velocity: [0.0; 3],
         }
         .sanitized()

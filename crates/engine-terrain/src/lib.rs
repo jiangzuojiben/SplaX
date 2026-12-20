@@ -222,6 +222,11 @@ impl TerrainComp {
         }
     }
 
+    /// Public structural fingerprint for zero-copy heightfield cache reuse across spatial rebuilds.
+    pub fn structural_fingerprint(&self) -> u64 {
+        self.grid_fingerprint()
+    }
+
     /// Structural fingerprint covering every parameter that affects the materialized `HeightfieldGrid`,
     /// guaranteeing edits to `config`, `splines`, `biomes`, or sparse deltas never read a stale cache.
     fn grid_fingerprint(&self) -> u64 {

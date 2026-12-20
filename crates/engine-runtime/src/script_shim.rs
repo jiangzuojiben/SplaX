@@ -55,6 +55,20 @@ mod null_backend {
         }
     }
 
+    pub const MAX_SPRING_ARM_PROBES_PER_FRAME: u32 = 16;
+
+    pub trait SpringArmProbeProvider: Send + Sync {
+        fn probe_spring_arm(
+            &self,
+            origin: [f32; 3],
+            dir: [f32; 3],
+            max_dist: f32,
+            probe_radius: f32,
+            collision_mask: u32,
+            ignore_entities: &[u64],
+        ) -> Option<f32>;
+    }
+
     #[derive(Clone, Debug, Default)]
     pub struct ScriptRuntimeSnapshot {
         pub keys_just_released: HashSet<String>,
@@ -64,6 +78,7 @@ mod null_backend {
         pub mouse_pressed: [bool; 3],
         pub mouse_just_pressed: [bool; 3],
         pub cursor_locked: bool,
+        pub cursor_capture_clicked: bool,
         pub input_actions: InputActionMap,
         pub enhanced_input: EnhancedInputSnapshot,
         pub cvar_snapshot: HashMap<String, String>,
@@ -71,6 +86,8 @@ mod null_backend {
         pub camera_eye: [f32; 3],
         pub camera_target: [f32; 3],
         pub camera_fov_deg: f32,
+        pub camera_forward_xz: [f32; 2],
+        pub camera_right_xz: [f32; 2],
         pub viewport_size: [u32; 2],
         pub clicked_ui_nodes: Vec<String>,
         pub current_scene_uri: String,
@@ -298,6 +315,7 @@ mod null_backend {
         pub scene_actions: Vec<ScriptSceneAction>,
         pub bus_events: Vec<ScriptBusEvent>,
         pub cursor_locked: Option<bool>,
+        pub cursor_relock_on_next_click: Option<bool>,
         pub ui_changed: bool,
         pub volumes_changed: bool,
         pub render_cmds: Vec<ScriptRenderExtCmd>,
@@ -331,6 +349,9 @@ mod null_backend {
             self.bus_events.extend(other.bus_events);
             if other.cursor_locked.is_some() {
                 self.cursor_locked = other.cursor_locked;
+            }
+            if other.cursor_relock_on_next_click.is_some() {
+                self.cursor_relock_on_next_click = other.cursor_relock_on_next_click;
             }
             self.ui_changed |= other.ui_changed;
             self.volumes_changed |= other.volumes_changed;
@@ -366,6 +387,12 @@ mod null_backend {
         pub fn clear_inline_modules(&mut self) {}
         pub fn clear_cue_handler_modules(&mut self) {}
         pub fn set_runtime_snapshot(&mut self, _snapshot: ScriptRuntimeSnapshot) {}
+        pub fn set_spring_arm_probe_provider(
+            &mut self,
+            _provider: Option<Arc<dyn SpringArmProbeProvider>>,
+        ) {
+        }
+        pub fn clear_spring_arm_probe_provider(&mut self) {}
         pub fn set_autoload_modules(&mut self, modules: &[String]) { self.autoload_modules = modules.to_vec(); }
         pub fn autoload_modules(&self) -> &[String] { &self.autoload_modules }
         pub fn set_audio_telemetry(&mut self, _backend_label: impl Into<String>, _bus_peaks_db: HashMap<String, f32>) {}

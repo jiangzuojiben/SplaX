@@ -32,8 +32,8 @@ pub use editor_hooks::{
 };
 pub use reloader::ScriptHotReloader;
 pub use snapshot::{
-    EnhancedInputSnapshot, PlayerInputSnapshot, ScriptBackendKind, ScriptRuntimeSnapshot,
-    normalize_module_name,
+    EnhancedInputSnapshot, MAX_SPRING_ARM_PROBES_PER_FRAME, PlayerInputSnapshot, ScriptBackendKind,
+    ScriptRuntimeSnapshot, SpringArmProbeProvider, normalize_module_name,
 };
 pub use spatial::{SpatialCastFilter, SpatialCastHit, SpatialQueryFactory, SpatialQueryProvider};
 pub use stubs::{
@@ -914,7 +914,6 @@ mod tests {
                 _radius: f32,
                 filter: &SpatialCastFilter,
             ) -> Option<SpatialCastHit> {
-                // Verify logic-layer camera passes player subtree & camera_ignore tag filter
                 if filter.ignore_subtrees.is_empty()
                     || !filter.ignore_tags.iter().any(|t| t == "camera_ignore")
                 {
@@ -989,7 +988,6 @@ mod tests {
             })
         })));
 
-        // Simulate locked cursor mouse drag in `on_frame`, then post-KCC `on_late_frame`
         let mut snap = ScriptRuntimeSnapshot::default();
         snap.cursor_locked = true;
         snap.mouse_delta = [40.0, 10.0];
@@ -1036,7 +1034,6 @@ mod tests {
         );
         assert!(fov.unwrap_or(0.0) >= 20.0);
 
-        // Verify Camera-category debug draws were emitted!
         assert!(
             late_out.debug_actions.iter().any(|d| matches!(
                 d,
@@ -1047,5 +1044,127 @@ mod tests {
             )),
             "debug_draw=true must emit DebugDrawCategory::Camera primitives"
         );
+    }
+
+    #[cfg(feature = "mlua-native")]
+    #[test]
+    fn req07_on_ready_before_on_frame_self_delete_probe_quota_and_cursor_capture() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+        use crate::snapshot::{SpringArmProbeProvider, MAX_SPRING_ARM_PROBES_PER_FRAME};
+
+        struct MockProbe {
+            calls: Arc<AtomicU32>,
+        }
+        impl SpringArmProbeProvider for MockProbe {
+            fn probe_spring_arm(
+                &self,
+                _origin: [f32; 3],
+                _dir: [f32; 3],
+                _max_dist: f32,
+                _radius: f32,
+                _collision_mask: u32,
+                _ignore_entities: &[u64],
+            ) -> Option<f32> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Some(2.25)
+            }
+        }
+
+        let mut rt = LuauRuntime::new("scripts").expect("LuauRuntime");
+        rt.register_inline_module(
+            "behaviors/self_del_probe",
+            r#"
+            local M = {}
+            function M.on_ready(ctx, self)
+                ctx.log("ready:" .. tostring(ctx.owner))
+                if ctx.params.suicide == true then
+                    ctx.world.despawn(ctx.owner)
+                end
+            end
+            function M.on_frame(ctx, self, dt)
+                ctx.log("frame:" .. tostring(ctx.owner))
+                local hits = 0
+                local seventeenth = -1
+                for i = 1, 17 do
+                    local d = ctx.world.probe_spring_arm({0,1,0}, {0,0,1}, 5.0, 0.2, { collision_mask = 1 })
+                    if d ~= nil then
+                        hits += 1
+                    elseif i == 17 then
+                        seventeenth = 0
+                    end
+                end
+                ctx.log("probes:" .. tostring(hits) .. ":17th=" .. tostring(seventeenth))
+                if ctx.input.was_cursor_capture_clicked() then
+                    ctx.input.set_cursor_locked(true)
+                    ctx.input.arm_cursor_capture_on_next_click(false)
+                end
+            end
+            return M
+            "#,
+        );
+        let calls = Arc::new(AtomicU32::new(0));
+        rt.set_spring_arm_probe_provider(Some(Arc::new(MockProbe {
+            calls: calls.clone(),
+        })));
+
+        let mut world = test_world();
+        let mut suicide_params = BTreeMap::new();
+        suicide_params.insert("suicide".into(), ScriptValue::Bool(true));
+        let e_suicide = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Suicide".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "behaviors/self_del_probe".into(),
+                    enabled: true,
+                    params: suicide_params,
+                },
+            ),
+        );
+        let e_survivor = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Survivor".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "behaviors/self_del_probe".into(),
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            ),
+        );
+
+        let out_f1 = rt.step_frame(&mut world, 1.0 / 120.0, 0.01, &HashSet::new(), &HashSet::new());
+        assert!(out_f1.logs.iter().any(|l| l.message == format!("ready:{}", e_suicide.0)));
+        assert!(!out_f1.logs.iter().any(|l| l.message == format!("frame:{}", e_suicide.0)));
+        assert!(world.hecs_entity(e_suicide).is_none());
+        let r_idx = out_f1
+            .logs
+            .iter()
+            .position(|l| l.message == format!("ready:{}", e_survivor.0))
+            .expect("survivor on_ready");
+        let f_idx = out_f1
+            .logs
+            .iter()
+            .position(|l| l.message == format!("frame:{}", e_survivor.0))
+            .expect("survivor on_frame");
+        assert!(r_idx < f_idx, "on_ready must execute before first on_frame");
+        assert!(out_f1.logs.iter().any(|l| l.message == "probes:16:17th=0"));
+        assert_eq!(calls.load(Ordering::Relaxed), MAX_SPRING_ARM_PROBES_PER_FRAME);
+
+        let mut snap = ScriptRuntimeSnapshot::default();
+        snap.cursor_capture_clicked = true;
+        rt.set_runtime_snapshot(snap);
+        let out_f2 = rt.step_frame(&mut world, 1.0 / 120.0, 0.02, &HashSet::new(), &HashSet::new());
+        assert!(out_f2.logs.iter().any(|l| l.message == "probes:16:17th=0"));
+        assert_eq!(calls.load(Ordering::Relaxed), MAX_SPRING_ARM_PROBES_PER_FRAME * 2);
+        assert_eq!(out_f2.cursor_locked, Some(true));
+        assert_eq!(out_f2.cursor_relock_on_next_click, Some(false));
     }
 }

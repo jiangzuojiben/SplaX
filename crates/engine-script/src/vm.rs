@@ -160,6 +160,7 @@ fn commands_mutate_world(cmds: &[ScriptCommand]) -> bool {
                 | ScriptCommand::CameraAction(_)
                 | ScriptCommand::SceneAction(_)
                 | ScriptCommand::SetCursorLocked(_)
+                | ScriptCommand::ArmCursorCaptureOnNextClick(_)
         )
     })
 }
@@ -254,6 +255,7 @@ pub struct LuauRuntime {
     is_autoload_context: bool,
     runtime_snapshot: ScriptRuntimeSnapshot,
     spatial_query_factory: Option<SpatialQueryFactory>,
+    spring_arm_probe_provider: Option<Arc<dyn crate::snapshot::SpringArmProbeProvider>>,
     initialized_entities: HashSet<EntityId>,
     running_tasks: Vec<RunningAbilityTask>,
     pending_events: Vec<GameplayEvent>,
@@ -366,6 +368,7 @@ impl LuauRuntime {
             is_autoload_context: false,
             runtime_snapshot: ScriptRuntimeSnapshot::default(),
             spatial_query_factory: None,
+            spring_arm_probe_provider: None,
             initialized_entities: HashSet::new(),
             running_tasks: Vec::new(),
             pending_events: Vec::new(),
@@ -447,6 +450,18 @@ impl LuauRuntime {
     /// Update live per-tick input, camera, viewport, UI-click & scene snapshot.
     pub fn set_runtime_snapshot(&mut self, snapshot: ScriptRuntimeSnapshot) {
         self.runtime_snapshot = snapshot;
+    }
+
+    /// Inject a dependency-inverted read-only spatial probe provider (L3 -> L2.5) for `ctx.world.probe_spring_arm`.
+    pub fn set_spring_arm_probe_provider(
+        &mut self,
+        provider: Option<Arc<dyn crate::snapshot::SpringArmProbeProvider>>,
+    ) {
+        self.spring_arm_probe_provider = provider;
+    }
+
+    pub fn clear_spring_arm_probe_provider(&mut self) {
+        self.spring_arm_probe_provider = None;
     }
 
     /// Configure Godot-style Project Autoload Singletons (from `splax.project.ron` `scripts.autoloads`).
@@ -581,6 +596,7 @@ impl LuauRuntime {
         bridge.mouse_pressed = self.runtime_snapshot.mouse_pressed;
         bridge.mouse_just_pressed = self.runtime_snapshot.mouse_just_pressed;
         bridge.cursor_locked = self.runtime_snapshot.cursor_locked;
+        bridge.cursor_capture_clicked = self.runtime_snapshot.cursor_capture_clicked;
         if (features & BRIDGE_FEAT_SPATIAL) != 0 {
             if let Some(ref factory) = self.spatial_query_factory {
                 bridge.spatial_query = Some((factory)(world));
@@ -598,6 +614,11 @@ impl LuauRuntime {
         bridge.camera_eye = self.runtime_snapshot.camera_eye;
         bridge.camera_target = self.runtime_snapshot.camera_target;
         bridge.camera_fov_deg = self.runtime_snapshot.camera_fov_deg;
+        bridge.camera_forward_xz = self.runtime_snapshot.camera_forward_xz;
+        bridge.camera_right_xz = self.runtime_snapshot.camera_right_xz;
+        if (features & crate::gas_bridge::BRIDGE_FEAT_SPRING_PROBE) != 0 {
+            bridge.spring_arm_probe = self.spring_arm_probe_provider.clone();
+        }
         bridge.viewport_size = self.runtime_snapshot.viewport_size;
         if (features & BRIDGE_FEAT_UI) != 0 {
             bridge.clicked_ui_nodes = self.runtime_snapshot.clicked_ui_nodes.clone();
@@ -3721,6 +3742,9 @@ impl LuauRuntime {
                 ScriptCommand::SetCursorLocked(locked) => {
                     out.cursor_locked = Some(locked);
                 }
+                ScriptCommand::ArmCursorCaptureOnNextClick(armed) => {
+                    out.cursor_relock_on_next_click = Some(armed);
+                }
                 ScriptCommand::UiSetText {
                     canvas_entity,
                     node_id,
@@ -4170,7 +4194,21 @@ impl LuauRuntime {
         }
         let mut shared_bridge: Option<FrameBridge> = None;
         for (id, sc) in frame_runners {
-            if shared_bridge.is_none() && !world.is_effective_active(id) {
+            // Guarantee `on_ready` runs before the very first `on_frame`, and re-check entity liveness
+            // in case `on_ready` disabled or despawned itself!
+            if !self.initialized_entities.contains(&id) {
+                self.ensure_script_initialized(
+                    world,
+                    id,
+                    dt,
+                    sim_time,
+                    keys_pressed,
+                    keys_just_pressed,
+                    &mut out,
+                );
+                shared_bridge = None;
+            }
+            if world.hecs_entity(id).is_none() || !world.is_effective_active(id) {
                 continue;
             }
             let cmds = self.invoke_script_hook_with_bridge(

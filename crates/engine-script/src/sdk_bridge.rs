@@ -637,6 +637,82 @@ pub(crate) fn attach_sdk_apis(
                 },
             )?,
         )?;
+        world_api.set(
+            "probe_spring_arm",
+            lua.create_function(
+                |lua,
+                 (origin_v, dir_v, max_dist, probe_radius, opts): (
+                    Value,
+                    Value,
+                    f32,
+                    f32,
+                    Option<Table>,
+                )|
+                 -> LuaResult<Value> {
+                    let origin = parse_vec3(&origin_v)?;
+                    let dir = parse_vec3(&dir_v)?;
+                    let max_d = finite_f32(max_dist, 10.0).clamp(0.0, 256.0);
+                    let radius = finite_f32(probe_radius, 0.22).clamp(0.03, 1.5);
+                    let mut collision_mask = 0xFFFF_FFFFu32;
+                    let mut ignore_entities: Vec<u64> = Vec::new();
+                    if let Some(tbl) = opts {
+                        if let Ok(m) = tbl.get::<u32>("collision_mask") {
+                            collision_mask = m;
+                        }
+                        if let Ok(ign_tbl) = tbl.get::<Table>("ignore_entities") {
+                            for v in ign_tbl.sequence_values::<u64>() {
+                                if let Ok(id) = v {
+                                    ignore_entities.push(id);
+                                }
+                            }
+                        } else if let Ok(single_ign) = tbl.get::<u64>("ignore_entity") {
+                            ignore_entities.push(single_ign);
+                        }
+                    }
+                    let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() else {
+                        return Ok(Value::Nil);
+                    };
+                    let provider_opt = {
+                        let mut br = b.borrow_mut();
+                        if br.spring_arm_probe_calls
+                            >= crate::snapshot::MAX_SPRING_ARM_PROBES_PER_FRAME
+                        {
+                            if br.spring_arm_probe_calls
+                                == crate::snapshot::MAX_SPRING_ARM_PROBES_PER_FRAME
+                            {
+                                br.spring_arm_probe_calls += 1;
+                                let src = br.current_source_label.clone();
+                                br.logs.push(crate::commands::ScriptLogEntry {
+                                    level: crate::commands::ScriptLogLevel::Warn,
+                                    source: src,
+                                    message: format!(
+                                        "ctx.world.probe_spring_arm quota exceeded (max {} per frame)",
+                                        crate::snapshot::MAX_SPRING_ARM_PROBES_PER_FRAME
+                                    ),
+                                });
+                            }
+                            return Ok(Value::Nil);
+                        }
+                        br.spring_arm_probe_calls += 1;
+                        br.spring_arm_probe.clone()
+                    };
+                    let Some(provider) = provider_opt else {
+                        return Ok(Value::Nil);
+                    };
+                    match provider.probe_spring_arm(
+                        origin,
+                        dir,
+                        max_d,
+                        radius,
+                        collision_mask,
+                        &ignore_entities,
+                    ) {
+                        Some(d) if d.is_finite() => Ok(Value::Number(d as f64)),
+                        _ => Ok(Value::Nil),
+                    }
+                },
+            )?,
+        )?;
     }
 
     // ── 2. Expand ctx.input ──
@@ -773,6 +849,26 @@ pub(crate) fn attach_sdk_apis(
             })?,
         )?;
         input_api.set(
+            "was_cursor_capture_clicked",
+            lua.create_function(|lua, ()| -> LuaResult<bool> {
+                Ok(lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| b.borrow().cursor_capture_clicked)
+                    .unwrap_or(false))
+            })?,
+        )?;
+        input_api.set(
+            "arm_cursor_capture_on_next_click",
+            lua.create_function(|lua, armed: bool| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut()
+                        .commands
+                        .push(ScriptCommand::ArmCursorCaptureOnNextClick(armed));
+                }
+                Ok(())
+            })?,
+        )?;
+        input_api.set(
             "screen_to_world_ray",
             lua.create_function(|lua, (sx, sy): (f32, f32)| -> LuaResult<Table> {
                 let (eye, target, fov, vp) = lua
@@ -899,6 +995,28 @@ pub(crate) fn attach_sdk_apis(
                     }));
             }
             Ok(())
+        })?,
+    )?;
+    camera_api.set(
+        "get_basis_xz",
+        lua.create_function(|lua, ()| -> LuaResult<Table> {
+            let (fwd, right) = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| {
+                    let br = b.borrow();
+                    (br.camera_forward_xz, br.camera_right_xz)
+                })
+                .unwrap_or(([0.0, -1.0], [1.0, 0.0]));
+            let res = lua.create_table()?;
+            let f_tbl = lua.create_table()?;
+            f_tbl.set(1, fwd[0])?;
+            f_tbl.set(2, fwd[1])?;
+            let r_tbl = lua.create_table()?;
+            r_tbl.set(1, right[0])?;
+            r_tbl.set(2, right[1])?;
+            res.set("forward", f_tbl)?;
+            res.set("right", r_tbl)?;
+            Ok(res)
         })?,
     )?;
     camera_api.set(

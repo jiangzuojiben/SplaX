@@ -313,6 +313,11 @@ pub struct EngineHost {
     /// Frame mouse delta/wheel latched before fixed-tick `clear_edge_triggers()` so `on_late_frame`-only scripts still receive them.
     late_frame_mouse_delta: [f32; 2],
     late_frame_mouse_wheel: f32,
+    /// Authoritative `f64` camera simulation clock synchronized with `clock.sim_time_f64 + clock.accumulator_f64`.
+    pub camera_clock_time: f64,
+    /// Play-session cached `WorldSpatialCache` (reuses `Arc<HeightfieldGrid>`, invalidated on topology/transform/terrain edits).
+    pub(crate) play_spatial_cache: Option<Arc<engine_scene::spatial::WorldSpatialCache>>,
+    pub(crate) play_spatial_cache_dirty: bool,
     /// Recorded Level Sequencer impulse events (for manifest & inspection).
     pub cinematics_events: Vec<crate::cinematics_bridge::CinematicsEventRecord>,
     /// Transient Edit-mode Sequencer scrub preview camera & render settings (never mutates Edit world/Undo).
@@ -356,6 +361,9 @@ pub struct EngineHost {
     pending_script_ticks: u32,
     pending_anim_ticks: u32,
     pub(crate) pending_vfx_ticks: u32,
+    pub(crate) pending_cinematics_ticks: u32,
+    pub(crate) pending_manual_step_ticks: u32,
+    pub(crate) pending_dropped_backlog: bool,
     pending_anim_init_pose: bool,
     pub(crate) pending_mpm_rest_instance_restore: bool,
     pub(crate) pending_sim_dt: f32,
@@ -386,7 +394,7 @@ pub struct EngineHost {
     /// UI button node IDs clicked since the previous script tick (mouse or `splax ui click`).
     pub pending_clicked_ui_nodes: Vec<String>,
     /// Active camera shake `(amplitude, remaining_sec, total_duration_sec, frequency_hz)`.
-    camera_shake: Option<(f32, f32, f32, f32)>,
+    pub(crate) camera_shake: Option<(f32, f32, f32, f32)>,
     /// Maps Luau pre-allocated numeric `PlayingId` -> actual `AudioEngine` `PlayingId` so `ctx.audio.stop(id)` stops the exact voice.
     script_playing_id_map: HashMap<u32, engine_audio::PlayingId>,
     /// Saved Edit-mode render settings & camera restored on `stop_play()` so Play-mode `ctx.scene.load()` never corrupts Edit state.
@@ -831,6 +839,9 @@ impl EngineHost {
             pending_late_frame_dt: None,
             late_frame_mouse_delta: [0.0, 0.0],
             late_frame_mouse_wheel: 0.0,
+            camera_clock_time: 0.0,
+            play_spatial_cache: None,
+            play_spatial_cache_dirty: true,
             cinematics_events: Vec::new(),
             edit_seq_preview_camera: None,
             edit_seq_preview_settings: None,
@@ -859,6 +870,9 @@ impl EngineHost {
             pending_script_ticks: 0,
             pending_anim_ticks: 0,
             pending_vfx_ticks: 0,
+            pending_cinematics_ticks: 0,
+            pending_manual_step_ticks: 0,
+            pending_dropped_backlog: false,
             pending_anim_init_pose: false,
             pending_mpm_rest_instance_restore: false,
             pending_sim_dt: 1.0 / 60.0,
@@ -3242,11 +3256,11 @@ impl EngineHost {
     /// CLI, and single-view tests). Preserves free-orbit `state.camera` control in standalone
     /// players even when a static primary `CameraComp` exists in the scene.
     pub fn effective_camera(&self) -> OrbitCamera {
+        let brain_active = (self.mode.is_playing() || self.preview_game_camera)
+            && self.camera_brain.current_pose.is_some();
         let cam = if let Some(ref seq_cam) = self.edit_seq_preview_camera {
             seq_cam.clone()
-        } else if (self.mode.is_playing() || self.preview_game_camera)
-            && self.camera_brain.current_pose.is_some()
-        {
+        } else if brain_active {
             self.camera_brain
                 .current_pose
                 .as_ref()
@@ -3337,6 +3351,12 @@ impl EngineHost {
         self.cached_wind_obstacles_gpu.clear();
         self.mpm.clear_kinematic_colliders();
         self.clock.reset();
+        self.camera_clock_time = 0.0;
+        self.play_spatial_cache = None;
+        self.play_spatial_cache_dirty = true;
+        self.scripts.clear_spring_arm_probe_provider();
+        self.input.cursor_lock_requested = false;
+        self.input.cursor_relock_on_next_click = false;
         self.pool.set_use_live(true);
         self.pending_rest_to_live_copy = true;
         self.pending_mpm_live_sync = false;
@@ -3346,6 +3366,9 @@ impl EngineHost {
         self.pending_script_ticks = 0;
         self.pending_anim_ticks = 0;
         self.pending_vfx_ticks = 0;
+        self.pending_cinematics_ticks = 0;
+        self.pending_manual_step_ticks = 0;
+        self.pending_dropped_backlog = false;
         self.pending_anim_init_pose = true;
         self.mode = EngineMode::Play { paused: false };
         self.status_message =
@@ -3399,6 +3422,10 @@ impl EngineHost {
         self.pending_late_frame_dt = None;
         self.late_frame_mouse_delta = [0.0, 0.0];
         self.late_frame_mouse_wheel = 0.0;
+        self.camera_clock_time = 0.0;
+        self.play_spatial_cache = None;
+        self.play_spatial_cache_dirty = true;
+        self.scripts.clear_spring_arm_probe_provider();
         self.cinematics_events.clear();
         self.edit_seq_preview_camera = None;
         self.edit_seq_preview_settings = None;
@@ -3478,6 +3505,9 @@ impl EngineHost {
         self.pending_script_ticks = 0;
         self.pending_anim_ticks = 0;
         self.pending_vfx_ticks = 0;
+        self.pending_cinematics_ticks = 0;
+        self.pending_manual_step_ticks = 0;
+        self.pending_dropped_backlog = false;
         self.pending_anim_init_pose = false;
         self.clock.reset();
         self.mode = EngineMode::Edit;
@@ -4265,12 +4295,14 @@ impl EngineHost {
             }
             EngineMode::Play { paused: false } => {
                 let time_scale = self.debug_cvars.get_f32("time.scale", 1.0).clamp(0.05, 4.0);
-                let n = self.clock.accumulate(dt * time_scale);
+                let acc = self.clock.accumulate_detailed(dt * time_scale);
+                self.pending_dropped_backlog |= acc.dropped_backlog;
                 self.elapsed_anim = self.clock.sim_time * self.state.settings.anim_speed;
                 self.pending_video_dt += dt * time_scale * self.state.settings.anim_speed;
-                (n, self.clock.fixed_dt)
+                (acc.ticks, self.clock.fixed_dt)
             }
             EngineMode::Play { paused: true } => {
+                self.input.clear_frame_edges();
                 return self.promote_pending_step_ticks();
             }
         };
@@ -4279,6 +4311,7 @@ impl EngineHost {
         self.pending_script_ticks = self.pending_script_ticks.saturating_add(fixed_ticks);
         self.pending_anim_ticks = self.pending_anim_ticks.saturating_add(fixed_ticks);
         self.pending_vfx_ticks = self.pending_vfx_ticks.saturating_add(fixed_ticks);
+        self.pending_cinematics_ticks = self.pending_cinematics_ticks.saturating_add(fixed_ticks);
         self.pending_sim_dt = tick_dt;
 
         // Godot-style per-render-frame `on_frame(ctx, self, dt)` (and initial `on_ready`) when actively playing.
@@ -4304,20 +4337,96 @@ impl EngineHost {
             if has_frame_scripts {
                 let eff_cam = self.play_camera();
                 if let Some(mut pw) = self.play_world.take() {
-                    self.push_script_runtime_snapshot(&eff_cam);
+                    let _probe_guard = self.publish_probe_snapshot_for_world(&pw);
+                    self.push_script_runtime_snapshot_for_phase(&eff_cam, true, None);
+                    let frame_keys_just = self.input.frame_just_pressed.clone();
                     let frame_out = self.scripts.step_frame(
                         &mut pw,
                         dt,
                         self.clock.sim_time,
                         &self.input.pressed,
-                        &self.input.just_pressed,
+                        &frame_keys_just,
                     );
+                    drop(_probe_guard);
+                    self.scripts.clear_spring_arm_probe_provider();
                     self.play_world = Some(pw);
+                    self.input.clear_frame_edges();
                     self.apply_play_world_script_output(device, queue, &frame_out);
                 }
+            } else {
+                self.input.clear_frame_edges();
+            }
+
+            // On zero-tick high-FPS frames (`fixed_ticks == 0`), advance ONLY CameraBrainRuntime up to
+            // the exact accepted continuous simulation clock (`sim_time_f64 + accumulator_f64`) so
+            // Luau `on_frame` poses & SpringArm render smoothly at 144Hz/240Hz/300Hz without double-stepping!
+            if fixed_ticks == 0 {
+                self.reconcile_camera_subframe_tail();
             }
         }
         fixed_ticks
+    }
+
+    /// Reconcile `CameraBrainRuntime` to the exact accepted continuous simulation time
+    /// (`clock.sim_time_f64 + clock.accumulator_f64`) without advancing Sequencer or VFX.
+    pub(crate) fn reconcile_camera_subframe_tail(&mut self) {
+        if !self.mode.is_playing() {
+            return;
+        }
+        if self.pending_dropped_backlog {
+            self.camera_clock_time = self.clock.sim_time_f64;
+            self.pending_dropped_backlog = false;
+            return;
+        }
+        if !matches!(self.mode, EngineMode::Play { paused: false }) {
+            return;
+        }
+        let target_t = self.clock.continuous_time_f64();
+        let cam_dt = (target_t - self.camera_clock_time).max(0.0) as f32;
+        if let Some(pw) = self.play_world.take() {
+            let has_vcam = pw
+                .ecs
+                .query::<&engine_cinematics::VirtualCameraComp>()
+                .iter()
+                .next()
+                .is_some();
+            if has_vcam {
+                let _ = self.step_camera_brain_for_world(&pw, cam_dt);
+            } else if self.camera_brain.current_pose.is_some()
+                || self.camera_brain.active_vcam.is_some()
+            {
+                self.camera_brain.current_pose = None;
+                self.camera_brain.active_vcam = None;
+            }
+            self.play_world = Some(pw);
+        }
+        if target_t > self.camera_clock_time {
+            self.camera_clock_time = target_t;
+        }
+    }
+
+    /// Advance Sequencer at fixed `tick_dt` and CameraBrainRuntime by exact ledger delta for one fixed tick.
+    pub(crate) fn step_sequencers_and_camera_brain_for_tick(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tick_dt: f32,
+        step_end_time_f64: f64,
+    ) {
+        let cam_dt = if self.pending_manual_step_ticks > 0 {
+            self.pending_manual_step_ticks -= 1;
+            self.camera_clock_time += tick_dt as f64;
+            tick_dt
+        } else {
+            let delta = (step_end_time_f64 - self.camera_clock_time).max(0.0) as f32;
+            if step_end_time_f64 > self.camera_clock_time {
+                self.camera_clock_time = step_end_time_f64;
+            }
+            delta
+        };
+        self.pending_cinematics_ticks = self.pending_cinematics_ticks.saturating_sub(1);
+        let _ = cam_dt;
+        self.step_sequencers_and_camera_brain(device, queue, tick_dt);
     }
 
     /// Promote queued `StepSim` ticks into `pending_sim_ticks`, `pending_script_ticks`, & `pending_anim_ticks`.
@@ -4334,13 +4443,15 @@ impl EngineHost {
         self.pending_script_ticks = self.pending_script_ticks.saturating_add(n);
         self.pending_anim_ticks = self.pending_anim_ticks.saturating_add(n);
         self.pending_vfx_ticks = self.pending_vfx_ticks.saturating_add(n);
+        self.pending_cinematics_ticks = self.pending_cinematics_ticks.saturating_add(n);
+        self.pending_manual_step_ticks = self.pending_manual_step_ticks.saturating_add(n);
         self.pending_sim_dt = step_dt.unwrap_or(self.clock.fixed_dt);
         self.pending_video_dt += (n as f32) * self.pending_sim_dt * self.state.settings.anim_speed;
         n
     }
 
-    /// Stage 2 (`ScriptAndGasStage`): advance Luau scripts, GAS active effects/tags, and coroutine
-    /// `AbilityTask`s by `pending_script_ticks`, feeding resulting impulses into `MpmSolver` BEFORE PhysicsStage.
+    /// Stage 2 (`ScriptAndGasStage`): advance Luau scripts, GAS active effects/tags, KCC, and per-tick
+    /// Sequencer + CameraBrain step-by-step so multi-tick batches match single-step and flush paths identically!
     pub(crate) fn run_script_and_gas_ticks(
         &mut self,
         device: &wgpu::Device,
@@ -4355,10 +4466,9 @@ impl EngineHost {
         let ticks = self.pending_script_ticks;
         self.pending_script_ticks = 0;
         let tick_dt = self.pending_sim_dt;
-        let start_t = (self.clock.sim_time - (ticks as f32) * tick_dt).max(0.0);
+        let start_t_f64 = (self.clock.sim_time_f64 - (ticks as f64) * (tick_dt as f64)).max(0.0);
 
         let mut merged_out = ScriptStepOutput::default();
-        let eff_cam = self.play_camera();
         if let Some(mut pw) = self.play_world.take() {
             let has_script_or_gas = pw
                 .ecs
@@ -4377,7 +4487,9 @@ impl EngineHost {
                 .next()
                 .is_some();
             for t in 0..ticks {
-                let step_time = start_t + ((t + 1) as f32) * tick_dt;
+                let step_end_f64 = start_t_f64 + ((t + 1) as f64) * (tick_dt as f64);
+                let step_time = step_end_f64 as f32;
+                let eff_cam = self.effective_camera();
                 if let Some((amp, mut rem, dur, freq)) = self.camera_shake {
                     rem -= tick_dt;
                     self.camera_shake = if rem > 1e-4 {
@@ -4396,7 +4508,8 @@ impl EngineHost {
                 let run_scripts = has_script_or_gas || !self.pending_clicked_ui_nodes.is_empty();
                 if run_scripts {
                     sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
-                    self.push_script_runtime_snapshot(&eff_cam);
+                    let _probe_guard = self.publish_probe_snapshot_for_world(&pw);
+                    self.push_script_runtime_snapshot_for_phase(&eff_cam, false, None);
                     let t_sc = engine_core::time::Instant::now();
                     let out = self.scripts.step_tick(
                         &mut pw,
@@ -4405,6 +4518,8 @@ impl EngineHost {
                         &self.input.pressed,
                         &self.input.just_pressed,
                     );
+                    drop(_probe_guard);
+                    self.scripts.clear_spring_arm_probe_provider();
                     self.profiler
                         .record_scope_us("ScriptAndGas", "script", t_sc.elapsed().as_micros() as u64);
                     merged_out.extend_from(out);
@@ -4421,7 +4536,22 @@ impl EngineHost {
                     let vacts = std::mem::take(&mut merged_out.vfx_actions);
                     self.apply_script_vfx_actions(&vacts);
                 }
-
+                if let Some(locked) = merged_out.cursor_locked.take() {
+                    self.input.cursor_lock_requested = locked;
+                }
+                if let Some(armed) = merged_out.cursor_relock_on_next_click.take() {
+                    self.input.cursor_relock_on_next_click = armed;
+                }
+                // Apply & drain camera/sequence actions per tick so KCC immediately sees THIS tick's
+                // winning camera basis and shake/trauma actions are NEVER double-applied later!
+                if !merged_out.camera_actions.is_empty() || !merged_out.sequence_actions.is_empty() {
+                    let cacts = std::mem::take(&mut merged_out.camera_actions);
+                    let sacts = std::mem::take(&mut merged_out.sequence_actions);
+                    self.play_world = Some(pw);
+                    self.apply_script_camera_actions(&cacts);
+                    self.apply_script_cinematics_actions(&cacts, &sacts);
+                    pw = self.play_world.take().expect("play_world restored");
+                }
                 // Standard Gameplay Tick (2.5D NavGrid + NavAgent RVO + 3-source KCC + Anim sync + Luau TriggerVolumes)
                 let t_gp = engine_core::time::Instant::now();
                 let mut landing_contacts = Vec::new();
@@ -4485,13 +4615,17 @@ impl EngineHost {
                 // Consume edge triggers AFTER both Script/GAS and Gameplay KCC jump have observed them!
                 self.input.clear_edge_triggers();
                 self.enhanced_input.clear_edge_triggers();
-                if !landing_contacts.is_empty() {
-                    self.play_world = Some(pw);
-                    for ev in landing_contacts {
-                        let _ = self.dispatch_contact_event(ev);
-                    }
-                    pw = self.play_world.take().expect("play_world restored");
+
+                self.play_world = Some(pw);
+                for ev in landing_contacts {
+                    let _ = self.dispatch_contact_event(ev);
                 }
+                if merged_out.structure_changed || !merged_out.dirty_instances.is_empty() {
+                    self.play_spatial_cache_dirty = true;
+                }
+                // Advance Sequencer & CameraBrain per fixed tick so multi-tick batches match single-step/flush!
+                self.step_sequencers_and_camera_brain_for_tick(device, queue, tick_dt, step_end_f64);
+                pw = self.play_world.take().expect("play_world restored");
             }
             self.play_world = Some(pw);
         }
@@ -4531,7 +4665,8 @@ impl EngineHost {
         }
         let mut ran = false;
         if let Some(mut pw) = self.play_world.take() {
-            self.push_script_runtime_snapshot(&eff_cam);
+            let _probe_guard = self.publish_probe_snapshot_for_world(&pw);
+            self.push_script_runtime_snapshot_for_phase(&eff_cam, false, None);
             let late_out = self.scripts.step_late_frame(
                 &mut pw,
                 dt,
@@ -4539,12 +4674,15 @@ impl EngineHost {
                 &self.input.pressed,
                 &self.input.just_pressed,
             );
+            drop(_probe_guard);
+            self.scripts.clear_spring_arm_probe_provider();
             self.play_world = Some(pw);
             if !late_out.camera_actions.is_empty()
                 || !late_out.debug_actions.is_empty()
                 || !late_out.dirty_instances.is_empty()
                 || !late_out.logs.is_empty()
                 || late_out.cursor_locked.is_some()
+                || late_out.cursor_relock_on_next_click.is_some()
                 || !late_out.sequence_actions.is_empty()
                 || !late_out.input_actions.is_empty()
                 || !late_out.audio_actions.is_empty()
@@ -4576,6 +4714,7 @@ impl EngineHost {
             self.state.dirty.flags.insert(DirtyFlags::VOLUMES);
         }
         if !out.dirty_instances.is_empty() || out.structure_changed {
+            self.play_spatial_cache_dirty = true;
             self.apply_play_world_visual_script_output(device, queue, out);
             if !out.dirty_instances.is_empty() {
                 if let Some(mut pw) = self.play_world.take() {
@@ -4588,6 +4727,7 @@ impl EngineHost {
             let _ = self.inject_play_terrain_trail(x, z, channel, radius, strength);
         }
         for &([x, z], radius, depth) in &out.terrain_craters {
+            self.play_spatial_cache_dirty = true;
             // Luau `flush_commands` already stamped the crater onto `play_world` so same-tick
             // callbacks observe it; reconcile GPU splats + MPM heightfield + shockwave trails ONCE!
             let _ = self.apply_play_terrain_crater_inner(device, queue, x, z, radius, depth, true);
@@ -4624,7 +4764,10 @@ impl EngineHost {
             }
         }
         if let Some(locked) = out.cursor_locked {
-            self.input.cursor_locked = locked;
+            self.input.cursor_lock_requested = locked;
+        }
+        if let Some(armed) = out.cursor_relock_on_next_click {
+            self.input.cursor_relock_on_next_click = armed;
         }
         if !out.bus_events.is_empty() {
             for ev in &out.bus_events {
@@ -5018,7 +5161,12 @@ impl EngineHost {
     }
 
     /// Push live keyboard/mouse, camera, viewport, UI clicks & scene URI into `LuauRuntime`.
-    fn push_script_runtime_snapshot(&mut self, eff_cam: &OrbitCamera) {
+    fn push_script_runtime_snapshot_for_phase(
+        &mut self,
+        eff_cam: &OrbitCamera,
+        is_frame_phase: bool,
+        basis_override: Option<([f32; 2], [f32; 2])>,
+    ) {
         let clicked = std::mem::take(&mut self.pending_clicked_ui_nodes);
         let (vw, vh) = self.last_viewport_size;
         if self.cvar_snapshot_dirty || !self.debug_cvars.dirty_cvars.is_empty() {
@@ -5028,15 +5176,37 @@ impl EngineHost {
             }
             self.cvar_snapshot_dirty = false;
         }
+        let (fwd_xz, right_xz) = basis_override.unwrap_or_else(|| {
+            crate::gameplay::camera_horizontal_basis(eff_cam, self.move_basis_yaw_override)
+        });
+        let (keys_just_released, mouse_delta, mouse_wheel, mouse_just_pressed, capture_clicked) =
+            if is_frame_phase {
+                (
+                    self.input.frame_just_released.clone(),
+                    self.input.frame_mouse_delta,
+                    self.input.frame_mouse_wheel,
+                    self.input.frame_mouse_just_pressed,
+                    self.input.frame_cursor_capture_clicked,
+                )
+            } else {
+                (
+                    self.input.just_released.clone(),
+                    self.input.mouse_delta,
+                    self.input.mouse_wheel,
+                    self.input.mouse_just_pressed,
+                    self.input.cursor_capture_clicked,
+                )
+            };
         self.scripts
             .set_runtime_snapshot(crate::script_shim::ScriptRuntimeSnapshot {
-                keys_just_released: self.input.just_released.clone(),
+                keys_just_released,
                 mouse_pos: self.input.mouse_pos,
-                mouse_delta: self.input.mouse_delta,
-                mouse_wheel: self.input.mouse_wheel,
+                mouse_delta,
+                mouse_wheel,
                 mouse_pressed: self.input.mouse_pressed,
-                mouse_just_pressed: self.input.mouse_just_pressed,
+                mouse_just_pressed,
                 cursor_locked: self.input.cursor_locked,
+                cursor_capture_clicked: capture_clicked,
                 input_actions: self.project.manifest.input_actions.clone(),
                 enhanced_input: crate::script_shim::EnhancedInputSnapshot::from_engine(
                     &self.enhanced_input,
@@ -5046,6 +5216,8 @@ impl EngineHost {
                 camera_eye: eff_cam.eye_position().to_array(),
                 camera_target: eff_cam.target.to_array(),
                 camera_fov_deg: eff_cam.fov_y_deg,
+                camera_forward_xz: fwd_xz,
+                camera_right_xz: right_xz,
                 viewport_size: [vw.max(64), vh.max(64)],
                 clicked_ui_nodes: clicked,
                 current_scene_uri: self.current_scene_uri.clone(),
@@ -5495,12 +5667,15 @@ impl EngineHost {
                     }
                 }
                 ScriptCameraAction::SetFov { entity, fov_deg } => {
-                    let fov = fov_deg.clamp(15.0, 120.0);
+                    let fov = fov_deg.clamp(10.0, 140.0);
                     if let Some(eid) = *entity {
                         if let Some(pw) = self.play_world.as_mut() {
                             if let Some(e) = pw.hecs_entity(eid) {
                                 if let Ok(mut cam) = pw.ecs.get::<&mut engine_ecs::components::CameraComp>(e) {
                                     cam.fov_y_deg = fov;
+                                }
+                                if let Ok(mut vc) = pw.ecs.get::<&mut engine_cinematics::VirtualCameraComp>(e) {
+                                    vc.lens.fov_y_deg = fov;
                                 }
                             }
                         }
@@ -5560,6 +5735,16 @@ impl EngineHost {
             let _ = self.scripts.notify_play_stop(&mut old_pw, self.clock.sim_time);
         }
         self.scripts.reset_for_scene_transition();
+        self.scripts.clear_spring_arm_probe_provider();
+        self.camera_brain.reset();
+        self.camera_clock_time = self.clock.sim_time_f64;
+        self.camera_shake = None;
+        self.play_spatial_cache = None;
+        self.play_spatial_cache_dirty = true;
+        self.pending_dropped_backlog = false;
+        self.input.cursor_lock_requested = false;
+        self.input.cursor_relock_on_next_click = false;
+        self.input.cursor_locked = false;
         self.env_status_tags.clear();
         self.char_move_holds.clear();
         self.pending_clicked_ui_nodes.clear();
@@ -9194,7 +9379,9 @@ impl EngineHost {
             // Deterministic tick-by-tick lockstep (`ScriptAndGas -> Animation -> Physics`) for multi-frame `step_sim`!
             let tick_dt = self.pending_sim_dt;
             let debug_mode = self.state.settings.debug_view as u32;
-            let start_t = (self.clock.sim_time - (lockstep_ticks as f32) * tick_dt).max(0.0);
+            let start_t_f64 =
+                (self.clock.sim_time_f64 - (lockstep_ticks as f64) * (tick_dt as f64)).max(0.0);
+            let start_t = start_t_f64 as f32;
             let mut rem_script = self.pending_script_ticks;
             let mut rem_anim = self.pending_anim_ticks;
             let mut rem_sim = self.pending_sim_ticks;
@@ -9202,16 +9389,28 @@ impl EngineHost {
             self.pending_anim_ticks = 0;
             self.pending_sim_ticks = 0;
             self.pending_vfx_ticks = 0;
+            self.pending_cinematics_ticks = 0;
+            self.pending_manual_step_ticks = 0;
+            self.pending_dropped_backlog = false;
 
             let mut any_script = false;
             let mut any_anim = false;
             let mut any_phys = false;
 
             for t in 0..lockstep_ticks {
-                let step_time = start_t + ((t + 1) as f32) * tick_dt;
+                let step_end_f64 = start_t_f64 + ((t + 1) as f64) * (tick_dt as f64);
+                let step_time = step_end_f64 as f32;
                 if rem_script > 0 {
                     rem_script -= 1;
                     let eff_cam = self.play_camera();
+                    if let Some((amp, mut rem, dur, freq)) = self.camera_shake {
+                        rem -= tick_dt;
+                        self.camera_shake = if rem > 1e-4 {
+                            Some((amp, rem, dur, freq))
+                        } else {
+                            None
+                        };
+                    }
                     if let Some(mut pw) = self.play_world.take() {
                         let has_script_or_gas = pw
                             .ecs
@@ -9241,7 +9440,8 @@ impl EngineHost {
                             has_script_or_gas || !self.pending_clicked_ui_nodes.is_empty();
                         if run_scripts {
                             sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
-                            self.push_script_runtime_snapshot(&eff_cam);
+                            let _probe_guard = self.publish_probe_snapshot_for_world(&pw);
+                            self.push_script_runtime_snapshot_for_phase(&eff_cam, false, None);
                             let t_sc = engine_core::time::Instant::now();
                             let tick_out = self.scripts.step_tick(
                                 &mut pw,
@@ -9250,6 +9450,8 @@ impl EngineHost {
                                 &self.input.pressed,
                                 &self.input.just_pressed,
                             );
+                            drop(_probe_guard);
+                            self.scripts.clear_spring_arm_probe_provider();
                             self.profiler
                                 .record_scope_us("ScriptAndGas", "script", t_sc.elapsed().as_micros() as u64);
                             out.extend_from(tick_out);
@@ -9283,6 +9485,20 @@ impl EngineHost {
                                     } => self.inject_water_wave(x, z, radius, amplitude, dir_xz),
                                 }
                             }
+                        }
+                        if let Some(locked) = out.cursor_locked.take() {
+                            self.input.cursor_lock_requested = locked;
+                        }
+                        if let Some(armed) = out.cursor_relock_on_next_click.take() {
+                            self.input.cursor_relock_on_next_click = armed;
+                        }
+                        if !out.camera_actions.is_empty() || !out.sequence_actions.is_empty() {
+                            let cacts = std::mem::take(&mut out.camera_actions);
+                            let sacts = std::mem::take(&mut out.sequence_actions);
+                            self.play_world = Some(pw);
+                            self.apply_script_camera_actions(&cacts);
+                            self.apply_script_cinematics_actions(&cacts, &sacts);
+                            pw = self.play_world.take().expect("play_world restored");
                         }
                         let t_gp = engine_core::time::Instant::now();
                         let mut landing_contacts = Vec::new();
@@ -9381,7 +9597,7 @@ impl EngineHost {
                 // Schedule order: Animation -> LateFrame (post-KCC/Anim cameras) -> Sequencer -> CameraBrain -> VfxRuntime -> Render!
                 if self.mode.is_playing() {
                     self.run_late_frame_scripts(device, queue, tick_dt);
-                    self.step_sequencers_and_camera_brain(device, queue, tick_dt);
+                    self.step_sequencers_and_camera_brain_for_tick(device, queue, tick_dt, step_end_f64);
                     self.step_vfx_and_upload_overlay(device, queue, tick_dt);
                 }
                 if rem_sim > 0 {
@@ -9423,6 +9639,9 @@ impl EngineHost {
                         any_anim = true;
                     }
                 }
+            }
+            if self.mode.is_playing() {
+                self.reconcile_camera_subframe_tail();
             }
             let cur_has_mpm = self.mode.is_playing() && self.mpm.particle_count() > 0;
             if self.pending_rest_to_live_copy
@@ -9528,20 +9747,30 @@ impl EngineHost {
             }
         }
         let queued_late_dt = self.pending_late_frame_dt.take();
-        if self.mode.is_playing() && (single_tick_ran || self.pending_vfx_ticks > 0) {
-            let vticks = self.pending_vfx_ticks.max(1);
+        if self.mode.is_playing()
+            && (single_tick_ran || self.pending_vfx_ticks > 0 || self.pending_cinematics_ticks > 0)
+        {
+            let vticks = self.pending_vfx_ticks.max(if single_tick_ran { 1 } else { 0 });
             self.pending_vfx_ticks = 0;
+            let cticks = self.pending_cinematics_ticks;
+            self.pending_cinematics_ticks = 0;
             let dt = self.pending_sim_dt;
-            for tick_idx in 0..vticks {
-                let late_dt = if tick_idx == 0 {
+            let n = vticks.max(cticks);
+            for i in 0..n {
+                let late_dt = if i == 0 {
                     queued_late_dt.unwrap_or(dt)
                 } else {
                     dt
                 };
                 self.run_late_frame_scripts(device, queue, late_dt);
-                self.step_sequencers_and_camera_brain(device, queue, dt);
-                self.step_vfx_and_upload_overlay(device, queue, dt);
+                if i < cticks || single_tick_ran {
+                    self.step_sequencers_and_camera_brain(device, queue, dt);
+                }
+                if i < vticks {
+                    self.step_vfx_and_upload_overlay(device, queue, dt);
+                }
             }
+            self.reconcile_camera_subframe_tail();
         } else if matches!(self.mode, EngineMode::Play { paused: false }) {
             // High-refresh intermediate render frame (`fixed_ticks == 0`): still run `on_late_frame`
             // and `CameraBrain::step` at display refresh rate so free-look cameras stay 144Hz-smooth!

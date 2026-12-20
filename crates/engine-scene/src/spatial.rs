@@ -2,10 +2,13 @@ use crate::scene_doc::{collect_world_solids, resolve_entity_local_asset};
 use engine_assets::asset_server::AssetServer;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    Children, EffectiveActive, EntityId, GlobalTransform, Name, SplatAssetRefComp, Tags,
+    Children, ClothSheetComp, ColliderLayerComp, EffectiveActive, EntityId, GlobalTransform,
+    MpmBodyComp, Name, ParticleVolumeComp, SplatAssetRefComp, Tags,
 };
 use engine_ecs::world::GameWorld;
+use engine_gameplay::{CharacterControllerComp, TriggerVolumeComp};
 use engine_splat::baker::{DEFAULT_SCENE_MIN_RES, MAX_SDF_BAKE_RES};
+use engine_splat::components::{PixelMaterialComp, ShadingModel};
 use engine_splat::sdf::{
     CsgOp, bounds_with_modifiers, eval_shape_with_modifiers, smooth_intersect, smooth_min,
     smooth_sub, world_to_local,
@@ -16,6 +19,7 @@ use engine_splat::proc_generators::{
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_splat::types::{WorldBuffer, unpack_kind_footprint};
 use engine_terrain::{HeightfieldGrid, TerrainComp};
+use engine_vfx::VfxEmitterComp;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -390,10 +394,21 @@ pub struct CachedTerrainSpatial {
     pub aabb_min: Vec3,
     pub aabb_max: Vec3,
     pub grid: Arc<HeightfieldGrid>,
+    /// Structural fingerprint of `TerrainComp` enabling zero-copy `Arc<HeightfieldGrid>` reuse on cache rebuilds.
+    pub fingerprint: u64,
+    /// Precomputed camera-probe layer mask (`ColliderLayerComp` bitmask with ancestor non-solid veto).
+    pub camera_layer_bits: u32,
 }
 
 impl CachedTerrainSpatial {
-    fn from_comp(entity_id: EntityId, dfs_in: u32, global: Mat4, tc: &TerrainComp) -> Self {
+    fn from_comp_reusing(
+        entity_id: EntityId,
+        dfs_in: u32,
+        global: Mat4,
+        tc: &TerrainComp,
+        camera_layer_bits: u32,
+        prev_grid: Option<(u64, &Arc<HeightfieldGrid>)>,
+    ) -> Self {
         let (m, inv) = if global.is_finite() && global.determinant().abs() > 1e-8 {
             (global, global.inverse())
         } else {
@@ -401,7 +416,11 @@ impl CachedTerrainSpatial {
         };
         let inv_transpose = inv.transpose();
         let is_tilted = m.y_axis.x.abs() > 1e-4 || m.y_axis.z.abs() > 1e-4;
-        let grid = Arc::new(tc.grid_cow().into_owned());
+        let fingerprint = tc.structural_fingerprint();
+        let grid = match prev_grid {
+            Some((prev_fp, arc)) if prev_fp == fingerprint => Arc::clone(arc),
+            _ => Arc::new(tc.grid_cow().into_owned()),
+        };
 
         let ox = grid.origin_x();
         let oz = grid.origin_z();
@@ -453,6 +472,8 @@ impl CachedTerrainSpatial {
             aabb_min: wmin,
             aabb_max: wmax,
             grid,
+            fingerprint,
+            camera_layer_bits,
         }
     }
 
@@ -524,6 +545,67 @@ impl CachedTerrainSpatial {
     }
 }
 
+/// Resolve the effective camera-occlusion `ColliderLayerComp::layer_bits` for `id`:
+/// 1. Ancestor non-solid veto (up to 64 hops): if self or any ancestor has `ColliderLayerComp(!solid || trigger_only)`
+///    or an inherent non-solid engine component (`TriggerVolumeComp`, `VfxEmitterComp`, `ParticleVolumeComp`,
+///    `ClothSheetComp`, `PixelMaterialComp { shading_model: VolumetricMedia }`), returns `0` (never blocks camera).
+/// 2. Otherwise returns the nearest explicit `ColliderLayerComp::layer_bits` walking up from self,
+///    defaulting to `0x0000_0001` (`ColliderLayerComp::default().layer_bits`) when absent.
+///
+/// Used ONLY by camera occlusion probes (leaves VFX/physics shared spatial queries untouched).
+pub fn resolve_camera_effective_layer_bits(world: &GameWorld, id: EntityId) -> u32 {
+    let mut nearest_bits: Option<u32> = None;
+    let mut cur = Some(id);
+    for _ in 0..64 {
+        let Some(cid) = cur else {
+            break;
+        };
+        if let Some(e) = world.hecs_entity(cid) {
+            if let Ok(col) = world.ecs.get::<&ColliderLayerComp>(e) {
+                if !col.solid || col.trigger_only {
+                    return 0;
+                }
+                if nearest_bits.is_none() {
+                    nearest_bits = Some(col.layer_bits);
+                }
+            }
+            if world.ecs.get::<&TriggerVolumeComp>(e).is_ok()
+                || world.ecs.get::<&VfxEmitterComp>(e).is_ok()
+                || world.ecs.get::<&ParticleVolumeComp>(e).is_ok()
+                || world.ecs.get::<&ClothSheetComp>(e).is_ok()
+                || world
+                    .ecs
+                    .get::<&PixelMaterialComp>(e)
+                    .ok()
+                    .is_some_and(|m| m.shading_model == ShadingModel::VolumetricMedia)
+            {
+                return 0;
+            }
+        }
+        cur = world.parent_of(cid);
+    }
+    nearest_bits.unwrap_or(0x0000_0001)
+}
+
+#[inline]
+fn is_dynamic_solid_entity(world: &GameWorld, id: EntityId) -> bool {
+    let mut cur = Some(id);
+    for _ in 0..64 {
+        let Some(cid) = cur else {
+            break;
+        };
+        if let Some(e) = world.hecs_entity(cid) {
+            if world.ecs.get::<&CharacterControllerComp>(e).is_ok()
+                || world.ecs.get::<&MpmBodyComp>(e).is_ok()
+            {
+                return true;
+            }
+        }
+        cur = world.parent_of(cid);
+    }
+    false
+}
+
 /// Detailed hit returned by `WorldSpatialCache::sphere_cast_detailed`.
 #[derive(Clone, Debug)]
 pub struct SpatialSweepHit {
@@ -535,9 +617,15 @@ pub struct SpatialSweepHit {
 
 /// Per-frame cached world SDF solids & terrains so VFX particle collision & spatial probes
 /// avoid redundant ECS traversal, `collect_world_solids`, terrain grid lookups, and per-probe allocations.
+#[derive(Clone)]
 pub struct WorldSpatialCache {
     pub solids: Vec<(EntityId, String, engine_splat::scene_script::SolidNode)>,
     pub solid_spatial: Vec<CachedSolidSpatial>,
+    /// Per-solid effective camera layer bits (parallel to `solids`; used ONLY by camera occlusion probes).
+    pub solid_camera_layer_bits: Vec<u32>,
+    /// Indices into `solids` belonging to dynamic entities (`CharacterControllerComp`/`MpmBodyComp`)
+    /// so lightweight per-tick refreshes can update dynamic candidates without rebuilding terrains.
+    pub dynamic_solid_indices: Vec<usize>,
     pub has_non_union_csg: bool,
     pub solids_union_aabb_min: Vec3,
     pub solids_union_aabb_max: Vec3,
@@ -551,6 +639,11 @@ pub struct WorldSpatialCache {
 
 impl WorldSpatialCache {
     pub fn build(world: &GameWorld) -> Self {
+        Self::build_reusing(world, None)
+    }
+
+    /// Build a `WorldSpatialCache`, reusing unchanged `Arc<HeightfieldGrid>` allocations from `prev`.
+    pub fn build_reusing(world: &GameWorld, prev: Option<&WorldSpatialCache>) -> Self {
         let has_any_sdf = world
             .ecs
             .query::<&engine_splat::ProceduralSdfComp>()
@@ -564,6 +657,8 @@ impl WorldSpatialCache {
         };
 
         let mut solid_spatial = Vec::with_capacity(solids.len());
+        let mut solid_camera_layer_bits = Vec::with_capacity(solids.len());
+        let mut dynamic_solid_indices = Vec::new();
         let mut has_non_union_csg = false;
         let mut umin = Vec3::splat(f32::INFINITY);
         let mut umax = Vec3::splat(f32::NEG_INFINITY);
@@ -594,6 +689,10 @@ impl WorldSpatialCache {
                 max_ratio = max_ratio.max(cs.scale_ratio);
             }
             solid_spatial.push(cs);
+            solid_camera_layer_bits.push(resolve_camera_effective_layer_bits(world, *eid));
+            if is_dynamic_solid_entity(world, *eid) {
+                dynamic_solid_indices.push(i);
+            }
         }
 
         let mut terrains: Vec<CachedTerrainSpatial> = world
@@ -601,9 +700,25 @@ impl WorldSpatialCache {
             .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &TerrainComp)>()
             .iter()
             .filter_map(|(_, (&id, &eff, &gt, tc))| {
+                if !eff.0 {
+                    return None;
+                }
                 let dfs_in = world.entity_dfs_in(id).unwrap_or(u32::MAX);
-                eff.0
-                    .then(|| CachedTerrainSpatial::from_comp(id, dfs_in, gt.0, tc))
+                let layer_bits = resolve_camera_effective_layer_bits(world, id);
+                let prev_grid = prev.and_then(|p| {
+                    p.terrains
+                        .iter()
+                        .find(|t| t.entity_id == id)
+                        .map(|t| (t.fingerprint, &t.grid))
+                });
+                Some(CachedTerrainSpatial::from_comp_reusing(
+                    id,
+                    dfs_in,
+                    gt.0,
+                    tc,
+                    layer_bits,
+                    prev_grid,
+                ))
             })
             .collect();
         terrains.sort_unstable_by_key(|t| t.entity_id.0);
@@ -625,6 +740,8 @@ impl WorldSpatialCache {
         Self {
             solids,
             solid_spatial,
+            solid_camera_layer_bits,
+            dynamic_solid_indices,
             has_non_union_csg,
             solids_union_aabb_min: umin,
             solids_union_aabb_max: umax,
@@ -1171,6 +1288,340 @@ impl WorldSpatialCache {
                 }
             }
         }
+        best
+    }
+
+    /// Lightweight in-place refresh of dynamic solid transforms (entities with `CharacterControllerComp`
+    /// or `MpmBodyComp`) without rebuilding static solids or heightfield terrains.
+    pub fn refresh_dynamic_solids(&mut self, world: &GameWorld) {
+        if self.dynamic_solid_indices.is_empty() {
+            return;
+        }
+        for &idx in &self.dynamic_solid_indices {
+            let Some((eid, _, node)) = self.solids.get_mut(idx) else {
+                continue;
+            };
+            let Some(e) = world.hecs_entity(*eid) else {
+                continue;
+            };
+            if let Ok(gt) = world.ecs.get::<&GlobalTransform>(e) {
+                if gt.0.is_finite() && gt.0.determinant().abs() > 1e-8 {
+                    let (scale, rot, pos) = gt.0.to_scale_rotation_translation();
+                    let (ry, rx, rz) = rot.to_euler(EulerRot::YXZ);
+                    node.pos = pos.to_array();
+                    node.rot_deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
+                    node.scale = scale.to_array();
+                    let dfs_in = world.entity_dfs_in(*eid).unwrap_or(u32::MAX);
+                    self.solid_spatial[idx] = CachedSolidSpatial::from_node(node, dfs_in);
+                }
+            }
+            self.solid_camera_layer_bits[idx] = resolve_camera_effective_layer_bits(world, *eid);
+        }
+    }
+
+    #[inline]
+    fn eval_single_camera_solid(&self, idx: usize, p: Vec3) -> f32 {
+        self.solid_spatial[idx].eval_node(&self.solids[idx].2, p)
+    }
+
+    #[inline]
+    fn eval_camera_solids_filtered(
+        &self,
+        p: Vec3,
+        collision_mask: u32,
+        ignore_entities: &HashSet<EntityId>,
+        exempt_solid_idx: Option<usize>,
+    ) -> (f32, Option<usize>) {
+        let mut best_d = f32::INFINITY;
+        let mut best_idx: Option<usize> = None;
+        for (idx, (((eid, _, node), cs), &layer_bits)) in self
+            .solids
+            .iter()
+            .zip(self.solid_spatial.iter())
+            .zip(self.solid_camera_layer_bits.iter())
+            .enumerate()
+        {
+            if Some(idx) == exempt_solid_idx {
+                continue;
+            }
+            if (layer_bits & collision_mask) == 0 || ignore_entities.contains(eid) {
+                continue;
+            }
+            if matches!(node.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. }) {
+                continue;
+            }
+            if best_d.is_finite() {
+                let world_margin = best_d.max(0.0) * cs.scale_ratio;
+                if aabb_distance_sq(p, cs.aabb_min, cs.aabb_max) > world_margin * world_margin {
+                    continue;
+                }
+            }
+            let d = cs.eval_node(node, p);
+            if d < best_d {
+                best_d = d;
+                best_idx = Some(idx);
+            }
+        }
+        (best_d, best_idx)
+    }
+
+    #[inline]
+    fn estimate_single_solid_normal(&self, idx: usize, p: Vec3) -> Vec3 {
+        let eps = 1e-3;
+        let nx = self.eval_single_camera_solid(idx, p + Vec3::X * eps)
+            - self.eval_single_camera_solid(idx, p - Vec3::X * eps);
+        let ny = self.eval_single_camera_solid(idx, p + Vec3::Y * eps)
+            - self.eval_single_camera_solid(idx, p - Vec3::Y * eps);
+        let nz = self.eval_single_camera_solid(idx, p + Vec3::Z * eps)
+            - self.eval_single_camera_solid(idx, p - Vec3::Z * eps);
+        Vec3::new(nx, ny, nz).normalize_or_zero()
+    }
+
+    #[inline]
+    fn eval_camera_terrains_filtered(
+        &self,
+        p: Vec3,
+        max_check: f32,
+        collision_mask: u32,
+        ignore_entities: &HashSet<EntityId>,
+        exempt_terrain_idx: Option<usize>,
+    ) -> (f32, Option<(usize, Vec3)>) {
+        let mut best_d = f32::INFINITY;
+        let mut best_info: Option<(usize, Vec3)> = None;
+        for (tidx, t) in self.terrains.iter().enumerate() {
+            if Some(tidx) == exempt_terrain_idx {
+                continue;
+            }
+            if (t.camera_layer_bits & collision_mask) == 0 || ignore_entities.contains(&t.entity_id)
+            {
+                continue;
+            }
+            if let Some((sd, wn)) = t.sample_signed_distance_and_normal(p, max_check) {
+                if sd < best_d {
+                    best_d = sd;
+                    best_info = Some((tidx, wn));
+                }
+            }
+        }
+        (best_d, best_info)
+    }
+
+    /// Conservative multi-ray camera occlusion sweep returning the **earliest safe sphere-center distance**
+    /// along `dir` in `[0.0, max_dist]` (caller MUST NOT subtract `probe_radius` again).
+    pub fn probe_spring_arm_safe_center_dist(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        probe_radius: f32,
+        collision_mask: u32,
+        ignore_entities: &HashSet<EntityId>,
+    ) -> Option<f32> {
+        if !origin.is_finite()
+            || !dir.is_finite()
+            || !max_dist.is_finite()
+            || max_dist <= 0.0
+            || collision_mask == 0
+        {
+            return None;
+        }
+        let dir = dir.normalize_or_zero();
+        if dir.length_squared() < 0.5 {
+            return None;
+        }
+        if self.solids.is_empty() && self.terrains.is_empty() {
+            return None;
+        }
+        let r = probe_radius.clamp(0.03, 1.5);
+
+        let up_ref = if dir.y.abs() > 0.94 { Vec3::X } else { Vec3::Y };
+        let right = dir.cross(up_ref).normalize_or_zero();
+        let up = right.cross(dir).normalize_or_zero();
+
+        const MAX_SWEEP_STEPS: usize = 4096;
+        const CLEAR_EPS: f32 = 0.004;
+
+        let sweep_ray = |ray_origin: Vec3, ray_dir: Vec3, ray_max: f32, sweep_r: f32| -> Option<f32> {
+            if ray_max <= 0.0 {
+                return None;
+            }
+            let min_step = (sweep_r * 0.25).clamp(0.005, 0.05);
+            let micro_probe = (sweep_r * 0.25).min(0.005);
+            let terrain_query_pad = (sweep_r + 4.0).max(6.0);
+
+            let eval_all = |p: Vec3, ex_s: Option<usize>, ex_t: Option<usize>| -> f32 {
+                let (sd, _) =
+                    self.eval_camera_solids_filtered(p, collision_mask, ignore_entities, ex_s);
+                let (td, _) = self.eval_camera_terrains_filtered(
+                    p,
+                    terrain_query_pad,
+                    collision_mask,
+                    ignore_entities,
+                    ex_t,
+                );
+                sd.min(td)
+            };
+
+            let mut exempt_solid: Option<(usize, f32)> = None;
+            let mut exempt_terrain: Option<(usize, f32)> = None;
+            {
+                let (sd0, sidx0) =
+                    self.eval_camera_solids_filtered(ray_origin, collision_mask, ignore_entities, None);
+                if let Some(si) = sidx0 {
+                    if sd0 - sweep_r <= CLEAR_EPS && sd0 >= 0.0 {
+                        let n = self.estimate_single_solid_normal(si, ray_origin);
+                        if n.length_squared() > 0.25 && ray_dir.dot(n) > 0.25 {
+                            let d_micro =
+                                self.eval_single_camera_solid(si, ray_origin + ray_dir * micro_probe);
+                            if d_micro > sd0 + 0.001 {
+                                exempt_solid = Some((si, sd0));
+                            }
+                        }
+                    }
+                }
+                let (td0, tinfo0) = self.eval_camera_terrains_filtered(
+                    ray_origin,
+                    terrain_query_pad,
+                    collision_mask,
+                    ignore_entities,
+                    None,
+                );
+                if let Some((ti, wn)) = tinfo0 {
+                    if td0 - sweep_r <= CLEAR_EPS && td0 >= 0.0 && ray_dir.dot(wn) > 0.25 {
+                        if let Some((d_micro, _)) = self.terrains[ti]
+                            .sample_signed_distance_and_normal(
+                                ray_origin + ray_dir * micro_probe,
+                                terrain_query_pad,
+                            )
+                        {
+                            if d_micro > td0 + 0.001 {
+                                exempt_terrain = Some((ti, td0));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut t = 0.0f32;
+            let mut prev_safe_t = 0.0f32;
+            let mut had_safe_point = false;
+
+            for _ in 0..MAX_SWEEP_STEPS {
+                let p = ray_origin + ray_dir * t;
+
+                if let Some((si, prev_ex_d)) = exempt_solid {
+                    if t > 0.0 {
+                        let cur_d = self.eval_single_camera_solid(si, p);
+                        if cur_d >= sweep_r + 0.02 || cur_d <= prev_ex_d + 1e-4 {
+                            exempt_solid = None;
+                        } else {
+                            exempt_solid = Some((si, cur_d));
+                        }
+                    }
+                }
+                if let Some((ti, prev_ex_d)) = exempt_terrain {
+                    if t > 0.0 {
+                        let cur_opt = self.terrains[ti]
+                            .sample_signed_distance_and_normal(p, terrain_query_pad)
+                            .map(|(d, _)| d);
+                        match cur_opt {
+                            Some(cur_d)
+                                if cur_d < sweep_r + 0.02 && cur_d > prev_ex_d + 1e-4 =>
+                            {
+                                exempt_terrain = Some((ti, cur_d));
+                            }
+                            _ => {
+                                exempt_terrain = None;
+                            }
+                        }
+                    }
+                }
+
+                let ex_s = exempt_solid.map(|(i, _)| i);
+                let ex_t = exempt_terrain.map(|(i, _)| i);
+                let best_d = eval_all(p, ex_s, ex_t);
+                if !best_d.is_finite() {
+                    return None;
+                }
+                let cleared = best_d - sweep_r;
+                if cleared <= CLEAR_EPS {
+                    if !had_safe_point {
+                        return Some(0.0);
+                    }
+                    let mut lo = prev_safe_t;
+                    let mut hi = t;
+                    for _ in 0..5 {
+                        let mid = 0.5 * (lo + hi);
+                        let pm = ray_origin + ray_dir * mid;
+                        let dm = eval_all(pm, ex_s, ex_t) - sweep_r;
+                        if dm <= CLEAR_EPS {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    return Some(lo.max(0.0));
+                }
+
+                prev_safe_t = t;
+                had_safe_point = true;
+                if t >= ray_max {
+                    return None;
+                }
+                let step = cleared.max(min_step);
+                t = (t + step).min(ray_max);
+            }
+
+            Some(prev_safe_t.max(0.0))
+        };
+
+        let mut best: Option<f32> = sweep_ray(origin, dir, max_dist, r);
+
+        let whisker_w = r * 1.15;
+        let whisker_h = r * 0.70;
+        let whisker_r = (r * 0.45).clamp(0.03, 0.75);
+        let whisker_offsets = [
+            right * whisker_w + up * whisker_h,
+            -right * whisker_w + up * whisker_h,
+            right * whisker_w - up * whisker_h,
+            -right * whisker_w - up * whisker_h,
+        ];
+        for off in whisker_offsets {
+            let cur_lim = best.unwrap_or(max_dist);
+            if cur_lim <= 0.01 {
+                break;
+            }
+            let w_origin = origin + off * 0.25;
+            let w_end = origin + dir * cur_lim + off;
+            let w_vec = w_end - w_origin;
+            let w_len = w_vec.length();
+            if w_len <= 1e-4 {
+                continue;
+            }
+            let w_dir = w_vec / w_len;
+            if let Some(wh) = sweep_ray(w_origin, w_dir, w_len, whisker_r) {
+                let proj_d = (w_origin + w_dir * wh - origin).dot(dir).clamp(0.0, cur_lim);
+                best = Some(best.map(|b| b.min(proj_d)).unwrap_or(proj_d));
+            }
+        }
+
+        if !self.terrains.is_empty() {
+            let cur_lim = best.unwrap_or(max_dist);
+            if cur_lim > 0.01 {
+                let low_end = origin + dir * cur_lim - up * (r * 0.55);
+                let low_vec = low_end - origin;
+                let low_len = low_vec.length();
+                if low_len > 1e-4 {
+                    let low_dir = low_vec / low_len;
+                    if let Some(lh) = sweep_ray(origin, low_dir, low_len, (r * 0.65).clamp(0.03, 1.0))
+                    {
+                        let proj_d = (low_dir * lh).dot(dir).clamp(0.0, cur_lim);
+                        best = Some(best.map(|b| b.min(proj_d)).unwrap_or(proj_d));
+                    }
+                }
+            }
+        }
+
         best
     }
 }
@@ -2582,5 +3033,376 @@ mod tests {
             hit.distance
         );
         assert!(hit.normal.z < -0.9, "wall normal must point -Z, got {:?}", hit.normal);
+    }
+
+    #[test]
+    fn req07_spring_arm_probe_thin_walls_whiskers_exemption_and_layer_mask() {
+        use engine_ecs::components::{ColliderLayerComp, Transform};
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_gameplay::TriggerVolumeComp;
+        use engine_splat::sdf::SdfShape;
+        use engine_terrain::{TerrainComp, TerrainGenConfig};
+        use engine_vfx::VfxEmitterComp;
+
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ThinWall5m".into(),
+                transform: Transform {
+                    pos: [0.0, 1.5, 5.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [2.0, 2.0, 0.02],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ThinWall35m".into(),
+                transform: Transform {
+                    pos: [35.0, 1.5, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [0.02, 2.0, 2.0],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "UltraCloseThinWall".into(),
+                transform: Transform {
+                    pos: [10.0, 1.5, 0.010],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [1.0, 1.0, 0.005],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "WhiskerPillar".into(),
+                transform: Transform {
+                    pos: [0.28, 1.5, -3.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [0.10, 2.0, 0.10],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "GrazingFloor".into(),
+                transform: Transform {
+                    pos: [-10.0, -0.5, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [4.0, 0.5, 4.0],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "AdjacentWall".into(),
+                transform: Transform {
+                    pos: [-10.0, 1.5, 1.5],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [2.0, 2.0, 0.1],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "TriggerWall".into(),
+                transform: Transform {
+                    pos: [0.0, 1.5, 2.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [1.0, 1.0, 0.1],
+                    },
+                    ..Default::default()
+                },
+            )
+            .with_comp("trigger_volume", &TriggerVolumeComp::default()),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "VfxWall".into(),
+                transform: Transform {
+                    pos: [0.0, 1.5, 2.5],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [1.0, 1.0, 0.1],
+                    },
+                    ..Default::default()
+                },
+            )
+            .with_comp("vfx_emitter", &VfxEmitterComp::default()),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Layer4Wall".into(),
+                transform: Transform {
+                    pos: [0.0, 1.5, 3.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [1.0, 1.0, 0.1],
+                    },
+                    ..Default::default()
+                },
+            )
+            .with_comp(
+                "collider_layer",
+                &ColliderLayerComp {
+                    layer_bits: 0x4,
+                    solid: true,
+                    trigger_only: false,
+                    ..Default::default()
+                },
+            ),
+        );
+        let ghost_parent = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "GhostParent".into(),
+                transform: Transform {
+                    pos: [0.0, 1.5, 3.5],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "collider_layer",
+                &ColliderLayerComp {
+                    layer_bits: 0x1,
+                    solid: false,
+                    trigger_only: false,
+                    ..Default::default()
+                },
+            ),
+        );
+        let ghost_child = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "GhostChild".into(),
+                parent: Some(ghost_parent),
+                transform: Transform::default(),
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [1.0, 1.0, 0.1],
+                    },
+                    ..Default::default()
+                },
+            )
+            .with_comp(
+                "collider_layer",
+                &ColliderLayerComp {
+                    layer_bits: 0x1,
+                    solid: true,
+                    trigger_only: false,
+                    ..Default::default()
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        assert_eq!(resolve_camera_effective_layer_bits(&world, ghost_child), 0);
+        let cache = WorldSpatialCache::build(&world);
+        let empty = HashSet::new();
+
+        let hit5 = cache
+            .probe_spring_arm_safe_center_dist(
+                Vec3::new(0.0, 1.5, 0.0),
+                Vec3::Z,
+                6.0,
+                0.15,
+                0x1,
+                &empty,
+            )
+            .expect("6m arm must hit 5m thin wall");
+        assert!(hit5 > 4.5 && hit5 < 5.0, "got {hit5}");
+
+        let hit_l4 = cache
+            .probe_spring_arm_safe_center_dist(
+                Vec3::new(0.0, 1.5, 0.0),
+                Vec3::Z,
+                6.0,
+                0.15,
+                0x4,
+                &empty,
+            )
+            .expect("Mask 0x4 must hit Layer4Wall");
+        assert!(hit_l4 > 2.5 && hit_l4 < 3.0, "got {hit_l4}");
+
+        let hit35 = cache
+            .probe_spring_arm_safe_center_dist(
+                Vec3::new(0.0, 1.5, 0.0),
+                Vec3::X,
+                40.0,
+                0.15,
+                0x1,
+                &empty,
+            )
+            .expect("40m arm must detect 35m thin wall or safe prefix");
+        assert!(hit35 <= 35.0, "got {hit35}");
+
+        let hit_ultra = cache
+            .probe_spring_arm_safe_center_dist(
+                Vec3::new(10.0, 1.5, 0.0),
+                Vec3::Z,
+                3.0,
+                0.04,
+                0x1,
+                &empty,
+            )
+            .expect("1cm thin wall right in front of origin must NOT be exempted");
+        assert!(hit_ultra <= 0.02, "got {hit_ultra}");
+
+        let hit_whisker = cache
+            .probe_spring_arm_safe_center_dist(
+                Vec3::new(0.0, 1.5, 0.0),
+                Vec3::NEG_Z,
+                5.0,
+                0.15,
+                0x1,
+                &empty,
+            )
+            .expect("Corner whisker must detect off-center pillar");
+        assert!(hit_whisker > 2.4 && hit_whisker < 3.0, "got {hit_whisker}");
+
+        let dir_up_fwd = Vec3::new(0.0, 0.35, 1.0).normalize();
+        let hit_adj = cache
+            .probe_spring_arm_safe_center_dist(
+                Vec3::new(-10.0, 0.05, 0.0),
+                dir_up_fwd,
+                4.0,
+                0.15,
+                0x1,
+                &empty,
+            )
+            .expect("Leaving floor must still catch adjacent side wall");
+        assert!(hit_adj > 0.8 && hit_adj < 1.6, "got {hit_adj}");
+
+        let mut tworld = GameWorld::new(SceneMeta::default());
+        tworld.spawn_blueprint(
+            EntityBlueprint {
+                name: "Layer2Terrain".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "terrain",
+                &TerrainComp::new(TerrainGenConfig {
+                    grid_x: 17,
+                    grid_z: 17,
+                    chunk_size: 16,
+                    cell_size: 0.5,
+                    amplitude: 0.0,
+                    ..Default::default()
+                }),
+            )
+            .with_comp(
+                "collider_layer",
+                &ColliderLayerComp {
+                    layer_bits: 0x2,
+                    solid: true,
+                    trigger_only: false,
+                    ..Default::default()
+                },
+            ),
+        );
+        tworld.rebuild_children_and_transforms();
+        let c1 = WorldSpatialCache::build(&tworld);
+        let c2 = WorldSpatialCache::build_reusing(&tworld, Some(&c1));
+        assert!(Arc::ptr_eq(&c1.terrains[0].grid, &c2.terrains[0].grid));
+        assert!(c2
+            .probe_spring_arm_safe_center_dist(
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::NEG_Y,
+                2.0,
+                0.1,
+                0x1,
+                &empty
+            )
+            .is_none());
+        assert!(c2
+            .probe_spring_arm_safe_center_dist(
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::NEG_Y,
+                2.0,
+                0.1,
+                0x2,
+                &empty
+            )
+            .is_some());
     }
 }

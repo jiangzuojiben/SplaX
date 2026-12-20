@@ -61,6 +61,19 @@ fn default_jump_buf() -> f32 {
 fn default_turn_speed() -> f32 {
     540.0
 }
+fn default_one() -> f32 {
+    1.0
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CharacterTurnMode {
+    /// Follow horizontal travel velocity linearly capped by `turn_speed_deg` (legacy default).
+    #[default]
+    VelocityLinear,
+    /// Follow camera-relative grounded wish direction immediately with exponential angular ease-in/out.
+    WishSmoothExp,
+}
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -166,6 +179,18 @@ pub struct CharacterControllerComp {
     pub jump_buffer_time: f32,
     #[serde(default = "default_turn_speed")]
     pub turn_speed_deg: f32,
+    /// Ground braking acceleration multiplier when movement input is released (`1.0` = legacy default).
+    #[serde(default = "default_one")]
+    pub braking_multiplier: f32,
+    /// Ground directional pivot acceleration multiplier when reversing/carving (`align < 0.25`; `1.0` = legacy default).
+    #[serde(default = "default_one")]
+    pub pivot_accel_multiplier: f32,
+    /// Mid-air horizontal deceleration multiplier when movement input is released (`1.0` = legacy default).
+    #[serde(default = "default_one")]
+    pub air_drag_multiplier: f32,
+    /// Yaw turning curve mode (`velocity_linear` preserves legacy behavior; `wish_smooth_exp` enables crisp ground pivots).
+    #[serde(default)]
+    pub turn_mode: CharacterTurnMode,
     #[serde(default = "default_true")]
     pub auto_drive_anim: bool,
     #[serde(default = "default_true")]
@@ -195,6 +220,10 @@ impl Default for CharacterControllerComp {
             coyote_time: default_coyote(),
             jump_buffer_time: default_jump_buf(),
             turn_speed_deg: default_turn_speed(),
+            braking_multiplier: default_one(),
+            pivot_accel_multiplier: default_one(),
+            air_drag_multiplier: default_one(),
+            turn_mode: CharacterTurnMode::default(),
             auto_drive_anim: true,
             interact_chemistry: true,
             emit_terrain_trails: true,
@@ -394,12 +423,37 @@ pub fn step_character_controller(
         safe_f32(comp.runtime.velocity[1], 0.0),
         safe_f32(comp.runtime.velocity[2], 0.0),
     );
-    let eff_accel = if grounded {
-        comp.acceleration * chem.friction_mult
-    } else {
-        comp.acceleration * comp.air_control
-    };
     let cur_horiz = Vec2::new(vel.x, vel.z);
+    let has_wish = wish.length_squared() > 1e-4;
+    let eff_accel = if grounded {
+        let base = comp.acceleration * chem.friction_mult;
+        if !has_wish {
+            base * safe_f32(comp.braking_multiplier, 1.0).clamp(0.05, 8.0)
+        } else {
+            let pivot_mult = safe_f32(comp.pivot_accel_multiplier, 1.0).clamp(0.1, 8.0);
+            if (pivot_mult - 1.0).abs() > 1e-5 {
+                let cur_len = cur_horiz.length();
+                if cur_len > 0.25 {
+                    let align = (cur_horiz / cur_len).dot(wish.normalize_or_zero());
+                    if align < 0.25 {
+                        base * pivot_mult
+                    } else {
+                        base
+                    }
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
+        }
+    } else if has_wish {
+        comp.acceleration * comp.air_control
+    } else {
+        comp.acceleration
+            * comp.air_control
+            * safe_f32(comp.air_drag_multiplier, 1.0).clamp(0.0, 4.0)
+    };
     let diff = target_horiz - cur_horiz;
     let max_delta = eff_accel * dt;
     let new_horiz = if diff.length_squared() <= max_delta * max_delta {
@@ -681,14 +735,43 @@ pub fn step_character_controller(
         grounded = true;
     }
 
-    // 8. Smooth yaw turning toward horizontal travel direction
+    // 8. Smooth yaw turning toward horizontal travel or intended wish direction
     let horiz_speed = vel.x.hypot(vel.z);
-    let new_yaw_deg = if comp.turn_speed_deg > 0.0 && horiz_speed > 0.12 {
-        let target_yaw = vel.x.atan2(vel.z).to_degrees();
-        let mut delta = (target_yaw - cur_yaw + 180.0).rem_euclid(360.0) - 180.0;
-        let max_turn = comp.turn_speed_deg * dt;
-        delta = delta.clamp(-max_turn, max_turn);
-        Some(cur_yaw + delta)
+    let new_yaw_deg = if comp.turn_speed_deg > 0.0 {
+        match comp.turn_mode {
+            CharacterTurnMode::VelocityLinear => {
+                if horiz_speed > 0.12 {
+                    let target_yaw = vel.x.atan2(vel.z).to_degrees();
+                    let mut delta = (target_yaw - cur_yaw + 180.0).rem_euclid(360.0) - 180.0;
+                    let max_turn = comp.turn_speed_deg * dt;
+                    delta = delta.clamp(-max_turn, max_turn);
+                    Some(cur_yaw + delta)
+                } else {
+                    None
+                }
+            }
+            CharacterTurnMode::WishSmoothExp => {
+                let desired_heading = if grounded && wish.length_squared() > 0.01 {
+                    Some(wish.x.atan2(wish.y).to_degrees())
+                } else if horiz_speed > 0.12 {
+                    Some(vel.x.atan2(vel.z).to_degrees())
+                } else {
+                    None
+                };
+                desired_heading.map(|target_yaw| {
+                    let delta = (target_yaw - cur_yaw + 180.0).rem_euclid(360.0) - 180.0;
+                    if delta.abs() < 0.05 {
+                        target_yaw
+                    } else {
+                        let max_turn = comp.turn_speed_deg * dt;
+                        let smooth_rate = (comp.turn_speed_deg / 42.0).clamp(6.0, 26.0);
+                        let step =
+                            (delta * (1.0 - (-smooth_rate * dt).exp())).clamp(-max_turn, max_turn);
+                        cur_yaw + step
+                    }
+                })
+            }
+        }
     } else {
         None
     };

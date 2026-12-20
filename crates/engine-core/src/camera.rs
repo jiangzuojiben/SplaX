@@ -200,10 +200,26 @@ impl OrbitCamera {
         let sp = self.pitch.sin();
         let cy = self.yaw.cos();
         let sy = self.yaw.sin();
-        let forward_from_target = Vec3::new(cp * sy, sp, cp * cy).normalize();
-        let forward = -forward_from_target;
-        let right0 = forward.cross(Vec3::Y).normalize_or_zero();
+        let forward_from_target = Vec3::new(cp * sy, sp, cp * cy).normalize_or_zero();
+        let forward = if forward_from_target.length_squared() > 1e-6 {
+            -forward_from_target
+        } else {
+            Vec3::NEG_Z
+        };
+        let mut right0 = forward.cross(Vec3::Y).normalize_or_zero();
+        if right0.length_squared() < 1e-6 {
+            // Preserve valid orthonormal basis even at vertical pitch singularities (`pitch = ±π/2`).
+            right0 = Vec3::new(cy, 0.0, -sy).normalize_or_zero();
+            if right0.length_squared() < 1e-6 {
+                right0 = Vec3::X;
+            }
+        }
         let up0 = right0.cross(forward).normalize_or_zero();
+        let up0 = if up0.length_squared() > 1e-6 {
+            up0
+        } else {
+            Vec3::Y
+        };
         if self.roll_rad.is_finite() && self.roll_rad.abs() > 1e-6 {
             let (sr, cr) = self.roll_rad.sin_cos();
             let right = (right0 * cr + up0 * sr).normalize_or_zero();
@@ -303,13 +319,15 @@ impl OrbitCamera {
         }
 
         let (forward, _, view_up) = self.basis();
-        let eye = target - forward * self.distance;
+        let eye = target - forward * self.distance.max(0.0);
         let up_arg = if view_up.is_finite() && view_up.length_squared() > 0.25 {
             view_up
         } else {
             Vec3::Y
         };
-        let view = Mat4::look_at_rh(eye, target, up_arg);
+        // Use `look_to_rh` with explicit orthonormal `forward` so `distance == 0.0` (eye == target)
+        // never produces a degenerate or NaN view matrix.
+        let view = Mat4::look_to_rh(eye, forward, up_arg);
 
         let (mut proj, focal_x, focal_y, is_ortho) = match self.projection {
             ProjectionMode::Perspective => {
@@ -624,5 +642,62 @@ mod tests {
         assert_eq!(roundtrip.near, 0.1);
         assert_eq!(roundtrip.far, 60.0);
         assert_eq!(roundtrip.projection, ProjectionMode::Perspective);
+    }
+
+    #[test]
+    fn zero_arm_and_ultra_close_camera_produce_finite_matrices_and_consistent_center_ray() {
+        for dist in [0.0f32, 0.03f32] {
+            let mut cam = OrbitCamera::new_isometric();
+            cam.set_perspective_preset();
+            cam.target = Vec3::new(3.5, 2.0, -4.2);
+            cam.yaw = 1.23;
+            cam.pitch = 0.42;
+            cam.roll_rad = 12.0f32.to_radians();
+            cam.distance = dist;
+
+            let (fwd, right, up) = cam.basis();
+            assert!(fwd.is_finite() && (fwd.length() - 1.0).abs() < 1e-4);
+            assert!(right.is_finite() && (right.length() - 1.0).abs() < 1e-4);
+            assert!(up.is_finite() && (up.length() - 1.0).abs() < 1e-4);
+            assert!(fwd.dot(right).abs() < 1e-4 && fwd.dot(up).abs() < 1e-4);
+
+            for jitter in [[0.0, 0.0], [0.25, -0.375]] {
+                let u = cam.build_uniform_jittered(1280, 720, 1.0, jitter);
+                assert!(u.view.iter().flatten().all(|v| v.is_finite()));
+                assert!(u.proj.iter().flatten().all(|v| v.is_finite()));
+                assert!(u.view_proj.iter().flatten().all(|v| v.is_finite()));
+            }
+
+            let eye = cam.eye_position();
+            let front_pt = eye + fwd * 5.0;
+            let (uv, depth) = cam
+                .world_to_screen_uv(front_pt, 1280, 720)
+                .expect("point directly ahead must project cleanly even at zero arm");
+            assert!(depth > 0.0);
+            assert!(
+                (uv.x - 0.5).abs() < 1e-3 && (uv.y - 0.5).abs() < 1e-3,
+                "dist={dist} projected uv={uv:?} expected (0.5, 0.5)"
+            );
+
+            let (ro, rd) = cam.screen_uv_ray(0.5, 0.5, 1280.0 / 720.0);
+            assert!((ro - eye).length() < 1e-4);
+            assert!(
+                (rd - fwd).length() < 1e-3,
+                "dist={dist} center ray {rd:?} must match forward {fwd:?}"
+            );
+        }
+
+        // Extreme vertical pitch singularities must still yield finite orthonormal bases.
+        for pitch in [std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2] {
+            let mut cam = OrbitCamera::new_isometric();
+            cam.set_perspective_preset();
+            cam.pitch = pitch;
+            cam.distance = 0.0;
+            let (fwd, right, up) = cam.basis();
+            assert!(fwd.is_finite() && right.is_finite() && up.is_finite());
+            let u = cam.build_uniform(640, 360, 0.0);
+            assert!(u.view.iter().flatten().all(|v| v.is_finite()));
+            assert!(u.view_proj.iter().flatten().all(|v| v.is_finite()));
+        }
     }
 }

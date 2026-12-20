@@ -10,7 +10,7 @@ use crate::commands::{
 };
 use crate::snapshot::{ScriptBackendKind, ScriptRuntimeSnapshot, normalize_module_name};
 use engine_anim::AnimPlayerComp;
-use engine_ecs::components::{EntityId, Name, ScriptComp, Tags, Transform};
+use engine_ecs::components::{EntityId, GlobalTransform, Name, ScriptComp, Tags, Transform};
 use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gameplay::TriggerEvent;
 use engine_gas::{
@@ -52,8 +52,9 @@ struct SidecarTickPayload<'a> {
 struct SidecarCommandResult {
     #[serde(default)]
     logs: Vec<SidecarLogDto>,
+    /// Parsed per-command so one malformed command or unknown `op` never drops valid sibling commands!
     #[serde(default)]
-    commands: Vec<SidecarCmdDto>,
+    commands: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +84,9 @@ enum SidecarCmdDto {
     AudioPlay { event: String, entity: Option<u64> },
     VfxSpawn { recipe: String, pos: [f32; 3], normal: Option<[f32; 3]> },
     CameraShake { amplitude: f32, duration: f32, frequency: Option<f32> },
+    CameraSetPose { entity: Option<u64>, pos: [f32; 3], rot_deg: Option<[f32; 3]> },
+    CameraLookAt { entity: Option<u64>, target: [f32; 3] },
+    CameraSetFov { entity: Option<u64>, fov_deg: f32 },
     CameraSetVirtualPose {
         entity: u64,
         eye: [f32; 3],
@@ -97,6 +101,7 @@ enum SidecarCmdDto {
         yaw_deg: Option<f32>,
     },
     SetCursorLocked { locked: bool },
+    ArmCursorCaptureOnNextClick { armed: bool },
     SequencePlay { entity: u64 },
     SequenceStop { entity: u64 },
     DestroyEntity { entity: u64 },
@@ -474,6 +479,11 @@ impl LuauRuntime {
                     .get_comp::<Transform>(id)
                     .map(|r| (*r).clone())
                     .unwrap_or_default();
+                let world_pos = world
+                    .hecs_entity(id)
+                    .and_then(|e| world.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0))
+                    .map(|m| m.transform_point3(glam::Vec3::ZERO).to_array())
+                    .unwrap_or(tf.pos);
                 let sc = world.get_comp::<ScriptComp>(id);
                 let (script_path, params) = match sc {
                     Some(s) if s.enabled && !s.script_path.trim().is_empty() => (
@@ -510,6 +520,33 @@ impl LuauRuntime {
             .collect()
     }
 
+    pub fn set_spring_arm_probe_provider(
+        &mut self,
+        _provider: Option<Arc<dyn crate::snapshot::SpringArmProbeProvider>>,
+    ) {
+    }
+
+    pub fn clear_spring_arm_probe_provider(&mut self) {}
+
+    /// Parse a sidecar JSON envelope and apply commands one-by-one so one malformed command
+    /// only emits an error log without discarding valid sibling commands.
+    pub fn apply_sidecar_json(&mut self, world: &mut GameWorld, json_out: &str) -> ScriptStepOutput {
+        match serde_json::from_str::<SidecarCommandResult>(json_out) {
+            Ok(res) => self.apply_sidecar_result(world, res),
+            Err(err) => {
+                let mut out = ScriptStepOutput::default();
+                let msg = format!("Web sidecar envelope parse error: {err}");
+                self.push_log(ScriptLogLevel::Error, "web_sidecar", msg.clone());
+                out.logs.push(ScriptLogEntry {
+                    level: ScriptLogLevel::Error,
+                    source: "web_sidecar".into(),
+                    message: msg,
+                });
+                out
+            }
+        }
+    }
+
     fn apply_sidecar_result(
         &mut self,
         world: &mut GameWorld,
@@ -529,7 +566,26 @@ impl LuauRuntime {
                 message: l.message,
             });
         }
-        for cmd in res.commands {
+        let all_finite3 = |v: &[f32; 3]| v.iter().all(|x| x.is_finite());
+        for (cmd_idx, raw_cmd) in res.commands.into_iter().enumerate() {
+            let cmd_src = raw_cmd
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("web_sidecar")
+                .to_string();
+            let cmd: SidecarCmdDto = match serde_json::from_value(raw_cmd) {
+                Ok(c) => c,
+                Err(err) => {
+                    let msg = format!("Rejected malformed command #{cmd_idx}: {err}");
+                    self.push_log(ScriptLogLevel::Error, cmd_src.clone(), msg.clone());
+                    out.logs.push(ScriptLogEntry {
+                        level: ScriptLogLevel::Error,
+                        source: cmd_src,
+                        message: msg,
+                    });
+                    continue;
+                }
+            };
             match cmd {
                 SidecarCmdDto::SetPos { entity, pos } => {
                     let eid = EntityId(entity);
@@ -656,6 +712,59 @@ impl LuauRuntime {
                         frequency: frequency.unwrap_or(24.0),
                     });
                 }
+                SidecarCmdDto::CameraSetPose {
+                    entity,
+                    pos,
+                    rot_deg,
+                } => {
+                    if !all_finite3(&pos) || rot_deg.is_some_and(|r| !all_finite3(&r)) {
+                        let msg = format!("Rejected non-finite CameraSetPose #{cmd_idx}");
+                        self.push_log(ScriptLogLevel::Error, cmd_src.clone(), msg.clone());
+                        out.logs.push(ScriptLogEntry {
+                            level: ScriptLogLevel::Error,
+                            source: cmd_src,
+                            message: msg,
+                        });
+                        continue;
+                    }
+                    out.camera_actions.push(ScriptCameraAction::SetPose {
+                        entity: entity.map(EntityId),
+                        pos,
+                        rot_deg,
+                    });
+                }
+                SidecarCmdDto::CameraLookAt { entity, target } => {
+                    if !all_finite3(&target) {
+                        let msg = format!("Rejected non-finite CameraLookAt #{cmd_idx}");
+                        self.push_log(ScriptLogLevel::Error, cmd_src.clone(), msg.clone());
+                        out.logs.push(ScriptLogEntry {
+                            level: ScriptLogLevel::Error,
+                            source: cmd_src,
+                            message: msg,
+                        });
+                        continue;
+                    }
+                    out.camera_actions.push(ScriptCameraAction::LookAt {
+                        entity: entity.map(EntityId),
+                        target,
+                    });
+                }
+                SidecarCmdDto::CameraSetFov { entity, fov_deg } => {
+                    if !fov_deg.is_finite() {
+                        let msg = format!("Rejected non-finite CameraSetFov #{cmd_idx}");
+                        self.push_log(ScriptLogLevel::Error, cmd_src.clone(), msg.clone());
+                        out.logs.push(ScriptLogEntry {
+                            level: ScriptLogLevel::Error,
+                            source: cmd_src,
+                            message: msg,
+                        });
+                        continue;
+                    }
+                    out.camera_actions.push(ScriptCameraAction::SetFov {
+                        entity: entity.map(EntityId),
+                        fov_deg: fov_deg.clamp(10.0, 140.0),
+                    });
+                }
                 SidecarCmdDto::CameraSetVirtualPose {
                     entity,
                     eye,
@@ -663,6 +772,16 @@ impl LuauRuntime {
                     fov_y_deg,
                     roll_deg,
                 } => {
+                    if !all_finite3(&eye) || !all_finite3(&target) {
+                        let msg = format!("Rejected non-finite CameraSetVirtualPose #{cmd_idx}");
+                        self.push_log(ScriptLogLevel::Error, cmd_src.clone(), msg.clone());
+                        out.logs.push(ScriptLogEntry {
+                            level: ScriptLogLevel::Error,
+                            source: cmd_src,
+                            message: msg,
+                        });
+                        continue;
+                    }
                     out.camera_actions.push(ScriptCameraAction::SetVirtualPose {
                         entity: EntityId(entity),
                         eye,
@@ -678,6 +797,9 @@ impl LuauRuntime {
                 }
                 SidecarCmdDto::SetCursorLocked { locked } => {
                     out.cursor_locked = Some(locked);
+                }
+                SidecarCmdDto::ArmCursorCaptureOnNextClick { armed } => {
+                    out.cursor_relock_on_next_click = Some(armed);
                 }
                 SidecarCmdDto::SequencePlay { entity } => {
                     out.sequence_actions.push(ScriptSequenceAction::Play {
@@ -1192,5 +1314,61 @@ impl LuauRuntime {
         _payload: &SidecarTickPayload<'_>,
     ) -> Option<SidecarCommandResult> {
         None
+    }
+}
+
+#[cfg(all(test, not(feature = "mlua-native"), feature = "web-luau-sidecar"))]
+mod web_sidecar_tests {
+    use super::*;
+    use engine_ecs::world::SceneMeta;
+
+    #[test]
+    fn req07_web_sidecar_per_command_dto_isolation_and_validation() {
+        let mut rt = LuauRuntime::new("scripts").expect("web sidecar runtime");
+        let mut world = GameWorld::new(SceneMeta::default());
+        let raw_json = r#"{
+            "commands": [
+                {
+                    "op": "camera_set_look_pose",
+                    "entity": 42,
+                    "eye": [0.0, 2.0, 5.0],
+                    "target": [0.0, 1.5, 0.0],
+                    "fov_deg": 65.0
+                },
+                {
+                    "op": "camera_set_look_pose",
+                    "entity": 42,
+                    "eye": [0.0, 2.0],
+                    "target": [0.0, 1.5, 0.0]
+                },
+                {
+                    "op": "totally_unknown_cmd",
+                    "foo": 123
+                },
+                {
+                    "op": "arm_cursor_capture_on_next_click",
+                    "armed": true
+                }
+            ],
+            "logs": []
+        }"#;
+        let out = rt.apply_sidecar_json(&mut world, raw_json);
+        assert_eq!(
+            out.camera_actions.len(),
+            1,
+            "Valid command A must survive malformed sibling commands: {:?}",
+            out.camera_actions
+        );
+        assert_eq!(out.cursor_relock_on_next_click, Some(true));
+        let err_logs: Vec<_> = out
+            .logs
+            .iter()
+            .filter(|l| l.level == ScriptLogLevel::Error)
+            .collect();
+        assert!(
+            err_logs.len() >= 2,
+            "Expected isolated error logs for malformed vector & unknown op, got {:?}",
+            out.logs
+        );
     }
 }

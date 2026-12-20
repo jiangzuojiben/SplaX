@@ -412,6 +412,7 @@ pub enum ScriptCommand {
     CameraAction(ScriptCameraAction),
     SceneAction(ScriptSceneAction),
     SetCursorLocked(bool),
+    ArmCursorCaptureOnNextClick(bool),
     UiSetText {
         canvas_entity: Option<EntityId>,
         node_id: String,
@@ -746,6 +747,7 @@ pub struct ScriptStepOutput {
     pub scene_actions: Vec<ScriptSceneAction>,
     pub bus_events: Vec<ScriptBusEvent>,
     pub cursor_locked: Option<bool>,
+    pub cursor_relock_on_next_click: Option<bool>,
     pub ui_changed: bool,
     pub volumes_changed: bool,
     pub render_cmds: Vec<ScriptRenderExtCmd>,
@@ -779,6 +781,9 @@ impl ScriptStepOutput {
         self.bus_events.extend(other.bus_events);
         if other.cursor_locked.is_some() {
             self.cursor_locked = other.cursor_locked;
+        }
+        if other.cursor_relock_on_next_click.is_some() {
+            self.cursor_relock_on_next_click = other.cursor_relock_on_next_click;
         }
         self.ui_changed |= other.ui_changed;
         self.volumes_changed |= other.volumes_changed;

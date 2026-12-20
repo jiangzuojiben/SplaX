@@ -177,6 +177,9 @@ struct PlayerState {
     last_ipc_scene_name: String,
     free_orbit_camera: bool,
     cursor_locked: bool,
+    window_focused: bool,
+    swallow_capture_release: Option<MouseButton>,
+    needs_silent_cursor_resync: bool,
 
     lmb: bool,
     rmb: bool,
@@ -244,10 +247,54 @@ impl PlayerState {
             last_ipc_scene_name,
             free_orbit_camera,
             cursor_locked: false,
+            window_focused: true,
+            swallow_capture_release: None,
+            needs_silent_cursor_resync: false,
             lmb: false,
             rmb: false,
             last_cursor: None,
             last_frame: Instant::now(),
+        }
+    }
+
+    fn sync_cursor_lock(&mut self, want_locked: bool) {
+        if want_locked == self.cursor_locked {
+            self.host.input.cursor_locked = self.cursor_locked;
+            if self.cursor_locked {
+                self.host.input.set_mouse_pos_silent(
+                    self.surface_config.width as f32 * 0.5,
+                    self.surface_config.height as f32 * 0.5,
+                );
+            }
+            return;
+        }
+        if want_locked {
+            let grabbed = self
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok();
+            if grabbed {
+                self.cursor_locked = true;
+                self.host.input.cursor_locked = true;
+                self.window.set_cursor_visible(false);
+                self.host.input.set_mouse_pos_silent(
+                    self.surface_config.width as f32 * 0.5,
+                    self.surface_config.height as f32 * 0.5,
+                );
+            } else {
+                // Both Locked & Confined failed: keep cursor visible and effective state false!
+                let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+                self.window.set_cursor_visible(true);
+                self.cursor_locked = false;
+                self.host.input.cursor_locked = false;
+            }
+        } else {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
+            self.cursor_locked = false;
+            self.host.input.cursor_locked = false;
+            self.needs_silent_cursor_resync = true;
         }
     }
 
@@ -267,6 +314,12 @@ impl PlayerState {
             }
         }
 
+        // Sync effective OS cursor lock from logic-layer request BEFORE and AFTER tick_frame.
+        let want_pre = !self.free_orbit_camera
+            && self.window_focused
+            && self.host.input.cursor_lock_requested;
+        self.sync_cursor_lock(want_pre);
+
         let _ = self.host.tick_frame(
             &self.gpu.device,
             &self.gpu.queue,
@@ -275,20 +328,10 @@ impl PlayerState {
             self.surface_config.height,
         );
 
-        // Honor Luau `ctx.input.set_cursor_locked(bool)` on the native winit window
-        let want_locked = self.host.input.cursor_locked;
-        if want_locked != self.cursor_locked {
-            self.cursor_locked = want_locked;
-            self.window.set_cursor_visible(!want_locked);
-            if want_locked {
-                let _ = self
-                    .window
-                    .set_cursor_grab(CursorGrabMode::Locked)
-                    .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined));
-            } else {
-                let _ = self.window.set_cursor_grab(CursorGrabMode::None);
-            }
-        }
+        let want_post = !self.free_orbit_camera
+            && self.window_focused
+            && self.host.input.cursor_lock_requested;
+        self.sync_cursor_lock(want_post);
 
         let output = match self.surface.get_current_texture() {
             Ok(f) => f,
@@ -375,7 +418,10 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
             return;
         };
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                st.sync_cursor_lock(false);
+                event_loop.exit();
+            }
             WindowEvent::Resized(sz) if sz.width > 0 && sz.height > 0 => {
                 st.surface_config.width = sz.width;
                 st.surface_config.height = sz.height;
@@ -383,6 +429,26 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let p = state == ElementState::Pressed;
+                // Paired swallow of release belonging to a consumed cursor-capture click!
+                if !p && st.swallow_capture_release == Some(button) {
+                    st.swallow_capture_release = None;
+                    return;
+                }
+                if p
+                    && !st.free_orbit_camera
+                    && st.window_focused
+                    && !st.cursor_locked
+                    && st.host.input.cursor_relock_on_next_click
+                {
+                    st.host.input.cursor_relock_on_next_click = false;
+                    st.swallow_capture_release = Some(button);
+                    st.sync_cursor_lock(true);
+                    if st.cursor_locked {
+                        st.host.input.cursor_lock_requested = true;
+                    }
+                    st.host.input.record_cursor_capture_click();
+                    return;
+                }
                 match button {
                     MouseButton::Left => {
                         st.lmb = p;
@@ -417,9 +483,20 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                st.host
-                    .input
-                    .set_mouse_pos(position.x as f32, position.y as f32);
+                // Only accumulate cursor-position deltas when unlocked; locked mode uses raw
+                // `DeviceEvent::MouseMotion`, and the first absolute coordinate after unlock resets baseline silently.
+                if !st.cursor_locked {
+                    if st.needs_silent_cursor_resync {
+                        st.needs_silent_cursor_resync = false;
+                        st.host
+                            .input
+                            .set_mouse_pos_silent(position.x as f32, position.y as f32);
+                    } else {
+                        st.host
+                            .input
+                            .set_mouse_pos(position.x as f32, position.y as f32);
+                    }
+                }
                 if st.free_orbit_camera {
                     if let Some((lx, ly)) = st.last_cursor {
                         let dx = (position.x - lx) as f32;
@@ -447,10 +524,16 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
                     st.host.state.camera.zoom(s);
                 }
             }
-            WindowEvent::Focused(false) => {
-                st.lmb = false;
-                st.rmb = false;
-                st.host.input.clear_all();
+            WindowEvent::Focused(focused) => {
+                st.window_focused = focused;
+                if !focused {
+                    st.lmb = false;
+                    st.rmb = false;
+                    st.swallow_capture_release = None;
+                    st.sync_cursor_lock(false);
+                    st.host.input.clear_transient_input();
+                    st.host.input.cursor_relock_on_next_click = false;
+                }
             }
             WindowEvent::KeyboardInput {
                 event:

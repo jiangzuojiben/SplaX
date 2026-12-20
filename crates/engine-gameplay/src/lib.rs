@@ -17,7 +17,8 @@ pub mod trigger;
 
 pub use character::{
     CharacterControlMode, CharacterControllerComp, CharacterInspectSnapshot, CharacterRuntimeState,
-    CharacterStepInput, CharacterStepOutput, KCC_VOID_FLOOR_Y, step_character_controller,
+    CharacterStepInput, CharacterStepOutput, CharacterTurnMode, KCC_VOID_FLOOR_Y,
+    step_character_controller,
 };
 pub use collision::{
     ChemHazardInfo, ContactHit, GameplayCollisionWorld, GroundHit, MAX_SURFACES_PER_XZ,
@@ -696,5 +697,149 @@ mod tests {
         );
         assert!(aout.desired_velocity_xz.iter().all(|v| v.is_finite()));
         assert!(aout.wish_move_xz.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn req07_kcc_default_trajectory_compatibility_and_parameterized_feel() {
+        let mut world = GameplayCollisionWorld::default();
+        let tc = TerrainComp::new(TerrainGenConfig {
+            grid_x: 17,
+            grid_z: 17,
+            chunk_size: 16,
+            cell_size: 1.0,
+            amplitude: 0.0,
+            ..Default::default()
+        });
+        world
+            .terrains
+            .push(TerrainCollider::from_comp(1, Mat4::IDENTITY, &tc).unwrap());
+
+        let dt = 1.0 / 60.0;
+
+        // 1. Default CharacterControllerComp MUST match explicit legacy multipliers bit-for-bit.
+        let mut cc_def = CharacterControllerComp::default();
+        let mut cc_leg = CharacterControllerComp {
+            braking_multiplier: 1.0,
+            pivot_accel_multiplier: 1.0,
+            air_drag_multiplier: 1.0,
+            turn_mode: CharacterTurnMode::VelocityLinear,
+            ..Default::default()
+        };
+        let mut p_def = [0.0, 0.5, 0.0];
+        let mut p_leg = [0.0, 0.5, 0.0];
+        let mut y_def = 0.0f32;
+        let mut y_leg = 0.0f32;
+        for step in 0..40 {
+            let wish = if step < 15 {
+                [0.0, 1.0]
+            } else if step < 25 {
+                [1.0, 0.0]
+            } else {
+                [0.0, 0.0]
+            };
+            let inp = CharacterStepInput {
+                dt,
+                wish_move_xz: wish,
+                jump_pressed: step == 18,
+                ..Default::default()
+            };
+            let o1 = step_character_controller(&mut cc_def, p_def, y_def, &world, &inp);
+            let o2 = step_character_controller(&mut cc_leg, p_leg, y_leg, &world, &inp);
+            p_def = o1.new_pos;
+            p_leg = o2.new_pos;
+            y_def = o1.new_yaw_deg.unwrap_or(y_def);
+            y_leg = o2.new_yaw_deg.unwrap_or(y_leg);
+            assert_eq!(p_def, p_leg, "Default KCC trajectory must equal legacy at step {step}");
+            assert_eq!(y_def, y_leg, "Default KCC yaw must equal legacy at step {step}");
+        }
+
+        // 2. Parameterized feel: faster ground stop, stronger 180-deg pivot, lower air drag, zero idle twist
+        let mut cc_tuned = CharacterControllerComp {
+            braking_multiplier: 1.4,
+            pivot_accel_multiplier: 1.6,
+            air_drag_multiplier: 0.25,
+            turn_mode: CharacterTurnMode::WishSmoothExp,
+            ..Default::default()
+        };
+        let mut cc_base = CharacterControllerComp::default();
+        let mut pt = [0.0, 0.0, 0.0];
+        let mut pb = [0.0, 0.0, 0.0];
+        let mut yt = 0.0f32;
+        let mut yb = 0.0f32;
+        // Accelerate forward to steady state
+        for _ in 0..30 {
+            let inp = CharacterStepInput {
+                dt,
+                wish_move_xz: [0.0, 1.0],
+                ..Default::default()
+            };
+            let ot = step_character_controller(&mut cc_tuned, pt, yt, &world, &inp);
+            let ob = step_character_controller(&mut cc_base, pb, yb, &world, &inp);
+            pt = ot.new_pos;
+            pb = ob.new_pos;
+            yt = ot.new_yaw_deg.unwrap_or(yt);
+            yb = ob.new_yaw_deg.unwrap_or(yb);
+        }
+        // Release stick -> tuned braking stops faster
+        let stop_inp = CharacterStepInput {
+            dt,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let ot = step_character_controller(&mut cc_tuned, pt, yt, &world, &stop_inp);
+            let ob = step_character_controller(&mut cc_base, pb, yb, &world, &stop_inp);
+            pt = ot.new_pos;
+            pb = ob.new_pos;
+            yt = ot.new_yaw_deg.unwrap_or(yt);
+            yb = ob.new_yaw_deg.unwrap_or(yb);
+        }
+        let vt_stop = Vec3::from(cc_tuned.runtime.velocity);
+        let vb_stop = Vec3::from(cc_base.runtime.velocity);
+        assert!(
+            vt_stop.z.abs() < vb_stop.z.abs(),
+            "braking_multiplier=1.4 must decelerate faster: tuned={} base={}",
+            vt_stop.z,
+            vb_stop.z
+        );
+        // Idle input with WishSmoothExp must NOT drift yaw!
+        let yaw_before_idle = yt;
+        for _ in 0..10 {
+            let ot = step_character_controller(&mut cc_tuned, pt, yt, &world, &stop_inp);
+            pt = ot.new_pos;
+            yt = ot.new_yaw_deg.unwrap_or(yt);
+        }
+        assert!((yt - yaw_before_idle).abs() < 1e-4, "Idle WishSmoothExp must not drift yaw");
+
+        // 180-deg pivot from full +Z speed toward -Z -> tuned reverses faster
+        cc_tuned.runtime.velocity = [0.0, 0.0, 5.0];
+        cc_base.runtime.velocity = [0.0, 0.0, 5.0];
+        let rev_inp = CharacterStepInput {
+            dt,
+            wish_move_xz: [0.0, -1.0],
+            ..Default::default()
+        };
+        let _ = step_character_controller(&mut cc_tuned, pt, yt, &world, &rev_inp);
+        let _ = step_character_controller(&mut cc_base, pb, yb, &world, &rev_inp);
+        assert!(
+            cc_tuned.runtime.velocity[2] < cc_base.runtime.velocity[2],
+            "pivot_accel_multiplier=1.6 must reverse faster: tuned={} base={}",
+            cc_tuned.runtime.velocity[2],
+            cc_base.runtime.velocity[2]
+        );
+
+        // Airborne momentum preservation with air_drag_multiplier=0.25
+        cc_tuned.runtime.grounded = false;
+        cc_base.runtime.grounded = false;
+        cc_tuned.runtime.velocity = [0.0, 2.0, 5.0];
+        cc_base.runtime.velocity = [0.0, 2.0, 5.0];
+        let air_pt = [0.0, 4.0, 0.0];
+        let _ = step_character_controller(&mut cc_tuned, air_pt, 0.0, &world, &stop_inp);
+        let _ = step_character_controller(&mut cc_base, air_pt, 0.0, &world, &stop_inp);
+        assert!(
+            cc_tuned.runtime.velocity[2] > cc_base.runtime.velocity[2],
+            "Lower air_drag_multiplier must preserve horizontal air momentum: tuned={} base={}",
+            cc_tuned.runtime.velocity[2],
+            cc_base.runtime.velocity[2]
+        );
     }
 }
