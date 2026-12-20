@@ -826,6 +826,124 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
   })));
   assert.equal(colOut.logs.some((l) => l.level === 'error'), false, `R7-04 errors: ${JSON.stringify(colOut.logs)}`);
   assert.ok(colOut.logs.some((l) => l.message === 'col=99:77:41'), `R7-04 mismatch: ${JSON.stringify(colOut.logs)}`);
+
+  // R8-01: Two closures sharing a mutable upvalue (`fill` + `append`, both direct & via `ctx.bus.on`):
+  // rebinding `history = {}`, then releasing `fill = nil` MUST keep `history` fully charged!
+  for (const useBus of [false, true]) {
+    const rtCell = new LuauWebRuntime();
+    rtCell.registerModule('shared_cell', [
+      'local function make_pair()',
+      '  local history = {}',
+      '  local function fill()',
+      '    history = {}',
+      '    for i = 1, 900 do history[i] = i end',
+      '  end',
+      '  local function append()',
+      '    local base = #history',
+      '    for i = 1, 200 do history[base + i] = i end',
+      '    return #history',
+      '  end',
+      '  return fill, append',
+      'end',
+      'local fill, append = make_pair()',
+      'local step_n = 0',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  step_n = step_n + 1',
+      '  if step_n == 1 then',
+      useBus ? '    ctx.bus.on("go", append); append = nil' : '',
+      '    fill()',
+      '  else',
+      '    fill = nil',
+      useBus ? '    ctx.bus.emit("go", {})' : '    append()',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'));
+    const req = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0,
+      entities: [{ id: 1, active: true, script_path: 'shared_cell' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    const o1 = JSON.parse(rtCell.stepJson(req));
+    assert.equal(o1.logs.some((l) => l.level === 'error'), false, `R8-01(bus=${useBus}) step 1 failed`);
+    const o2 = JSON.parse(rtCell.stepJson(req));
+    assert.ok(
+      o2.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')),
+      `R8-01(bus=${useBus}): releasing 1 of 2 closures sharing mutable upvalue must NOT free live table! logs=${JSON.stringify(o2.logs)}`,
+    );
+  }
+
+  // R8-02: Reviving a detached 0-ref 900-item table MUST NOT deduct unrelated 100-item `tempBytes` (both orders reject!)
+  for (const tempFirst of [false, true]) {
+    const rtRev = new LuauWebRuntime();
+    rtRev.registerModule('revive_order', [
+      'local bag = {}',
+      'local step_n = 0',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  step_n = step_n + 1',
+      '  if step_n == 1 then',
+      '    for i = 1, 900 do bag[i] = i end',
+      '  else',
+      '    local t = bag',
+      '    bag = nil',
+      tempFirst
+        ? '    local tmp = {}\n    for i = 1, 100 do tmp[i] = i end\n    bag = t'
+        : '    bag = t\n    local tmp = {}\n    for i = 1, 100 do tmp[i] = i end',
+      '    for i = 901, 960 do bag[i] = i end',
+      '    ctx.log("both=" .. tostring(#tmp) .. ":" .. tostring(#bag))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'));
+    const req = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0,
+      entities: [{ id: 1, active: true, script_path: 'revive_order' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    const o1 = JSON.parse(rtRev.stepJson(req));
+    assert.equal(o1.logs.some((l) => l.level === 'error'), false);
+    const o2 = JSON.parse(rtRev.stepJson(req));
+    assert.ok(
+      o2.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')),
+      `R8-02(tempFirst=${tempFirst}): reviving old table must NOT wipe tempBytes! logs=${JSON.stringify(o2.logs)}`,
+    );
+  }
+
+  // R8-03: Exactly 256 unique cyclic nodes WITH duplicate alias edge (`root.alias = root.child`) across 32 entities
+  // MUST complete 32/32 with 0 errors and 1 unified scan per step!
+  const rt256 = new LuauWebRuntime();
+  rt256.registerModule('cycle_256_alias', [
+    'local bag = nil',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  bag = nil',
+    '  local root = {}',
+    '  local cur = root',
+    '  for i = 2, 256 do',
+    '    local nxt = {}',
+    '    cur.child = nxt',
+    '    cur = nxt',
+    '  end',
+    '  cur.child = root',
+    '  root.alias = root.child',
+    '  bag = root',
+    '  ctx.log("c256:" .. tostring(ctx.owner))',
+    'end',
+    'return M',
+  ].join('\n'));
+  const ents32 = Array.from({ length: 32 }, (_, i) => ({ id: i + 1, active: true, script_path: 'cycle_256_alias' }));
+  const req256 = JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0, entities: ents32,
+    extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+  });
+  rt256.stepJson(req256); // warmup
+  const sc256 = rt256.heapScanCount;
+  const out256 = JSON.parse(rt256.stepJson(req256));
+  assert.equal(out256.logs.some((l) => l.level === 'error'), false, `R8-03 errors: ${JSON.stringify(out256.logs.filter((l) => l.level === 'error').slice(0, 3))}`);
+  assert.equal(out256.logs.filter((l) => l.message.startsWith('c256:')).length, 32, 'R8-03: all 32 entities must complete');
+  assert.equal(rt256.heapScanCount - sc256, 1, `R8-03: 256-node cyclic alias must run 1 unified scan, got ${rt256.heapScanCount - sc256}`);
 });
 
 test('H04 + N03 + F05: exact Native signatures and 1-based nested payload arrays for on_event, on_cue, and on_trigger_*', () => {

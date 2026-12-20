@@ -12,11 +12,15 @@
 const __MRET = Symbol("luau_mret");
 const __HOOK_GEN = Symbol("luau_hook_gen");
 const __PERSIST_REFS = Symbol("luau_persist_refs");
+const __UPVAL_CELL = Symbol("luau_upval_cell");
 const __SPLAX_ENV = Symbol("luau_closure_env");
 let __activeHookGen = 0;
-function __bindEnv(fn, getters) {
-  if (typeof fn === "function" && Array.isArray(getters) && getters.length > 0) {
-    fn[__SPLAX_ENV] = getters;
+function __cell(v) {
+  return { [__UPVAL_CELL]: true, v };
+}
+function __bindEnv(fn, cells) {
+  if (typeof fn === "function" && Array.isArray(cells) && cells.length > 0) {
+    fn[__SPLAX_ENV] = cells;
   }
   return fn;
 }
@@ -613,6 +617,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       jsName,
       ownerFnId: sc.ownerFnId,
       isModuleTop: sc.isModuleRoot,
+      captured: false,
     };
     sc.vars.set(name, binding);
     return binding;
@@ -623,10 +628,11 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       const sc = scopeStack[i];
       if (sc.vars.has(name)) {
         const b = sc.vars.get(name);
-        // R6-01 + R6-04: Attach ONLY this closure's exact captured free variables (including
-        // module-level block/for-loop vars where `!b.isModuleTop` AND outer function locals!).
-        // Never merges dead sibling closures' captures into a shared parent env!
+        // R6-01 + R6-04 + R8-01: Mark captured non-module-top bindings so they use ONE shared
+        // upvalue cell (`__cell`) across all closures that capture them — conserving exact
+        // refcounts on rebinding (`history = newTbl`) without merging dead sibling captures!
         if (markCapture && b.ownerFnId !== activeFn && !b.isModuleTop) {
+          b.captured = true;
           for (let j = scopeStack.length - 1; j > i; j--) {
             if (scopeStack[j].isFn) scopeStack[j].freeBindings.add(b);
           }
@@ -635,6 +641,16 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       }
     }
     return null;
+  }
+  function readBindingChunk(name, binding) {
+    if (!binding) return name;
+    return () => (binding.captured ? `${binding.jsName}.v` : binding.jsName);
+  }
+  function declBindingChunk(binding, valChunk) {
+    return () =>
+      binding.captured
+        ? c`let ${binding.jsName} = __cell(${valChunk});`
+        : c`let ${binding.jsName} = ${valChunk};`;
   }
   function envRegChunk(binding) {
     if (binding.isModuleTop) {
@@ -677,35 +693,51 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     if (prependSelf && params[0] !== "self") params.unshift("self");
     const fnScope = pushFnScope();
     const jsParams = [];
+    const paramBindings = [];
     for (const p of params) {
       if (p.startsWith("...")) {
         jsParams.push(p);
       } else {
-        jsParams.push(declareVar(p).jsName);
+        const b = declareVar(p);
+        jsParams.push(b.jsName);
+        paramBindings.push(b);
       }
     }
     const body = parseBlock(["end"]);
     popScope();
     expect("kw", "end");
-    const fnChunk = c`function(${jsParams.join(", ")}) {\n__enter(); try {\n${body}\n} finally { __exit(); }\n}`;
+    const boxParamsChunk = () => {
+      let s = "";
+      for (let i = 0; i < paramBindings.length; i++) {
+        const b = paramBindings[i];
+        if (b.captured) s += `${b.jsName} = __cell(${b.jsName});\n`;
+      }
+      return s;
+    };
+    const fnChunk = c`function(${jsParams.join(", ")}) {\n__enter(); try {\n${boxParamsChunk}${body}\n} finally { __exit(); }\n}`;
     return () => {
       if (fnScope.freeBindings.size === 0) return fnChunk;
-      const getters = Array.from(fnScope.freeBindings)
-        .map((b) => `() => ${b.jsName}`)
+      const cells = Array.from(fnScope.freeBindings)
+        .map((b) => b.jsName)
         .join(", ");
-      return c`__bindEnv(${fnChunk}, [${getters}])`;
+      return c`__bindEnv(${fnChunk}, [${cells}])`;
     };
   }
 
   function emitIdentAssign(name, binding, valChunk) {
-    const jsId = binding ? binding.jsName : name;
     const activeFn = curFnId();
-    if (activeFn > 0 && (!binding || binding.ownerFnId !== activeFn)) {
-      const oVar = fresh("_o");
-      const nVar = fresh("_n");
-      return c`{ const ${oVar} = typeof ${jsId} === "undefined" ? undefined : ${jsId}; const ${nVar} = ${valChunk}; ${jsId} = ${nVar}; __rebind(${oVar}, ${nVar}); }`;
-    }
-    return c`${jsId} = ${valChunk};`;
+    return () => {
+      if (binding && binding.captured) {
+        return c`__setCell(${binding.jsName}, ${valChunk});`;
+      }
+      const jsId = binding ? binding.jsName : name;
+      if (activeFn > 0 && (!binding || binding.ownerFnId !== activeFn)) {
+        const oVar = fresh("_o");
+        const nVar = fresh("_n");
+        return c`{ const ${oVar} = typeof ${jsId} === "undefined" ? undefined : ${jsId}; const ${nVar} = ${valChunk}; ${jsId} = ${nVar}; __rebind(${oVar}, ${nVar}); }`;
+      }
+      return c`${jsId} = ${valChunk};`;
+    };
   }
 
   function emitLhsAssign(lhs, valChunk) {
@@ -733,7 +765,10 @@ export function compileLuauToJs(source, chunkName = "chunk") {
         const name = expect("id").v;
         const b = declareVar(name);
         const fnChunk = parseFuncBody(false);
-        return c`let ${b.jsName} = ${fnChunk};${envRegChunk(b)}`;
+        return () =>
+          b.captured
+            ? c`let ${b.jsName} = __cell(undefined); __setCell(${b.jsName}, ${fnChunk});${envRegChunk(b)}`
+            : c`let ${b.jsName} = ${fnChunk};${envRegChunk(b)}`;
       }
       const names = [];
       do {
@@ -749,17 +784,17 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       const regChunks = bindings.map((b) => envRegChunk(b));
       if (exprs) {
         if (bindings.length === 1 && exprs.length === 1) {
-          return c`let ${bindings[0].jsName} = __first(${exprs[0]});${regChunks}`;
+          return c`${declBindingChunk(bindings[0], c`__first(${exprs[0]})`)}${regChunks}`;
         }
         return c`${compileMultiAssign(bindings, exprs, true)}${regChunks}`;
       }
-      return c`${bindings.map((b) => `let ${b.jsName} = undefined;`).join(" ")}${regChunks}`;
+      return c`${cJoin(bindings.map((b) => declBindingChunk(b, "undefined")), " ")}${regChunks}`;
     }
     if (eat("kw", "function")) {
       const head = expect("id").v;
       const headBinding = resolveVar(head, true);
-      const headJs = headBinding ? headBinding.jsName : head;
-      let lhs = { kind: "ident", name: head, binding: headBinding, chunk: headJs };
+      const headChunk = readBindingChunk(head, headBinding);
+      let lhs = { kind: "ident", name: head, binding: headBinding, chunk: headChunk };
       let isMethod = false;
       while (eat("op", ".")) {
         const prop = expect("id").v;
@@ -843,7 +878,11 @@ export function compileLuauToJs(source, chunkName = "chunk") {
         expect("kw", "end");
         const sVar = fresh("_step");
         const lVar = fresh("_lim");
-        return c`{ let ${sVar} = ${step}; let ${lVar} = ${limit}; for (let ${bFirst.jsName} = ${start}; ${sVar} >= 0 ? ${bFirst.jsName} <= ${lVar} : ${bFirst.jsName} >= ${lVar}; ${bFirst.jsName} += ${sVar}) {\n__tick();\n${body}\n} }`;
+        const iVar = fresh("_idx");
+        return () =>
+          bFirst.captured
+            ? c`{ let ${sVar} = ${step}; let ${lVar} = ${limit}; for (let ${iVar} = ${start}; ${sVar} >= 0 ? ${iVar} <= ${lVar} : ${iVar} >= ${lVar}; ${iVar} += ${sVar}) {\n__tick();\nlet ${bFirst.jsName} = __cell(${iVar});\n${body}\n} }`
+            : c`{ let ${sVar} = ${step}; let ${lVar} = ${limit}; for (let ${bFirst.jsName} = ${start}; ${sVar} >= 0 ? ${bFirst.jsName} <= ${lVar} : ${bFirst.jsName} >= ${lVar}; ${bFirst.jsName} += ${sVar}) {\n__tick();\n${body}\n} }`;
       } else {
         const vars = [firstVar];
         while (eat("op", ",")) {
@@ -861,7 +900,10 @@ export function compileLuauToJs(source, chunkName = "chunk") {
         loopStack.pop();
         expect("kw", "end");
         const row = fresh("_row");
-        const assign = varBindings.map((b, idx) => `let ${b.jsName} = ${row}[${idx}];`).join(" ");
+        const assign = cJoin(
+          varBindings.map((b, idx) => declBindingChunk(b, `${row}[${idx}]`)),
+          " ",
+        );
         return c`for (const ${row} of (${iter[0]})) {\n__tick();\n${assign}\n${body}\n}`;
       }
     }
@@ -908,7 +950,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     if (rhs.length === 1) {
       lines.push(c`const ${tmp} = __unpackMret(${rhs[0]});`);
       for (let i = 0; i < lhs.length; i++) {
-        lines.push(isDecl ? c`let ${lhs[i].jsName} = ${tmp}[${i}];` : emitLhsAssign(lhs[i], c`${tmp}[${i}]`));
+        lines.push(isDecl ? declBindingChunk(lhs[i], `${tmp}[${i}]`) : emitLhsAssign(lhs[i], c`${tmp}[${i}]`));
       }
     } else {
       const evals = rhs.slice(0, -1).map((e) => c`__first(${e})`);
@@ -918,7 +960,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       for (let i = 0; combined.length < lhs.length; i++) combined.push(`${lastTmp}[${i}]`);
       lines.push(c`const ${tmp} = [${cJoin(combined, ", ")}];`);
       for (let i = 0; i < lhs.length; i++) {
-        lines.push(isDecl ? c`let ${lhs[i].jsName} = ${tmp}[${i}];` : emitLhsAssign(lhs[i], c`${tmp}[${i}]`));
+        lines.push(isDecl ? declBindingChunk(lhs[i], `${tmp}[${i}]`) : emitLhsAssign(lhs[i], c`${tmp}[${i}]`));
       }
     }
     return cJoin(lines, " ");
@@ -1037,8 +1079,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     } else {
       const name = expect("id").v;
       const binding = resolveVar(name, true);
-      const jsId = binding ? binding.jsName : name;
-      info = { kind: "ident", name, binding, chunk: jsId };
+      info = { kind: "ident", name, binding, chunk: readBindingChunk(name, binding) };
     }
     while (true) {
       if (eat("op", ".")) {
@@ -1074,7 +1115,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     }
     const name = expect("id").v;
     const binding = resolveVar(name, true);
-    return binding ? binding.jsName : name;
+    return readBindingChunk(name, binding);
   }
   function parseCallArgs() {
     if (eat("op", "(")) {
@@ -1202,17 +1243,15 @@ export class LuauWebRuntime {
         total += cur.length * 2 + 16;
         continue;
       }
-      // R4-01/R6-01/R6-04: Traverse each live closure's exact captured free-variable getters
-      // attached via `__bindEnv(fn, [() => b1, ...])` (never merges dead sibling captures!).
+      // R4-01/R6-01/R6-04/R8-01: Traverse each live closure's exact captured upvalue cells
+      // attached via `__bindEnv(fn, [cell1, ...])` (never merges dead sibling captures!).
       if (t === "function") {
         if (seen.has(cur)) continue;
         seen.add(cur);
-        const gs = cur[__SPLAX_ENV];
-        if (Array.isArray(gs)) {
-          for (let i = 0; i < gs.length; i++) {
-            try {
-              stack.push(gs[i]());
-            } catch (_) {}
+        const cells = cur[__SPLAX_ENV];
+        if (Array.isArray(cells)) {
+          for (let i = 0; i < cells.length; i++) {
+            stack.push(cells[i]);
           }
         }
         continue;
@@ -1222,6 +1261,11 @@ export class LuauWebRuntime {
       }
       if (seen.has(cur)) continue;
       seen.add(cur);
+      // Upvalue cell wrapper costs 0 bytes itself — only forwards to its live `.v` value!
+      if (cur[__UPVAL_CELL]) {
+        stack.push(cur.v);
+        continue;
+      }
       const keys = Object.keys(cur);
       total += 64 + keys.length * 64;
       for (let i = 0; i < keys.length; i++) {
@@ -1272,6 +1316,8 @@ export class LuauWebRuntime {
         "__regRoot",
         "__bindEnv",
         "__rebind",
+        "__cell",
+        "__setCell",
         `with (env) {\n${jsBody}\n}`,
       );
       return "";
@@ -1329,18 +1375,19 @@ export class LuauWebRuntime {
     const hookGen = this._hookGen;
     const seen = new WeakSet();
     const stack = [rootVal];
-    let promoted = 0;
+    // R8-02: Track bytes promoted from THIS hook's fresh temporaries separately from
+    // old 0-ref objects being revived so reviving an old table NEVER wipes unrelated `b.tempBytes`!
+    let fromTempBytes = 0;
+    let revivedBytes = 0;
     while (stack.length > 0) {
       const cur = stack.pop();
       if (cur === null || cur === undefined) continue;
       const t = typeof cur;
       if (t === "string") {
-        promoted += cur.length * 2 + 16;
+        fromTempBytes += cur.length * 2 + 16;
         continue;
       }
       if (t === "function") {
-        // R7-03: Reference-count functions identically to objects so rotating closures
-        // holding tables reclaim their captured tables locally with 0 full-heap scans!
         if (typeof cur[__PERSIST_REFS] === "number" && cur[__PERSIST_REFS] > 0) {
           cur[__PERSIST_REFS] += 1;
           continue;
@@ -1348,24 +1395,33 @@ export class LuauWebRuntime {
         if (seen.has(cur)) continue;
         seen.add(cur);
         cur[__PERSIST_REFS] = 1;
-        const gs = cur[__SPLAX_ENV];
-        if (Array.isArray(gs)) {
-          for (let i = 0; i < gs.length; i++) {
-            try {
-              stack.push(gs[i]());
-            } catch (_) {}
-          }
+        const cells = cur[__SPLAX_ENV];
+        if (Array.isArray(cells)) {
+          for (let i = 0; i < cells.length; i++) stack.push(cells[i]);
         }
         continue;
       }
       if (t !== "object") continue;
-      if (cur[__HOOK_GEN] !== hookGen) {
+      if (cur[__UPVAL_CELL]) {
+        // R8-01: Shared upvalue cell owns 1 ref to its `.v` regardless of how many closures share the cell!
+        if (typeof cur[__PERSIST_REFS] === "number" && cur[__PERSIST_REFS] > 0) {
+          cur[__PERSIST_REFS] += 1;
+          continue;
+        }
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        cur[__PERSIST_REFS] = 1;
+        stack.push(cur.v);
+        continue;
+      }
+      const isFresh = cur[__HOOK_GEN] === hookGen;
+      if (!isFresh) {
         if (typeof cur[__PERSIST_REFS] === "number") {
           if (cur[__PERSIST_REFS] > 0) {
             cur[__PERSIST_REFS] += 1;
             continue;
           }
-          // R7-02 safety belt: re-attaching a 0-ref object must re-charge its bytes & children!
+          // 0-ref old object being revived! Charge to `revivedBytes`, NOT `fromTempBytes`!
         } else {
           continue;
         }
@@ -1375,61 +1431,72 @@ export class LuauWebRuntime {
       cur[__HOOK_GEN] = 0;
       cur[__PERSIST_REFS] = 1;
       const keys = Object.keys(cur);
-      promoted += 64 + keys.length * 64;
+      const nodeBytes = 64 + keys.length * 64;
+      if (isFresh) fromTempBytes += nodeBytes;
+      else revivedBytes += nodeBytes;
       for (let i = 0; i < keys.length; i++) {
         const val = cur[keys[i]];
         if (val !== null && val !== undefined) {
           const vt = typeof val;
-          if (vt === "string") promoted += val.length * 2 + 16;
-          else if (vt === "object" || vt === "function") stack.push(val);
+          if (vt === "string") {
+            const sBytes = val.length * 2 + 16;
+            if (isFresh) fromTempBytes += sBytes;
+            else revivedBytes += sBytes;
+          } else if (vt === "object" || vt === "function") {
+            stack.push(val);
+          }
         }
       }
     }
-    if (promoted > 0) {
-      const fromTemp = Math.min(b.tempBytes, promoted);
-      b.tempBytes -= fromTemp;
-      b.persistBytes += promoted;
+    if (fromTempBytes > 0) {
+      const deduct = Math.min(b.tempBytes, fromTempBytes);
+      b.tempBytes -= deduct;
+      b.persistBytes += fromTempBytes;
+    }
+    if (revivedBytes > 0) {
+      this._allocBudget(revivedBytes, true);
     }
   }
 
   _tryCollectLocalCycle(rootObj) {
-    // R7-03: Bounded local trial-deletion ONLY on `rootObj`'s own subgraph (<= 256 nodes):
-    // proves isolated cycles (`t.self = t`) are 100% unreachable from external roots and reclaims
-    // them locally in O(|subgraph|) with ZERO full-heap scan across all entities!
-    const sub = new Map(); // node -> { remainingRefs, edges }
+    // R7-03 + R8-03: Bounded Bacon-Rajan local trial-deletion ONLY on `rootObj`'s own subgraph
+    // (<= 256 UNIQUE nodes; pop & skip duplicates BEFORE checking cap, plus enqueue dedup!).
+    const sub = new Map();
+    const queued = new Set([rootObj]);
     const queue = [rootObj];
     while (queue.length > 0) {
-      if (sub.size >= 256) return false;
       const cur = queue.pop();
       if (sub.has(cur)) continue;
+      if (sub.size >= 256) return false;
       if (typeof cur[__PERSIST_REFS] !== "number" || cur[__PERSIST_REFS] <= 0) {
-        return false; // reaches an untracked root (self/M/etc.) — cannot prove local isolation
+        return false;
       }
       const edges = [];
       if (typeof cur === "function") {
-        const gs = cur[__SPLAX_ENV];
-        if (Array.isArray(gs)) {
-          for (let i = 0; i < gs.length; i++) {
-            try {
-              const v = gs[i]();
-              if ((typeof v === "object" && v !== null) || typeof v === "function") {
-                edges.push(v);
-              }
-            } catch (_) {}
+        const cells = cur[__SPLAX_ENV];
+        if (Array.isArray(cells)) {
+          for (let i = 0; i < cells.length; i++) {
+            const v = cells[i];
+            if ((typeof v === "object" && v !== null) || typeof v === "function") edges.push(v);
           }
         }
+      } else if (cur[__UPVAL_CELL]) {
+        const v = cur.v;
+        if ((typeof v === "object" && v !== null) || typeof v === "function") edges.push(v);
       } else {
         const keys = Object.keys(cur);
         for (let i = 0; i < keys.length; i++) {
           const v = cur[keys[i]];
-          if ((typeof v === "object" && v !== null) || typeof v === "function") {
-            edges.push(v);
-          }
+          if ((typeof v === "object" && v !== null) || typeof v === "function") edges.push(v);
         }
       }
       sub.set(cur, { rem: cur[__PERSIST_REFS], edges });
       for (let i = 0; i < edges.length; i++) {
-        if (!sub.has(edges[i])) queue.push(edges[i]);
+        const dst = edges[i];
+        if (!sub.has(dst) && !queued.has(dst)) {
+          queued.add(dst);
+          queue.push(dst);
+        }
       }
     }
     // Subtract all internal edges inside `sub` (Bacon-Rajan local trial deletion)
@@ -1471,13 +1538,15 @@ export class LuauWebRuntime {
         }
       }
       node[__PERSIST_REFS] = 0;
-      if (typeof node === "object") {
+      if (typeof node === "object" && !node[__UPVAL_CELL]) {
         const keys = Object.keys(node);
         freed += 64 + keys.length * 64;
         for (let i = 0; i < keys.length; i++) {
           const v = node[keys[i]];
           if (typeof v === "string") freed += v.length * 2 + 16;
         }
+      } else if (typeof node === "object" && node[__UPVAL_CELL]) {
+        if (typeof node.v === "string") freed += node.v.length * 2 + 16;
       }
     }
     if (freed > 0) this._creditPersistentBytes(freed);
@@ -1497,17 +1566,29 @@ export class LuauWebRuntime {
     }
     oldVal[__PERSIST_REFS] -= 1;
     if (oldVal[__PERSIST_REFS] > 0) {
-      // Try exact local cycle collection before falling back to `_heapMayShrink`!
       if (!this._tryCollectLocalCycle(oldVal)) {
         this._heapMayShrink = true;
       }
       return;
     }
-    // R6-05/R7-03: Sole-owned persistent subgraph (objects AND closures!) dropped to 0 refs:
+    // R6-05/R7-03/R8-01: Sole-owned persistent subgraph (objects, cells, AND closures!) dropped to 0 refs:
     // reclaim its exact bytes locally in O(|oldVal|) with ZERO full-heap scan!
     const seen = new WeakSet();
     const stack = [oldVal];
     let freed = 0;
+    const decChild = (v) => {
+      if (typeof v === "string") {
+        freed += v.length * 2 + 16;
+      } else if ((typeof v === "object" && v !== null) || typeof v === "function") {
+        if (typeof v[__PERSIST_REFS] === "number" && v[__PERSIST_REFS] > 0) {
+          v[__PERSIST_REFS] -= 1;
+          if (v[__PERSIST_REFS] === 0) stack.push(v);
+          else if (!this._tryCollectLocalCycle(v)) this._heapMayShrink = true;
+        } else {
+          this._heapMayShrink = true;
+        }
+      }
+    };
     while (stack.length > 0) {
       const cur = stack.pop();
       if (cur === null || cur === undefined || seen.has(cur)) continue;
@@ -1515,44 +1596,20 @@ export class LuauWebRuntime {
       if (t !== "object" && t !== "function") continue;
       seen.add(cur);
       if (t === "function") {
-        const gs = cur[__SPLAX_ENV];
-        if (Array.isArray(gs)) {
-          for (let i = 0; i < gs.length; i++) {
-            try {
-              const v = gs[i]();
-              if (typeof v === "string") {
-                freed += v.length * 2 + 16;
-              } else if ((typeof v === "object" && v !== null) || typeof v === "function") {
-                if (typeof v[__PERSIST_REFS] === "number" && v[__PERSIST_REFS] > 0) {
-                  v[__PERSIST_REFS] -= 1;
-                  if (v[__PERSIST_REFS] === 0) stack.push(v);
-                  else if (!this._tryCollectLocalCycle(v)) this._heapMayShrink = true;
-                } else {
-                  this._heapMayShrink = true;
-                }
-              }
-            } catch (_) {}
-          }
+        const cells = cur[__SPLAX_ENV];
+        if (Array.isArray(cells)) {
+          for (let i = 0; i < cells.length; i++) decChild(cells[i]);
         }
+        continue;
+      }
+      if (cur[__UPVAL_CELL]) {
+        decChild(cur.v);
         continue;
       }
       const keys = Object.keys(cur);
       freed += 64 + keys.length * 64;
       for (let i = 0; i < keys.length; i++) {
-        const v = cur[keys[i]];
-        if (v === null || v === undefined) continue;
-        const vt = typeof v;
-        if (vt === "string") {
-          freed += v.length * 2 + 16;
-        } else if (vt === "object" || vt === "function") {
-          if (typeof v[__PERSIST_REFS] === "number" && v[__PERSIST_REFS] > 0) {
-            v[__PERSIST_REFS] -= 1;
-            if (v[__PERSIST_REFS] === 0) stack.push(v);
-            else if (!this._tryCollectLocalCycle(v)) this._heapMayShrink = true;
-          } else {
-            this._heapMayShrink = true;
-          }
-        }
+        decChild(cur[keys[i]]);
       }
     }
     if (freed > 0) {
@@ -1702,6 +1759,8 @@ export class LuauWebRuntime {
           "__regRoot",
           "__bindEnv",
           "__rebind",
+          "__cell",
+          "__setCell",
           `with (env) {\n${jsBody}\n}`,
         );
         this.compiled.set(name, fn);
@@ -1756,6 +1815,19 @@ export class LuauWebRuntime {
         this._hookMutated = true;
         // R7-02: ALWAYS promote NEW graph BEFORE detaching OLD graph so overlapping
         // replacements (`bag = { inner = bag }` or `bag = bag.child`) keep live refs >= 1!
+        if (newHeap) this._promoteToPersist(newVal);
+        if (oldHeap) this._detachPersist(oldVal);
+      };
+      const setCellFn = (cell, newVal) => {
+        const oldVal = cell.v;
+        if (oldVal === newVal) return;
+        cell.v = newVal;
+        const isPersist = typeof cell[__PERSIST_REFS] === "number" && cell[__PERSIST_REFS] > 0;
+        if (!isPersist) return;
+        const oldHeap = __isHeapVal(oldVal);
+        const newHeap = __isHeapVal(newVal);
+        if (!oldHeap && !newHeap) return;
+        this._hookMutated = true;
         if (newHeap) this._promoteToPersist(newVal);
         if (oldHeap) this._detachPersist(oldVal);
       };
@@ -1825,7 +1897,7 @@ export class LuauWebRuntime {
         this._allocBudget(res.length * 2 + 16, false);
         return res;
       };
-      const exported = fn(env, __mret, __first, __unpackMret, __truthy, __len, allocTbl, tickFn, enterFn, exitFn, setFn, concatFn, regRootFn, __bindEnv, rebindFn) || {};
+      const exported = fn(env, __mret, __first, __unpackMret, __truthy, __len, allocTbl, tickFn, enterFn, exitFn, setFn, concatFn, regRootFn, __bindEnv, rebindFn, __cell, setCellFn) || {};
       this.loadedModules.set(name, exported);
       this.moduleRoots.set(name, rootGetters);
       this._promoteToPersist(exported);
