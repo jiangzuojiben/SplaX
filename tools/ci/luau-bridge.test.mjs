@@ -12,7 +12,7 @@ test('B01: templates/web_shell/luau_bridge.js parses cleanly as an ES module', (
   });
 });
 
-test('H05: checkSyntax, infinite-loop interrupt budget, recursion cap, and memory budget enforce sandbox', () => {
+test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and cross-step heap retention enforce sandbox', () => {
   const rt = new LuauWebRuntime();
   assert.equal(rt.checkSyntax('local x = 1\nreturn x', 'ok'), '');
   assert.notEqual(rt.checkSyntax('if true then', 'bad'), '');
@@ -29,103 +29,272 @@ test('H05: checkSyntax, infinite-loop interrupt budget, recursion cap, and memor
     `Expected budget exceeded error, got ${JSON.stringify(infOut.logs)}`,
   );
 
-  // Runaway table allocation hits memory_limit_bytes
-  rt.registerModule('mem', [
+  // Dynamic indexed table growth (`self.a[i] = i` for 20,000 entries) MUST hit memory_limit_bytes!
+  const rtDyn = new LuauWebRuntime();
+  rtDyn.registerModule('dyn', [
     'local M = {}',
-    'function M.on_physics_tick(ctx, self, dt)',
-    '  local bag = {}',
-    '  for i = 1, 5000 do bag[i] = {1, 2, 3, 4, 5, 6, 7, 8} end',
+    'function M.on_frame(ctx, self, dt)',
+    '  self.a = {}',
+    '  for i = 1, 20000 do self.a[i] = i end',
+    '  ctx.log("survived:" .. tostring(#self.a))',
     'end',
     'return M',
   ].join('\n'));
-  const memOut = JSON.parse(rt.stepJson(JSON.stringify({
-    phase: 'physics_tick', dt: 0.016, sim_time: 0, keys_pressed: [], keys_just_pressed: [],
-    snapshot: {}, autoloads: ['mem'], entities: [],
+  const dynOut = JSON.parse(rtDyn.stepJson(JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0, keys_pressed: [], keys_just_pressed: [],
+    snapshot: {}, autoloads: [],
+    entities: [{ id: 1, active: true, script_path: 'dyn' }],
     extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
   })));
   assert.ok(
-    memOut.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')),
-    `Expected memory budget exceeded error, got ${JSON.stringify(memOut.logs)}`,
+    dynOut.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')),
+    `Expected memory budget exceeded on self.a[i]=i, got ${JSON.stringify(dynOut.logs)}`,
   );
+  assert.equal(dynOut.logs.some((l) => l.message.startsWith('survived:')), false);
+
+  // Cross-step persistent heap retention MUST accumulate across steps (not reset to 0 each step!)
+  const rtPersist = new LuauWebRuntime();
+  rtPersist.registerModule('leak', [
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  if not self.bag then self.bag = {} end',
+    '  local base = #self.bag',
+    '  for i = 1, 300 do self.bag[base + i] = i end',
+    'end',
+    'return M',
+  ].join('\n'));
+  let hitPersistentBudget = false;
+  for (let step = 0; step < 10; step++) {
+    const out = JSON.parse(rtPersist.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: step * 0.016, keys_pressed: [], keys_just_pressed: [],
+      snapshot: {}, autoloads: [],
+      entities: [{ id: 1, active: true, script_path: 'leak' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    if (out.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded'))) {
+      hitPersistentBudget = true;
+      break;
+    }
+  }
+  assert.ok(hitPersistentBudget, 'Cross-step retained allocations must eventually exceed persistent memory_limit_bytes');
 });
 
-test('H02 + M06 + M07 + M08: contact sequences, Replace/required_tags, strict anim, active & on_ready self-destroy', () => {
+test('H04 + N03: exact Native signatures for targeted on_event, on_cue, and dual-sided on_trigger_*', () => {
+  // H04: on_event(ctx, tag, mag, payload) goes ONLY to active ev.target (entity 1), NOT entity 2!
+  const rtEv = new LuauWebRuntime();
+  rtEv.registerModule('ev_mod', [
+    'local M = {}',
+    'function M.on_event(ctx, tag, mag, payload)',
+    '  ctx.log(tostring(ctx.owner) .. ":" .. type(tag) .. ":" .. tostring(tag) .. ":" .. type(mag) .. ":" .. type(payload))',
+    'end',
+    'return M',
+  ].join('\n'));
+  const evOut = JSON.parse(rtEv.stepJson(JSON.stringify({
+    phase: 'physics_tick', dt: 0.016, sim_time: 0,
+    entities: [
+      { id: 1, active: true, script_path: 'ev_mod' },
+      { id: 2, active: true, script_path: 'ev_mod' },
+    ],
+    extra: {
+      gameplay_events: [
+        { tag: 'contact.dispatched', target: 1, instigator: 2, magnitude: 1.5, payload: { surface: 'snow' } },
+      ],
+    },
+  })));
+  assert.deepEqual(
+    evOut.logs.map((l) => l.message),
+    ['1:string:contact.dispatched:number:table'],
+  );
+
+  // N03a: on_cue(ctx, cue) sets ctx.owner = source_entity, ctx.target = target_entity, preserves cue.cue_tag
+  const rtCue = new LuauWebRuntime();
+  rtCue.registerModule('cue_mod', [
+    'local M = {}',
+    'function M.on_cue(ctx, cue)',
+    '  ctx.log(tostring(ctx.owner) .. ":" .. tostring(ctx.target) .. ":" .. tostring(cue.cue_tag))',
+    'end',
+    'return M',
+  ].join('\n'));
+  const cueOut = JSON.parse(rtCue.stepJson(JSON.stringify({
+    phase: 'gameplay_cue', dt: 0.016, sim_time: 0,
+    entities: [
+      { id: 1, active: true, script_path: 'cue_mod' },
+      { id: 2, active: true, script_path: 'cue_mod' },
+    ],
+    extra: {
+      cue_handlers: ['cue_mod'],
+      cue: { tag: 'test.cue', target: 2, instigator: 1, magnitude: 1, payload: {} },
+    },
+  })));
+  assert.deepEqual(cueOut.logs.map((l) => l.message), ['1:2:test.cue']);
+
+  // N03b: dual-sided on_trigger_stay(ctx, counterparty, trigger_id, dt) + inactive on_trigger_exit
+  const rtTrig = new LuauWebRuntime();
+  rtTrig.registerModule('trig_mod', [
+    'local M = {}',
+    'function M.on_trigger_stay(ctx, other, id, dt)',
+    '  ctx.log("stay:" .. tostring(ctx.owner) .. ":" .. type(other) .. ":" .. tostring(other) .. ":" .. tostring(id) .. ":" .. type(dt))',
+    'end',
+    'function M.on_trigger_exit(ctx, other, id)',
+    '  ctx.log("exit:" .. tostring(ctx.owner) .. ":" .. tostring(other) .. ":" .. tostring(id))',
+    'end',
+    'return M',
+  ].join('\n'));
+  const stayOut = JSON.parse(rtTrig.stepJson(JSON.stringify({
+    phase: 'trigger_events', dt: 0.016, sim_time: 0,
+    entities: [
+      { id: 1, active: true, script_path: 'trig_mod' },
+      { id: 2, active: true, script_path: 'trig_mod' },
+    ],
+    extra: {
+      trigger_events: [{ trigger_entity: 1, other_entity: 2, kind: 'stay', dt: 0.016 }],
+    },
+  })));
+  assert.deepEqual(stayOut.logs.map((l) => l.message), [
+    'stay:1:number:2:1:number',
+    'stay:2:number:1:1:number',
+  ]);
+
+  const exitOut = JSON.parse(rtTrig.stepJson(JSON.stringify({
+    phase: 'trigger_events', dt: 0.016, sim_time: 0.032,
+    entities: [
+      { id: 1, active: false, script_path: 'trig_mod' },
+      { id: 2, active: true, script_path: 'trig_mod' },
+    ],
+    extra: {
+      trigger_events: [{ trigger_id: 1, other_id: 2, kind: 'Exit', dt: 0 }],
+    },
+  })));
+  assert.deepEqual(exitOut.logs.map((l) => l.message), [
+    'exit:1:2:1',
+    'exit:2:1:1',
+  ]);
+});
+
+test('N02 + M07 + M08: set_ik_target/set_aim_target, strict mode/weight, active & on_ready self-destroy', () => {
   const rt = new LuauWebRuntime();
-  rt.registerModule('suite', [
+  rt.registerModule('anim_suite', [
     'local M = {}',
     'function M.on_ready(ctx, self)',
-    '  ctx.contact.emit({ surface_a = "boot", surface_b = "stone", kind = "footstep", tags = {"wet", "fast"} })',
-    '  ctx.contact.set_rule("rt_layer", { surface_a = "*", surface_b = "stone", kind = "footstep", required_tags = {"wet"} })',
-    '  ctx.contact.unmount_matrix("engine_default")',
-    '  local ok2 = ctx.anim.set_bone_pose(2, "Arm", { pos = {1, 2} })',
-    '  local okBadMode = ctx.anim.set_bone_pose(2, "Arm", { pos = {1, 2, 3}, mode = "bogus" })',
-    '  local okGood = ctx.anim.set_bone_pose(2, "Arm", { pos = {1, 2, 3}, mode = "additive" })',
-    '  local p1 = ctx.contact.preview({ surface_a = "boot", surface_b = "stone", kind = "footstep", tags = {"wet"} })',
-    '  local p2 = ctx.contact.preview({ surface_a = "boot", surface_b = "stone", kind = "footstep", tags = {} })',
-    '  ctx.log("res=" .. tostring(ok2) .. "," .. tostring(okBadMode) .. "," .. tostring(okGood) .. "," .. tostring(p1 and p1.audio_event) .. "," .. tostring(p2))',
-    '  ctx.world.destroy(22)',
+    '  ctx.anim.set_ik_target(1, "hand", {1, 2, 3})',
+    '  ctx.anim.set_aim_target(1, "head", {4, 5, 6})',
+    '  ctx.anim.set_ik_target(1, "hand", {1, 2})',
+    '  local mOverride = ctx.anim.set_bone_pose(1, "hand", { pos = {1, 2, 3}, mode = "override" })',
+    '  local mEmpty = ctx.anim.set_bone_pose(1, "hand", { pos = {1, 2, 3}, mode = "" })',
+    '  local mBogus = ctx.anim.set_bone_pose(1, "hand", { pos = {1, 2, 3}, mode = "bogus" })',
+    '  local wBool = ctx.anim.set_bone_pose(1, "hand", { pos = {1, 2, 3}, weight = true })',
+    '  local wNum = ctx.anim.set_bone_pose(1, "hand", { pos = {1, 2, 3}, mode = "additive", weight = 0.5 })',
+    '  ctx.log("anim=" .. tostring(mOverride) .. "," .. tostring(mEmpty) .. "," .. tostring(mBogus) .. "," .. tostring(wBool) .. "," .. tostring(wNum))',
+    '  ctx.world.destroy(1)',
     'end',
     'function M.on_frame(ctx, self, dt)',
-    '  ctx.world.destroy(22)',
+    '  ctx.log("should_not_run_after_self_destroy")',
     'end',
     'return M',
   ].join('\n'));
 
   const out = JSON.parse(rt.stepJson(JSON.stringify({
-    phase: 'frame', dt: 0.016, sim_time: 0, keys_pressed: [], keys_just_pressed: [],
-    snapshot: {}, autoloads: [],
+    phase: 'frame', dt: 0.016, sim_time: 0,
     entities: [
-      { id: 22, active: true, name: 'SelfDel', tags: [], children: [], pos: [0, 0, 0], rot_deg: [0, 0, 0], scale: [1, 1, 1], script_path: 'suite', params: {} },
-      { id: 23, active: false, name: 'Inactive', tags: [], children: [], pos: [0, 0, 0], rot_deg: [0, 0, 0], scale: [1, 1, 1], script_path: 'suite', params: {} },
+      { id: 1, active: true, script_path: 'anim_suite' },
+      { id: 2, active: false, script_path: 'anim_suite' },
     ],
+  })));
+  assert.equal(out.logs.some((l) => l.level === 'error'), false, `Unexpected error logs: ${JSON.stringify(out.logs)}`);
+  assert.ok(out.logs.some((l) => l.message === 'anim=true,false,false,false,true'), `Got logs: ${JSON.stringify(out.logs)}`);
+  assert.equal(out.logs.some((l) => l.message === 'should_not_run_after_self_destroy'), false);
+  assert.equal(out.commands.filter((c) => c.op === 'anim_set_ik_target').length, 1);
+  assert.equal(out.commands.filter((c) => c.op === 'anim_set_aim_target').length, 1);
+  assert.equal(out.commands.filter((c) => c.op === 'anim_set_bone_pose').length, 2);
+});
+
+test('H02 + M05 + M06: contact empty required_tags=[], Curve1D preview, [0.1,2.0] clamp, and WASM cast/preview delegation', () => {
+  const rt = new LuauWebRuntime();
+  rt.registerModule('contact_suite', [
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  ctx.contact.set_rule("runtime", { surface_a = "*", surface_b = "stone", kind = "footstep", required_tags = {} })',
+    '  ctx.contact.unmount_matrix("engine_default")',
+    '  local pCurve = ctx.contact.preview({ surface_a = "boot", surface_b = "stone", kind = "footstep", impulse = 5.0, tags = {"wet"} })',
+    '  local pClamp = ctx.contact.preview({ surface_a = "boot", surface_b = "stone", kind = "footstep", impulse = 10.0, tags = {"wet"} })',
+    '  local pMiss = ctx.contact.preview({ surface_a = "boot", surface_b = "stone", kind = "footstep", impulse = 5.0, tags = {} })',
+    '  ctx.log("curve=" .. tostring(pCurve and pCurve.intensity) .. "," .. tostring(pCurve and pCurve.surface_switch_state) .. "," .. tostring(pClamp and pClamp.intensity) .. "," .. tostring(pMiss))',
+    'end',
+    'return M',
+  ].join('\n'));
+
+  const out = JSON.parse(rt.stepJson(JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0,
+    entities: [{ id: 1, active: true, script_path: 'contact_suite' }],
     extra: {
-      contact_matrix_version: 2,
+      contact_matrix_version: 3,
       contact_layers: [
         { id: 'base', priority: 0, is_runtime: false, asset: { name: 'B', merge_mode: 'overlay', rules: [{ surface_a: '*', surface_b: 'stone', kind: 'footstep', audio_event: 'OLD' }] } },
-        { id: 'rep', priority: 100, is_runtime: false, asset: { name: 'R', merge_mode: 'replace', rules: [{ surface_a: '*', surface_b: 'stone', kind: 'footstep', required_tags: ['wet'], audio_event: 'WET_STEP' }] } },
+        {
+          id: 'rep', priority: 100, is_runtime: false,
+          asset: {
+            name: 'R', merge_mode: 'replace',
+            rules: [{
+              surface_a: '*', surface_b: 'stone', kind: 'footstep',
+              required_tags: ['wet'],
+              audio_event: 'WET_STEP',
+              min_impulse: 0.0,
+              max_impulse: 10.0,
+              intensity_curve: { keys: [{ time: 0.0, value: 0.2, interp: 'linear' }, { time: 0.5, value: 0.8, interp: 'linear' }, { time: 1.0, value: 3.0, interp: 'linear' }] },
+            }],
+          },
+        },
       ],
     },
   })));
 
-  assert.equal(out.commands.filter((c) => c.op === 'destroy_entity').length, 1);
-  const emitCmd = out.commands.find((c) => c.op === 'contact_emit');
-  assert.deepEqual(emitCmd.event.tags, ['wet', 'fast']);
+  // Empty Lua table `{}` for `required_tags` MUST serialize as JSON array `[]`, NOT `{}`!
   const ruleCmd = out.commands.find((c) => c.op === 'contact_set_rule');
-  assert.deepEqual(ruleCmd.rule.required_tags, ['wet']);
+  assert.ok(Array.isArray(ruleCmd.rule.required_tags), `required_tags must be Array, got ${JSON.stringify(ruleCmd.rule.required_tags)}`);
+  assert.deepEqual(ruleCmd.rule.required_tags, []);
+  // Persistent layer unmount blocked in JS too
   assert.equal(out.commands.some((c) => c.op === 'contact_unmount_matrix'), false);
-  assert.ok(out.logs.some((l) => l.message === 'res=false,false,true,WET_STEP,nil'));
-});
+  // Offline fallback evaluates Curve1D (impulse=5 -> t=0.5 -> 0.8), capitalizes surface_switch_state ("Stone"), clamps 3.0 -> 2.0
+  assert.ok(
+    out.logs.some((l) => l.message === 'curve=0.8,Stone,2,nil'),
+    `Unexpected curve log: ${JSON.stringify(out.logs)}`,
+  );
 
-test('H04 + M05 + M06: gameplay_events delivery and WASM spatial cast / surface resolver delegation', () => {
-  const rt = new LuauWebRuntime();
-  globalThis.__splaxSpatialCast = () => JSON.stringify({ entity: 77, pos: [1, 2, 3], normal: [0, 1, 0], distance: 4.5 });
+  // M05 + M06: WASM envelope `{available: true, hit: ...}` (both hit and true-miss) + `__splaxPreviewContact`
+  const rtWasm = new LuauWebRuntime();
+  let castCall = 0;
+  globalThis.__splaxSpatialCast = () => {
+    castCall += 1;
+    if (castCall === 1) {
+      return JSON.stringify({ available: true, hit: { entity: 77, pos: [1, 2, 3], normal: [0, 1, 0], distance: 4.5 } });
+    }
+    return JSON.stringify({ available: true, hit: null });
+  };
   globalThis.__splaxResolveSurface = () => 'water';
+  globalThis.__splaxPreviewContact = () => JSON.stringify({ available: true, plan: { audio_event: 'RUST_EXACT', intensity: 1.25 } });
   try {
-    rt.registerModule('ev_and_cast', [
+    rtWasm.registerModule('wasm_del', [
       'local M = {}',
-      'function M.on_event(ctx, self, ev)',
-      '  ctx.log("ev=" .. tostring(ev.tag))',
-      'end',
       'function M.on_physics_tick(ctx, self, dt)',
-      '  local h = ctx.world.sphere_cast({0, 2, 0}, {0, 0, -1}, 10, 0.25, { ignore_tags = {"player"} })',
+      '  local h1 = ctx.world.sphere_cast({0, 2, 0}, {0, 0, -1}, 10, 0.25)',
+      '  local h2 = ctx.world.raycast({0, 2, 0}, {0, 0, -1}, 10)',
       '  local surf = ctx.contact.resolve_surface({0, 0, 0}, nil)',
-      '  ctx.log("cast=" .. tostring(h and h.entity) .. "," .. tostring(h and h.distance) .. "," .. tostring(surf))',
+      '  local prev = ctx.contact.preview({ surface_a = "boot", surface_b = "water", kind = "footstep" })',
+      '  ctx.log("wasm=" .. tostring(h1 and h1.entity) .. "," .. tostring(h2) .. "," .. tostring(surf) .. "," .. tostring(prev and prev.audio_event))',
       'end',
       'return M',
     ].join('\n'));
-    const out = JSON.parse(rt.stepJson(JSON.stringify({
-      phase: 'physics_tick', dt: 0.016, sim_time: 0, keys_pressed: [], keys_just_pressed: [],
-      snapshot: {}, autoloads: ['ev_and_cast'], entities: [],
-      extra: {
-        gameplay_events: [
-          { tag: 'contact.dispatched', instigator: 1, target: 2, magnitude: 1.0, payload: {} },
-        ],
-      },
+    const wasmOut = JSON.parse(rtWasm.stepJson(JSON.stringify({
+      phase: 'physics_tick', dt: 0.016, sim_time: 0,
+      autoloads: ['wasm_del'], entities: [],
     })));
-    assert.ok(out.logs.some((l) => l.message === 'ev=contact.dispatched'));
-    assert.ok(out.logs.some((l) => l.message === 'cast=77,4.5,water'));
+    assert.ok(
+      wasmOut.logs.some((l) => l.message === 'wasm=77,nil,water,RUST_EXACT'),
+      `Unexpected wasm log: ${JSON.stringify(wasmOut.logs)}`,
+    );
   } finally {
     delete globalThis.__splaxSpatialCast;
     delete globalThis.__splaxResolveSurface;
+    delete globalThis.__splaxPreviewContact;
   }
 });

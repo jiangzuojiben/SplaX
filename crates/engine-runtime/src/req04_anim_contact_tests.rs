@@ -1337,3 +1337,221 @@ return M
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let _ = std::fs::remove_dir_all(&tmp_dir_b);
 }
+
+/// CPU-only regression gate for Round-2 Audit findings:
+/// - N01: Full `RenderSettings` (including enum fields like `CustomLutDomain` and `pixel_scale = 9`)
+///        survives `ProjectManifest::from_str_auto` -> `save_ron` -> `load_from_path` -> `parse_manifest_render_defaults`
+///        in BOTH RON and JSON manifests without losing enum variant identity.
+/// - N06: Legacy manifest omitting `kcc_slow_tags` migrates `"State.Debuff.Frozen"` / `"State.Frozen"`
+///        from `kcc_immobile_tags` into `kcc_slow_tags` (0.45) so legacy projects still slow instead of dead-stopping;
+///        explicit `kcc_slow_tags: {}` preserves author choices verbatim.
+/// - M10: Starter contact matrix loads cleanly from embedded data asset (`starter_contacts.contacts.ron`).
+#[test]
+fn req04_audit_r2_manifest_roundtrip_and_legacy_kcc_migration() {
+    use engine_render_config::render_settings::RenderSettings;
+    use engine_vfs::manifest::ProjectManifest;
+
+    // N01 (RON): full RenderSettings with non-default pixel_scale survives RON load + save_ron + reload
+    let mut rs = RenderSettings::default();
+    rs.pixel_scale = 9;
+    let payload = ron::to_string(&rs).expect("serialize RenderSettings to RON");
+    let raw_ron = format!("(name: \"N01Ron\", render_defaults: Some({payload}))");
+    let man = ProjectManifest::from_str_auto(&raw_ron, std::path::Path::new("splax.project.ron"))
+        .expect("parse RON manifest with render_defaults");
+    let decoded = crate::host::parse_manifest_render_defaults(&man)
+        .expect("N01: RON render_defaults must decode cleanly into RenderSettings");
+    assert_eq!(decoded.pixel_scale, 9);
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splax_audit_r2_n01_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let saved_path = tmp_dir.join("splax.project.ron");
+    man.save_ron(&saved_path).expect("save_ron must preserve render_defaults");
+    let reloaded = ProjectManifest::load_from_path(&saved_path).expect("reload saved manifest");
+    let decoded_reloaded = crate::host::parse_manifest_render_defaults(&reloaded)
+        .expect("N01: saved & reloaded RON render_defaults must still decode into RenderSettings");
+    assert_eq!(decoded_reloaded.pixel_scale, 9);
+
+    // N01 (JSON): JSON manifest render_defaults also decodes cleanly
+    let json_val = serde_json::to_value(&rs).expect("serialize RenderSettings to JSON");
+    let raw_json = serde_json::json!({
+        "name": "N01Json",
+        "render_defaults": json_val,
+    })
+    .to_string();
+    let man_json = ProjectManifest::from_str_auto(&raw_json, std::path::Path::new("splax.project.json"))
+        .expect("parse JSON manifest");
+    let decoded_json = crate::host::parse_manifest_render_defaults(&man_json)
+        .expect("N01: JSON render_defaults must decode cleanly");
+    assert_eq!(decoded_json.pixel_scale, 9);
+
+    // N06 (Legacy migration): omitted `kcc_slow_tags` migrates Frozen tags out of `kcc_immobile_tags`
+    let old_ron = r#"(conventions:(kcc_immobile_tags:["State.Debuff.Stun","State.Movement.Rooted","State.Debuff.Frozen","State.Frozen"]))"#;
+    let legacy = ProjectManifest::from_str_auto(old_ron, std::path::Path::new("p.ron"))
+        .expect("parse legacy manifest");
+    assert!(
+        !legacy.conventions.kcc_immobile_tags.iter().any(|t| t == "State.Debuff.Frozen" || t == "State.Frozen"),
+        "N06: legacy Frozen tags must migrate out of kcc_immobile_tags: {:?}",
+        legacy.conventions.kcc_immobile_tags
+    );
+    assert!(
+        legacy.conventions.kcc_slow_tags.contains_key("State.Debuff.Frozen")
+            && legacy.conventions.kcc_slow_tags.contains_key("State.Frozen"),
+        "N06: legacy Frozen tags must migrate into kcc_slow_tags: {:?}",
+        legacy.conventions.kcc_slow_tags
+    );
+
+    // N06 (Explicit override): explicit `kcc_slow_tags: {}` preserves author's immobile Frozen choice!
+    let explicit_ron = r#"(conventions:(kcc_immobile_tags:["State.Debuff.Frozen"], kcc_slow_tags:{}))"#;
+    let explicit = ProjectManifest::from_str_auto(explicit_ron, std::path::Path::new("p.ron"))
+        .expect("parse explicit manifest");
+    assert_eq!(explicit.conventions.kcc_immobile_tags, vec!["State.Debuff.Frozen".to_string()]);
+    assert!(explicit.conventions.kcc_slow_tags.is_empty());
+
+    // M10: starter matrix loads cleanly from embedded data file `starter_contacts.contacts.ron`
+    let starter = engine_contact::ContactMatrixAsset::default_gameplay_matrix();
+    assert_eq!(starter.rules.len(), 7);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// GPU/Host regression gate for Round-2 Audit findings:
+/// - N04: Failed same-project `load_project_contact_matrix()` (missing URI or malformed RON) preserves
+///        the previously mounted `project` layer; switching to an invalid Project B starts with 0 rules.
+/// - M03: Mid-frame `transition_play_scene()` does NOT reset the display-frame spatial probe quota (16).
+/// - N05: Native script hooks do NOT build or clone `play_surface_snapshot` (0 terrain/field grid clones).
+/// - M10: KCC landing resolves surfaces via unified project resolver (respecting `surface_metallic_fallback`).
+#[test]
+fn req04_audit_r2_host_reload_quota_native_zero_clone_and_kcc_surface() {
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splax_audit_r2_host_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("scenes")).unwrap();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "Ground".into(),
+            transform: Transform {
+                pos: [0.0, -0.5, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Box {
+                    half_extents: [5.0, 0.5, 5.0],
+                },
+                op: CsgOp::Union,
+                ..Default::default()
+            },
+        ),
+    );
+    let scene_a = tmp_dir.join("scenes/a.ron");
+    let scene_b = tmp_dir.join("scenes/b.ron");
+    SceneDoc::from_world(&world).save_ron(&scene_a).unwrap();
+    SceneDoc::from_world(&world).save_ron(&scene_b).unwrap();
+    std::fs::write(tmp_dir.join("bad.contacts.ron"), "(((not valid ron").unwrap();
+
+    let mut manifest = engine_vfs::manifest::ProjectManifest::default();
+    manifest.name = "AuditR2Host".into();
+    manifest.startup_scene = "res://scenes/a.ron".into();
+    manifest.vfx.use_starter_contact_matrix = true;
+    manifest.save_ron(&tmp_dir.join("splax.project.ron")).unwrap();
+
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        128,
+        96,
+        project,
+        Some(&scene_a),
+    );
+
+    // N04: Mount custom project layer, then trigger missing-URI and malformed-RON reload failures.
+    host.contacts.registry.mount_layer(
+        "project",
+        100,
+        false,
+        engine_contact::ContactMatrixAsset::default_gameplay_matrix(),
+    );
+    let before = host.contacts.registry.total_active_rules();
+    assert!(before >= 7);
+
+    host.project.manifest.vfx.contact_matrix = Some("res://missing-audit.contacts.ron".into());
+    assert!(host.load_project_contact_matrix().is_err());
+    assert_eq!(
+        host.contacts.registry.total_active_rules(),
+        before,
+        "N04: missing contact_matrix URI reload failure must NOT drop existing project layer"
+    );
+
+    host.project.manifest.vfx.contact_matrix = Some("res://bad.contacts.ron".into());
+    assert!(host.load_project_contact_matrix().is_err());
+    assert_eq!(
+        host.contacts.registry.total_active_rules(),
+        before,
+        "N04: malformed contact_matrix RON reload failure must NOT drop existing project layer"
+    );
+
+    // M03: Mid-frame scene transition must NOT reset `frame_probe_calls`
+    host.project.manifest.vfx.contact_matrix = None;
+    host.enter_play();
+    host.frame_probe_calls
+        .store(12, std::sync::atomic::Ordering::Relaxed);
+    host.transition_play_scene(&gpu.device, &gpu.queue, "res://scenes/b.ron")
+        .expect("transition_play_scene to b.ron");
+    assert_eq!(
+        host.frame_probe_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        12,
+        "M03: transition_play_scene must NOT reset the per-display-frame spatial probe quota"
+    );
+
+    // N05: Native path must NOT build or clone play_surface_snapshot during script ticks
+    host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 128, 96);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(
+        host.play_surface_snapshot.is_none(),
+        "N05: Native build must resolve surfaces directly against &GameWorld without cloning play_surface_snapshot"
+    );
+    host.stop_play();
+
+    // N04 (cross-project): switching to Project B whose contact_matrix is invalid must NOT leak Project A's rules
+    let tmp_dir_b = std::env::temp_dir().join(format!(
+        "splax_audit_r2_host_b_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir_b);
+    std::fs::create_dir_all(&tmp_dir_b).unwrap();
+    let mut manifest_b = engine_vfs::manifest::ProjectManifest::default();
+    manifest_b.name = "AuditR2BadB".into();
+    manifest_b.vfx.use_starter_contact_matrix = false;
+    manifest_b.vfx.contact_matrix = Some("res://does-not-exist.contacts.ron".into());
+    manifest_b.save_ron(&tmp_dir_b.join("splax.project.ron")).unwrap();
+    let project_b = ProjectContext::open_dir(&tmp_dir_b).unwrap();
+    host.apply_project_context(project_b);
+    assert_eq!(
+        host.contacts.registry.total_active_rules(),
+        0,
+        "N04/H06: switching to invalid Project B must leave 0 active rules (never leak Project A)"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::remove_dir_all(&tmp_dir_b);
+}

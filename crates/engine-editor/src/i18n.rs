@@ -1955,11 +1955,51 @@ mod tests {
             orphan_keys.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
         );
 
-        // Enforce L0/L4 i18n embedding isolation: ONLY `crates/engine-editor/src/i18n.rs`
-        // and `apps/harness/src/i18n.rs` may embed `assets/i18n/` tables via include_str!/include_bytes!.
+        // Enforce L0/L4 i18n embedding isolation across EVERY workspace member discovered from
+        // `cargo metadata` (including `crates/`, `apps/`, `tools/xtask`, and any future member dirs):
+        // ONLY `crates/engine-editor/src/i18n.rs` and `apps/harness/src/i18n.rs` may embed
+        // `assets/i18n/` tables via include_str!/include_bytes!.
+        let meta_out = std::process::Command::new("cargo")
+            .args([
+                "metadata",
+                "--locked",
+                "--no-deps",
+                "--format-version",
+                "1",
+                "--offline",
+            ])
+            .current_dir(&root)
+            .output()
+            .expect("cargo metadata must succeed for i18n isolation check");
+        assert!(
+            meta_out.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&meta_out.stderr)
+        );
+        let meta: serde_json::Value =
+            serde_json::from_slice(&meta_out.stdout).expect("parse cargo metadata JSON");
+        let packages = meta["packages"].as_array().expect("packages array");
+        assert!(
+            packages.len() >= 41,
+            "expected >= 41 workspace members in cargo metadata, got {}",
+            packages.len()
+        );
         let mut all_workspace_rs = Vec::new();
-        collect_rs_files(&root.join("crates"), &mut all_workspace_rs);
-        collect_rs_files(&root.join("apps"), &mut all_workspace_rs);
+        for pkg in packages {
+            if let Some(manifest) = pkg["manifest_path"].as_str() {
+                if let Some(pkg_dir) = std::path::Path::new(manifest).parent() {
+                    collect_rs_files(pkg_dir, &mut all_workspace_rs);
+                }
+            }
+        }
+        all_workspace_rs.sort();
+        all_workspace_rs.dedup();
+        assert!(
+            all_workspace_rs
+                .iter()
+                .any(|p| p.to_string_lossy().replace('\\', "/").contains("tools/xtask/")),
+            "i18n isolation scan must cover tools/xtask and all workspace member directories"
+        );
         for rs_path in all_workspace_rs {
             let rel = rs_path
                 .strip_prefix(&root)
