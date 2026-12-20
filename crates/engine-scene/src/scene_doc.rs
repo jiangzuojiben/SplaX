@@ -11,7 +11,9 @@ use engine_ecs::components::{
     SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp, Tags, Transform, VideoSourceComp,
 };
 use engine_ecs::world::{EntityBlueprint, EntitySummary, GameWorld, SceneMeta};
-use engine_splat::baker::bake_scene_script;
+use engine_splat::baker::{
+    DEFAULT_SCENE_MIN_RES, MAX_SDF_BAKE_RES, MIN_SDF_BAKE_RES, bake_scene_script,
+};
 use engine_splat::paint::{
     PaintOp, SplatPaintLayerComp, apply_paint_layer_to_splats_with_offset,
 };
@@ -1160,7 +1162,10 @@ fn resolve_entity_base_local_asset_opts(
 
     // 2. Explicit CSG Group container: jointly evaluates all active child ProceduralSdfComp in group-local space
     if let Ok(group) = world.ecs.get::<&CsgGroupComp>(e) {
-        let res = group.resolution.unwrap_or(default_res).clamp(0.035, 0.45);
+        let res = group
+            .resolution
+            .unwrap_or(default_res)
+            .clamp(MIN_SDF_BAKE_RES, MAX_SDF_BAKE_RES);
         let group_inv = if global.determinant().abs() > 1e-6 {
             global.inverse()
         } else {
@@ -1259,7 +1264,10 @@ fn resolve_entity_base_local_asset_opts(
         if world.has_csg_group_parent(id) {
             return None;
         }
-        let res = sdf.res_override.unwrap_or(default_res).clamp(0.035, 0.45);
+        let res = sdf
+            .res_override
+            .unwrap_or(default_res)
+            .clamp(MIN_SDF_BAKE_RES, MAX_SDF_BAKE_RES);
         let m = mat.clone().unwrap_or_default();
         let a = anim.unwrap_or_default();
         let mut hasher = DefaultHasher::new();
@@ -2682,7 +2690,9 @@ pub fn assemble_scene_instances(
     assets: &mut AssetServer,
     res_override: Option<f32>,
 ) -> AssembledScene {
-    let default_res = res_override.unwrap_or(world.meta.default_res).clamp(0.035, 0.45);
+    let default_res = res_override
+        .unwrap_or(world.meta.default_res)
+        .clamp(DEFAULT_SCENE_MIN_RES, MAX_SDF_BAKE_RES);
     let mut local_splats = Vec::with_capacity(8192);
     let mut splat_instance_ids = Vec::with_capacity(8192);
     let mut instances = Vec::new();
@@ -3719,7 +3729,9 @@ pub fn bake_world_with_assets(
     assets: &mut AssetServer,
     res_override: Option<f32>,
 ) -> WorldBuffer {
-    let default_res = res_override.unwrap_or(world.meta.default_res).clamp(0.035, 0.45);
+    let default_res = res_override
+        .unwrap_or(world.meta.default_res)
+        .clamp(DEFAULT_SCENE_MIN_RES, MAX_SDF_BAKE_RES);
     let mut splats = Vec::with_capacity(8192);
 
     for &id in world.entity_ids() {
@@ -3797,7 +3809,9 @@ pub fn collect_world_export_splats(
             return empty;
         }
     }
-    let default_res = res_override.unwrap_or(world.meta.default_res).clamp(0.035, 0.45);
+    let default_res = res_override
+        .unwrap_or(world.meta.default_res)
+        .clamp(DEFAULT_SCENE_MIN_RES, MAX_SDF_BAKE_RES);
     let root_inv = if let Some(target_id) = entity_filter {
         let te = world.hecs_entity(target_id);
         let is_particle_vol = te

@@ -1,6 +1,7 @@
 use crate::codecs::AssetImportOptions;
 use crate::loader::load_asset_from_path_with_options;
 use engine_core::render_settings::AssetId;
+use engine_splat::bvh::{SPLAT_BLAS_MIN_LEN, SplatBlas, SplatLocalHit, raycast_splats_linear};
 use engine_splat::types::{
     ImportedAnimClip, ImportedSkeleton, MaterialGpu, SplatGpu, SplatPbrData, SplatShData,
     WorldBuffer, compute_bounds, pack_kind_footprint_mat, unpack_kind_footprint,
@@ -9,7 +10,7 @@ use engine_volume::{VolumeAsset, VolumeBakeConfig, VolumePresetKind, bake_preset
 use glam::Vec3;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Immutable local-space Gaussian Splat asset owned by `AssetServer`.
 /// Can originate either from an external file (`.glb`, `.gltf`, `.obj`, `.vox`, `.spz`,
@@ -44,6 +45,8 @@ pub struct SplatAsset {
     pub bounds_max: Vec3,
     pub content_hash: u64,
     pub is_procedural: bool,
+    /// Lazily-initialized local-space CPU raycast BVH (0 bytes allocated until first ray hit).
+    raycast_bvh: Arc<OnceLock<SplatBlas>>,
 }
 
 impl SplatAsset {
@@ -53,6 +56,26 @@ impl SplatAsset {
 
     pub fn radius(&self) -> f32 {
         ((self.bounds_max - self.bounds_min).length() * 0.5).max(0.25)
+    }
+
+    /// Return the lazily-built local-space `SplatBlas` when `splats.len() > SPLAT_BLAS_MIN_LEN`.
+    #[inline]
+    pub fn raycast_bvh(&self) -> Option<&SplatBlas> {
+        if self.splats.len() <= SPLAT_BLAS_MIN_LEN {
+            return None;
+        }
+        Some(self.raycast_bvh.get_or_init(|| SplatBlas::build(&self.splats)))
+    }
+
+    /// Exact local-space splat-sphere raycast (`dir` must be normalized), automatically using
+    /// the lazy `SplatBlas` BVH for large clouds and direct L1 scan for tiny clouds.
+    #[inline]
+    pub fn raycast_local(&self, origin: Vec3, dir: Vec3, max_t: f32) -> Option<SplatLocalHit> {
+        if let Some(bvh) = self.raycast_bvh() {
+            bvh.raycast(&self.splats, origin, dir, max_t)
+        } else {
+            raycast_splats_linear(&self.splats, origin, dir, max_t)
+        }
     }
 }
 
@@ -417,6 +440,7 @@ impl AssetServer {
                 bounds_max,
                 content_hash: id.0,
                 is_procedural: false,
+                raycast_bvh: Arc::new(OnceLock::new()),
             },
         );
         id
@@ -456,6 +480,7 @@ impl AssetServer {
                 bounds_max,
                 content_hash: id.0,
                 is_procedural: false,
+                raycast_bvh: Arc::new(OnceLock::new()),
             },
         );
         id
@@ -525,6 +550,7 @@ impl AssetServer {
                 bounds_max,
                 content_hash: opts_hash ^ id.0,
                 is_procedural: false,
+                raycast_bvh: Arc::new(OnceLock::new()),
             },
         );
         Ok(id)
@@ -680,6 +706,7 @@ impl AssetServer {
                         bounds_max,
                         content_hash: opts_hash ^ id.0,
                         is_procedural: false,
+                        raycast_bvh: Arc::new(OnceLock::new()),
                     },
                 );
                 return Ok(id);
@@ -782,6 +809,7 @@ impl AssetServer {
                 bounds_max,
                 content_hash,
                 is_procedural: true,
+                raycast_bvh: Arc::new(OnceLock::new()),
             },
         );
         id

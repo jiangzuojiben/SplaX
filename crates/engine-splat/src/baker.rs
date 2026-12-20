@@ -7,6 +7,33 @@ use crate::types::{
 use glam::Vec3;
 use std::collections::HashMap;
 
+/// Minimum entity-level SDF / CSG baking resolution (5 mm for fine character details).
+pub const MIN_SDF_BAKE_RES: f32 = 0.005;
+/// Conservative lower bound for scene-wide default resolution to avoid accidental scene-wide OOM.
+pub const DEFAULT_SCENE_MIN_RES: f32 = 0.035;
+/// Maximum SDF / CSG baking resolution.
+pub const MAX_SDF_BAKE_RES: f32 = 0.45;
+
+#[cfg(not(target_arch = "wasm32"))]
+const TARGET_GRID_AXIS: f32 = 180.0;
+#[cfg(target_arch = "wasm32")]
+const TARGET_GRID_AXIS: f32 = 128.0;
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_GRID_AXIS: usize = 220;
+#[cfg(target_arch = "wasm32")]
+const MAX_GRID_AXIS: usize = 160;
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_ACTIVE_FINE_BRICKS: usize = 4_096;
+#[cfg(target_arch = "wasm32")]
+const MAX_ACTIVE_FINE_BRICKS: usize = 1_536;
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RAW_SURFACE_SAMPLES: usize = 450_000;
+#[cfg(target_arch = "wasm32")]
+const MAX_RAW_SURFACE_SAMPLES: usize = 180_000;
+
 /// Telemetry reported by `bake_scene_script_with_stats` for brick-pruning diagnostics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BakeBrickStats {
@@ -16,6 +43,10 @@ pub struct BakeBrickStats {
     pub fine_bricks_culled: usize,
     pub active_fine_bricks: usize,
     pub avg_nodes_per_active_brick: f32,
+    /// Effective voxel step actually used after adaptive grid/OOM coarsening.
+    pub effective_res: f32,
+    /// True when the requested resolution was adaptively coarsened to guard grid/memory budgets.
+    pub adaptive_coarsened: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -136,10 +167,13 @@ fn scene_aabb(solids: &[SolidNode], pad: f32) -> (Vec3, Vec3) {
         // Conservative rotated bounding sphere half-extent
         let r = local_ext.length();
         let c = Vec3::from(node.pos);
+        if !c.is_finite() || !r.is_finite() {
+            continue;
+        }
         bmin = bmin.min(c - Vec3::splat(r));
         bmax = bmax.max(c + Vec3::splat(r));
     }
-    if !bmin.is_finite() {
+    if !bmin.is_finite() || !bmax.is_finite() {
         return (Vec3::splat(-2.0), Vec3::splat(2.0));
     }
     (bmin - Vec3::splat(pad), bmax + Vec3::splat(pad))
@@ -156,23 +190,39 @@ pub fn bake_scene_script_with_stats(
     script: &SceneScript,
     res_override: Option<f32>,
 ) -> (WorldBuffer, BakeBrickStats) {
-    let res = res_override.unwrap_or(script.default_res).clamp(0.035, 0.45);
+    let raw_res = res_override.unwrap_or(script.default_res);
+    let mut res = if raw_res.is_finite() {
+        raw_res.clamp(MIN_SDF_BAKE_RES, MAX_SDF_BAKE_RES)
+    } else {
+        0.10
+    };
     let mut splats = Vec::with_capacity(16_384);
     let mut rng = FastRng::new(0x1337_CAFE);
-    let mut stats = BakeBrickStats::default();
+    let mut stats = BakeBrickStats {
+        effective_res: res,
+        ..Default::default()
+    };
 
     if !script.solids.is_empty() {
         let compiled = CompiledCsgScene::compile(&script.solids);
         let full_tape: Vec<usize> = (0..compiled.solids.len()).collect();
 
-        let (bmin, bmax) = scene_aabb(&script.solids, res * 2.0);
-        let nx = (((bmax.x - bmin.x) / res).ceil() as usize).clamp(1, 220);
-        let ny = (((bmax.y - bmin.y) / res).ceil() as usize).clamp(1, 220);
-        let nz = (((bmax.z - bmin.z) / res).ceil() as usize).clamp(1, 220);
-
-        let shell_band = res * 0.85;
-        let grad_eps = (res * 0.25).max(1e-3);
-        let newton_pad = Vec3::splat(res * 3.0 + grad_eps);
+        let (mut bmin, mut bmax) = scene_aabb(&script.solids, res * 2.0);
+        // Adaptively guard grid density so fine-detail character parts (eyes, nose, claws, whiskers)
+        // can bake down to 5 mm without overflowing brick grids or truncating large architecture.
+        let max_extent = (bmax.x - bmin.x)
+            .max(bmax.y - bmin.y)
+            .max(bmax.z - bmin.z);
+        if max_extent.is_finite() {
+            let min_safe_res = (max_extent.max(1e-3) / TARGET_GRID_AXIS).max(MIN_SDF_BAKE_RES);
+            if res < min_safe_res {
+                res = min_safe_res;
+                stats.adaptive_coarsened = true;
+                let (nbmin, nbmax) = scene_aabb(&script.solids, res * 2.0);
+                bmin = nbmin;
+                bmax = nbmax;
+            }
+        }
 
         const MACRO_STEP: usize = 32;
         const BRICK_STEP: usize = 8;
@@ -191,101 +241,137 @@ pub fn bake_scene_script_with_stats(
         let mut macro_tape: Vec<usize> = Vec::with_capacity(compiled.solids.len());
         let mut cell_scratch: Vec<usize> = Vec::with_capacity(compiled.solids.len());
         let mut sum_active_nodes = 0usize;
+        let mut nx = 1usize;
+        let mut ny = 1usize;
+        let mut shell_band = res * 0.85;
+        let mut grad_eps = (res * 0.25).max(1e-3);
 
-        // Level 0 (32^3 macro bricks) -> Level 1 (8^3 fine bricks) conservative interval pruning
-        let mut mz = 0usize;
-        while mz <= nz {
-            let mz1 = (mz + MACRO_STEP - 1).min(nz);
-            let mut my = 0usize;
-            while my <= ny {
-                let my1 = (my + MACRO_STEP - 1).min(ny);
-                let mut mx = 0usize;
-                while mx <= nx {
-                    let mx1 = (mx + MACRO_STEP - 1).min(nx);
-                    stats.macro_bricks_total += 1;
+        // Two-stage adaptive brick culling: if a volume-filling SDF (e.g. Repeat / high-freq Noise)
+        // activates more than `MAX_ACTIVE_FINE_BRICKS`, coarsen `res` smoothly and re-prune to prevent OOM.
+        for attempt in 0..4 {
+            nx = (((bmax.x - bmin.x) / res).ceil() as usize).clamp(1, MAX_GRID_AXIS);
+            ny = (((bmax.y - bmin.y) / res).ceil() as usize).clamp(1, MAX_GRID_AXIS);
+            let nz = (((bmax.z - bmin.z) / res).ceil() as usize).clamp(1, MAX_GRID_AXIS);
+            shell_band = res * 0.85;
+            grad_eps = (res * 0.25).max(1e-3);
+            let newton_pad = Vec3::splat(res * 3.0 + grad_eps);
 
-                    let macro_min = bmin + Vec3::new(mx as f32, my as f32, mz as f32) * res;
-                    let macro_max = bmin + Vec3::new(mx1 as f32, my1 as f32, mz1 as f32) * res;
-                    // Reject macro brick cleanly using un-padded voxel AABB
-                    let macro_cell_iv = compiled.prune_tape_for_box(
-                        macro_min,
-                        macro_max,
-                        &full_tape,
-                        &mut cell_scratch,
-                    );
-                    if macro_cell_iv.lo > shell_band || macro_cell_iv.hi < -shell_band {
-                        stats.macro_bricks_culled += 1;
-                        mx += MACRO_STEP;
-                        continue;
-                    }
+            active_bricks.clear();
+            sum_active_nodes = 0;
+            stats.macro_bricks_total = 0;
+            stats.macro_bricks_culled = 0;
+            stats.fine_bricks_total = 0;
+            stats.fine_bricks_culled = 0;
 
-                    // Build Newton-padded macro tape so child bricks can prune safely from it
-                    let _ = compiled.prune_tape_for_box(
-                        macro_min - newton_pad,
-                        macro_max + newton_pad,
-                        &full_tape,
-                        &mut macro_tape,
-                    );
+            // Level 0 (32^3 macro bricks) -> Level 1 (8^3 fine bricks) conservative interval pruning
+            let mut mz = 0usize;
+            while mz <= nz {
+                let mz1 = (mz + MACRO_STEP - 1).min(nz);
+                let mut my = 0usize;
+                while my <= ny {
+                    let my1 = (my + MACRO_STEP - 1).min(ny);
+                    let mut mx = 0usize;
+                    while mx <= nx {
+                        let mx1 = (mx + MACRO_STEP - 1).min(nx);
+                        stats.macro_bricks_total += 1;
 
-                    // Subdivide surviving macro brick into 8^3 fine sampling bricks
-                    let mut bz = mz;
-                    while bz <= mz1 {
-                        let bz1 = (bz + BRICK_STEP - 1).min(mz1);
-                        let mut by = my;
-                        while by <= my1 {
-                            let by1 = (by + BRICK_STEP - 1).min(my1);
-                            let mut bx = mx;
-                            while bx <= mx1 {
-                                let bx1 = (bx + BRICK_STEP - 1).min(mx1);
-                                stats.fine_bricks_total += 1;
-
-                                let fmin = bmin + Vec3::new(bx as f32, by as f32, bz as f32) * res;
-                                let fmax =
-                                    bmin + Vec3::new(bx1 as f32, by1 as f32, bz1 as f32) * res;
-                                let fine_iv = compiled.prune_tape_for_box(
-                                    fmin,
-                                    fmax,
-                                    &macro_tape,
-                                    &mut cell_scratch,
-                                );
-                                if fine_iv.lo > shell_band || fine_iv.hi < -shell_band {
-                                    stats.fine_bricks_culled += 1;
-                                    bx += BRICK_STEP;
-                                    continue;
-                                }
-
-                                let mut brick_tape = Vec::with_capacity(macro_tape.len().min(8));
-                                let _ = compiled.prune_tape_for_box(
-                                    fmin - newton_pad,
-                                    fmax + newton_pad,
-                                    &macro_tape,
-                                    &mut brick_tape,
-                                );
-                                if !brick_tape.is_empty() {
-                                    sum_active_nodes += brick_tape.len();
-                                    active_bricks.push(ActiveBrick {
-                                        ix0: bx,
-                                        ix1: bx1,
-                                        iy0: by,
-                                        iy1: by1,
-                                        iz0: bz,
-                                        iz1: bz1,
-                                        tape: brick_tape,
-                                    });
-                                }
-                                bx += BRICK_STEP;
-                            }
-                            by += BRICK_STEP;
+                        let macro_min = bmin + Vec3::new(mx as f32, my as f32, mz as f32) * res;
+                        let macro_max =
+                            bmin + Vec3::new(mx1 as f32, my1 as f32, mz1 as f32) * res;
+                        // Reject macro brick cleanly using un-padded voxel AABB
+                        let macro_cell_iv = compiled.prune_tape_for_box(
+                            macro_min,
+                            macro_max,
+                            &full_tape,
+                            &mut cell_scratch,
+                        );
+                        if macro_cell_iv.lo > shell_band || macro_cell_iv.hi < -shell_band {
+                            stats.macro_bricks_culled += 1;
+                            mx += MACRO_STEP;
+                            continue;
                         }
-                        bz += BRICK_STEP;
+
+                        // Build Newton-padded macro tape so child bricks can prune safely from it
+                        let _ = compiled.prune_tape_for_box(
+                            macro_min - newton_pad,
+                            macro_max + newton_pad,
+                            &full_tape,
+                            &mut macro_tape,
+                        );
+
+                        // Subdivide surviving macro brick into 8^3 fine sampling bricks
+                        let mut bz = mz;
+                        while bz <= mz1 {
+                            let bz1 = (bz + BRICK_STEP - 1).min(mz1);
+                            let mut by = my;
+                            while by <= my1 {
+                                let by1 = (by + BRICK_STEP - 1).min(my1);
+                                let mut bx = mx;
+                                while bx <= mx1 {
+                                    let bx1 = (bx + BRICK_STEP - 1).min(mx1);
+                                    stats.fine_bricks_total += 1;
+
+                                    let fmin =
+                                        bmin + Vec3::new(bx as f32, by as f32, bz as f32) * res;
+                                    let fmax =
+                                        bmin + Vec3::new(bx1 as f32, by1 as f32, bz1 as f32) * res;
+                                    let fine_iv = compiled.prune_tape_for_box(
+                                        fmin,
+                                        fmax,
+                                        &macro_tape,
+                                        &mut cell_scratch,
+                                    );
+                                    if fine_iv.lo > shell_band || fine_iv.hi < -shell_band {
+                                        stats.fine_bricks_culled += 1;
+                                        bx += BRICK_STEP;
+                                        continue;
+                                    }
+
+                                    let mut brick_tape =
+                                        Vec::with_capacity(macro_tape.len().min(8));
+                                    let _ = compiled.prune_tape_for_box(
+                                        fmin - newton_pad,
+                                        fmax + newton_pad,
+                                        &macro_tape,
+                                        &mut brick_tape,
+                                    );
+                                    if !brick_tape.is_empty() {
+                                        sum_active_nodes += brick_tape.len();
+                                        active_bricks.push(ActiveBrick {
+                                            ix0: bx,
+                                            ix1: bx1,
+                                            iy0: by,
+                                            iy1: by1,
+                                            iz0: bz,
+                                            iz1: bz1,
+                                            tape: brick_tape,
+                                        });
+                                    }
+                                    bx += BRICK_STEP;
+                                }
+                                by += BRICK_STEP;
+                            }
+                            bz += BRICK_STEP;
+                        }
+                        mx += MACRO_STEP;
                     }
-                    mx += MACRO_STEP;
+                    my += MACRO_STEP;
                 }
-                my += MACRO_STEP;
+                mz += MACRO_STEP;
             }
-            mz += MACRO_STEP;
+
+            if active_bricks.len() <= MAX_ACTIVE_FINE_BRICKS || attempt == 3 {
+                break;
+            }
+            let ratio = active_bricks.len() as f32 / MAX_ACTIVE_FINE_BRICKS as f32;
+            res *= ratio.cbrt().max(1.25);
+            stats.adaptive_coarsened = true;
+            let (nbmin, nbmax) = scene_aabb(&script.solids, res * 2.0);
+            bmin = nbmin;
+            bmax = nbmax;
         }
 
+        stats.effective_res = res;
         stats.active_fine_bricks = active_bricks.len();
         stats.avg_nodes_per_active_brick = if active_bricks.is_empty() {
             0.0
@@ -422,6 +508,19 @@ pub fn bake_scene_script_with_stats(
             for mut buf in per_worker {
                 raw_samples.append(&mut buf);
             }
+        }
+
+        // Final defense-in-depth memory guard against pathological volume-filling SDFs:
+        // deterministically stride-decimate raw samples before spatial hash deduplication.
+        if raw_samples.len() > MAX_RAW_SURFACE_SAMPLES {
+            let stride = raw_samples.len().div_ceil(MAX_RAW_SURFACE_SAMPLES).max(2);
+            let mut keep = 0usize;
+            for idx in (0..raw_samples.len()).step_by(stride) {
+                raw_samples[keep] = raw_samples[idx];
+                keep += 1;
+            }
+            raw_samples.truncate(keep);
+            stats.adaptive_coarsened = true;
         }
 
         // Deduplicate coplanar multi-layer projections on the same sheet (`min_dist = 0.55 * res`,
@@ -1611,5 +1710,89 @@ mod tests {
             "Multi-profile SplineSweepComp lofting must bake splats, got {}",
             loft_splats.len()
         );
+    }
+
+    #[test]
+    fn fine_5mm_bake_large_adaptive_guard_and_malformed_safety() {
+        use crate::scene_script::SolidNode;
+        use crate::sdf::SdfShape;
+
+        let make_box = |name: &str, pos: [f32; 3], half: [f32; 3]| SolidNode {
+            name: name.into(),
+            shape: SdfShape::Box { half_extents: half },
+            pos,
+            rot_deg: [0.0; 3],
+            scale: [1.0; 3],
+            op: CsgOp::Union,
+            modifiers: vec![],
+            color: [220, 210, 200],
+            ramp_id: 0,
+            kind_id: 1,
+            footprint: FootprintShape::HardDisc,
+            splat_scale: 0.72,
+            anisotropy: 0.28,
+            density: 1.0,
+            color_noise: 0.0,
+            jitter: 0.0,
+            anim_mode: AnimMode::Static,
+            anim_speed: 0.0,
+            anim_range: 0.0,
+        };
+
+        // 1. Small 4cm character detail part bakes cleanly at exact 5mm (0.005) without coarsening
+        let fine_script = SceneScript {
+            name: "tiny_eye".into(),
+            default_res: 0.005,
+            default_palette: None,
+            background: [0.0; 3],
+            solids: vec![SolidNode {
+                shape: SdfShape::Sphere { radius: 0.04 },
+                ..make_box("eye", [0.0; 3], [0.04; 3])
+            }],
+            emitters: vec![],
+        };
+        let (fine_wb, fine_stats) = bake_scene_script_with_stats(&fine_script, Some(0.005));
+        let (coarse_wb, _) = bake_scene_script_with_stats(&fine_script, Some(0.035));
+        assert!(!fine_stats.adaptive_coarsened);
+        assert!((fine_stats.effective_res - 0.005).abs() < 1e-6);
+        assert!(
+            fine_wb.splats.len() > coarse_wb.splats.len() * 5,
+            "5mm bake ({}) must be much denser than 35mm bake ({})",
+            fine_wb.splats.len(),
+            coarse_wb.splats.len()
+        );
+        for s in &fine_wb.splats {
+            assert!(s.position().is_finite());
+        }
+
+        // 2. Large 30m building requesting 5mm triggers adaptive coarsening (no OOM, no boundary truncation!)
+        let big_script = SceneScript {
+            name: "big_hall".into(),
+            default_res: 0.005,
+            default_palette: None,
+            background: [0.0; 3],
+            solids: vec![make_box("hall", [0.0; 3], [15.0, 5.0, 10.0])],
+            emitters: vec![],
+        };
+        let (big_wb, big_stats) = bake_scene_script_with_stats(&big_script, Some(0.005));
+        assert!(big_stats.adaptive_coarsened);
+        assert!(big_stats.effective_res > 0.15);
+        assert!(!big_wb.splats.is_empty());
+        assert!(big_wb.bounds_min.x <= -14.5 && big_wb.bounds_max.x >= 14.5);
+
+        // 3. Malformed NaN / Inf solid must not panic
+        let mut bad = make_box("nan_box", [f32::NAN, 0.0, f32::INFINITY], [1.0; 3]);
+        bad.scale = [f32::INFINITY, 1.0, 1.0];
+        let bad_script = SceneScript {
+            name: "malformed".into(),
+            default_res: f32::NAN,
+            default_palette: None,
+            background: [0.0; 3],
+            solids: vec![bad],
+            emitters: vec![],
+        };
+        let (bad_wb, bad_stats) = bake_scene_script_with_stats(&bad_script, Some(f32::NAN));
+        assert!(bad_stats.effective_res.is_finite());
+        assert!(bad_wb.splats.is_empty());
     }
 }

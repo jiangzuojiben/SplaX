@@ -6,7 +6,9 @@
 //! while this deterministic iterative solver computes exact collision-aware transforms while
 //! strictly respecting `locked_entities` (human-pinned or already-verified requirements).
 
-use crate::scene_doc::{resolve_entity_local_asset, resolve_entity_terrain_chunks};
+use crate::scene_doc::{
+    resolve_entity_destruct_bricks, resolve_entity_local_asset, resolve_entity_terrain_chunks,
+};
 use engine_assets::asset_server::AssetServer;
 use engine_ecs::components::{EntityId, GlobalTransform, Name, Parent, Transform};
 use engine_ecs::world::{EntityPatch, GameWorld};
@@ -206,6 +208,23 @@ pub fn compute_entity_world_aabb(
         }
         return Some((wmin, wmax, total_cnt));
     }
+    if world.ecs.get::<&engine_destruct::DestructibleVoxelComp>(e).is_ok() {
+        let resolved = resolve_entity_destruct_bricks(world, id, assets, false)?;
+        let total_cnt: usize = resolved
+            .brick_asset_ids
+            .iter()
+            .filter_map(|aid| assets.get(*aid).map(|a| a.splats.len()))
+            .sum();
+        if total_cnt == 0 {
+            return None;
+        }
+        let (wmin, wmax) =
+            transform_aabb(resolved.model, resolved.local_bounds.0, resolved.local_bounds.1);
+        if !wmin.is_finite() || !wmax.is_finite() {
+            return None;
+        }
+        return Some((wmin, wmax, total_cnt));
+    }
     let (aid, global, _, _) = resolve_entity_local_asset(world, id, assets, default_res)?;
     let asset = assets.get(aid)?;
     if asset.splats.is_empty() {
@@ -223,24 +242,14 @@ pub fn compute_entity_world_aabb(
 
 #[inline]
 pub fn transform_aabb(m: Mat4, lmin: Vec3, lmax: Vec3) -> (Vec3, Vec3) {
-    let corners = [
-        Vec3::new(lmin.x, lmin.y, lmin.z),
-        Vec3::new(lmax.x, lmin.y, lmin.z),
-        Vec3::new(lmin.x, lmax.y, lmin.z),
-        Vec3::new(lmax.x, lmax.y, lmin.z),
-        Vec3::new(lmin.x, lmin.y, lmax.z),
-        Vec3::new(lmax.x, lmin.y, lmax.z),
-        Vec3::new(lmin.x, lmax.y, lmax.z),
-        Vec3::new(lmax.x, lmax.y, lmax.z),
-    ];
-    let mut wmin = Vec3::splat(f32::INFINITY);
-    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
-    for c in corners {
-        let wc = m.transform_point3(c);
-        wmin = wmin.min(wc);
-        wmax = wmax.max(wc);
-    }
-    (wmin, wmax)
+    // Arvo center + half-extent affine AABB transform (9 mul-adds vs 8 corner matrix transforms).
+    let center = (lmin + lmax) * 0.5;
+    let half = (lmax - lmin).abs() * 0.5;
+    let wc = m.transform_point3(center);
+    let wh = m.x_axis.truncate().abs() * half.x
+        + m.y_axis.truncate().abs() * half.y
+        + m.z_axis.truncate().abs() * half.z;
+    (wc - wh, wc + wh)
 }
 
 #[derive(Clone, Copy)]

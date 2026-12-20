@@ -2,9 +2,10 @@ use crate::scene_doc::{collect_world_solids, resolve_entity_local_asset};
 use engine_assets::asset_server::AssetServer;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    EffectiveActive, EntityId, GlobalTransform, Name, SplatAssetRefComp,
+    Children, EffectiveActive, EntityId, GlobalTransform, Name, SplatAssetRefComp,
 };
 use engine_ecs::world::GameWorld;
+use engine_splat::baker::{DEFAULT_SCENE_MIN_RES, MAX_SDF_BAKE_RES};
 use engine_splat::sdf::{
     CsgOp, bounds_with_modifiers, eval_shape_with_modifiers, smooth_intersect, smooth_min,
     smooth_sub, world_to_local,
@@ -13,12 +14,12 @@ use engine_splat::proc_generators::{
     ArchBuildComp, CableAndClothComp, GeoFormComp, VegetationComp,
 };
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
-use engine_splat::types::{WorldBuffer, unpack_kind_footprint, unpack_normal_anim};
+use engine_splat::types::{WorldBuffer, unpack_kind_footprint};
 use engine_terrain::{HeightfieldGrid, TerrainComp};
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -49,19 +50,98 @@ pub struct AabbQueryResult {
     pub kind_counts: BTreeMap<u16, usize>,
 }
 
+/// Zero-allocation exclusion filter for spatial raycasts & sphere sweeps.
+/// Supports O(1) DFS Euler-tour subtree ranges (`DfsRange` / `DfsRanges`), single-entity,
+/// small slices, and `&HashSet<EntityId>` compatibility.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum EntityExcludeFilter<'a> {
+    #[default]
+    None,
+    Single(EntityId),
+    DfsRange {
+        tin: u32,
+        tout: u32,
+    },
+    DfsRanges(&'a [(u32, u32)]),
+    Slice(&'a [EntityId]),
+    Set(&'a HashSet<EntityId>),
+}
+
+impl<'a> EntityExcludeFilter<'a> {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Single(_) => false,
+            Self::DfsRange { tin, tout } => tin >= tout,
+            Self::DfsRanges(ranges) => ranges.is_empty(),
+            Self::Slice(ids) => ids.is_empty(),
+            Self::Set(set) => set.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub fn excludes(&self, id: EntityId, dfs_in: u32) -> bool {
+        match self {
+            Self::None => false,
+            Self::Single(excl) => id == *excl,
+            Self::DfsRange { tin, tout } => dfs_in != u32::MAX && dfs_in >= *tin && dfs_in < *tout,
+            Self::DfsRanges(ranges) => {
+                dfs_in != u32::MAX
+                    && ranges
+                        .iter()
+                        .any(|&(tin, tout)| dfs_in >= tin && dfs_in < tout)
+            }
+            Self::Slice(ids) => ids.contains(&id),
+            Self::Set(set) => !set.is_empty() && set.contains(&id),
+        }
+    }
+
+    /// Build a zero-allocation O(1) `DfsRange` filter for `root`'s subtree when `world` has an
+    /// up-to-date hierarchy cache, falling back safely to a live cycle-safe `&Children` DFS into
+    /// `fallback_ids` if hierarchy topology has not been rebuilt yet.
+    pub fn from_subtree(
+        world: &GameWorld,
+        root: EntityId,
+        fallback_ids: &'a mut Vec<EntityId>,
+    ) -> Self {
+        if let Some((tin, tout)) = world.subtree_dfs_range(root) {
+            return Self::DfsRange { tin, tout };
+        }
+        collect_entity_subtree_ids_vec(world, root, fallback_ids);
+        if fallback_ids.is_empty() {
+            Self::None
+        } else {
+            Self::Slice(fallback_ids.as_slice())
+        }
+    }
+}
+
 fn eval_solids_raw(
     solids: &[(EntityId, String, engine_splat::scene_script::SolidNode)],
     p: Vec3,
 ) -> (f32, Option<usize>) {
     let mut dist = f32::INFINITY;
     let mut best = None;
+    let mut has_positive = false;
 
     for (i, (_, _, node)) in solids.iter().enumerate() {
+        let is_sub_or_isect = matches!(
+            node.op,
+            CsgOp::Subtract
+                | CsgOp::SmoothSubtract { .. }
+                | CsgOp::Intersect
+                | CsgOp::SmoothIntersect { .. }
+        );
+        if !has_positive && is_sub_or_isect {
+            continue;
+        }
         let (local, min_s) = world_to_local(p, Vec3::from(node.pos), node.rot_deg, node.scale);
         let d = eval_shape_with_modifiers(&node.shape, &node.modifiers, local) * min_s;
-        if i == 0 {
+        if !has_positive {
             dist = d;
-            best = Some(0);
+            best = Some(i);
+            has_positive = true;
             continue;
         }
         match node.op {
@@ -215,10 +295,12 @@ pub struct CachedSolidSpatial {
     /// `max_scale / min_scale`: bounds worst-case world-to-SDF distance shrinkage under non-uniform scale.
     pub scale_ratio: f32,
     pub smooth_k: f32,
+    /// Pre-order DFS entry timestamp from `GameWorld` (`u32::MAX` if unavailable) for O(1) subtree exclusion.
+    pub dfs_in: u32,
 }
 
 impl CachedSolidSpatial {
-    fn from_node(node: &engine_splat::scene_script::SolidNode) -> Self {
+    fn from_node(node: &engine_splat::scene_script::SolidNode, dfs_in: u32) -> Self {
         let pos = Vec3::from(node.pos);
         let rx = if node.rot_deg[0].is_finite() {
             node.rot_deg[0].to_radians()
@@ -285,6 +367,7 @@ impl CachedSolidSpatial {
             min_scale,
             scale_ratio,
             smooth_k,
+            dfs_in,
         }
     }
 
@@ -299,6 +382,7 @@ impl CachedSolidSpatial {
 #[derive(Clone, Debug)]
 pub struct CachedTerrainSpatial {
     pub entity_id: EntityId,
+    pub dfs_in: u32,
     pub global: Mat4,
     pub inv_global: Mat4,
     pub inv_transpose: Mat4,
@@ -309,7 +393,7 @@ pub struct CachedTerrainSpatial {
 }
 
 impl CachedTerrainSpatial {
-    fn from_comp(entity_id: EntityId, global: Mat4, tc: &TerrainComp) -> Self {
+    fn from_comp(entity_id: EntityId, dfs_in: u32, global: Mat4, tc: &TerrainComp) -> Self {
         let (m, inv) = if global.is_finite() && global.determinant().abs() > 1e-8 {
             (global, global.inverse())
         } else {
@@ -361,6 +445,7 @@ impl CachedTerrainSpatial {
 
         Self {
             entity_id,
+            dfs_in,
             global: m,
             inv_global: inv,
             inv_transpose,
@@ -470,7 +555,7 @@ impl WorldSpatialCache {
         let mut umin = Vec3::splat(f32::INFINITY);
         let mut umax = Vec3::splat(f32::NEG_INFINITY);
         let mut max_ratio = 1.0f32;
-        for (i, (_, _, node)) in solids.iter().enumerate() {
+        for (i, (eid, _, node)) in solids.iter().enumerate() {
             if i > 0
                 && matches!(
                     node.op,
@@ -482,7 +567,8 @@ impl WorldSpatialCache {
             {
                 has_non_union_csg = true;
             }
-            let cs = CachedSolidSpatial::from_node(node);
+            let dfs_in = world.entity_dfs_in(*eid).unwrap_or(u32::MAX);
+            let cs = CachedSolidSpatial::from_node(node, dfs_in);
             if i == 0
                 || !matches!(
                     node.op,
@@ -502,7 +588,9 @@ impl WorldSpatialCache {
             .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &TerrainComp)>()
             .iter()
             .filter_map(|(_, (&id, &eff, &gt, tc))| {
-                eff.0.then(|| CachedTerrainSpatial::from_comp(id, gt.0, tc))
+                let dfs_in = world.entity_dfs_in(id).unwrap_or(u32::MAX);
+                eff.0
+                    .then(|| CachedTerrainSpatial::from_comp(id, dfs_in, gt.0, tc))
             })
             .collect();
         terrains.sort_unstable_by_key(|t| t.entity_id.0);
@@ -676,6 +764,17 @@ impl WorldSpatialCache {
 
     /// Analytic raycast against all cached active `TerrainComp` heightfields (zero ECS traversal).
     pub fn raycast_terrains(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<f32> {
+        self.raycast_terrains_filter(origin, dir, max_dist, &EntityExcludeFilter::None)
+    }
+
+    /// Analytic terrain raycast honoring an `EntityExcludeFilter` (O(1) subtree / single / set skip).
+    pub fn raycast_terrains_filter(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        filter: &EntityExcludeFilter<'_>,
+    ) -> Option<f32> {
         if self.terrains.is_empty()
             || !origin.is_finite()
             || !dir.is_finite()
@@ -691,6 +790,9 @@ impl WorldSpatialCache {
         let mut best: Option<f32> = None;
         let mut limit = max_dist;
         for t in &self.terrains {
+            if filter.excludes(t.entity_id, t.dfs_in) {
+                continue;
+            }
             if ray_aabb_hit(origin, dir, t.aabb_min, t.aabb_max, limit).is_none() {
                 continue;
             }
@@ -702,8 +804,8 @@ impl WorldSpatialCache {
         best
     }
 
-    /// Sphere-trace / swept-radius raycast against cached SDF solids (zero per-ray ECS traversal).
-    /// Excludes `ignore_entity` (e.g. the SpringArm's follow/look-at character) so the arm never self-clips!
+    /// Sphere-trace / swept-radius raycast against cached SDF solids (zero per-ray ECS traversal,
+    /// zero heap allocation). Excludes `ignore_entity` so a SpringArm never self-clips.
     pub fn raycast_solids_with_radius(
         &self,
         origin: Vec3,
@@ -711,6 +813,40 @@ impl WorldSpatialCache {
         max_dist: f32,
         probe_radius: f32,
         ignore_entity: Option<EntityId>,
+    ) -> Option<f32> {
+        let filter = match ignore_entity {
+            Some(id) => EntityExcludeFilter::Single(id),
+            None => EntityExcludeFilter::None,
+        };
+        self.raycast_solids_with_radius_filter(origin, dir, max_dist, probe_radius, &filter)
+    }
+
+    /// Sphere-swept SDF raycast ignoring an entire entity set (e.g. player character + child limbs/props).
+    pub fn raycast_solids_with_radius_ignoring(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        probe_radius: f32,
+        ignore_entities: &HashSet<EntityId>,
+    ) -> Option<f32> {
+        let filter = if ignore_entities.is_empty() {
+            EntityExcludeFilter::None
+        } else {
+            EntityExcludeFilter::Set(ignore_entities)
+        };
+        self.raycast_solids_with_radius_filter(origin, dir, max_dist, probe_radius, &filter)
+    }
+
+    /// Sphere-swept SDF raycast honoring a zero-allocation `EntityExcludeFilter` (including O(1)
+    /// `DfsRange` subtree exclusion) with broad-phase inflated ray-corridor pre-culling.
+    pub fn raycast_solids_with_radius_filter(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        probe_radius: f32,
+        filter: &EntityExcludeFilter<'_>,
     ) -> Option<f32> {
         if self.solids.is_empty()
             || !origin.is_finite()
@@ -725,20 +861,64 @@ impl WorldSpatialCache {
             return None;
         }
         let r = probe_radius.clamp(0.0, 2.0);
-        let mut t = 0.08f32;
+
+        // Broad-phase pre-filter: run exclusion + conservative ray-corridor AABB culling ONCE
+        // before the 128-step march (eliminates 128x inner-loop filter checks and off-ray solids).
+        let mut stack_cands = [0usize; 64];
+        let mut stack_len = 0usize;
+        let mut heap_cands: Vec<usize> = Vec::new();
+        let mut t_start = max_dist;
+        let mut t_end = 0.0f32;
+
+        for (idx, ((eid, _, node), cs)) in self.solids.iter().zip(self.solid_spatial.iter()).enumerate()
+        {
+            if filter.excludes(*eid, cs.dfs_in) {
+                continue;
+            }
+            if matches!(node.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. }) {
+                continue;
+            }
+            // Account for non-uniform scale shrinkage (`d = local * min_scale`) so corridor culling is strictly conservative.
+            let pad = Vec3::splat((r + 0.01) * cs.scale_ratio + cs.smooth_k + 0.02);
+            let Some((tn, tf)) =
+                ray_aabb_hit_interval(origin, dir, cs.aabb_min - pad, cs.aabb_max + pad, max_dist)
+            else {
+                continue;
+            };
+            t_start = t_start.min(tn);
+            t_end = t_end.max(tf);
+            if heap_cands.is_empty() && stack_len < stack_cands.len() {
+                stack_cands[stack_len] = idx;
+                stack_len += 1;
+            } else {
+                if heap_cands.is_empty() {
+                    heap_cands.reserve(stack_len + 16);
+                    heap_cands.extend_from_slice(&stack_cands[..stack_len]);
+                }
+                heap_cands.push(idx);
+            }
+        }
+
+        let cands: &[usize] = if !heap_cands.is_empty() {
+            &heap_cands
+        } else {
+            &stack_cands[..stack_len]
+        };
+        if cands.is_empty() {
+            return None;
+        }
+
+        let mut t = t_start.max(0.08);
+        let t_limit = t_end.min(max_dist);
         for _ in 0..128 {
-            if t > max_dist {
+            if t > t_limit {
                 break;
             }
             let p = origin + dir * t;
             let mut best_d = f32::INFINITY;
-            for ((eid, _, node), cs) in self.solids.iter().zip(self.solid_spatial.iter()) {
-                if ignore_entity == Some(*eid) {
-                    continue;
-                }
-                if matches!(node.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. }) {
-                    continue;
-                }
+            for &idx in cands {
+                let (_, _, ref node) = self.solids[idx];
+                let cs = &self.solid_spatial[idx];
                 if best_d.is_finite() {
                     let world_margin = best_d.max(0.0) * cs.scale_ratio;
                     if aabb_distance_sq(p, cs.aabb_min, cs.aabb_max) > world_margin * world_margin {
@@ -761,12 +941,146 @@ impl WorldSpatialCache {
     }
 }
 
-/// Analytic raycast against BOTH the scene's SDF solids and `TerrainComp` heightfields (zero GPU required).
+/// Live cycle-safe `&Children` DFS fallback used only when `GameWorld` hierarchy cache is stale.
+fn collect_entity_subtree_ids_vec(world: &GameWorld, root: EntityId, out: &mut Vec<EntityId>) {
+    out.clear();
+    if world.hecs_entity(root).is_none() {
+        return;
+    }
+    let mut visited = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        out.push(id);
+        if let Ok(ch) = world.ecs.get::<&Children>(e) {
+            // Push in reverse so pop order preserves natural child order
+            for &child in ch.0.iter().rev() {
+                if !visited.contains(&child) && world.hecs_entity(child).is_some() {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+}
+
+/// Append `root` and all live recursive descendant `EntityId`s in `world` into `out` (cycle-safe).
+/// Uses the O(1) pre-order `GameWorld::subtree_slice` when available (zero `&Children` lookups).
+pub fn collect_entity_subtree_ids_into(
+    world: &GameWorld,
+    root: EntityId,
+    out: &mut HashSet<EntityId>,
+) {
+    if let Some(slice) = world.subtree_slice(root) {
+        out.reserve(slice.len());
+        out.extend(slice.iter().copied());
+        return;
+    }
+    if world.hecs_entity(root).is_none() {
+        return;
+    }
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !out.insert(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        if let Ok(ch) = world.ecs.get::<&Children>(e) {
+            for &child in &ch.0 {
+                if !out.contains(&child) && world.hecs_entity(child).is_some() {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+}
+
+/// Collect `root` and all live recursive descendant `EntityId`s in `world` (cycle-safe).
+/// Returns an empty set if `root` does not exist in `world`.
+pub fn collect_entity_subtree_ids(world: &GameWorld, root: EntityId) -> HashSet<EntityId> {
+    let mut visited = HashSet::new();
+    collect_entity_subtree_ids_into(world, root, &mut visited);
+    visited
+}
+
+/// World-space union AABB `(min, max)` across `root` and all active descendants in `world`.
+/// Returns `None` when `root` does not exist or no active renderable geometry is found in the subtree.
+pub fn compute_entity_subtree_world_aabb(
+    world: &GameWorld,
+    assets: &mut AssetServer,
+    root: EntityId,
+    default_res: f32,
+) -> Option<(Vec3, Vec3)> {
+    let mut fallback_ids = Vec::new();
+    let ids: &[EntityId] = if let Some(slice) = world.subtree_slice(root) {
+        slice
+    } else {
+        collect_entity_subtree_ids_vec(world, root, &mut fallback_ids);
+        &fallback_ids
+    };
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    let mut found = false;
+    for &id in ids {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        if let Some((lo, hi, _)) =
+            crate::layout_solver::compute_entity_world_aabb(world, assets, id, default_res)
+        {
+            bmin = bmin.min(lo);
+            bmax = bmax.max(hi);
+            found = true;
+        }
+    }
+    if found && bmin.is_finite() && bmax.is_finite() {
+        Some((bmin, bmax))
+    } else {
+        None
+    }
+}
+
+/// Analytic raycast against SDF solids, `TerrainComp` heightfields, and `DestructibleVoxelComp` (zero GPU required).
 pub fn raycast_world_sdf(
     world: &GameWorld,
     origin: Vec3,
     dir: Vec3,
     max_dist: f32,
+) -> RaycastHit {
+    raycast_world_sdf_filter(world, origin, dir, max_dist, &EntityExcludeFilter::None)
+}
+
+/// Analytic raycast against SDF solids, `TerrainComp`, and `DestructibleVoxelComp`,
+/// skipping any entity listed in `excluded`.
+pub fn raycast_world_sdf_excluding(
+    world: &GameWorld,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+    excluded: &HashSet<EntityId>,
+) -> RaycastHit {
+    let filter = if excluded.is_empty() {
+        EntityExcludeFilter::None
+    } else {
+        EntityExcludeFilter::Set(excluded)
+    };
+    raycast_world_sdf_filter(world, origin, dir, max_dist, &filter)
+}
+
+/// Analytic raycast against SDF solids, `TerrainComp`, and `DestructibleVoxelComp`,
+/// honoring a zero-allocation `EntityExcludeFilter` (including O(1) `DfsRange` subtree exclusion).
+pub fn raycast_world_sdf_filter(
+    world: &GameWorld,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+    filter: &EntityExcludeFilter<'_>,
 ) -> RaycastHit {
     if !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist <= 0.0 {
         return RaycastHit {
@@ -792,41 +1106,118 @@ pub fn raycast_world_sdf(
 
     let mut best_hit: Option<RaycastHit> = None;
 
-    // 1. Sphere-trace SDF solids
-    let solids = if world
+    // 1. Sphere-trace SDF solids with broad-phase corridor / union-AABB culling
+    let mut solids = if world
         .ecs
         .query::<&engine_splat::ProceduralSdfComp>()
         .iter()
         .next()
         .is_some()
     {
-        collect_world_solids(world)
+        let mut s = collect_world_solids(world);
+        if !filter.is_empty() {
+            s.retain(|(id, _, _)| !filter.excludes(*id, world.entity_dfs_in(*id).unwrap_or(u32::MAX)));
+        }
+        s
     } else {
         Vec::new()
     };
+
     if !solids.is_empty() {
-        let mut t = 0.0f32;
-        for _ in 0..192 {
-            let p = origin + dir * t;
-            let (d, idx) = eval_solids_raw(&solids, p);
-            if d < 0.002 {
-                let normal = estimate_normal_raw(&solids, p);
-                let (entity_id, entity_name) = idx
-                    .map(|i| (Some(solids[i].0), Some(solids[i].1.clone())))
-                    .unwrap_or((None, None));
-                best_hit = Some(RaycastHit {
-                    hit: true,
-                    distance: t,
-                    position: p.to_array(),
-                    normal: normal.to_array(),
-                    entity_id,
-                    entity_name,
-                });
-                break;
+        let mut has_non_union = false;
+        let mut has_positive = false;
+        let mut union_min = Vec3::splat(f32::INFINITY);
+        let mut union_max = Vec3::splat(f32::NEG_INFINITY);
+        let mut max_pad = 0.04f32;
+        let mut spatial_bounds: Vec<CachedSolidSpatial> = Vec::with_capacity(solids.len());
+
+        for (_, _, node) in &solids {
+            let is_non_union = matches!(
+                node.op,
+                CsgOp::Subtract
+                    | CsgOp::Intersect
+                    | CsgOp::SmoothSubtract { .. }
+                    | CsgOp::SmoothIntersect { .. }
+            );
+            if is_non_union {
+                has_non_union = true;
             }
-            t += d.max(0.004);
-            if t > max_dist {
-                break;
+            let cs = CachedSolidSpatial::from_node(node, u32::MAX);
+            if !matches!(node.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. })
+                && (!is_non_union || has_positive)
+            {
+                if !is_non_union {
+                    has_positive = true;
+                }
+                let pad = 0.02 * cs.scale_ratio + cs.smooth_k + 0.02;
+                max_pad = max_pad.max(pad);
+                union_min = union_min.min(cs.aabb_min - Vec3::splat(pad));
+                union_max = union_max.max(cs.aabb_max + Vec3::splat(pad));
+            }
+            spatial_bounds.push(cs);
+        }
+
+        let march_window = if !has_positive || !union_min.is_finite() || !union_max.is_finite() {
+            None
+        } else if !has_non_union {
+            // Pure union / smooth-union: keep only solids intersecting the inflated ray corridor.
+            let mut t_start = max_dist;
+            let mut t_end = 0.0f32;
+            let mut keep_idx = 0usize;
+            for i in 0..solids.len() {
+                let cs = &spatial_bounds[i];
+                let pad = Vec3::splat(0.02 * cs.scale_ratio + cs.smooth_k + 0.02);
+                if let Some((tn, tf)) =
+                    ray_aabb_hit_interval(origin, dir, cs.aabb_min - pad, cs.aabb_max + pad, max_dist)
+                {
+                    t_start = t_start.min(tn);
+                    t_end = t_end.max(tf);
+                    if keep_idx != i {
+                        solids.swap(keep_idx, i);
+                    }
+                    keep_idx += 1;
+                }
+            }
+            solids.truncate(keep_idx);
+            if solids.is_empty() {
+                None
+            } else {
+                Some((t_start.max(0.0), t_end.min(max_dist)))
+            }
+        } else {
+            ray_aabb_hit_interval(
+                origin,
+                dir,
+                union_min - Vec3::splat(max_pad),
+                union_max + Vec3::splat(max_pad),
+                max_dist,
+            )
+        };
+
+        if let Some((t_start, t_end)) = march_window {
+            let mut t = t_start;
+            for _ in 0..192 {
+                let p = origin + dir * t;
+                let (d, idx) = eval_solids_raw(&solids, p);
+                if d < 0.002 {
+                    let normal = estimate_normal_raw(&solids, p);
+                    let (entity_id, entity_name) = idx
+                        .map(|i| (Some(solids[i].0), Some(solids[i].1.clone())))
+                        .unwrap_or((None, None));
+                    best_hit = Some(RaycastHit {
+                        hit: true,
+                        distance: t,
+                        position: p.to_array(),
+                        normal: normal.to_array(),
+                        entity_id,
+                        entity_name,
+                    });
+                    break;
+                }
+                t += d.max(0.004);
+                if t > t_end {
+                    break;
+                }
             }
         }
     }
@@ -838,7 +1229,11 @@ pub fn raycast_world_sdf(
         .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &TerrainComp, Option<&Name>)>();
     let mut terrains: Vec<(EntityId, Mat4, &TerrainComp, Option<&Name>)> = terrain_q
         .iter()
-        .filter_map(|(_, (&id, &eff, &gt, tc, nm))| eff.0.then_some((id, gt.0, tc, nm)))
+        .filter_map(|(_, (&id, &eff, &gt, tc, nm))| {
+            let keep = eff.0
+                && !filter.excludes(id, world.entity_dfs_in(id).unwrap_or(u32::MAX));
+            keep.then_some((id, gt.0, tc, nm))
+        })
         .collect();
     terrains.sort_unstable_by_key(|(id, _, _, _)| id.0);
     for (id, global, tc, nm) in terrains {
@@ -874,7 +1269,11 @@ pub fn raycast_world_sdf(
     )>();
     let mut voxels: Vec<(EntityId, Mat4, &DestructibleVoxelComp, Option<&Name>)> = voxel_q
         .iter()
-        .filter_map(|(_, (&id, &eff, &gt, dv, nm))| eff.0.then_some((id, gt.0, dv, nm)))
+        .filter_map(|(_, (&id, &eff, &gt, dv, nm))| {
+            let keep = eff.0
+                && !filter.excludes(id, world.entity_dfs_in(id).unwrap_or(u32::MAX));
+            keep.then_some((id, gt.0, dv, nm))
+        })
         .collect();
     voxels.sort_unstable_by_key(|(id, _, _, _)| id.0);
     for (id, global, dv, nm) in voxels {
@@ -929,8 +1328,15 @@ pub fn raycast_world_sdf(
     })
 }
 
-/// Ray-AABB slab test returning `Some(t_near)` if the ray intersects `[bmin, bmax]` within `[0, max_t]`.
-fn ray_aabb_hit(origin: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3, max_t: f32) -> Option<f32> {
+/// Ray-AABB slab test returning `Some((t_near, t_far))` clamped to `[0, max_t]`.
+#[inline]
+fn ray_aabb_hit_interval(
+    origin: Vec3,
+    dir: Vec3,
+    bmin: Vec3,
+    bmax: Vec3,
+    max_t: f32,
+) -> Option<(f32, f32)> {
     let mut tmin = 0.0f32;
     let mut tmax = max_t;
     for a in 0..3 {
@@ -953,7 +1359,13 @@ fn ray_aabb_hit(origin: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3, max_t: f32) -> 
             }
         }
     }
-    Some(tmin)
+    Some((tmin, tmax))
+}
+
+/// Ray-AABB slab test returning `Some(t_near)` if the ray intersects `[bmin, bmax]` within `[0, max_t]`.
+#[inline]
+fn ray_aabb_hit(origin: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3, max_t: f32) -> Option<f32> {
+    ray_aabb_hit_interval(origin, dir, bmin, bmax, max_t).map(|(tmin, _)| tmin)
 }
 
 /// Full raycast across SDF solids, `TerrainComp`, `DestructibleVoxelComp`, PLUS cached local splat
@@ -966,7 +1378,45 @@ pub fn raycast_world_with_assets(
     dir: Vec3,
     max_dist: f32,
 ) -> RaycastHit {
-    let mut best = raycast_world_sdf(world, origin, dir, max_dist);
+    raycast_world_with_assets_filter(
+        world,
+        assets,
+        origin,
+        dir,
+        max_dist,
+        &EntityExcludeFilter::None,
+    )
+}
+
+/// Full spatial raycast skipping all entity IDs in `excluded` (used by Studio `Ctrl+W` ray placement,
+/// `End` ground snapping, and gameplay/ability casts so the actor does not intersect itself).
+pub fn raycast_world_with_assets_excluding(
+    world: &GameWorld,
+    assets: &mut AssetServer,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+    excluded: &HashSet<EntityId>,
+) -> RaycastHit {
+    let filter = if excluded.is_empty() {
+        EntityExcludeFilter::None
+    } else {
+        EntityExcludeFilter::Set(excluded)
+    };
+    raycast_world_with_assets_filter(world, assets, origin, dir, max_dist, &filter)
+}
+
+/// Full spatial raycast honoring a zero-allocation `EntityExcludeFilter` (including O(1) `DfsRange`),
+/// using Front-to-Back broad-phase sorting and lazy per-asset `SplatBlas` BVH traversal.
+pub fn raycast_world_with_assets_filter(
+    world: &GameWorld,
+    assets: &mut AssetServer,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+    filter: &EntityExcludeFilter<'_>,
+) -> RaycastHit {
+    let mut best = raycast_world_sdf_filter(world, origin, dir, max_dist, filter);
     if !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist <= 0.0 {
         return best;
     }
@@ -975,10 +1425,31 @@ pub fn raycast_world_with_assets(
         return best;
     }
     let mut limit = if best.hit { best.distance } else { max_dist };
-    let default_res = world.meta.default_res.clamp(0.035, 0.45);
+    let default_res = world
+        .meta
+        .default_res
+        .clamp(DEFAULT_SCENE_MIN_RES, MAX_SDF_BAKE_RES);
 
+    struct AssetRayCandidate {
+        world_t_near: f32,
+        id: EntityId,
+        e: engine_ecs::hecs::Entity,
+        aid: engine_core::render_settings::AssetId,
+        global: Mat4,
+        inv: Mat4,
+        lo: Vec3,
+        ld: Vec3,
+        scale_f: f32,
+    }
+
+    // Broad-phase pass: filter & compute Ray-AABB entry distances in local space.
+    // Pad by 0.36 to strictly enclose maximum splat raycast sphere radius (0.35).
+    let pad = Vec3::splat(0.36);
+    let mut candidates: Vec<AssetRayCandidate> = Vec::new();
     for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
+        if filter.excludes(id, world.entity_dfs_in(id).unwrap_or(u32::MAX))
+            || !world.is_effective_active(id)
+        {
             continue;
         }
         let Some(e) = world.hecs_entity(id) else {
@@ -1015,80 +1486,71 @@ pub fn raycast_world_with_assets(
         }
         let ld = ld_unnorm / scale_f;
         let local_limit = limit * scale_f;
-        let pad = Vec3::splat(0.18);
-        if ray_aabb_hit(lo, ld, asset.bounds_min - pad, asset.bounds_max + pad, local_limit)
-            .is_none()
-        {
+        let Some(local_t_near) =
+            ray_aabb_hit(lo, ld, asset.bounds_min - pad, asset.bounds_max + pad, local_limit)
+        else {
             continue;
-        }
+        };
+        let world_t_near = local_t_near / scale_f;
+        candidates.push(AssetRayCandidate {
+            world_t_near,
+            id,
+            e,
+            aid,
+            global,
+            inv,
+            lo,
+            ld,
+            scale_f,
+        });
+    }
 
-        // Nearest splat-sphere intersection in local space
-        let mut best_local_t = local_limit;
-        let mut best_local_pos = Vec3::ZERO;
-        let mut best_local_n = Vec3::Y;
-        let mut found_any = false;
-        for s in &asset.splats {
-            if s.pos_density[3] <= 0.01 {
-                continue;
-            }
-            let sp = s.position();
-            let cov_diag = s.cov0_color[0]
-                .max(s.cov1_kind[0])
-                .max(s.cov1_kind[2])
-                .max(1e-4);
-            let r = (cov_diag.sqrt() * 2.0).clamp(0.03, 0.35);
-            let oc = sp - lo;
-            let proj = oc.dot(ld);
-            if proj < -r || proj > best_local_t + r {
-                continue;
-            }
-            let perp2 = oc.length_squared() - proj * proj;
-            let r2 = r * r;
-            if perp2 <= r2 {
-                let t_hit = (proj - (r2 - perp2).sqrt()).max(0.0);
-                if t_hit < best_local_t {
-                    best_local_t = t_hit;
-                    best_local_pos = lo + ld * t_hit;
-                    let (sn, _) = unpack_normal_anim(s.anim_extra[3]);
-                    best_local_n = if sn.length_squared() > 0.25 {
-                        sn.normalize()
-                    } else {
-                        -ld
-                    };
-                    found_any = true;
-                }
-            }
-        }
+    // Front-to-Back narrow-phase traversal: tightening `limit` immediately prunes farther assets.
+    candidates.sort_unstable_by(|a, b| {
+        a.world_t_near
+            .total_cmp(&b.world_t_near)
+            .then_with(|| a.id.0.cmp(&b.id.0))
+    });
 
-        if found_any {
-            let wp = global.transform_point3(best_local_pos);
-            let dist = wp.distance(origin);
-            if dist <= limit {
-                let wn0 = inv
-                    .transpose()
-                    .transform_vector3(best_local_n)
-                    .normalize_or_zero();
-                let wn = if wn0.is_finite() && wn0.length_squared() > 0.25 {
-                    wn0
-                } else {
-                    -dir
-                };
-                limit = dist;
-                let name = world
-                    .ecs
-                    .get::<&Name>(e)
-                    .ok()
-                    .map(|nm| nm.0.clone())
-                    .or_else(|| Some(format!("Entity_{}", id.0)));
-                best = RaycastHit {
-                    hit: true,
-                    distance: dist,
-                    position: wp.to_array(),
-                    normal: wn.to_array(),
-                    entity_id: Some(id),
-                    entity_name: name,
-                };
-            }
+    for cand in candidates {
+        if cand.world_t_near > limit {
+            break;
+        }
+        let Some(asset) = assets.get(cand.aid) else {
+            continue;
+        };
+        let local_limit = limit * cand.scale_f;
+        let Some(lhit) = asset.raycast_local(cand.lo, cand.ld, local_limit) else {
+            continue;
+        };
+        let wp = cand.global.transform_point3(lhit.position);
+        let dist = wp.distance(origin);
+        if dist <= limit {
+            let wn0 = cand
+                .inv
+                .transpose()
+                .transform_vector3(lhit.normal)
+                .normalize_or_zero();
+            let wn = if wn0.is_finite() && wn0.length_squared() > 0.25 {
+                wn0
+            } else {
+                -dir
+            };
+            limit = dist;
+            let name = world
+                .ecs
+                .get::<&Name>(cand.e)
+                .ok()
+                .map(|nm| nm.0.clone())
+                .or_else(|| Some(format!("Entity_{}", cand.id.0)));
+            best = RaycastHit {
+                hit: true,
+                distance: dist,
+                position: wp.to_array(),
+                normal: wn.to_array(),
+                entity_id: Some(cand.id),
+                entity_name: name,
+            };
         }
     }
 
@@ -1352,5 +1814,425 @@ mod tests {
             "Finite terrain must NOT hijack SDF queries outside its XZ footprint, got {ev:?}"
         );
         assert!((ev.distance - 1.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn collect_subtree_ids_is_cycle_safe_and_handles_despawned_roots() {
+        use engine_ecs::components::Parent;
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+        let root = world.spawn_blueprint(EntityBlueprint {
+            name: "Root".into(),
+            ..Default::default()
+        });
+        let child = world.spawn_blueprint(EntityBlueprint {
+            name: "Child".into(),
+            parent: Some(root),
+            ..Default::default()
+        });
+        let grandchild = world.spawn_blueprint(EntityBlueprint {
+            name: "Grandchild".into(),
+            parent: Some(child),
+            ..Default::default()
+        });
+        let sibling = world.spawn_blueprint(EntityBlueprint {
+            name: "Other".into(),
+            ..Default::default()
+        });
+
+        let ids = collect_entity_subtree_ids(&world, root);
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains(&root) && ids.contains(&child) && ids.contains(&grandchild));
+        assert!(!ids.contains(&sibling));
+
+        // Despawned / unknown root returns empty set
+        world.despawn(grandchild);
+        assert!(collect_entity_subtree_ids(&world, grandchild).is_empty());
+        assert!(collect_entity_subtree_ids(&world, EntityId(424_242)).is_empty());
+
+        // Cycle safety even under mutated mutual Parent cycle + live Children fallback
+        let hecs_root = world.hecs_entity(root).unwrap();
+        let _ = world.ecs.insert_one(hecs_root, Parent(child));
+        world.rebuild_children_and_transforms();
+        let cyc_ids = collect_entity_subtree_ids(&world, root);
+        assert!(!cyc_ids.is_empty() && cyc_ids.len() <= 2);
+    }
+
+    #[test]
+    fn compute_subtree_world_aabb_merges_children_skips_inactive_and_covers_voxels() {
+        use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
+        use engine_ecs::components::Transform;
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_splat::sdf::SdfShape;
+
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+        let mut assets = AssetServer::new();
+
+        let empty_root = world.spawn_blueprint(EntityBlueprint {
+            name: "EmptyOnly".into(),
+            ..Default::default()
+        });
+        assert!(compute_entity_subtree_world_aabb(&world, &mut assets, empty_root, 0.1).is_none());
+
+        let root = world.spawn_blueprint(EntityBlueprint {
+            name: "PropRoot".into(),
+            transform: Transform {
+                pos: [1.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let _active_child = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "LeftBlock".into(),
+                parent: Some(root),
+                transform: Transform {
+                    pos: [-1.0, 0.5, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [0.5, 0.5, 0.5],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        let _inactive_child = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "HiddenFar".into(),
+                active: false,
+                parent: Some(root),
+                transform: Transform {
+                    pos: [50.0, 50.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 1.0 },
+                    ..Default::default()
+                },
+            ),
+        );
+        let _voxel_child = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "VoxelPillar".into(),
+                parent: Some(root),
+                transform: Transform {
+                    pos: [2.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "destructible_voxel",
+                &DestructibleVoxelComp::new(
+                    VoxelRecipe::StoneWall {
+                        width: 4,
+                        height: 8,
+                        depth: 4,
+                        arch_opening: false,
+                    },
+                    0.25,
+                ),
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        let (lo, hi) = compute_entity_subtree_world_aabb(&world, &mut assets, root, 0.1)
+            .expect("subtree with SDF + DestructibleVoxel must produce union AABB");
+        // LeftBlock sits around X = 0.0 (±0.5), VoxelPillar around X = 3.0 (±0.5, Y up to 2.0), HiddenFar ignored
+        assert!(lo.x <= -0.35 && hi.x >= 3.35, "lo={lo:?}, hi={hi:?}");
+        assert!(hi.x < 10.0, "inactive child at X=51 must be excluded, hi={hi:?}");
+        assert!(hi.y >= 1.8, "voxel pillar height must be included, hi={hi:?}");
+    }
+
+    #[test]
+    fn raycast_excluding_skips_subtree_and_prevents_csg_subtract_promotion() {
+        use engine_ecs::components::Transform;
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_splat::sdf::{CsgOp, SdfShape};
+
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+
+        // First solid is the floating crate, followed immediately by a Subtract cavity!
+        // Excluding the first solid must NOT promote the Subtract node into a positive solid.
+        let crate_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "FloatingCrate".into(),
+                transform: Transform {
+                    pos: [0.0, 2.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [0.5, 0.5, 0.5],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        let _carve_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "MidAirSubtract".into(),
+                transform: Transform {
+                    pos: [0.0, 1.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.45 },
+                    op: CsgOp::Subtract,
+                    ..Default::default()
+                },
+            ),
+        );
+        let floor_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "FloorBox".into(),
+                transform: Transform {
+                    pos: [0.0, -0.5, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [5.0, 0.5, 5.0],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        let hit_all = raycast_world_sdf(&world, Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 20.0);
+        assert!(hit_all.hit);
+        assert_eq!(hit_all.entity_id, Some(crate_id));
+        assert!((hit_all.position[1] - 2.5).abs() < 0.04);
+
+        // Excluding crate_id must skip crate_id AND NOT hit MidAirSubtract at Y=1.45, landing cleanly on FloorBox at Y=0.0
+        let mut excl = HashSet::new();
+        excl.insert(crate_id);
+        let hit_floor =
+            raycast_world_sdf_excluding(&world, Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 20.0, &excl);
+        assert!(hit_floor.hit);
+        assert_eq!(hit_floor.entity_id, Some(floor_id));
+        assert!(
+            (hit_floor.position[1] - 0.0).abs() < 0.04,
+            "expected floor hit at Y=0.0, got {:?}",
+            hit_floor
+        );
+    }
+
+    #[test]
+    fn raycast_world_with_assets_excluding_hits_blas_and_skips_excluded_asset() {
+        use engine_ecs::components::{SplatAssetRefComp, Transform};
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_splat::types::{AnimMode, FootprintShape, SplatGpu, covariance_from_basis};
+
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+        let mut assets = AssetServer::new();
+
+        // Build a > 128 splat cloud asset to exercise lazy SplatBlas BVH + Front-to-Back sorting
+        let mut cloud = Vec::with_capacity(256);
+        let cov = covariance_from_basis(Vec3::X, Vec3::Z, Vec3::Y, 0.06, 0.06, 0.06);
+        for ix in 0..16 {
+            for iz in 0..16 {
+                let p = Vec3::new(
+                    (ix as f32 - 7.5) * 0.1,
+                    0.0,
+                    (iz as f32 - 7.5) * 0.1,
+                );
+                cloud.push(SplatGpu::new(
+                    p,
+                    1.0,
+                    cov,
+                    [200, 180, 160],
+                    0,
+                    1,
+                    FootprintShape::HardDisc,
+                    0,
+                    Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+            }
+        }
+        let aid = assets.insert_raw("DensePlate", None, cloud);
+
+        let near_plate = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "NearPlate".into(),
+                transform: Transform {
+                    pos: [0.0, 3.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "splat_asset",
+                &SplatAssetRefComp {
+                    asset: aid,
+                    ..Default::default()
+                },
+            ),
+        );
+        let far_plate = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "FarPlate".into(),
+                transform: Transform {
+                    pos: [0.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "splat_asset",
+                &SplatAssetRefComp {
+                    asset: aid,
+                    ..Default::default()
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        let hit_near = raycast_world_with_assets(
+            &world,
+            &mut assets,
+            Vec3::new(0.0, 6.0, 0.0),
+            Vec3::NEG_Y,
+            20.0,
+        );
+        assert!(hit_near.hit);
+        assert_eq!(hit_near.entity_id, Some(near_plate));
+        assert!((hit_near.position[1] - 3.0).abs() < 0.2);
+
+        let mut excl = HashSet::new();
+        excl.insert(near_plate);
+        let hit_far = raycast_world_with_assets_excluding(
+            &world,
+            &mut assets,
+            Vec3::new(0.0, 6.0, 0.0),
+            Vec3::NEG_Y,
+            20.0,
+            &excl,
+        );
+        assert!(hit_far.hit);
+        assert_eq!(hit_far.entity_id, Some(far_plate));
+        assert!((hit_far.position[1] - 0.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn spatial_cache_spring_arm_ignores_character_subtree_via_set_and_dfs_range() {
+        use engine_ecs::components::Transform;
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_splat::sdf::SdfShape;
+
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+
+        let player_root = world.spawn_blueprint(EntityBlueprint {
+            name: "PlayerRoot".into(),
+            transform: Transform {
+                pos: [0.0, 1.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let _head = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Head".into(),
+                parent: Some(player_root),
+                transform: Transform {
+                    pos: [0.0, 0.0, 1.2],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.4 },
+                    ..Default::default()
+                },
+            ),
+        );
+        let _wall = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "BackWall".into(),
+                transform: Transform {
+                    pos: [0.0, 1.0, 5.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [4.0, 3.0, 0.5],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        let cache = WorldSpatialCache::build(&world);
+        let origin = Vec3::new(0.0, 1.0, 0.0);
+        let dir = Vec3::Z;
+
+        // Ignoring only player_root (single entity) still self-clips on child Head near Z ~ 0.6..0.8
+        let hit_self = cache
+            .raycast_solids_with_radius(origin, dir, 10.0, 0.15, Some(player_root))
+            .expect("should clip child head when only root is ignored");
+        assert!(hit_self < 1.2, "expected self-clip near Head, got {hit_self}");
+
+        // Ignoring full subtree via HashSet skips Head and hits BackWall front face (Z = 4.5 - 0.15 = 4.35)
+        let excl_set = collect_entity_subtree_ids(&world, player_root);
+        let hit_wall_set = cache
+            .raycast_solids_with_radius_ignoring(origin, dir, 10.0, 0.15, &excl_set)
+            .expect("should hit back wall when subtree is excluded");
+        assert!(
+            (hit_wall_set - 4.35).abs() < 0.1,
+            "expected BackWall hit ~4.35, got {hit_wall_set}"
+        );
+
+        // Zero-allocation O(1) DfsRange filter produces the exact same result!
+        let (tin, tout) = world.subtree_dfs_range(player_root).unwrap();
+        let hit_wall_dfs = cache
+            .raycast_solids_with_radius_filter(
+                origin,
+                dir,
+                10.0,
+                0.15,
+                &EntityExcludeFilter::DfsRange { tin, tout },
+            )
+            .expect("DfsRange filter must hit back wall");
+        assert!((hit_wall_dfs - hit_wall_set).abs() < 1e-4);
     }
 }

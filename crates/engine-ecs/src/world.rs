@@ -388,6 +388,12 @@ struct HierarchyScratch {
     children_flat: Vec<usize>,
     visit_state: Vec<u8>,
     dfs_stack: Vec<usize>,
+    /// Pre-order DFS entry timestamp `[dfs_in, dfs_out)` per dense entity index (O(1) subtree test).
+    dfs_in: Vec<u32>,
+    dfs_out: Vec<u32>,
+    /// Pre-order DFS entity IDs so any entity's subtree is a contiguous slice `&dfs_order[tin..tout]`.
+    dfs_order: Vec<EntityId>,
+    dfs_iter_stack: Vec<(usize, usize)>,
 }
 
 /// Authoritative `hecs`-backed ECS world with stable persistent `EntityId` mapping,
@@ -855,6 +861,48 @@ impl GameWorld {
             .unwrap_or_default()
     }
 
+    #[inline]
+    fn has_valid_hierarchy_euler(&self) -> bool {
+        self.hierarchy.topology_valid
+            && self.hierarchy.dense_ids.len() == self.order.len()
+            && self.hierarchy.dfs_order.len() == self.hierarchy.dense_ids.len()
+    }
+
+    /// O(1) pre-order DFS half-open interval `[tin, tout)` for `root` and all its descendants
+    /// when hierarchy topology is up-to-date (`rebuild_children_and_transforms()`).
+    /// Returns `None` if `root` does not exist or topology needs rebuilding.
+    #[inline]
+    pub fn subtree_dfs_range(&self, root: EntityId) -> Option<(u32, u32)> {
+        if !self.has_valid_hierarchy_euler() {
+            return None;
+        }
+        let &idx = self.hierarchy.id_to_dense.get(&root)?;
+        let tin = self.hierarchy.dfs_in[idx];
+        let tout = self.hierarchy.dfs_out[idx];
+        (tin < tout && (tout as usize) <= self.hierarchy.dfs_order.len()).then_some((tin, tout))
+    }
+
+    /// O(1) pre-order DFS timestamp `tin` for `id` when hierarchy topology is up-to-date.
+    /// An entity `x` belongs to `root`'s subtree iff `root_tin <= x_tin && x_tin < root_tout`.
+    #[inline]
+    pub fn entity_dfs_in(&self, id: EntityId) -> Option<u32> {
+        if !self.has_valid_hierarchy_euler() {
+            return None;
+        }
+        let &idx = self.hierarchy.id_to_dense.get(&id)?;
+        let tin = self.hierarchy.dfs_in[idx];
+        (tin != u32::MAX).then_some(tin)
+    }
+
+    /// O(1) zero-allocation contiguous slice containing `root` and all recursive descendants
+    /// in deterministic pre-order DFS order (cycle-safe). Returns `None` if `root` does not exist
+    /// or hierarchy topology has not been rebuilt yet.
+    #[inline]
+    pub fn subtree_slice(&self, root: EntityId) -> Option<&[EntityId]> {
+        let (tin, tout) = self.subtree_dfs_range(root)?;
+        Some(&self.hierarchy.dfs_order[tin as usize..tout as usize])
+    }
+
     pub fn has_csg_group_parent(&self, id: EntityId) -> bool {
         self.parent_of(id)
             .and_then(|pid| self.hecs_entity(pid))
@@ -1211,6 +1259,48 @@ impl GameWorld {
                     while let Some(u) = h.dfs_stack.pop() {
                         h.visit_state[u] = 2;
                         h.topo_order.push(u);
+                    }
+                }
+            }
+
+            // Build pre-order DFS Euler-tour intervals `[dfs_in, dfs_out)` and contiguous `dfs_order`
+            // over the cycle-free spanning forest (`eval_parent_idx`) for O(1) zero-alloc subtree queries.
+            h.dfs_in.clear();
+            h.dfs_in.resize(n, u32::MAX);
+            h.dfs_out.clear();
+            h.dfs_out.resize(n, 0);
+            h.dfs_order.clear();
+            h.dfs_order.reserve(n);
+            h.dfs_iter_stack.clear();
+
+            for root_idx in 0..n {
+                if h.eval_parent_idx[root_idx] != usize::MAX || h.dfs_in[root_idx] != u32::MAX {
+                    continue;
+                }
+                let tin = h.dfs_order.len() as u32;
+                h.dfs_in[root_idx] = tin;
+                h.dfs_order.push(h.dense_ids[root_idx]);
+                h.dfs_iter_stack.push((root_idx, h.child_offsets[root_idx]));
+
+                while let Some((u, cursor)) = h.dfs_iter_stack.last_mut() {
+                    let u_node = *u;
+                    let end = h.child_offsets[u_node + 1];
+                    let mut pushed_child = false;
+                    while *cursor < end {
+                        let c = h.children_flat[*cursor];
+                        *cursor += 1;
+                        if h.eval_parent_idx[c] == u_node && h.dfs_in[c] == u32::MAX {
+                            let c_tin = h.dfs_order.len() as u32;
+                            h.dfs_in[c] = c_tin;
+                            h.dfs_order.push(h.dense_ids[c]);
+                            h.dfs_iter_stack.push((c, h.child_offsets[c]));
+                            pushed_child = true;
+                            break;
+                        }
+                    }
+                    if !pushed_child {
+                        h.dfs_out[u_node] = h.dfs_order.len() as u32;
+                        h.dfs_iter_stack.pop();
                     }
                 }
             }
@@ -1848,5 +1938,77 @@ mod tests {
         world.despawn(child_b);
         assert!(world.metadata_version() > v_before_despawn);
         assert!(world.children_of(child_a).is_empty());
+    }
+
+    #[test]
+    fn hierarchy_euler_tour_supports_o1_subtree_range_slice_cycles_and_snapshot() {
+        let mut world = GameWorld::new(SceneMeta::default());
+        let root = world.spawn_blueprint(EntityBlueprint {
+            name: "Root".into(),
+            ..Default::default()
+        });
+        let branch_a = world.spawn_blueprint(EntityBlueprint {
+            name: "BranchA".into(),
+            parent: Some(root),
+            ..Default::default()
+        });
+        let leaf_a1 = world.spawn_blueprint(EntityBlueprint {
+            name: "LeafA1".into(),
+            parent: Some(branch_a),
+            ..Default::default()
+        });
+        let branch_b = world.spawn_blueprint(EntityBlueprint {
+            name: "BranchB".into(),
+            parent: Some(root),
+            ..Default::default()
+        });
+        let isolated = world.spawn_blueprint(EntityBlueprint {
+            name: "Isolated".into(),
+            ..Default::default()
+        });
+
+        // Contiguous pre-order DFS slice & O(1) interval membership
+        assert_eq!(
+            world.subtree_slice(root),
+            Some([root, branch_a, leaf_a1, branch_b].as_slice())
+        );
+        assert_eq!(
+            world.subtree_slice(branch_a),
+            Some([branch_a, leaf_a1].as_slice())
+        );
+        assert_eq!(world.subtree_slice(isolated), Some([isolated].as_slice()));
+
+        let (a_in, a_out) = world.subtree_dfs_range(branch_a).unwrap();
+        let leaf_tin = world.entity_dfs_in(leaf_a1).unwrap();
+        let b_tin = world.entity_dfs_in(branch_b).unwrap();
+        let iso_tin = world.entity_dfs_in(isolated).unwrap();
+        assert!(leaf_tin >= a_in && leaf_tin < a_out);
+        assert!(!(b_tin >= a_in && b_tin < a_out));
+        assert!(!(iso_tin >= a_in && iso_tin < a_out));
+
+        // Despawned / unknown entity returns None
+        world.despawn(leaf_a1);
+        assert_eq!(world.subtree_dfs_range(leaf_a1), None);
+        assert_eq!(world.subtree_slice(leaf_a1), None);
+        assert_eq!(world.subtree_slice(branch_a), Some([branch_a].as_slice()));
+        assert_eq!(world.subtree_dfs_range(EntityId(999_999)), None);
+
+        // Snapshot clone preserves valid Euler intervals
+        let cloned = world.clone_snapshot();
+        assert_eq!(
+            cloned.subtree_slice(root),
+            Some([root, branch_a, branch_b].as_slice())
+        );
+
+        // Cycle safety: introduce a mutual parent cycle A <-> B and rebuild
+        let hecs_a = world.hecs_entity(branch_a).unwrap();
+        let hecs_b = world.hecs_entity(branch_b).unwrap();
+        let _ = world.ecs.insert_one(hecs_a, Parent(branch_b));
+        let _ = world.ecs.insert_one(hecs_b, Parent(branch_a));
+        world.rebuild_children_and_transforms();
+        let slice_a = world.subtree_slice(branch_a).unwrap();
+        let slice_b = world.subtree_slice(branch_b).unwrap();
+        assert!(!slice_a.is_empty() && slice_a.len() <= 2);
+        assert!(!slice_b.is_empty() && slice_b.len() <= 2);
     }
 }

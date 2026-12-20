@@ -93,9 +93,11 @@ use engine_scene::scene_doc::{
     world_from_external_splat_file,
 };
 use engine_scene::spatial::{
-    RaycastHit, query_splats_aabb_instanced, raycast_world_with_assets,
+    EntityExcludeFilter, RaycastHit, compute_entity_subtree_world_aabb,
+    query_splats_aabb_instanced, raycast_world_with_assets, raycast_world_with_assets_filter,
 };
 use crate::script_shim::{LuauRuntime, ScriptLogLevel, ScriptStepOutput};
+use engine_splat::baker::{DEFAULT_SCENE_MIN_RES, MAX_SDF_BAKE_RES};
 use engine_splat::paint::{
     BuiltInStamp, MAX_PAINT_PALETTE, PaintBlendMode, PaintDab, PaintOp, PaintStrokeStyle,
     SplatPaintLayerComp, apply_single_dab_incremental_with_offset,
@@ -992,6 +994,43 @@ impl EngineHost {
             dir,
             max_dist,
         )
+    }
+
+    /// Full Edit-mode spatial raycast skipping `excluded_root` and all of its recursive descendants.
+    /// Uses O(1) DFS Euler-tour range filtering (zero `HashSet` allocation) when hierarchy cache is valid.
+    pub fn raycast_edit_world_excluding(
+        &mut self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        excluded_root: Option<EntityId>,
+    ) -> RaycastHit {
+        if let Some(root) = excluded_root {
+            let mut fallback = Vec::new();
+            let filter = EntityExcludeFilter::from_subtree(&self.state.world, root, &mut fallback);
+            raycast_world_with_assets_filter(
+                &self.state.world,
+                &mut self.state.assets,
+                origin,
+                dir,
+                max_dist,
+                &filter,
+            )
+        } else {
+            self.raycast_edit_world(origin, dir, max_dist)
+        }
+    }
+
+    /// World-space union AABB `(min, max)` across `root` and all active descendants in the
+    /// active world (`play_world` during Play, authoritative `state.world` during Edit).
+    /// Returns `None` when `root` does not exist or has no active renderable geometry.
+    pub fn entity_subtree_world_aabb(&mut self, root: EntityId) -> Option<(Vec3, Vec3)> {
+        let world = self.play_world.as_ref().unwrap_or(&self.state.world);
+        let default_res = world
+            .meta
+            .default_res
+            .clamp(DEFAULT_SCENE_MIN_RES, MAX_SDF_BAKE_RES);
+        compute_entity_subtree_world_aabb(world, &mut self.state.assets, root, default_res)
     }
 
     /// Sample the nearest splat's `(rgb, ramp_id, footprint, material_slot)` on `entity` at `world_pos`
@@ -17247,6 +17286,139 @@ transform: Transform {
         let hit = host.raycast_edit_world(Vec3::new(1.45, 0.72, 3.0), Vec3::NEG_Z, 10.0);
         assert!(hit.hit, "Raycast should hit SpriteSwordInflated");
         assert_eq!(hit.entity_id, Some(sword_id));
+    }
+
+    #[test]
+    fn raycast_edit_world_excluding_and_entity_subtree_world_aabb() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        engine_scene::plugins::ensure_builtin_components_registered();
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            160,
+            120,
+            None,
+        );
+
+        let floor_id = host.state.world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Floor".into(),
+                transform: Transform {
+                    pos: [0.0, -0.5, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [6.0, 0.5, 6.0],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        let rig_root = host.state.world.spawn_blueprint(EntityBlueprint {
+            name: "CharacterRoot".into(),
+            transform: Transform {
+                pos: [0.0, 2.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let torso_id = host.state.world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Torso".into(),
+                parent: Some(rig_root),
+                transform: Transform {
+                    pos: [0.0, 0.5, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [0.5, 0.5, 0.5],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        let _hat_id = host.state.world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Hat".into(),
+                parent: Some(torso_id),
+                transform: Transform {
+                    pos: [0.0, 1.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.4 },
+                    ..Default::default()
+                },
+            ),
+        );
+        host.state.world.rebuild_children_and_transforms();
+
+        // Ray straight down without exclusion hits Hat/Torso above Y=2.0
+        let hit_all = host.raycast_edit_world_excluding(Vec3::new(0.0, 6.0, 0.0), Vec3::NEG_Y, 20.0, None);
+        assert!(hit_all.hit);
+        assert_ne!(hit_all.entity_id, Some(floor_id));
+
+        // Excluding CharacterRoot skips Torso AND nested Hat and hits Floor at Y=0.0
+        let hit_floor = host.raycast_edit_world_excluding(
+            Vec3::new(0.0, 6.0, 0.0),
+            Vec3::NEG_Y,
+            20.0,
+            Some(rig_root),
+        );
+        assert!(hit_floor.hit);
+        assert_eq!(hit_floor.entity_id, Some(floor_id));
+        assert!((hit_floor.position[1] - 0.0).abs() < 0.05);
+
+        // Subtree AABB merges Torso [2.0..3.0] and Hat [3.1..3.9] in Edit world
+        let (emin, emax) = host
+            .entity_subtree_world_aabb(rig_root)
+            .expect("rig subtree AABB");
+        assert!((emin.y - 2.0).abs() < 0.15, "expected emin.y ~ 2.0, got {}", emin.y);
+        assert!((emax.y - 3.9).abs() < 0.15, "expected emax.y ~ 3.9, got {}", emax.y);
+
+        // Repeated query hits AssetServer cache (zero redundant CPU baking!)
+        let bakes_before = host.state.assets.bake_count();
+        let _ = host.entity_subtree_world_aabb(rig_root);
+        assert_eq!(host.state.assets.bake_count(), bakes_before);
+
+        // In Play mode, entity_subtree_world_aabb reflects play_world's live moved pose!
+        let mut pw = host.state.world.clone_snapshot();
+        pw.patch_entity(
+            rig_root,
+            engine_ecs::world::EntityPatch {
+                transform: Some(Transform {
+                    pos: [0.0, 7.0, 0.0],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        host.play_world = Some(pw);
+        let (pmin, pmax) = host
+            .entity_subtree_world_aabb(rig_root)
+            .expect("play subtree AABB");
+        assert!((pmin.y - 7.0).abs() < 0.15, "expected pmin.y ~ 7.0, got {}", pmin.y);
+        assert!((pmax.y - 8.9).abs() < 0.15, "expected pmax.y ~ 8.9, got {}", pmax.y);
+        host.play_world = None;
     }
 
     #[test]

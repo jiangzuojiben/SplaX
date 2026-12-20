@@ -23,6 +23,7 @@ use engine_scene::scene_doc::{SceneDoc, bake_world_with_assets, spawn_compiled_w
 use engine_scene::spatial::{
     eval_world_sdf, query_splats_aabb, raycast_world_sdf, raycast_world_with_assets,
 };
+use engine_splat::baker::{DEFAULT_SCENE_MIN_RES, MAX_SDF_BAKE_RES};
 use engine_splat::paint::SplatPaintLayerComp;
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_splat::types::WorldBuffer;
@@ -1981,7 +1982,7 @@ fn apply_single_command(
             Ok((dirty, Some(id), true))
         }
         EngineCommand::RebakeSdf { resolution } => {
-            state.bake_resolution = resolution.clamp(0.035, 0.45);
+            state.bake_resolution = resolution.clamp(DEFAULT_SCENE_MIN_RES, MAX_SDF_BAKE_RES);
             Ok((DirtyFlags::REBAKE_SDF, None, true))
         }
         EngineCommand::SetCamera { patch } => {

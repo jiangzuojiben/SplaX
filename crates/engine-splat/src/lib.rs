@@ -1,4 +1,5 @@
 pub mod baker;
+pub mod bvh;
 pub mod chunk_lod;
 pub mod components;
 pub mod footprint_atlas;
