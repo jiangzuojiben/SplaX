@@ -126,6 +126,7 @@ fn load_system_cjk_fallback() -> Option<ValidatedFontFace> {
     None
 }
 
+#[cfg(test)]
 fn select_fallback_from_candidates(candidates: &[&[u8]]) -> Option<ValidatedFontFace> {
     for &raw in candidates {
         if let Some(face_index) = select_valid_cjk_face_index(raw) {

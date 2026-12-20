@@ -303,40 +303,69 @@ fn all_scenes_deserialize_roundtrip_step_render_and_rollback() {
     }
 }
 
-/// CPU-only production architecture & SDK integrity gate:
-/// 1. Enforces all 6 Cargo workspace dependency red lines (engine vs script decoupling, L1 headless purity,
-///    `engine-ecs` Fan-Out = 1, optional `engine-script` in `engine-runtime`, and clean Player crates).
-/// 2. Verifies `scripts/types/splax.d.luau` stays byte-synchronized with `engine_script::generate_luau_type_stubs()`.
+/// CPU-only production architecture & SDK integrity gate (full 41-member transitive graph):
+/// 1. Parses `cargo metadata --locked --format-version 1 --offline` and verifies 100% bi-directional
+///    layer classification of EVERY workspace member (zero unclassified crates!).
+/// 2. Runs isolated per-package `cargo tree --locked --offline -p <pkg> -e normal,build` closures
+///    (avoiding workspace feature-unification blind spots) to enforce all L0/L0.5/L1/L2/L2.5/L3/L4
+///    transitive dependency contracts, including `engine-runtime --no-default-features`,
+///    `engine-ecs` Fan-Out = 1, 6 zero-ECS crates, `splax-harness`, and all 3 shipping Players.
+/// 3. Verifies `scripts/types/splax.d.luau` stays byte-synchronized with `engine_script::generate_luau_type_stubs()`.
+/// 4. Verifies `templates/web_shell/luau_bridge.js` parses cleanly as an ES module when `node` is available.
 #[test]
 fn workspace_engine_script_boundary_and_stub_sync_gate() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::process::{Command, Stdio};
+
     let root = repo_root_dir();
 
-    fn deps_section(cargo_toml: &str) -> String {
-        let mut out = String::new();
-        let mut in_deps = false;
-        for line in cargo_toml.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_deps = trimmed == "[dependencies]"
-                    || (trimmed.starts_with("[target.") && trimmed.ends_with(".dependencies]"));
-                continue;
-            }
-            if in_deps && !trimmed.starts_with('#') {
-                out.push_str(trimmed);
-                out.push('\n');
-            }
-        }
-        out
+    // 1. Enumerate EVERY workspace member via `cargo metadata` (bi-directional coverage check)
+    let meta_out = Command::new("cargo")
+        .args(["metadata", "--locked", "--format-version", "1", "--offline"])
+        .current_dir(&root)
+        .output()
+        .expect("cargo metadata must succeed");
+    assert!(
+        meta_out.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&meta_out.stderr)
+    );
+    let meta: serde_json::Value =
+        serde_json::from_slice(&meta_out.stdout).expect("parse cargo metadata JSON");
+
+    let mut pkg_id_to_name: BTreeMap<String, String> = BTreeMap::new();
+    let mut pkg_name_to_id: BTreeMap<String, String> = BTreeMap::new();
+    for pkg in meta["packages"].as_array().expect("packages array") {
+        let id = pkg["id"].as_str().unwrap().to_string();
+        let name = pkg["name"].as_str().unwrap().to_string();
+        pkg_id_to_name.insert(id.clone(), name.clone());
+        pkg_name_to_id.entry(name).or_insert(id);
     }
 
-    // 1. All lower engine crates MUST NOT depend on `engine-script` or `mlua`
-    let lower_engine_crates = [
-        "engine-core",
-        "engine-render-config",
+    let workspace_members: BTreeSet<String> = meta["workspace_members"]
+        .as_array()
+        .expect("workspace_members array")
+        .iter()
+        .map(|v| {
+            let id = v.as_str().unwrap();
+            pkg_id_to_name
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| panic!("unknown workspace member id {id}"))
+        })
+        .collect();
+
+    let l0_crates = ["engine-core", "engine-render-config"];
+    let l1_zero_ecs = [
         "engine-curve",
         "engine-contact",
         "engine-vfx",
         "engine-cinematics",
+        "engine-debug",
+        "engine-input",
+    ];
+    let l1_crates = [
+        "engine-ecs",
         "engine-vfs",
         "engine-splat",
         "engine-volume",
@@ -353,108 +382,202 @@ fn workspace_engine_script_boundary_and_stub_sync_gate() {
         "engine-ui",
         "engine-input",
         "engine-debug",
-        "engine-ecs",
-        "engine-scene",
-        "engine-samples",
-        "engine-assets",
-        "engine-command",
-        "engine-gpu",
-        "engine-physics-mpm",
-        "engine-render",
-    ];
-    for name in lower_engine_crates {
-        let toml = std::fs::read_to_string(root.join("crates").join(name).join("Cargo.toml"))
-            .unwrap_or_else(|e| panic!("missing Cargo.toml for {name}: {e}"));
-        let deps = deps_section(&toml);
-        for forbidden in ["engine-script", "mlua"] {
-            assert!(
-                !deps.contains(forbidden),
-                "Architecture red line violated: crate '{name}' must not depend on '{forbidden}'"
-            );
-        }
-    }
-
-    // 2. `engine-ecs` Fan-Out = 1 (ONLY `engine-core` among workspace engine-* crates)
-    let ecs_deps = deps_section(
-        &std::fs::read_to_string(root.join("crates/engine-ecs/Cargo.toml")).unwrap(),
-    );
-    let ecs_engine_deps: Vec<&str> = ecs_deps
-        .lines()
-        .filter_map(|l| l.split(['=', '.']).next().map(str::trim))
-        .filter(|k| k.starts_with("engine-"))
-        .collect();
-    assert_eq!(
-        ecs_engine_deps,
-        vec!["engine-core"],
-        "engine-ecs must stay L1 (Fan-Out = 1: only engine-core)"
-    );
-
-    // 3. 6 L1 headless crates MUST NOT depend on wgpu/egui/mlua/engine-ecs/ureq
-    for name in [
         "engine-curve",
         "engine-contact",
         "engine-vfx",
         "engine-cinematics",
-        "engine-debug",
-        "engine-input",
-    ] {
-        let deps = deps_section(
-            &std::fs::read_to_string(root.join("crates").join(name).join("Cargo.toml")).unwrap(),
-        );
-        for forbidden in ["wgpu", "egui", "mlua", "engine-ecs", "ureq"] {
-            assert!(
-                !deps.contains(forbidden),
-                "L1 headless red line violated: '{name}' must not depend on '{forbidden}'"
-            );
-        }
-    }
-
-    // 4. `engine-script` MUST NOT pull rendering, runtime, editor, or sample crates
-    let script_deps = deps_section(
-        &std::fs::read_to_string(root.join("crates/engine-script/Cargo.toml")).unwrap(),
-    );
-    for forbidden in [
-        "wgpu",
-        "egui",
-        "engine-gpu",
-        "engine-render",
-        "engine-runtime",
-        "engine-editor",
+    ];
+    let l2_crates = [
+        "engine-scene",
+        "engine-pipeline",
+        "engine-assets",
+        "engine-command",
         "engine-samples",
+        "engine-gpu",
+        "engine-physics-mpm",
+        "engine-render",
+    ];
+    let l2_5_crates = ["engine-script"];
+    let l3_crates = ["engine-runtime"];
+    let l4_players = ["splax-player", "splax-player-web", "splax-player-mobile"];
+    let l4_other = ["engine-editor", "splax-studio", "splax-harness", "splax", "xtask"];
+
+    let mut classified: BTreeSet<String> = BTreeSet::new();
+    for group in [
+        &l0_crates[..],
+        &l1_crates[..],
+        &l2_crates[..],
+        &l2_5_crates[..],
+        &l3_crates[..],
+        &l4_players[..],
+        &l4_other[..],
     ] {
-        assert!(
-            !script_deps.contains(forbidden),
-            "Script layer red line violated: engine-script must not depend on '{forbidden}'"
-        );
-    }
-
-    // 5. `engine-runtime` MUST keep `engine-script` strictly optional (`2B` decoupling invariant)
-    let rt_toml =
-        std::fs::read_to_string(root.join("crates/engine-runtime/Cargo.toml")).unwrap();
-    let rt_deps = deps_section(&rt_toml);
-    let script_line = rt_deps
-        .lines()
-        .find(|l| l.starts_with("engine-script"))
-        .expect("engine-runtime must declare optional engine-script dependency");
-    assert!(
-        script_line.contains("optional = true"),
-        "engine-runtime must keep engine-script optional = true for script-free builds: {script_line}"
-    );
-
-    // 6. All 3 distribution Players MUST stay 0 egui/engine-editor/engine-samples/ureq
-    for player in ["player", "player-web", "player-mobile"] {
-        let deps = deps_section(
-            &std::fs::read_to_string(root.join("apps").join(player).join("Cargo.toml")).unwrap(),
-        );
-        for forbidden in ["egui", "engine-editor", "engine-samples", "ureq"] {
+        for &name in group {
             assert!(
-                !deps.contains(forbidden),
-                "Player red line violated: apps/{player} must not depend on '{forbidden}'"
+                classified.insert(name.to_string()),
+                "Duplicate crate classification in architectural gate: '{name}'"
             );
         }
     }
+    let unclassified: Vec<_> = workspace_members.difference(&classified).cloned().collect();
+    let stale_classified: Vec<_> = classified.difference(&workspace_members).cloned().collect();
+    assert!(
+        unclassified.is_empty() && stale_classified.is_empty(),
+        "Workspace member coverage mismatch! Unclassified: {unclassified:?}, Stale: {stale_classified:?}"
+    );
 
-    // 7. Checked-in `scripts/types/splax.d.luau` MUST stay synchronized with `generate_luau_type_stubs()`
+    // Helper: compute isolated transitive normal+build dependency package names (excluding root itself)
+    // via `cargo tree --locked --offline -p <pkg> -e normal,build --prefix none`.
+    let transitive_deps = |pkg: &str, extra_args: &[&str]| -> BTreeSet<String> {
+        let mut cmd = Command::new("cargo");
+        cmd.args([
+            "tree",
+            "--locked",
+            "--offline",
+            "-p",
+            pkg,
+            "-e",
+            "normal,build",
+            "--prefix",
+            "none",
+        ]);
+        cmd.args(extra_args);
+        let out = cmd
+            .current_dir(&root)
+            .output()
+            .unwrap_or_else(|e| panic!("cargo tree failed for {pkg}: {e}"));
+        assert!(
+            out.status.success(),
+            "cargo tree -p {pkg} {extra_args:?} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut names = BTreeSet::new();
+        for (idx, line) in stdout.lines().enumerate() {
+            if idx == 0 {
+                continue; // skip root line itself
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('[') {
+                continue;
+            }
+            if let Some(crate_name) = trimmed.split_whitespace().next() {
+                if crate_name != pkg {
+                    names.insert(crate_name.to_string());
+                }
+            }
+        }
+        names
+    };
+
+    let assert_none_present = |pkg: &str, deps: &BTreeSet<String>, forbidden: &[&str], label: &str| {
+        for &f in forbidden {
+            assert!(
+                !deps.contains(f),
+                "{label} red line violated: '{pkg}' transitively depends on forbidden crate '{f}'"
+            );
+        }
+    };
+
+    // 2. L0 & L0.5: strictly 0 wgpu, egui, mlua, ureq, serde_json, ron, schemars in default standalone tree
+    for &pkg in &l0_crates {
+        let deps = transitive_deps(pkg, &[]);
+        assert_none_present(
+            pkg,
+            &deps,
+            &["wgpu", "egui", "mlua", "ureq", "serde_json", "ron", "schemars"],
+            "L0/L0.5",
+        );
+    }
+
+    // 3. All 21 L1 crates: strictly 0 wgpu, egui, mlua, engine-script, ureq, engine-render-config
+    for &pkg in &l1_crates {
+        let deps = transitive_deps(pkg, &[]);
+        assert_none_present(
+            pkg,
+            &deps,
+            &[
+                "wgpu",
+                "egui",
+                "mlua",
+                "engine-script",
+                "ureq",
+                "engine-render-config",
+            ],
+            "L1 headless",
+        );
+        if l1_zero_ecs.contains(&pkg) {
+            assert_none_present(pkg, &deps, &["engine-ecs"], "L1 zero-ECS");
+        }
+    }
+
+    // `engine-ecs` Fan-Out = 1 (ONLY `engine-core` among workspace engine-* crates)
+    let ecs_deps = transitive_deps("engine-ecs", &[]);
+    let ecs_engine_deps: Vec<String> = ecs_deps
+        .iter()
+        .filter(|n| n.starts_with("engine-"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        ecs_engine_deps,
+        vec!["engine-core".to_string()],
+        "engine-ecs must stay L1 (Fan-Out = 1: only engine-core)"
+    );
+
+    // 4. All 8 L2 crates (including `engine-pipeline`!): strictly 0 engine-script, mlua, egui
+    for &pkg in &l2_crates {
+        let deps = transitive_deps(pkg, &[]);
+        assert_none_present(pkg, &deps, &["engine-script", "mlua", "egui"], "L2");
+    }
+
+    // 5. L2.5 `engine-script`: strictly 0 wgpu, egui, engine-gpu, engine-render, engine-runtime, engine-editor, engine-samples, engine-scene
+    let script_deps = transitive_deps("engine-script", &[]);
+    assert_none_present(
+        "engine-script",
+        &script_deps,
+        &[
+            "wgpu",
+            "egui",
+            "engine-gpu",
+            "engine-render",
+            "engine-runtime",
+            "engine-editor",
+            "engine-samples",
+            "engine-scene",
+        ],
+        "L2.5 script",
+    );
+
+    // 6. L3 `engine-runtime`: 0 egui in default; 0 engine-script/mlua/egui under `--no-default-features`
+    let rt_default_deps = transitive_deps("engine-runtime", &[]);
+    assert_none_present("engine-runtime", &rt_default_deps, &["egui"], "L3 runtime default");
+    let rt_noscript_deps = transitive_deps("engine-runtime", &["--no-default-features"]);
+    assert_none_present(
+        "engine-runtime --no-default-features",
+        &rt_noscript_deps,
+        &["engine-script", "mlua", "egui"],
+        "L3 runtime script-free",
+    );
+
+    // 7. L4 shipping Players & standalone Harness isolation
+    for &player in &l4_players {
+        let deps = transitive_deps(player, &[]);
+        assert_none_present(
+            player,
+            &deps,
+            &["egui", "engine-editor", "engine-samples", "ureq"],
+            "L4 Player",
+        );
+    }
+    let harness_deps = transitive_deps("splax-harness", &[]);
+    assert_none_present(
+        "splax-harness",
+        &harness_deps,
+        &["engine-editor", "splax-studio"],
+        "L4 Harness",
+    );
+
+    // 8. Checked-in `scripts/types/splax.d.luau` MUST stay synchronized with `generate_luau_type_stubs()`
     let checked_in = std::fs::read_to_string(root.join("scripts/types/splax.d.luau"))
         .expect("scripts/types/splax.d.luau must exist")
         .replace("\r\n", "\n");
@@ -464,4 +587,26 @@ fn workspace_engine_script_boundary_and_stub_sync_gate() {
         generated.trim_end(),
         "scripts/types/splax.d.luau drifted from engine_script::generate_luau_type_stubs() — re-run `splax script types`"
     );
+
+    // 9. Web shell ES module syntax gate (`templates/web_shell/luau_bridge.js`, prevents B01 regressions)
+    let bridge_js = std::fs::read(root.join("templates/web_shell/luau_bridge.js"))
+        .expect("templates/web_shell/luau_bridge.js must exist");
+    if let Ok(mut child) = Command::new("node")
+        .args(["--input-type=module", "--check"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(&bridge_js);
+        }
+        let res = child.wait_with_output().expect("wait for node --check");
+        assert!(
+            res.status.success(),
+            "templates/web_shell/luau_bridge.js failed ES module syntax check:\n{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
 }

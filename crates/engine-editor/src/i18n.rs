@@ -1150,19 +1150,63 @@ mod tests {
         false
     }
 
-    fn tokens_contain_test_ident(ts: TokenStream) -> bool {
-        for tt in ts {
-            match tt {
-                TokenTree::Ident(id) if id == "test" => return true,
-                TokenTree::Group(g) => {
-                    if tokens_contain_test_ident(g.stream()) {
-                        return true;
-                    }
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum TriBool {
+        True,
+        False,
+        Unknown,
+    }
+
+    /// Evaluate a `#[cfg(...)]` predicate under `test = false` (production builds) using 3-valued
+    /// Kleene logic so `#[cfg(test)]` and `#[cfg(all(test, ...))]` return `False` (test-only, skip),
+    /// while `#[cfg(not(test))]` and `#[cfg(any(test, target_os = "windows"))]` return `True`/`Unknown`
+    /// (reachable in production, MUST be scanned!).
+    fn eval_cfg_without_test(meta: &syn::Meta) -> TriBool {
+        match meta {
+            syn::Meta::Path(p) => {
+                if p.is_ident("test") {
+                    TriBool::False
+                } else {
+                    TriBool::Unknown
                 }
-                _ => {}
+            }
+            syn::Meta::NameValue(_) => TriBool::Unknown,
+            syn::Meta::List(list) => {
+                let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+                let Ok(nested) = list.parse_args_with(parser) else {
+                    return TriBool::Unknown;
+                };
+                if list.path.is_ident("not") {
+                    match nested.first().map(eval_cfg_without_test).unwrap_or(TriBool::Unknown) {
+                        TriBool::True => TriBool::False,
+                        TriBool::False => TriBool::True,
+                        TriBool::Unknown => TriBool::Unknown,
+                    }
+                } else if list.path.is_ident("all") {
+                    let mut all_true = true;
+                    for item in &nested {
+                        match eval_cfg_without_test(item) {
+                            TriBool::False => return TriBool::False,
+                            TriBool::Unknown => all_true = false,
+                            TriBool::True => {}
+                        }
+                    }
+                    if all_true { TriBool::True } else { TriBool::Unknown }
+                } else if list.path.is_ident("any") {
+                    let mut any_unknown = false;
+                    for item in &nested {
+                        match eval_cfg_without_test(item) {
+                            TriBool::True => return TriBool::True,
+                            TriBool::Unknown => any_unknown = true,
+                            TriBool::False => {}
+                        }
+                    }
+                    if any_unknown { TriBool::Unknown } else { TriBool::False }
+                } else {
+                    TriBool::Unknown
+                }
             }
         }
-        false
     }
 
     fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
@@ -1171,7 +1215,10 @@ mod tests {
                 return false;
             }
             match &attr.meta {
-                syn::Meta::List(list) => tokens_contain_test_ident(list.tokens.clone()),
+                syn::Meta::List(list) => list
+                    .parse_args::<syn::Meta>()
+                    .map(|inner| eval_cfg_without_test(&inner) == TriBool::False)
+                    .unwrap_or(false),
                 _ => false,
             }
         })
@@ -1907,6 +1954,28 @@ mod tests {
             orphan_keys.len(),
             orphan_keys.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
         );
+
+        // Enforce L0/L4 i18n embedding isolation: ONLY `crates/engine-editor/src/i18n.rs`
+        // and `apps/harness/src/i18n.rs` may embed `assets/i18n/` tables via include_str!/include_bytes!.
+        let mut all_workspace_rs = Vec::new();
+        collect_rs_files(&root.join("crates"), &mut all_workspace_rs);
+        collect_rs_files(&root.join("apps"), &mut all_workspace_rs);
+        for rs_path in all_workspace_rs {
+            let rel = rs_path
+                .strip_prefix(&root)
+                .unwrap_or(&rs_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == "crates/engine-editor/src/i18n.rs" || rel == "apps/harness/src/i18n.rs" {
+                continue;
+            }
+            let src = std::fs::read_to_string(&rs_path).unwrap_or_default();
+            assert!(
+                !(src.contains("assets/i18n/")
+                    && (src.contains("include_str!") || src.contains("include_bytes!"))),
+                "Non-L4 or unauthorized file '{rel}' must NOT embed assets/i18n/ JSON tables"
+            );
+        }
     }
 
     #[test]
@@ -1940,6 +2009,11 @@ mod tests {
                 }
             }
 
+            #[cfg(all(test, target_os = "windows"))]
+            fn ignored_all_test() {
+                let _ = t("missing.in.all.test");
+            }
+
             fn prod_after_mid_test() {
                 let _raw = r#"t("fake.key") tr("x", "y") #[cfg(test)]"#;
                 let _zh_prefix = "中文前缀测试"; let _a = t("common.ok") /* OK */;
@@ -1955,6 +2029,30 @@ mod tests {
         assert!(rep_ok.missing_comments.is_empty(), "{:?}", rep_ok.missing_comments);
         assert!(rep_ok.used_keys.contains("common.ok"));
         assert!(rep_ok.used_keys.contains("common.fmt"));
+
+        // M13: #[cfg(not(test))] and #[cfg(any(test, target_os = "windows"))] ARE reachable in production and MUST be scanned!
+        let cfg_prod_reachable = r#"
+            #[cfg(not(test))]
+            fn prod_only_not_test() {
+                let _ = t("missing.in.not_test") /* Missing */;
+            }
+            #[cfg(any(test, target_os = "windows"))]
+            fn prod_any_windows_or_test() {
+                let _ = t("missing.in.any_test_win") /* Missing */;
+            }
+        "#;
+        let mut rep_cfg = ScanReport::default();
+        scan_rust_source("crates/engine-editor/src/cfg_sample.rs", false, cfg_prod_reachable, &tables, &mut rep_cfg);
+        assert!(
+            rep_cfg.missing_keys.iter().any(|s| s.contains("missing.in.not_test")),
+            "M13: #[cfg(not(test))] must NOT be skipped as test code: {:?}",
+            rep_cfg.missing_keys
+        );
+        assert!(
+            rep_cfg.missing_keys.iter().any(|s| s.contains("missing.in.any_test_win")),
+            "M13: #[cfg(any(test, target_os = \"windows\"))] must NOT be skipped as test code: {:?}",
+            rep_cfg.missing_keys
+        );
 
         // 2. Catch violations: macro legacy call, empty comment, duplicate tf args, t() on template,
         //    alias import, dynamic key passed to t(), and harness referencing studio.json

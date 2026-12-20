@@ -18,6 +18,9 @@ run_exact() {
 runtime=()
 if [[ $CORE == true ]]; then
   runtime+=(scene_matrix_tests::workspace_engine_script_boundary_and_stub_sync_gate)
+  if command -v node >/dev/null 2>&1; then
+    node --test tools/ci/luau-bridge.test.mjs
+  fi
 fi
 if [[ $SCENES == true ]]; then
   runtime+=(scene_matrix_tests::all_scenes_have_matching_contents_docs

@@ -46,6 +46,26 @@ pub struct GmCommandSpec {
     pub description: &'static str,
 }
 
+impl GmCommandSpec {
+    /// Localized user-facing description from `panels.json` (`gm.cmd.*`), while keeping command
+    /// names, aliases, signatures, CVars, and URIs verbatim in English.
+    pub fn localized_description(&self) -> &'static str {
+        match self.name {
+            "showGizmos" => t("gm.cmd.show_gizmos.desc") /* Toggle runtime 3D gizmos globally or per category (axes/lights/cameras/gameplay/triggers/nav/audio/physics/skeleton/splines/volumes/debugdraw) */,
+            "tpZone" => t("gm.cmd.tp_zone.desc") /* Teleport active character to spawn or a project bookmark (res://data/character_3c_presets.ron) */,
+            "tp" => t("gm.cmd.tp.desc") /* Teleport active character to world coordinates (x y z) */,
+            "timeScale" => t("gm.cmd.time_scale.desc") /* Set Play-mode simulation time scale via CVar time.scale */,
+            "reload" => t("gm.cmd.reload.desc") /* Cleanly restart Play mode (stop_play -> enter_play) */,
+            "entities" => t("gm.cmd.entities.desc") /* Inspect active world entities (list matching names or detail a specific EntityId) */,
+            "camera" => t("gm.cmd.camera.desc") /* Inspect active camera position, target, projection, and VirtualCamera state */,
+            "triggers" => t("gm.cmd.triggers.desc") /* List active TriggerVolumeComp sensors, shapes, positions, and live overlap counts */,
+            "help" => t("gm.cmd.help.desc") /* List GM commands, active Gizmo state, and CVar passthrough usage */,
+            "clear" => t("gm.cmd.clear.desc") /* Clear GM console output log */,
+            _ => self.description,
+        }
+    }
+}
+
 /// Core generic Runtime GM command table (element/physics & 3C-tuner commands intentionally excluded).
 pub const GM_COMMANDS: &[GmCommandSpec] = &[
     GmCommandSpec {
@@ -451,7 +471,7 @@ pub fn build_gm_suggestions(
                         insert_text: "tpZone spawn".into(),
                         display_name: "tpZone spawn".into(),
                         signature: String::new(),
-                        description: "Scene Spawn Point".into(),
+                        description: t("gm.suggestion.scene_spawn_point") /* Scene Spawn Point */.into(),
                         toggle_badge: None,
                         score: sc + 5,
                     });
@@ -489,7 +509,7 @@ pub fn build_gm_suggestions(
                             insert_text: format!("{} {}", spec.name, arg),
                             display_name: format!("{} {}", spec.name, arg),
                             signature: String::new(),
-                            description: spec.description.into(),
+                            description: spec.localized_description().into(),
                             toggle_badge: None,
                             score: sc,
                         });
@@ -533,7 +553,7 @@ pub fn build_gm_suggestions(
                 insert_text,
                 display_name: spec.name.to_string(),
                 signature: spec.signature.to_string(),
-                description: spec.description.to_string(),
+                description: spec.localized_description().to_string(),
                 toggle_badge,
                 score: score + 20, // Keep primary GM commands slightly ahead of CVars on tie
             });
@@ -841,9 +861,11 @@ fn execute_gm_command_core(
                 ),
             );
             for c in GM_COMMANDS {
+                let desc = c.localized_description();
                 if let Some(ref f) = filter {
                     let hit = c.name.to_ascii_lowercase().contains(f)
                         || c.description.to_ascii_lowercase().contains(f)
+                        || desc.to_ascii_lowercase().contains(f)
                         || c.aliases.iter().any(|a| a.to_ascii_lowercase().contains(f));
                     if !hit {
                         continue;
@@ -851,7 +873,7 @@ fn execute_gm_command_core(
                 }
                 state.push_log(
                     GmLogKind::Info,
-                    format!("  {} {}  — {}", c.name, c.signature, c.description),
+                    format!("  {} {}  — {}", c.name, c.signature, desc),
                 );
             }
         }
