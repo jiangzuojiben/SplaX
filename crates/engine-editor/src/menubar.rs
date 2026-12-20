@@ -1381,7 +1381,14 @@ pub fn draw_shortcuts_modal(ctx: &egui::Context, open: &mut bool) {
                         ("F2", "Rename Selected Entity in Outliner"),
                         ("Delete", "Delete Selected Entity"),
                         ("G", "Toggle Game View (Hide/Show Gizmos)"),
-                        ("Esc", "Close Active Drawer or Modal"),
+                        ("W / E / R / X", "Move / Rotate / Scale Gizmo / Toggle Local-World"),
+                        ("Shift + WASD / QE", "Viewport Free-Fly Preview (Wheel: Speed, RMB: Look)"),
+                        ("Ctrl + W", "Raycast Snap Selected Entity to Cursor Surface"),
+                        ("Ctrl + Shift + W", "Clone & Raycast Place Selected Entity to Cursor"),
+                        ("End", "Drop Selected Entity Flush onto Surface Underneath"),
+                        ("[ / ]", "Quick Yaw Rotate Selected Entity by Step"),
+                        ("- / =", "Ground-Anchored Proportional Scale Selected Entity"),
+                        ("Esc", "Exit Active Placement Mode / Close Drawer or Modal"),
                     ] {
                         ui.label(
                             egui::RichText::new(key)

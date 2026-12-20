@@ -35,4 +35,5 @@ pub mod terrain_tools;
 pub mod theme;
 pub mod timeline;
 pub mod viewport;
+pub mod viewport_tools;
 pub mod world_settings_panel;

@@ -70,6 +70,7 @@ use crate::terrain_tools::{
 use crate::theme;
 use crate::timeline::{TimelineUiState, draw_timeline_panel};
 use crate::viewport::EditorViewport;
+use crate::viewport_tools::ViewportToolsPlugin;
 use crate::world_settings_panel::draw_world_settings_panel;
 use egui_dock::{DockArea, DockState, TabViewer};
 use engine_assets::codecs::{
@@ -246,6 +247,7 @@ pub struct EditorFrameOutput {
     pub clear_edit_anim_preview: bool,
     pub live_paint_preview_dabs: Vec<(EntityId, PaintDab, PaintStrokeStyle)>,
     pub cancel_paint_preview: bool,
+    pub suppress_spawn_auto_select: bool,
     pub launch_external_harness: bool,
     pub scene_list_actions: SceneListActions,
     pub gm_actions: GmDeferredActions,
@@ -299,6 +301,7 @@ pub struct EditorShell {
     pub import_dialog: crate::import_dialog::ImportDialogState,
     pub gm_console: GmConsoleState,
     was_playing: bool,
+    pub viewport_tools: ViewportToolsPlugin,
 }
 
 impl EditorShell {
@@ -349,6 +352,7 @@ impl EditorShell {
             import_dialog: crate::import_dialog::ImportDialogState::default(),
             gm_console: GmConsoleState::default(),
             was_playing: false,
+            viewport_tools: ViewportToolsPlugin::default(),
         }
     }
 
@@ -504,6 +508,9 @@ impl EditorShell {
     fn switch_viewport_tool_tab(&mut self, tab: ViewportToolTab, out: &mut EditorFrameOutput) {
         let was_painting = self.viewport_tool_tab == ViewportToolTab::SplatPaint;
         self.viewport_tool_tab = tab;
+        if tab != ViewportToolTab::SelectGizmo {
+            self.viewport_tools.cancel_modal();
+        }
         if was_painting && tab != ViewportToolTab::SplatPaint && self.splat_paint.is_dragging() {
             self.splat_paint.end_stroke();
             out.cancel_paint_preview = true;
@@ -607,7 +614,8 @@ impl EditorShell {
             key_x,
         ) = ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
-            let no_mod = !ctrl && !i.modifiers.alt;
+            let no_mod =
+                !ctrl && !i.modifiers.alt && !i.modifiers.shift && !i.pointer.secondary_down();
             (
                 ctrl && i.key_pressed(egui::Key::Space),
                 ctrl && i.key_pressed(egui::Key::P),
@@ -630,7 +638,9 @@ impl EditorShell {
         });
 
         if key_esc && !wants_kb {
-            if self.command_palette_open {
+            if self.viewport_tools.handle_escape() {
+                // Handled by active viewport placement modal
+            } else if self.command_palette_open {
                 self.command_palette_open = false;
                 self.command_palette_query.clear();
             } else if self.content_drawer_open {
@@ -714,12 +724,15 @@ impl EditorShell {
                 self.toggle_game_view();
             }
             if key_w {
+                self.viewport_tools.cancel_modal();
                 self.gizmos.mode = GizmoMode::Translate;
             }
             if key_e {
+                self.viewport_tools.cancel_modal();
                 self.gizmos.mode = GizmoMode::Rotate;
             }
             if key_r {
+                self.viewport_tools.cancel_modal();
                 self.gizmos.mode = GizmoMode::Scale;
             }
             if key_x {
@@ -1039,6 +1052,7 @@ impl EditorShell {
             env_panel_ui: &mut self.env_panel_ui,
             post_panel_ui: &mut self.post_panel_ui,
             project_ui: &mut self.project_ui,
+            viewport_tools: &mut self.viewport_tools,
             collapsed_nodes: &mut self.collapsed_nodes,
             checkpoint_name: &mut self.checkpoint_name,
             out: &mut out,
@@ -1532,6 +1546,7 @@ impl EditorShell {
         self.destruct_tool = DestructToolState::default();
         self.gm_console.on_exit_play();
         self.character_3c.reset_for_scene_change();
+        self.viewport_tools.reset_transient();
     }
 
     fn save_active_scene_to_path(
@@ -2334,7 +2349,8 @@ impl EditorShell {
                 self.open_scene_from_preset(name, false, device, queue, host);
                 continue;
             }
-            let auto_select = matches!(cmd, EngineCommand::SpawnEntity { .. });
+            let auto_select =
+                matches!(cmd, EngineCommand::SpawnEntity { .. }) && !out.suppress_spawn_auto_select;
             let resets_scene = matches!(
                 cmd,
                 EngineCommand::LoadPreset { .. }
@@ -2397,6 +2413,7 @@ impl EditorShell {
                     if resets_scene {
                         self.reset_scene_state();
                     } else if entering_play {
+                        self.viewport_tools.reset_transient();
                         self.splat_paint.end_stroke();
                         self.terrain_brush.mode = TerrainBrushMode::Off;
                         self.terrain_brush.end_stroke();
@@ -3306,6 +3323,7 @@ struct StudioTabViewer<'a> {
     env_panel_ui: &'a mut EnvironmentPanelState,
     post_panel_ui: &'a mut PostProcessPanelState,
     project_ui: &'a mut ProjectUiState,
+    viewport_tools: &'a mut ViewportToolsPlugin,
     collapsed_nodes: &'a mut HashSet<EntityId>,
     checkpoint_name: &'a mut String,
     out: &'a mut EditorFrameOutput,
@@ -3949,6 +3967,7 @@ impl StudioTabViewer<'_> {
         let destruct_tool_active = *self.viewport_tool_tab == ViewportToolTab::DestructTool
             && self.destruct_tool.is_active();
         let allow_translate_drag = !is_playing
+            && !self.viewport_tools.is_modal_active()
             && !splat_paint_active
             && !terrain_brush_active
             && !chem_brush_active
@@ -4024,6 +4043,38 @@ impl StudioTabViewer<'_> {
         if open_render_debugger {
             self.out.focus_tab = Some(EditorTab::RenderDebugger);
         }
+
+        let vt_out = self.viewport_tools.draw_and_interact(
+            ui,
+            resp.rect,
+            &resp,
+            &eff_cam,
+            self.host.renderer.virtual_size(),
+            self.host,
+            *self.selected_entity,
+            previewing_game_cam,
+            self.gizmos,
+            &mut self.out.commands,
+        );
+        if vt_out.request_select_gizmo_tab {
+            *self.viewport_tool_tab = ViewportToolTab::SelectGizmo;
+            self.terrain_brush.mode = TerrainBrushMode::Off;
+            self.terrain_brush.end_stroke();
+            self.chem_brush.active = false;
+            self.chem_brush.end_stroke();
+            self.destruct_tool.mode = DestructToolMode::Off;
+        }
+        if vt_out.suppress_spawn_auto_select {
+            self.out.suppress_spawn_auto_select = true;
+        }
+        if let Some(msg) = vt_out.status_message {
+            self.out.status_message_override = Some(msg);
+        }
+        let vt_modal = self.viewport_tools.is_modal_active();
+        let splat_paint_active = splat_paint_active && !vt_modal;
+        let terrain_brush_active = terrain_brush_active && !vt_modal;
+        let chem_brush_active = chem_brush_active && !vt_modal;
+        let destruct_tool_active = destruct_tool_active && !vt_modal;
 
         let splat_paint_res = if splat_paint_active {
             interact_and_draw_splat_paint(
@@ -4106,6 +4157,7 @@ impl StudioTabViewer<'_> {
         // Drag consumption suppresses LMB orbit only for active drag-sculpt/paint tools & gizmos.
         // DestructTool & Decal/Eyedropper act on click only so LMB drag continues orbiting smoothly!
         let drag_consumed = debug_overlay_consumed
+            || vt_out.consumed_pointer
             || gizmo_res.consumed_pointer
             || splat_paint_res.consumed_drag
             || (splat_paint_active && self.splat_paint.sub_tool == SplatPaintSubTool::Brush)
@@ -4114,6 +4166,9 @@ impl StudioTabViewer<'_> {
             || chem_consumed
             || chem_brush_active;
         let click_consumed = drag_consumed
+            || vt_out.active_fly
+            || vt_out.consumed_click
+            || vt_modal
             || splat_paint_res.consumed_click
             || splat_paint_active
             || destruct_res.consumed_click;
@@ -4125,14 +4180,14 @@ impl StudioTabViewer<'_> {
             let d = resp.drag_delta();
             self.host.state.camera.orbit(d.x, d.y);
         } else if !previewing_game_cam
-            && (resp.dragged_by(egui::PointerButton::Secondary)
+            && ((!vt_out.consumed_rmb_look && resp.dragged_by(egui::PointerButton::Secondary))
                 || resp.dragged_by(egui::PointerButton::Middle))
         {
             let d = resp.drag_delta();
             self.host.state.camera.pan(d.x, d.y, avail.y.max(1.0));
         }
 
-        if !previewing_game_cam && resp.hovered() {
+        if !previewing_game_cam && !vt_out.consumed_scroll && resp.hovered() {
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
             if scroll.abs() > 0.01 {
                 self.host.state.camera.zoom(scroll * 0.03);
