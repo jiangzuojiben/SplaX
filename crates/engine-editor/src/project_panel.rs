@@ -336,6 +336,7 @@ pub fn apply_project_actions(
                 let startup = proj.manifest.startup_scene.clone();
                 let name = proj.manifest.name.clone();
                 host.apply_project_context(proj);
+                crate::i18n::reload_language_from_disk(host.project.vfs.project_root());
                 if host.project.vfs.exists_res(&startup) {
                     if let Ok(doc) = SceneDoc::load_from_vfs(host.project.vfs.as_ref(), &startup) {
                         if host

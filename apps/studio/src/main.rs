@@ -113,6 +113,7 @@ impl StudioState {
             .map(|s| s.descriptor.endpoint.clone())
             .unwrap_or_default();
 
+        engine_editor::i18n::init_language_from_disk(host.project.vfs.project_root());
         let egui_ctx = egui::Context::default();
         engine_editor::fonts::install_default_fonts(&egui_ctx);
         engine_editor::theme::apply_ue5_theme(&egui_ctx);

@@ -1341,10 +1341,12 @@ dependencies = [
  "glam 0.29.3",
  "image",
  "log",
+ "proc-macro2",
  "rfd",
  "ron",
  "serde",
  "serde_json",
+ "syn 2.0.119",
  "wgpu",
 ]
 

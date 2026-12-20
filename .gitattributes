@@ -1,1 +1,2 @@
 tools/ci/*.sh text eol=lf
+assets/i18n/**/*.json text eol=lf

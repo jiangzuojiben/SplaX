@@ -6,8 +6,8 @@ pub mod layout;
 
 pub use font::{
     CachedGlyph, DEFAULT_FONT_LICENSE, DEFAULT_FONT_NAME, GLYPH_H, GLYPH_W, UiFontStyle,
-    UiGlyphAtlas, default_font_bytes, default_ui_atlas, glyph_5x7, measure_text_px,
-    measure_text_px_legacy_5x7,
+    UiGlyphAtlas, default_font_bytes, default_ui_atlas, glyph_5x7, is_valid_cjk_font_bytes,
+    measure_text_px, measure_text_px_legacy_5x7,
 };
 pub use layout::{
     ComputedUiNode, UiClickEvent, UiQuadVertex, UiRect, build_ui_quad_batch,

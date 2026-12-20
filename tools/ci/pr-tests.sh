@@ -27,6 +27,14 @@ if (( ${#runtime[@]} )); then
   run_exact engine-runtime "${runtime[@]}"
 fi
 if [[ $EDITOR == true ]]; then
-  run_exact engine-editor layout::tests::all_workspace_presets_contain_viewport_and_roundtrip_ron \
-    actor_catalog::tests::actor_catalog_templates_are_unique_and_build_cleanly
+  run_exact engine-ui font::tests::cjk_font_validator_accepts_embedded_and_rejects_invalid_bytes
+  run_exact engine-editor \
+    layout::tests::all_workspace_presets_contain_viewport_and_roundtrip_ron \
+    actor_catalog::tests::actor_catalog_templates_are_unique_and_build_cleanly \
+    i18n::tests::editor_i18n_defaults_to_zh_and_switches_live_across_core_tables \
+    i18n::tests::i18n_embedded_json_tables_are_valid_symmetric_and_collision_free \
+    i18n::tests::i18n_locale_table_integrity_gate \
+    i18n::tests::i18n_integrity_scanner_catches_ast_and_edge_cases \
+    fonts::tests::studio_font_definitions_install_smiley_sans_and_preserve_monospace_and_emoji \
+    fonts::tests::cjk_font_fallback_handles_missing_and_malformed_candidates
 fi

@@ -28,6 +28,20 @@ pub fn default_font_bytes() -> &'static [u8] {
     &[]
 }
 
+/// Validate that `bytes` parses as a TrueType/OpenType face at `face_index` and contains
+/// actual non-zero glyph mappings for representative CJK characters (`'中'`, `'文'`).
+///
+/// Pure CPU validation with zero disk I/O — safe on desktop, mobile, and WebAssembly.
+pub fn is_valid_cjk_font_bytes(bytes: &[u8], face_index: u32) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(bytes, face_index) else {
+        return false;
+    };
+    font.glyph_id('中') != GlyphId(0) && font.glyph_id('文') != GlyphId(0)
+}
+
 /// Text rasterization style selectable per `UiNode` (1A: Smooth default + CrispPixel / Legacy5x7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
@@ -511,5 +525,25 @@ pub fn measure_text_px(text: &str, scale: f32) -> [f32; 2] {
         atlas.measure_text(text, scale, UiFontStyle::Smooth)
     } else {
         measure_text_px_legacy_5x7(text, scale)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cjk_font_validator_accepts_embedded_and_rejects_invalid_bytes() {
+        let embedded = default_font_bytes();
+        assert!(
+            is_valid_cjk_font_bytes(embedded, 0),
+            "Embedded Smiley Sans TTF must pass CJK glyph validation at face 0"
+        );
+        // Out-of-range face index must fail cleanly without panic
+        assert!(!is_valid_cjk_font_bytes(embedded, 99));
+        // Empty, truncated, and random garbage inputs must fail cleanly without panic
+        assert!(!is_valid_cjk_font_bytes(&[], 0));
+        assert!(!is_valid_cjk_font_bytes(&embedded[..64.min(embedded.len())], 0));
+        assert!(!is_valid_cjk_font_bytes(b"NOT_A_VALID_FONT_FILE_HEADER_1234567890", 0));
     }
 }

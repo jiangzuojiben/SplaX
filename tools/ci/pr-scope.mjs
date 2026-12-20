@@ -6,7 +6,7 @@ const modelingGuide = 'docs/AGENT_MODELING_SKILL.md';
 const ordinaryDocs = new Set([
   'README.md', 'AGENTS.md', 'native/wwise_capi/README.md',
   'docs/API_REFERENCE.md', 'docs/ARCHITECTURE.md', 'docs/BUILD_AND_PACKAGING.md',
-  'docs/CLI_AND_DEBUGGING.md', 'docs/PR_REVIEW.md',
+  'docs/CLI_AND_DEBUGGING.md', 'docs/I18N_GUIDE.md', 'docs/PR_REVIEW.md',
   'docs/SCRIPTING_GUIDE.md',
 ]);
 
@@ -33,8 +33,12 @@ export function selectChecks(paths) {
     if (/(^|\/)Cargo\.(toml|lock)$/.test(path) ||
         /^(\.cargo|\.github|tools\/ci)\//.test(path)) {
       scenes = editor = true;
-    } else if (/^(apps\/(studio|harness)|crates\/engine-editor)\//.test(path)) {
+    } else if (/^(apps\/(studio|harness)|crates\/engine-editor)\//.test(path) ||
+        /^assets\/i18n\//.test(path)) {
       editor = true;
+    } else if (path === 'crates/engine-core/src/i18n.rs' ||
+        /^crates\/engine-ui\/(src\/font\.rs|src\/lib\.rs|assets\/)/.test(path)) {
+      scenes = editor = true;
     } else if (/^(scenes|scripts|assets|crates)\//.test(path)) {
       // Scene serialization depends on components across the engine crates.
       scenes = true;
