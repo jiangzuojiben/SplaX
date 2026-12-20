@@ -1401,8 +1401,9 @@ fn eval_camera_brain_on_world(
     dt: f32,
     external_poses: &HashMap<u64, ExternalCameraPose>,
 ) -> Option<ResolvedCameraPose> {
-    // O(1) immediate early-exit when no VirtualCameraComp exists in the scene!
+    // O(1) immediate early-exit when no VirtualCameraComp exists in the scene; clear any stale pose!
     if world.ecs.query::<&VirtualCameraComp>().iter().next().is_none() {
+        brain.clear_active_pose();
         return None;
     }
 
@@ -1421,6 +1422,7 @@ fn eval_camera_brain_on_world(
         })
         .collect();
     if virtual_cameras.is_empty() {
+        brain.clear_active_pose();
         return None;
     }
     virtual_cameras.sort_unstable_by_key(|(id, _, _)| *id);

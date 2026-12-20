@@ -482,6 +482,16 @@ impl CameraBrainRuntime {
         self.shake_time = 0.0;
     }
 
+    /// Clear any active/cached virtual camera pose and per-camera damping state
+    /// (called when no `VirtualCameraComp` is active or `CameraBrainComp` is disabled).
+    pub fn clear_active_pose(&mut self) {
+        self.active_vcam = None;
+        self.current_pose = None;
+        self.last_telemetry = None;
+        self.blend = None;
+        self.per_cam.clear();
+    }
+
     pub fn add_trauma(&mut self, amount: f32) {
         if amount.is_finite() && amount > 0.0 {
             self.trauma = (self.trauma + amount).clamp(0.0, 1.0);
@@ -540,8 +550,7 @@ impl CameraBrainRuntime {
         self.trauma = (self.trauma - brain_cfg.trauma_decay.max(0.1) * dt).max(0.0);
 
         if !brain_cfg.enabled || world.virtual_cameras.is_empty() {
-            self.per_cam.clear();
-            self.last_telemetry = None;
+            self.clear_active_pose();
             return None;
         }
 
@@ -554,7 +563,7 @@ impl CameraBrainRuntime {
         });
 
         // 1. Select highest-priority active virtual camera (or forced Sequencer/CLI camera)
-        let chosen = if let Some(fid) = self.forced_vcam {
+        let Some(chosen) = if let Some(fid) = self.forced_vcam {
             world
                 .virtual_cameras
                 .iter()
@@ -568,7 +577,10 @@ impl CameraBrainRuntime {
                 .iter()
                 .filter(|(_, _, vc)| vc.enabled)
                 .max_by(|a, b| a.2.priority.cmp(&b.2.priority).then_with(|| b.0.cmp(&a.0)))
-        })?;
+        }) else {
+            self.clear_active_pose();
+            return None;
+        };
 
         let (cam_id, cam_name, vcam) = chosen;
         if self.active_vcam != Some(*cam_id) {
