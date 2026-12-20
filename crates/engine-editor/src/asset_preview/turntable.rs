@@ -158,6 +158,7 @@ impl TurntableModel {
 
     /// Bake a Prefab `EntityBlueprint` into a turntable preview model if it produces geometry splats.
     pub fn from_blueprint(bp: &EntityBlueprint) -> Option<Self> {
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(SceneMeta::default());
         let mut clean = bp.clone();
         clean.id = None;
