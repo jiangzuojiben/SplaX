@@ -314,11 +314,16 @@ pub struct EngineHost {
     pub camera_brain: engine_cinematics::CameraBrainRuntime,
     /// Per-VCam externally supplied poses (e.g. Luau `ctx.camera.set_virtual_pose`) for `CameraBodyMode::External`.
     pub external_vcam_poses: HashMap<u64, engine_cinematics::ExternalCameraPose>,
+    /// Scene epoch + hecs entity generation metadata for `external_vcam_poses` so scene loads or
+    /// entity ID reuse can never inherit a stale pose from a prior scene/entity.
+    pub(crate) external_vcam_pose_meta: HashMap<u64, (u64, Option<u64>)>,
+    /// Shared per-display-frame atomic probe counter (`MAX_SPRING_ARM_PROBES_PER_FRAME`), reset once per display frame.
+    pub(crate) frame_probe_calls: Arc<std::sync::atomic::AtomicU32>,
     /// Optional horizontal movement basis yaw override (degrees) pushed by logic-layer cameras (`ctx.camera.set_move_basis_yaw`)
     /// so KCC WASD movement responds on the same frame as camera rotation with zero 1-frame lag.
     pub move_basis_yaw_override: Option<f32>,
-    /// Frame `dt` queued by `tick_frame` for `on_late_frame` execution in `flush_pending_gpu_state`.
-    pending_late_frame_dt: Option<f32>,
+    /// Frame `dt` queued by `tick_frame` for `on_late_frame` execution in `run_cinematics_and_vfx_stage`.
+    pub(crate) pending_late_frame_dt: Option<f32>,
     /// Frame mouse delta/wheel latched before fixed-tick `clear_edge_triggers()` so `on_late_frame`-only scripts still receive them.
     late_frame_mouse_delta: [f32; 2],
     late_frame_mouse_wheel: f32,
@@ -406,9 +411,10 @@ pub struct EngineHost {
     pub(crate) camera_shake: Option<(f32, f32, f32, f32)>,
     /// Maps Luau pre-allocated numeric `PlayingId` -> actual `AudioEngine` `PlayingId` so `ctx.audio.stop(id)` stops the exact voice.
     script_playing_id_map: HashMap<u32, engine_audio::PlayingId>,
-    /// Saved Edit-mode render settings & camera restored on `stop_play()` so Play-mode `ctx.scene.load()` never corrupts Edit state.
+    /// Saved Edit-mode render settings, camera & scene URI restored on `stop_play()` so Play-mode `ctx.scene.load()` never corrupts Edit state.
     saved_edit_settings: Option<RenderSettings>,
     saved_edit_camera: Option<OrbitCamera>,
+    saved_edit_scene_uri: Option<String>,
     /// Mutable Play-only fallback camera written by script camera actions (`entity == None`) and
     /// Play scene transitions so `state.camera` (Scene Editor camera) is never mutated during Play.
     play_fallback_camera: Option<OrbitCamera>,
@@ -870,6 +876,8 @@ impl EngineHost {
             living_fx: crate::living_fx_bridge::LivingFxRuntime::default(),
             camera_brain: engine_cinematics::CameraBrainRuntime::default(),
             external_vcam_poses: HashMap::new(),
+            external_vcam_pose_meta: HashMap::new(),
+            frame_probe_calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             move_basis_yaw_override: None,
             pending_late_frame_dt: None,
             late_frame_mouse_delta: [0.0, 0.0],
@@ -927,6 +935,7 @@ impl EngineHost {
             script_playing_id_map: HashMap::new(),
             saved_edit_settings: None,
             saved_edit_camera: None,
+            saved_edit_scene_uri: None,
             play_fallback_camera: None,
             scene_epoch: 1,
             last_viewport_size: (vw, vh),
@@ -1080,7 +1089,18 @@ impl EngineHost {
         self.enhanced_input = load_project_input_engine(&project);
         self.debug_cvars = load_project_debug_cvars(&project);
         self.cvar_snapshot_dirty = true;
+        // H06: Reset all previous project contact layers, custom providers, and cached version before binding new project.
+        self.contacts.registry.clear_all_layers();
+        self.contacts.custom_providers.clear();
+        self.contacts.reset_runtime();
+        self.last_pushed_contact_matrix_version = u64::MAX;
         self.project = project;
+        if let Err(e) = self.load_project_contact_matrix() {
+            log::warn!("[contact] Project switch contact matrix load error: {e}");
+        }
+        self.scripts
+            .set_contact_registry(Some(Arc::new(self.contacts.registry.clone())));
+        self.last_pushed_contact_matrix_version = self.contacts.registry.version();
     }
 
     /// Gameplay / HUD viewport dimensions recorded by `tick_frame`.
@@ -3334,7 +3354,10 @@ impl EngineHost {
         let mut pw = clone_play_world_initialized(&self.state.world);
         self.saved_edit_settings = Some(self.state.settings.clone());
         self.saved_edit_camera = Some(self.state.camera.clone());
+        self.saved_edit_scene_uri = Some(self.current_scene_uri.clone());
         self.play_fallback_camera = None;
+        self.frame_probe_calls
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         self.bump_scene_epoch();
         self.script_playing_id_map.clear();
         self.audio.reset_play_session();
@@ -3351,6 +3374,7 @@ impl EngineHost {
         self.start_auto_play_sequencers();
         self.scripts.reset_for_play();
         self.external_vcam_poses.clear();
+        self.external_vcam_pose_meta.clear();
         self.move_basis_yaw_override = None;
         self.pending_late_frame_dt = None;
         self.late_frame_mouse_delta = [0.0, 0.0];
@@ -3442,6 +3466,7 @@ impl EngineHost {
         self.script_playing_id_map.clear();
         self.scripts.reset_for_play();
         self.external_vcam_poses.clear();
+        self.external_vcam_pose_meta.clear();
         self.move_basis_yaw_override = None;
         self.pending_late_frame_dt = None;
         self.late_frame_mouse_delta = [0.0, 0.0];
@@ -3459,6 +3484,9 @@ impl EngineHost {
         self.living_fx.reset();
         self.camera_brain.reset();
         self.external_vcam_poses.clear();
+        self.external_vcam_pose_meta.clear();
+        self.frame_probe_calls
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         self.move_basis_yaw_override = None;
         self.pending_late_frame_dt = None;
         self.late_frame_mouse_delta = [0.0, 0.0];
@@ -3479,6 +3507,9 @@ impl EngineHost {
         }
         if let Some(cam) = self.saved_edit_camera.take() {
             self.state.camera = cam;
+        }
+        if let Some(uri) = self.saved_edit_scene_uri.take() {
+            self.current_scene_uri = uri;
         }
         self.play_fallback_camera = None;
         self.bump_scene_epoch();
@@ -4325,6 +4356,10 @@ impl EngineHost {
         // Pump M5 SPXG v2 fine-LOD pages under a strict 2.5 ms wall-clock budget.
         self.pump_spxg_v2_streams(device, queue, spxg_page_budget);
 
+        // M03: Reset the shared per-display-frame spring-arm probe quota ONCE at the start of each display frame.
+        self.frame_probe_calls
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+
         let (fixed_ticks, tick_dt) = match self.mode {
             EngineMode::Edit => {
                 if self.state.settings.animate {
@@ -4466,8 +4501,7 @@ impl EngineHost {
             delta
         };
         self.pending_cinematics_ticks = self.pending_cinematics_ticks.saturating_sub(1);
-        let _ = cam_dt;
-        self.step_sequencers_and_camera_brain(device, queue, tick_dt);
+        self.step_sequencers_and_camera_brain_split(device, queue, tick_dt, cam_dt);
     }
 
     /// Promote queued `StepSim` ticks into `pending_sim_ticks`, `pending_script_ticks`, & `pending_anim_ticks`.
@@ -4753,21 +4787,13 @@ impl EngineHost {
             drop(_probe_guard);
             self.scripts.clear_spring_arm_probe_provider();
             self.play_world = Some(pw);
-            if !late_out.camera_actions.is_empty()
-                || !late_out.debug_actions.is_empty()
-                || !late_out.dirty_instances.is_empty()
-                || !late_out.logs.is_empty()
-                || late_out.cursor_locked.is_some()
-                || late_out.cursor_relock_on_next_click.is_some()
+            // M01: Unconditionally apply ALL deferred ScriptStepOutput actions (contact_actions,
+            // scene_actions, paint_actions, etc.) so single-field outputs are never silently dropped.
+            self.apply_play_world_script_output(device, queue, &late_out);
+            ran = !late_out.camera_actions.is_empty()
                 || !late_out.sequence_actions.is_empty()
-                || !late_out.input_actions.is_empty()
-                || !late_out.audio_actions.is_empty()
-                || !late_out.vfx_actions.is_empty()
-                || late_out.structure_changed
-            {
-                self.apply_play_world_script_output(device, queue, &late_out);
-                ran = true;
-            }
+                || !late_out.dirty_instances.is_empty()
+                || late_out.structure_changed;
         }
         self.input.mouse_delta = saved_delta;
         self.input.mouse_wheel = saved_wheel;
@@ -5850,11 +5876,21 @@ impl EngineHost {
         self.pending_base_motion_delta_clear = true;
         self.scripts.clear_spring_arm_probe_provider();
         self.camera_brain.reset();
+        self.external_vcam_poses.clear();
+        self.external_vcam_pose_meta.clear();
+        self.move_basis_yaw_override = None;
+        self.pending_late_frame_dt = None;
+        self.late_frame_mouse_delta = [0.0, 0.0];
+        self.late_frame_mouse_wheel = 0.0;
+        self.frame_probe_calls
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         self.camera_clock_time = self.clock.sim_time_f64;
         self.camera_shake = None;
         self.play_spatial_cache = None;
         self.play_spatial_cache_dirty = true;
         self.pending_dropped_backlog = false;
+        self.input.clear_all();
+        self.enhanced_input.raw.clear_all();
         self.input.cursor_lock_requested = false;
         self.input.cursor_relock_on_next_click = false;
         self.input.cursor_locked = false;
@@ -5871,10 +5907,9 @@ impl EngineHost {
         if let Some(rs) = doc.render_settings {
             self.state.settings = rs;
         }
-        if let Some(cam) = doc.editor_camera {
-            // Keep Editor `state.camera` untouched during Play scene transitions!
-            self.play_fallback_camera = Some(cam);
-        }
+        // H03: Always reset Play fallback camera to the new scene's camera (or None when omitted),
+        // keeping Editor `state.camera` untouched and never inheriting Scene A's fallback camera!
+        self.play_fallback_camera = doc.editor_camera;
         self.camera_brain.reset();
         self.renderer.reset_all_viewport_histories();
         self.bump_scene_epoch();
@@ -10084,51 +10119,12 @@ impl EngineHost {
             self.schedule.metrics.script_gas_runs =
                 self.schedule.metrics.script_gas_runs.saturating_add(1);
         }
-        // Stage 3a (CPU Animation) BEFORE Stage 3b (VFX/Overlay pool growth) BEFORE Stage 3c (GPU Deformation)!
+        // Stage 3a (CPU Animation) BEFORE Stage 3b (Cinematics/LateFrame/VFX/Overlay pool growth) BEFORE Stage 3c (GPU Deformation)!
         let anim_cpu_ran = self.step_animation_cpu_stage(device, queue);
-        let queued_late_dt = self.pending_late_frame_dt.take();
-        if self.mode.is_playing()
-            && (single_tick_ran || self.pending_vfx_ticks > 0 || self.pending_cinematics_ticks > 0)
-        {
-            let vticks = self.pending_vfx_ticks.max(if single_tick_ran { 1 } else { 0 });
-            self.pending_vfx_ticks = 0;
-            let cticks = self.pending_cinematics_ticks;
-            self.pending_cinematics_ticks = 0;
-            let dt = self.pending_sim_dt;
-            let n = vticks.max(cticks);
-            for i in 0..n {
-                let late_dt = if i == 0 {
-                    queued_late_dt.unwrap_or(dt)
-                } else {
-                    dt
-                };
-                self.run_late_frame_scripts(device, queue, late_dt);
-                if i < cticks || single_tick_ran {
-                    self.step_sequencers_and_camera_brain(device, queue, dt);
-                }
-                if i < vticks {
-                    self.step_vfx_and_upload_overlay(device, queue, dt);
-                }
-            }
-            self.reconcile_camera_subframe_tail();
-        } else if matches!(self.mode, EngineMode::Play { paused: false }) {
-            // High-refresh intermediate render frame (`fixed_ticks == 0`): still run `on_late_frame`
-            // and `CameraBrain::step` at display refresh rate so free-look cameras stay 144Hz-smooth!
-            if let Some(late_dt) = queued_late_dt {
-                let ran_late = self.run_late_frame_scripts(device, queue, late_dt);
-                if ran_late {
-                    let _ = self.step_animation_cpu_stage(device, queue);
-                }
-                if ran_late || !self.external_vcam_poses.is_empty() {
-                    if let Some(pw) = self.play_world.take() {
-                        self.step_camera_brain_for_world(&pw, late_dt);
-                        self.play_world = Some(pw);
-                    }
-                }
-                self.input.mouse_delta = [0.0, 0.0];
-                self.input.mouse_wheel = 0.0;
-            }
+        if self.mode.is_playing() && single_tick_ran && self.pending_vfx_ticks == 0 {
+            self.pending_vfx_ticks = 1;
         }
+        self.run_cinematics_and_vfx_stage(device, queue);
         {
             let had_rest_copy = self.pending_rest_to_live_copy;
             let mut anim_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

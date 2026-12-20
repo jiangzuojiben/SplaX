@@ -81,6 +81,13 @@ pub const MAX_SPRING_ARM_PROBES_PER_FRAME: u32 = 16;
 /// so Luau scripts can invoke `WorldSpatialCache::probe_spring_arm_safe_center_dist` without `engine-script`
 /// ever depending on `engine-scene`!
 pub trait SpringArmProbeProvider: Send + Sync {
+    /// Optional shared per-display-frame quota counter (returns `Some(true)` if the shared frame
+    /// quota has been exceeded, `Some(false)` if admitted, or `None` to fall back to `FrameBridge`'s
+    /// local counter for standalone unit-test mocks).
+    fn try_consume_frame_quota(&self) -> Option<bool> {
+        None
+    }
+
     fn probe_spring_arm(
         &self,
         origin: [f32; 3],

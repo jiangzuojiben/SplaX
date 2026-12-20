@@ -41,11 +41,17 @@ pub struct RuntimeSpatialProbeSnapshot {
     pub cache: Arc<WorldSpatialCache>,
     pub children_map: HashMap<u64, Vec<u64>>,
     pub call_gen: u64,
-    pub calls_used: AtomicU32,
+    /// Shared per-display-frame atomic probe counter owned by `EngineHost` so `on_frame`, `on_tick`,
+    /// `on_late_frame`, Native, and Web all enforce ONE combined 16-probe display-frame budget.
+    pub calls_used: Arc<AtomicU32>,
 }
 
 impl RuntimeSpatialProbeSnapshot {
-    pub fn build(world: &GameWorld, cache: Arc<WorldSpatialCache>) -> Arc<Self> {
+    pub fn build(
+        world: &GameWorld,
+        cache: Arc<WorldSpatialCache>,
+        calls_used: Arc<AtomicU32>,
+    ) -> Arc<Self> {
         let mut children_map = HashMap::new();
         for (_, (&id, ch)) in world
             .ecs
@@ -60,7 +66,7 @@ impl RuntimeSpatialProbeSnapshot {
             cache,
             children_map,
             call_gen: NEXT_PROBE_CALL_GEN.fetch_add(1, Ordering::Relaxed),
-            calls_used: AtomicU32::new(0),
+            calls_used,
         })
     }
 
@@ -108,6 +114,11 @@ impl RuntimeSpatialProbeSnapshot {
 }
 
 impl SpringArmProbeProvider for RuntimeSpatialProbeSnapshot {
+    fn try_consume_frame_quota(&self) -> Option<bool> {
+        let prev = self.calls_used.fetch_add(1, Ordering::Relaxed);
+        Some(prev >= MAX_SPRING_ARM_PROBES_PER_FRAME)
+    }
+
     fn probe_spring_arm(
         &self,
         origin: [f32; 3],
@@ -543,6 +554,11 @@ impl EngineHost {
                     fov_y_deg,
                     roll_deg,
                 } => {
+                    let entity_gen = self
+                        .play_world
+                        .as_ref()
+                        .and_then(|pw| pw.hecs_entity(*entity))
+                        .map(|e| e.to_bits().get());
                     self.external_vcam_poses.insert(
                         entity.0,
                         ExternalCameraPose {
@@ -552,6 +568,8 @@ impl EngineHost {
                             roll_deg: *roll_deg,
                         },
                     );
+                    self.external_vcam_pose_meta
+                        .insert(entity.0, (self.scene_epoch, entity_gen));
                 }
                 ScriptCameraAction::SetMoveBasisYaw { yaw_deg } => {
                     self.move_basis_yaw_override = *yaw_deg;
@@ -603,13 +621,27 @@ impl EngineHost {
     }
 
     /// Step all active `SequencerComp`s and the Cinemachine `CameraBrainRuntime` in `play_world`
-    /// (called in the frame schedule after Animation and before Render).
+    /// using the same `dt` for both Sequencer and CameraBrain.
     pub fn step_sequencers_and_camera_brain(
         &mut self,
-        _device: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         dt: f32,
     ) {
+        self.step_sequencers_and_camera_brain_split(device, queue, dt, dt);
+    }
+
+    /// Step all active `SequencerComp`s at fixed `seq_dt` and `CameraBrainRuntime` by exact
+    /// continuous-ledger `cam_dt` so high-refresh frames (120/144/240 Hz) never double-advance
+    /// camera blend or trauma timers.
+    pub fn step_sequencers_and_camera_brain_split(
+        &mut self,
+        _device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        seq_dt: f32,
+        cam_dt: f32,
+    ) {
+        let dt = seq_dt;
         let Some(mut pw) = self.play_world.take() else {
             return;
         };
@@ -693,11 +725,12 @@ impl EngineHost {
             pw.rebuild_children_and_transforms();
             self.sync_play_world_instances_o1(queue, &pw);
             self.play_world_visuals_dirty = true;
+            self.play_spatial_cache_dirty = true;
         }
         let _ = settings_changed;
 
-        // 3. Step Cinemachine CameraBrainRuntime
-        self.step_camera_brain_for_world(&pw, dt);
+        // 3. Step Cinemachine CameraBrainRuntime by exact ledger `cam_dt`
+        self.step_camera_brain_for_world(&pw, cam_dt);
 
         self.play_world = Some(pw);
     }
@@ -1046,10 +1079,37 @@ impl EngineHost {
         world: &GameWorld,
     ) -> ProbeSnapshotGuard {
         let cache = self.ensure_play_spatial_cache(world);
-        let snap = RuntimeSpatialProbeSnapshot::build(world, cache);
+        let snap = RuntimeSpatialProbeSnapshot::build(
+            world,
+            cache,
+            Arc::clone(&self.frame_probe_calls),
+        );
         self.scripts
             .set_spring_arm_probe_provider(Some(snap.clone() as Arc<dyn SpringArmProbeProvider>));
         ProbeSnapshotGuard::install(snap)
+    }
+
+    /// Filter `external_vcam_poses` so stale poses from a previous `scene_epoch` or despawned/reused
+    /// entity generation can never leak into `CameraBrainRuntime`.
+    fn validated_external_vcam_poses(&self, world: &GameWorld) -> HashMap<u64, ExternalCameraPose> {
+        let mut out = HashMap::with_capacity(self.external_vcam_poses.len());
+        for (&eid, pose) in &self.external_vcam_poses {
+            if let Some(&(pose_epoch, pose_gen)) = self.external_vcam_pose_meta.get(&eid) {
+                if pose_epoch != self.scene_epoch {
+                    continue;
+                }
+                if let Some(expected_gen) = pose_gen {
+                    let cur_gen = world
+                        .hecs_entity(EntityId(eid))
+                        .map(|e| e.to_bits().get());
+                    if cur_gen != Some(expected_gen) {
+                        continue;
+                    }
+                }
+            }
+            out.insert(eid, pose.clone());
+        }
+        out
     }
 
     /// Step `CameraBrainRuntime` against `world` (collecting active `VirtualCameraComp`s,
@@ -1059,11 +1119,12 @@ impl EngineHost {
         world: &GameWorld,
         dt: f32,
     ) -> Option<ResolvedCameraPose> {
+        let valid_poses = self.validated_external_vcam_poses(world);
         eval_camera_brain_on_world(
             &mut self.camera_brain,
             world,
             dt,
-            &self.external_vcam_poses,
+            &valid_poses,
         )
     }
 
@@ -1071,7 +1132,8 @@ impl EngineHost {
     /// `self.camera_brain`. Used by Studio's `RunTime` window and `preview_game_camera` in Edit mode.
     pub fn evaluate_camera_brain_preview(&self, world: &GameWorld) -> Option<ResolvedCameraPose> {
         let mut transient = CameraBrainRuntime::default();
-        eval_camera_brain_on_world(&mut transient, world, 0.0, &self.external_vcam_poses)
+        let valid_poses = self.validated_external_vcam_poses(world);
+        eval_camera_brain_on_world(&mut transient, world, 0.0, &valid_poses)
     }
 
     /// Return the latest generic `CameraDebugTelemetry` recorded by `CameraBrainRuntime`.

@@ -673,32 +673,40 @@ pub(crate) fn attach_sdk_apis(
                         return Ok(Value::Nil);
                     };
                     let provider_opt = {
-                        let mut br = b.borrow_mut();
-                        if br.spring_arm_probe_calls
-                            >= crate::snapshot::MAX_SPRING_ARM_PROBES_PER_FRAME
-                        {
-                            if br.spring_arm_probe_calls
-                                == crate::snapshot::MAX_SPRING_ARM_PROBES_PER_FRAME
-                            {
-                                br.spring_arm_probe_calls += 1;
-                                let src = br.current_source_label.clone();
-                                br.logs.push(crate::commands::ScriptLogEntry {
-                                    level: crate::commands::ScriptLogLevel::Warn,
-                                    source: src,
-                                    message: format!(
-                                        "ctx.world.probe_spring_arm quota exceeded (max {} per frame)",
-                                        crate::snapshot::MAX_SPRING_ARM_PROBES_PER_FRAME
-                                    ),
-                                });
-                            }
-                            return Ok(Value::Nil);
-                        }
-                        br.spring_arm_probe_calls += 1;
+                        let br = b.borrow();
                         br.spring_arm_probe.clone()
                     };
                     let Some(provider) = provider_opt else {
                         return Ok(Value::Nil);
                     };
+                    let quota_exceeded = match provider.try_consume_frame_quota() {
+                        Some(exceeded) => exceeded,
+                        None => {
+                            let mut br = b.borrow_mut();
+                            let prev = br.spring_arm_probe_calls;
+                            br.spring_arm_probe_calls = prev.saturating_add(1);
+                            prev >= crate::snapshot::MAX_SPRING_ARM_PROBES_PER_FRAME
+                        }
+                    };
+                    if quota_exceeded {
+                        let mut br = b.borrow_mut();
+                        if br.spring_arm_probe_calls
+                            <= crate::snapshot::MAX_SPRING_ARM_PROBES_PER_FRAME
+                        {
+                            br.spring_arm_probe_calls =
+                                crate::snapshot::MAX_SPRING_ARM_PROBES_PER_FRAME + 1;
+                            let src = br.current_source_label.clone();
+                            br.logs.push(crate::commands::ScriptLogEntry {
+                                level: crate::commands::ScriptLogLevel::Warn,
+                                source: src,
+                                message: format!(
+                                    "ctx.world.probe_spring_arm quota exceeded (max {} per frame)",
+                                    crate::snapshot::MAX_SPRING_ARM_PROBES_PER_FRAME
+                                ),
+                            });
+                        }
+                        return Ok(Value::Nil);
+                    }
                     match provider.probe_spring_arm(
                         origin,
                         dir,

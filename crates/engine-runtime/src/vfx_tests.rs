@@ -302,6 +302,7 @@ return M
     let mut manifest = ProjectManifest::default();
     manifest.name = "VfxContactTest".into();
     manifest.startup_scene = "res://scenes/vfx_showcase.ron".into();
+    manifest.vfx.use_starter_contact_matrix = true;
     manifest.save_ron(&tmp_dir.join("splax.project.ron")).unwrap();
 
     // 4. Boot EngineHost with project VFS

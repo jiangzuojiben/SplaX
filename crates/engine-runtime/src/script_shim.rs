@@ -58,6 +58,10 @@ mod null_backend {
     pub const MAX_SPRING_ARM_PROBES_PER_FRAME: u32 = 16;
 
     pub trait SpringArmProbeProvider: Send + Sync {
+        fn try_consume_frame_quota(&self) -> Option<bool> {
+            None
+        }
+
         fn probe_spring_arm(
             &self,
             origin: [f32; 3],

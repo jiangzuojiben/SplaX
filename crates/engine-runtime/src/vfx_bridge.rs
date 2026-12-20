@@ -274,9 +274,10 @@ impl EngineHost {
         }
     }
 
-    /// Real-time frame stage (`Animation -> Sequencer/CameraBrain -> VfxRuntime -> Physics -> Render`)
-    /// executed by `EngineSchedule::run_gpu_frame_stages` so Studio & Player advance VFX particles,
-    /// lightning bolts, micro-debris, and Level Sequencers identically to headless `flush_pending_gpu_state`!
+    /// Real-time frame stage (`Animation -> Sequencer/LateFrame/CameraBrain -> VfxRuntime -> Physics -> Render`)
+    /// executed by `EngineSchedule::run_gpu_frame_stages`, Studio `begin_render_frame`, hidden viewports,
+    /// and headless `flush_pending_gpu_state` so all paths execute `on_late_frame`, `CameraBrain`, Sequencers,
+    /// and VFX identically without double-advancing camera time.
     pub(crate) fn run_cinematics_and_vfx_stage(
         &mut self,
         device: &wgpu::Device,
@@ -284,6 +285,7 @@ impl EngineHost {
     ) {
         if !self.mode.is_playing() {
             self.pending_vfx_ticks = 0;
+            self.pending_late_frame_dt = None;
             self.step_edit_preview_vfx_and_upload(device, queue, 1.0 / 60.0);
             return;
         }
@@ -292,31 +294,55 @@ impl EngineHost {
         let rem_cin = self.pending_cinematics_ticks;
         self.pending_cinematics_ticks = 0;
         let dt = self.pending_sim_dt;
+        let queued_late_dt = self.pending_late_frame_dt.take();
         if ticks > 0 || rem_cin > 0 {
             let max_n = ticks.max(rem_cin);
             for i in 0..max_n {
                 if i < rem_cin {
-                    self.step_sequencers_and_camera_brain(device, queue, dt);
+                    let step_end = (self.clock.sim_time_f64
+                        - ((rem_cin - 1 - i) as f64) * (dt as f64))
+                        .max(0.0);
+                    let cam_dt = (step_end - self.camera_clock_time).max(0.0) as f32;
+                    if step_end > self.camera_clock_time {
+                        self.camera_clock_time = step_end;
+                    }
+                    self.step_sequencers_and_camera_brain_split(device, queue, dt, cam_dt);
                 }
                 if i < ticks {
                     self.step_vfx_cpu_only(dt);
                 }
             }
-            // Top up remaining sub-tick accumulator tail for camera ledger before render (144Hz/240Hz smooth curve).
-            self.reconcile_camera_subframe_tail();
-            // Upload unified live overlay ONCE per frame after advancing all fixed ticks
-            self.upload_unified_play_overlay(device, queue);
-        } else {
-            self.reconcile_camera_subframe_tail();
-            if !self.vfx.instances.is_empty()
-                || !self.vfx.system_instances.is_empty()
-                || self.vfx.particle_count() > 0
-                || self.vfx.lightning_bolt_count() > 0
-                || self.vfx.contact_mark_count() > 0
-            {
-                // Keep live overlay synced even on paused/render-only frames after RPC spawns
-                self.upload_unified_play_overlay(device, queue);
+        }
+        // Run post-KCC / post-CPU-anim `on_late_frame` once per rendered Play frame before final CameraBrain resolve.
+        if matches!(self.mode, crate::host::EngineMode::Play { paused: false }) {
+            if let Some(late_dt) = queued_late_dt {
+                let ran_late = self.run_late_frame_scripts(device, queue, late_dt);
+                if ran_late {
+                    let _ = self.step_animation_cpu_stage(device, queue);
+                }
+                if ran_late || !self.external_vcam_poses.is_empty() {
+                    if let Some(pw) = self.play_world.take() {
+                        // Refresh CameraBrain with 0.0 dt so freshly posted ExternalCameraPoses take effect
+                        // immediately without double-advancing camera blend/trauma timers.
+                        let _ = self.step_camera_brain_for_world(&pw, 0.0);
+                        self.play_world = Some(pw);
+                    }
+                }
+                self.input.mouse_delta = [0.0, 0.0];
+                self.input.mouse_wheel = 0.0;
             }
+        }
+        // Top up remaining sub-tick accumulator tail for camera ledger before render (120/144/240 Hz smooth curve).
+        self.reconcile_camera_subframe_tail();
+        if ticks > 0
+            || rem_cin > 0
+            || !self.vfx.instances.is_empty()
+            || !self.vfx.system_instances.is_empty()
+            || self.vfx.particle_count() > 0
+            || self.vfx.lightning_bolt_count() > 0
+            || self.vfx.contact_mark_count() > 0
+        {
+            self.upload_unified_play_overlay(device, queue);
         }
     }
 

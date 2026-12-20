@@ -391,7 +391,21 @@ fn req04_contact_rpc_reload_errors_and_resolve_surface() {
         "engine.contact_reload on malformed RON must return Err, got {err_bad:?}"
     );
 
-    // Resolve surface via RPC on metallic PixelMaterialComp -> "metal"
+    // Blank project without metallic fallback resolves metallic PixelMaterialComp to default "stone"
+    let resolved_blank = host
+        .handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.contact_resolve_surface",
+            json!({ "pos": [0.0, 0.0, 0.0], "entity": metal_ent.0 }),
+        )
+        .expect("engine.contact_resolve_surface blank");
+    assert_eq!(resolved_blank["material"].as_str(), Some("stone"));
+
+    // Opting in to starter contact matrix enables data-driven metallic >= 0.65 -> "metal"
+    host.project.manifest.vfx.use_starter_contact_matrix = true;
+    host.load_project_contact_matrix()
+        .expect("load starter contact matrix");
     let resolved = host
         .handle_rpc(
             &gpu.device,
@@ -1042,4 +1056,284 @@ return M
     assert!(!host.pool.use_live);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// 7. Audit regression suite covering:
+///    - H01: normal render path (`begin_render_frame` + `end_render_frame`) executes `on_late_frame` without `flush_pending_gpu_state`
+///    - M01: late-frame single-field `contact_actions` output is never silently dropped
+///    - H02: runtime scripts cannot unmount or mutate persistent `engine_default`/`project` layers; Stop restores verbatim
+///    - H03 + M09: Play scene transition clears `external_vcam_poses`, `move_basis_yaw_override`, and `play_fallback_camera`;
+///      `stop_play()` restores Edit `current_scene_uri`
+///    - H06: `apply_project_context` clears previous project's contact matrix cleanly
+///    - M02: 60Hz vs 120Hz camera blend & trauma advancement match 1.0x wall time (zero double-stepping)
+///    - M03: `probe_spring_arm` 16/frame quota is shared across `on_frame` + `on_tick` + `on_late_frame` in one display frame
+#[test]
+fn req04_audit_late_frame_normal_render_isolation_quota_and_clock_parity() {
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splax_audit_group2_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("scenes")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("scripts")).unwrap();
+
+    // Two scenes with matching entity IDs; Scene B intentionally has NO editor_camera!
+    let mut world_a = GameWorld::new(engine_ecs::world::SceneMeta::default());
+    let vcam_a = world_a.spawn_blueprint(
+        EntityBlueprint {
+            name: "VCamA".into(),
+            transform: Transform {
+                pos: [0.0, 2.0, 5.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "virtual_camera",
+            &engine_cinematics::VirtualCameraComp {
+                priority: 20,
+                body: engine_cinematics::CameraBodyMode::External,
+                ..Default::default()
+            },
+        ),
+    );
+    let mut doc_a = SceneDoc::from_world(&world_a);
+    let mut cam_a = engine_core::camera::OrbitCamera::new_isometric();
+    cam_a.target = glam::Vec3::new(9.0, 1.0, -4.0);
+    doc_a.editor_camera = Some(cam_a);
+    doc_a.save_ron(&tmp_dir.join("scenes/a.ron")).unwrap();
+
+    let mut world_b = GameWorld::new(engine_ecs::world::SceneMeta::default());
+    let _vcam_b = world_b.spawn_blueprint(
+        EntityBlueprint {
+            name: "VCamB".into(),
+            transform: Transform {
+                pos: [0.0, 2.0, 5.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "virtual_camera",
+            &engine_cinematics::VirtualCameraComp {
+                priority: 20,
+                body: engine_cinematics::CameraBodyMode::External,
+                ..Default::default()
+            },
+        ),
+    );
+    let mut doc_b = SceneDoc::from_world(&world_b);
+    doc_b.editor_camera = None;
+    doc_b.save_ron(&tmp_dir.join("scenes/b.ron")).unwrap();
+
+    let mut manifest = engine_vfs::manifest::ProjectManifest::default();
+    manifest.name = "AuditGroup2A".into();
+    manifest.startup_scene = "res://scenes/a.ron".into();
+    manifest.vfx.use_starter_contact_matrix = true;
+    manifest.scripts.autoloads = vec!["autoload_audit".into()];
+    manifest.save_ron(&tmp_dir.join("splax.project.ron")).unwrap();
+
+    std::fs::write(
+        tmp_dir.join("scripts/autoload_audit.luau"),
+        format!(
+            r#"
+local M = {{}}
+local step_idx = 0
+function M.on_physics_tick(ctx, self, dt)
+    -- Consume 10 probes in on_physics_tick
+    for i = 1, 10 do
+        ctx.world.probe_spring_arm({{0, 2, 0}}, {{0, 0, 1}}, 5.0, 0.2, {{ collision_mask = 1 }})
+    end
+end
+function M.on_late_frame(ctx, self, dt)
+    step_idx = step_idx + 1
+    -- Consume 10 more probes in on_late_frame -> combined 20 > 16 display-frame cap!
+    for i = 1, 10 do
+        ctx.world.probe_spring_arm({{0, 2, 0}}, {{0, 0, 1}}, 5.0, 0.2, {{ collision_mask = 1 }})
+    end
+    -- M01: on step 1, emit ONLY a contact action (no camera/log/transform outputs)
+    if step_idx == 1 then
+        ctx.contact.set_surface_parent("runtime_probe", "mud_x", "ground")
+        return
+    end
+    -- H01 + H02: emit move_basis_yaw + external pose AND attempt forbidden unmount/mutate of engine_default
+    ctx.camera.set_move_basis_yaw(33.0)
+    ctx.camera.set_virtual_pose({}, {{1.0, 3.0, 7.0}}, {{0.0, 1.0, 0.0}}, 55.0, 0.0)
+    ctx.contact.unmount_matrix("engine_default")
+    ctx.contact.set_surface_parent("engine_default", "evil_a", "evil_b")
+end
+return M
+"#,
+            vcam_a.0
+        ),
+    )
+    .unwrap();
+
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        128,
+        96,
+        project,
+        None,
+    );
+    assert_eq!(host.contacts.registry.total_active_rules(), 7);
+    assert_eq!(host.current_scene_uri, "res://scenes/a.ron");
+
+    host.enter_play();
+
+    // Frame 1 via NORMAL render path (`begin_render_frame` + `end_render_frame`, NO `flush_pending_gpu_state`!)
+    // Exercises H01 (normal render runs on_late_frame), M01 (contact-only output applied), and M03 (shared 16-probe quota).
+    host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 128, 96);
+    {
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("audit_frame1"),
+            });
+        let frame = host.begin_render_frame(&gpu.device, &gpu.queue, crate::host::AnchorViewportPolicy::Primary);
+        host.end_render_frame(&mut enc, frame);
+        gpu.queue.submit(Some(enc.finish()));
+    }
+    assert_eq!(
+        host.contacts
+            .registry
+            .effective_hierarchy()
+            .parents
+            .get("mud_x")
+            .map(|s| s.as_str()),
+        Some("ground"),
+        "M01 + H01: normal render path must execute late-frame contact-only output"
+    );
+    assert!(
+        host.scripts
+            .logs
+            .iter()
+            .any(|l| l.message.contains("probe_spring_arm quota exceeded")),
+        "M03: combined 10 (on_frame) + 10 (on_late_frame) probes in one display frame must trigger 16-probe quota"
+    );
+
+    // Frame 2 via NORMAL render path: H01 sets move_basis_yaw=33 & external pose; H02 blocks engine_default mutation!
+    host.move_basis_yaw_override = None;
+    host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 128, 96);
+    {
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("audit_frame2"),
+            });
+        let frame = host.begin_render_frame(&gpu.device, &gpu.queue, crate::host::AnchorViewportPolicy::Primary);
+        host.end_render_frame(&mut enc, frame);
+        gpu.queue.submit(Some(enc.finish()));
+    }
+    assert_eq!(
+        host.move_basis_yaw_override,
+        Some(33.0),
+        "H01: normal render path must invoke on_late_frame without flush_pending_gpu_state"
+    );
+    assert_eq!(
+        host.contacts.registry.total_active_rules(),
+        7,
+        "H02: runtime script must NOT be able to unmount persistent engine_default"
+    );
+    assert!(
+        host.contacts
+            .registry
+            .effective_hierarchy()
+            .parents
+            .get("evil_a")
+            .is_none(),
+        "H02: runtime script must NOT mutate engine_default surface_parents"
+    );
+
+    // H03 + M09: Play transition to Scene B (which has no editor_camera) clears camera state; Stop restores Edit URI
+    host.transition_play_scene(&gpu.device, &gpu.queue, "res://scenes/b.ron")
+        .expect("transition to b.ron");
+    assert!(
+        host.external_vcam_poses.is_empty(),
+        "H03: transition_play_scene must clear external_vcam_poses"
+    );
+    assert!(
+        host.move_basis_yaw_override.is_none(),
+        "H03: transition_play_scene must clear move_basis_yaw_override"
+    );
+    assert_eq!(host.current_scene_uri, "res://scenes/b.ron");
+
+    host.stop_play();
+    assert_eq!(
+        host.current_scene_uri, "res://scenes/a.ron",
+        "M09: stop_play must restore Edit current_scene_uri"
+    );
+    assert_eq!(
+        host.contacts.registry.total_active_rules(),
+        7,
+        "H02: persistent engine_default rules remain intact after stop_play"
+    );
+    assert!(
+        host.contacts
+            .registry
+            .effective_hierarchy()
+            .parents
+            .get("mud_x")
+            .is_none(),
+        "H02: runtime overlay layer cleared cleanly on stop_play"
+    );
+
+    // H06: Switching to Project B (blank contact matrix) must NOT inherit Project A's 7 rules!
+    let tmp_dir_b = std::env::temp_dir().join(format!(
+        "splax_audit_group2_projb_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir_b);
+    std::fs::create_dir_all(&tmp_dir_b).unwrap();
+    let mut manifest_b = engine_vfs::manifest::ProjectManifest::default();
+    manifest_b.name = "AuditGroup2B".into();
+    manifest_b.vfx.use_starter_contact_matrix = false;
+    manifest_b.save_ron(&tmp_dir_b.join("splax.project.ron")).unwrap();
+    let project_b = ProjectContext::open_dir(&tmp_dir_b).unwrap();
+    host.apply_project_context(project_b);
+    assert_eq!(
+        host.contacts.registry.total_active_rules(),
+        0,
+        "H06: switching to blank Project B must clear Project A's contact matrix rules"
+    );
+
+    // M02: 60Hz vs 120Hz camera trauma decay parity over exact 0.5s wall time (zero double-stepping!)
+    let mut run_trauma_after_half_sec = |hz: u32| -> f32 {
+        host.enter_play();
+        host.camera_brain.add_trauma(1.0);
+        let dt = 1.0 / (hz as f32);
+        let frames = hz / 2;
+        for _ in 0..frames {
+            host.tick_frame(&gpu.device, &gpu.queue, dt, 128, 96);
+            let mut enc = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("audit_hz"),
+                });
+            let frame = host.begin_render_frame(&gpu.device, &gpu.queue, crate::host::AnchorViewportPolicy::Primary);
+            host.end_render_frame(&mut enc, frame);
+            gpu.queue.submit(Some(enc.finish()));
+        }
+        let trauma = host.camera_brain.trauma;
+        host.stop_play();
+        trauma
+    };
+    let t60 = run_trauma_after_half_sec(60);
+    let t120 = run_trauma_after_half_sec(120);
+    assert!(
+        (t60 - t120).abs() < 0.03,
+        "M02: 60Hz ({t60}) and 120Hz ({t120}) camera trauma decay must match wall time without double-stepping"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::remove_dir_all(&tmp_dir_b);
 }
