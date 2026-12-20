@@ -36,6 +36,7 @@ use engine_wind::{WindFieldComp, WindMotorComp};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ActorCategory {
     Basic,
+    Whitebox,
     ProceduralWorld,
     Lights,
     Volumes,
@@ -48,6 +49,7 @@ pub enum ActorCategory {
 impl ActorCategory {
     pub const ALL: &'static [ActorCategory] = &[
         ActorCategory::Basic,
+        ActorCategory::Whitebox,
         ActorCategory::ProceduralWorld,
         ActorCategory::Lights,
         ActorCategory::Volumes,
@@ -60,6 +62,7 @@ impl ActorCategory {
     pub fn label(self) -> &'static str {
         match self {
             Self::Basic => "Basic & Shapes",
+            Self::Whitebox => "Whitebox",
             Self::ProceduralWorld => "Nature, Arch & Cables",
             Self::Lights => "Lights & Sky",
             Self::Volumes => "Volumes & Weather",
@@ -73,6 +76,7 @@ impl ActorCategory {
     pub fn icon(self) -> IconKind {
         match self {
             Self::Basic => IconKind::Cube,
+            Self::Whitebox => IconKind::Grid,
             Self::ProceduralWorld => IconKind::Terrain,
             Self::Lights => IconKind::Light,
             Self::Volumes => IconKind::Volume,
@@ -86,6 +90,7 @@ impl ActorCategory {
     pub fn color(self) -> Color32 {
         match self {
             Self::Basic => theme::CAT_MESH,
+            Self::Whitebox => Color32::from_rgb(205, 212, 224),
             Self::ProceduralWorld => theme::CAT_TERRAIN,
             Self::Lights => theme::CAT_LIGHT,
             Self::Volumes => theme::CAT_TERRAIN,
@@ -104,6 +109,92 @@ pub struct ActorTemplate {
     pub icon: IconKind,
     pub tooltip: &'static str,
     pub build: fn(usize, Option<EntityId>) -> EntityBlueprint,
+}
+
+impl ActorTemplate {
+    /// Case-insensitive search predicate matching template label, stable ID, category label, or tooltip.
+    /// Expects `needle_lower` to already be trimmed and lowercased.
+    pub fn matches_query(&self, needle_lower: &str) -> bool {
+        if needle_lower.is_empty() {
+            return true;
+        }
+        self.label.to_ascii_lowercase().contains(needle_lower)
+            || self.id.to_ascii_lowercase().contains(needle_lower)
+            || self
+                .category
+                .label()
+                .to_ascii_lowercase()
+                .contains(needle_lower)
+            || self.tooltip.to_ascii_lowercase().contains(needle_lower)
+    }
+}
+
+/// Find a spawnable `ActorTemplate` by its stable ASCII ID.
+pub fn find_actor_template(id: &str) -> Option<&'static ActorTemplate> {
+    actor_catalog().iter().find(|tmpl| tmpl.id == id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_whitebox_sdf(
+    name: String,
+    parent: Option<EntityId>,
+    extra_tags: &[&str],
+    transform: Transform,
+    shape: SdfShape,
+    res_override: f32,
+    color: [u8; 3],
+    roughness: f32,
+) -> EntityBlueprint {
+    let mut tags = Vec::with_capacity(1 + extra_tags.len());
+    tags.push("whitebox".to_string());
+    for &t in extra_tags {
+        tags.push(t.to_string());
+    }
+    EntityBlueprint {
+        name,
+        parent,
+        tags,
+        transform,
+        ..Default::default()
+    }
+    .with_comp(
+        "sdf",
+        &ProceduralSdfComp {
+            shape,
+            op: CsgOp::Union,
+            res_override: Some(res_override),
+            ..Default::default()
+        },
+    )
+    .with_comp(
+        "material",
+        &PixelMaterialComp {
+            color,
+            roughness,
+            footprint: FootprintShape::HardDisc,
+            ..Default::default()
+        },
+    )
+}
+
+fn build_whitebox_arch(
+    name: String,
+    parent: Option<EntityId>,
+    extra_tags: &[&str],
+    arch: ArchBuildComp,
+) -> EntityBlueprint {
+    let mut tags = Vec::with_capacity(1 + extra_tags.len());
+    tags.push("whitebox".to_string());
+    for &t in extra_tags {
+        tags.push(t.to_string());
+    }
+    EntityBlueprint {
+        name,
+        parent,
+        tags,
+        ..Default::default()
+    }
+    .with_comp("arch_build", &arch)
 }
 
 /// Complete catalog of spawnable Studio Actors (all 28 legacy actors + Spline/VFX/VCam/Sequencer).
@@ -273,6 +364,229 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
                     ..Default::default()
                 })
                 .with_comp("material", &PixelMaterialComp { color: [118, 178, 245], ..Default::default() })
+            },
+        },
+        // ── Whitebox / Level Blockout Primitives (Neutral Greybox + Scale Reference) ──
+        ActorTemplate {
+            id: "wb_floor",
+            label: "Whitebox Floor (10x10m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Grid,
+            tooltip: "10m x 10m neutral greybox floor slab for level blockout",
+            build: |n, parent| {
+                build_whitebox_sdf(
+                    format!("WB_Floor_{}", n + 1),
+                    parent,
+                    &["ground"],
+                    Transform { pos: [0.0, -0.2, 0.0], ..Default::default() },
+                    SdfShape::RoundBox { half_extents: [5.0, 0.2, 5.0], radius: 0.02 },
+                    0.20,
+                    [176, 181, 190],
+                    0.88,
+                )
+            },
+        },
+        ActorTemplate {
+            id: "wb_wall",
+            label: "Whitebox Wall (6x3m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "6m wide x 3m tall greybox wall segment",
+            build: |n, parent| {
+                build_whitebox_sdf(
+                    format!("WB_Wall_{}", n + 1),
+                    parent,
+                    &["wall"],
+                    Transform { pos: [0.0, 1.5, 0.0], ..Default::default() },
+                    SdfShape::RoundBox { half_extents: [3.0, 1.5, 0.2], radius: 0.02 },
+                    0.14,
+                    [194, 198, 206],
+                    0.85,
+                )
+            },
+        },
+        ActorTemplate {
+            id: "wb_block",
+            label: "Whitebox Block (2x2x2m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "2m x 2m x 2m greybox massing cube",
+            build: |n, parent| {
+                build_whitebox_sdf(
+                    format!("WB_Block_{}", n + 1),
+                    parent,
+                    &["block"],
+                    Transform { pos: [0.0, 1.0, 0.0], ..Default::default() },
+                    SdfShape::RoundBox { half_extents: [1.0, 1.0, 1.0], radius: 0.03 },
+                    0.12,
+                    [204, 208, 214],
+                    0.82,
+                )
+            },
+        },
+        ActorTemplate {
+            id: "wb_platform",
+            label: "Whitebox Platform (4x4m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Grid,
+            tooltip: "4m x 4m elevated greybox platform",
+            build: |n, parent| {
+                build_whitebox_sdf(
+                    format!("WB_Platform_{}", n + 1),
+                    parent,
+                    &["platform"],
+                    Transform { pos: [0.0, 1.75, 0.0], ..Default::default() },
+                    SdfShape::RoundBox { half_extents: [2.0, 0.25, 2.0], radius: 0.02 },
+                    0.14,
+                    [164, 178, 198],
+                    0.84,
+                )
+            },
+        },
+        ActorTemplate {
+            id: "wb_ramp",
+            label: "Whitebox Ramp (Slope)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "Tilted 20-degree greybox ramp slab for traversal testing",
+            build: |n, parent| {
+                build_whitebox_sdf(
+                    format!("WB_Ramp_{}", n + 1),
+                    parent,
+                    &["ramp"],
+                    Transform {
+                        pos: [0.0, 0.8, 0.0],
+                        rot_deg: [20.0, 0.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    SdfShape::RoundBox { half_extents: [1.25, 0.16, 2.4], radius: 0.02 },
+                    0.12,
+                    [152, 188, 176],
+                    0.82,
+                )
+            },
+        },
+        ActorTemplate {
+            id: "wb_stairs",
+            label: "Whitebox Stairs",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Grid,
+            tooltip: "Neutral greybox parametric staircase for elevation metrics",
+            build: |n, parent| {
+                build_whitebox_arch(
+                    format!("WB_Stairs_{}", n + 1),
+                    parent,
+                    &["stairs"],
+                    ArchBuildComp {
+                        kind: ArchKind::Stairs,
+                        width: 2.2,
+                        height: 2.4,
+                        depth: 3.2,
+                        segments: 10,
+                        primary_color: [186, 192, 200],
+                        trim_color: [148, 156, 168],
+                        ..Default::default()
+                    },
+                )
+            },
+        },
+        ActorTemplate {
+            id: "wb_arch",
+            label: "Whitebox Doorway / Arch",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "Neutral greybox archway / doorway framing block",
+            build: |n, parent| {
+                build_whitebox_arch(
+                    format!("WB_Arch_{}", n + 1),
+                    parent,
+                    &["doorway"],
+                    ArchBuildComp {
+                        kind: ArchKind::Arch,
+                        width: 3.2,
+                        height: 3.4,
+                        depth: 0.65,
+                        primary_color: [192, 196, 204],
+                        trim_color: [158, 164, 176],
+                        ..Default::default()
+                    },
+                )
+            },
+        },
+        ActorTemplate {
+            id: "wb_pillar",
+            label: "Whitebox Pillar (4m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "0.7m x 4m cylindrical greybox support column",
+            build: |n, parent| {
+                build_whitebox_sdf(
+                    format!("WB_Pillar_{}", n + 1),
+                    parent,
+                    &["pillar"],
+                    Transform { pos: [0.0, 2.0, 0.0], ..Default::default() },
+                    SdfShape::Cylinder { radius: 0.35, half_height: 2.0 },
+                    0.10,
+                    [188, 192, 200],
+                    0.84,
+                )
+            },
+        },
+        ActorTemplate {
+            id: "wb_cover",
+            label: "Whitebox Cover (Waist-High)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Cube,
+            tooltip: "2.2m x 1.2m waist-high greybox combat cover block",
+            build: |n, parent| {
+                build_whitebox_sdf(
+                    format!("WB_Cover_{}", n + 1),
+                    parent,
+                    &["cover"],
+                    Transform { pos: [0.0, 0.6, 0.0], ..Default::default() },
+                    SdfShape::RoundBox { half_extents: [1.1, 0.6, 0.3], radius: 0.04 },
+                    0.09,
+                    [212, 184, 132],
+                    0.82,
+                )
+            },
+        },
+        ActorTemplate {
+            id: "wb_bridge",
+            label: "Whitebox Bridge (8m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Grid,
+            tooltip: "8m x 2.5m greybox walkway bridge spanning gaps",
+            build: |n, parent| {
+                build_whitebox_sdf(
+                    format!("WB_Bridge_{}", n + 1),
+                    parent,
+                    &["bridge"],
+                    Transform { pos: [0.0, 1.5, 0.0], ..Default::default() },
+                    SdfShape::RoundBox { half_extents: [4.0, 0.18, 1.25], radius: 0.02 },
+                    0.16,
+                    [172, 182, 194],
+                    0.85,
+                )
+            },
+        },
+        ActorTemplate {
+            id: "wb_human_ref",
+            label: "Scale Reference Dummy (1.8m)",
+            category: ActorCategory::Whitebox,
+            icon: IconKind::Character,
+            tooltip: "High-contrast 1.8m human scale reference capsule",
+            build: |n, parent| {
+                build_whitebox_sdf(
+                    format!("WB_ScaleRef_1.8m_{}", n + 1),
+                    parent,
+                    &["reference", "scale_ref"],
+                    Transform { pos: [0.0, 0.9, 0.0], ..Default::default() },
+                    SdfShape::Capsule { radius: 0.24, half_height: 0.66 },
+                    0.08,
+                    [236, 134, 52],
+                    0.65,
+                )
             },
         },
         // ── Nature, Arch & Cables (Phase 3 Procedural Generators) ──
@@ -1717,16 +2031,28 @@ mod tests {
     #[test]
     fn actor_catalog_templates_are_unique_and_build_cleanly() {
         let cat = actor_catalog();
-        assert!(cat.len() >= 30);
+        assert_eq!(ActorCategory::ALL.len(), 9);
+        assert_eq!(ActorCategory::ALL[1], ActorCategory::Whitebox);
+        assert_eq!(cat.len(), 78);
+
         let mut ids = HashSet::new();
         for t in cat {
             assert!(ids.insert(t.id), "duplicate actor template id '{}'", t.id);
+            assert!(
+                !t.id.starts_with("elem_"),
+                "legacy elemental template '{}' must not exist in catalog",
+                t.id
+            );
             let bp = (t.build)(1, None);
             assert!(!bp.name.trim().is_empty());
+            assert!(
+                !bp.components.contains_key("elemental")
+                    && !bp.components.contains_key("element_brush"),
+                "template '{}' must not carry legacy elemental components",
+                t.id
+            );
         }
-        let tp = cat
-            .iter()
-            .find(|t| t.id == "third_person_camera")
+        let tp = find_actor_template("third_person_camera")
             .expect("third_person_camera preset must exist in actor_catalog");
         let bp = (tp.build)(0, None);
         let vc: VirtualCameraComp = bp
@@ -1737,5 +2063,76 @@ mod tests {
             .get_comp("script")
             .expect("third_person_camera must carry ScriptComp");
         assert_eq!(sc.script_path, "camera/third_person_orbit.luau");
+    }
+
+    #[test]
+    fn whitebox_category_contains_eleven_tagged_blockout_presets() {
+        let expected_ids = [
+            "wb_floor",
+            "wb_wall",
+            "wb_block",
+            "wb_platform",
+            "wb_ramp",
+            "wb_stairs",
+            "wb_arch",
+            "wb_pillar",
+            "wb_cover",
+            "wb_bridge",
+            "wb_human_ref",
+        ];
+        let wb_templates: Vec<&ActorTemplate> = actor_catalog()
+            .iter()
+            .filter(|t| t.category == ActorCategory::Whitebox)
+            .collect();
+        assert_eq!(wb_templates.len(), expected_ids.len());
+
+        for &id in &expected_ids {
+            let tmpl = find_actor_template(id)
+                .unwrap_or_else(|| panic!("missing whitebox template '{id}'"));
+            assert_eq!(tmpl.category, ActorCategory::Whitebox);
+            let bp = (tmpl.build)(0, None);
+            assert!(
+                bp.tags.iter().any(|tag| tag == "whitebox"),
+                "whitebox template '{id}' must carry the 'whitebox' tag"
+            );
+            let has_geom =
+                bp.components.contains_key("sdf") || bp.components.contains_key("arch_build");
+            assert!(
+                has_geom,
+                "whitebox template '{id}' must include sdf or arch_build geometry"
+            );
+        }
+
+        let ramp = (find_actor_template("wb_ramp").unwrap().build)(0, None);
+        assert!((ramp.transform.rot_deg[0] - 20.0).abs() < 1e-4);
+
+        let stairs = (find_actor_template("wb_stairs").unwrap().build)(0, None);
+        let arch_stairs: ArchBuildComp = stairs
+            .get_comp("arch_build")
+            .expect("wb_stairs must carry ArchBuildComp");
+        assert_eq!(arch_stairs.kind, ArchKind::Stairs);
+        assert_eq!(arch_stairs.segments, 10);
+
+        let dummy = (find_actor_template("wb_human_ref").unwrap().build)(0, None);
+        let sdf: ProceduralSdfComp = dummy
+            .get_comp("sdf")
+            .expect("wb_human_ref must carry ProceduralSdfComp");
+        assert!(matches!(sdf.shape, SdfShape::Capsule { .. }));
+    }
+
+    #[test]
+    fn find_actor_template_and_matches_query_work_consistently() {
+        assert!(find_actor_template("nonexistent_actor_id").is_none());
+        let floor = find_actor_template("wb_floor").expect("wb_floor exists");
+        assert!(floor.matches_query(""));
+        assert!(floor.matches_query("wb_floor"));
+        assert!(floor.matches_query("whitebox"));
+        assert!(floor.matches_query("floor"));
+        assert!(floor.matches_query("greybox"));
+        assert!(!floor.matches_query("audio"));
+
+        let ramp = find_actor_template("wb_ramp").expect("wb_ramp exists");
+        assert!(ramp.matches_query("slope"));
+        assert!(ramp.matches_query("20-degree"));
     }
 }

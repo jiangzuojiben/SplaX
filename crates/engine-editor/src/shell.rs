@@ -37,11 +37,14 @@ use crate::menubar::{
     draw_shortcuts_modal, spawn_background_splax_build,
 };
 use crate::outliner::{
-    OutlinerUiState, draw_place_actors_panel, draw_world_outliner, make_attach_script_patch,
+    OutlinerUiState, draw_world_outliner, make_attach_script_patch,
 };
 use crate::paint_tool::{
     SplatPaintInteractionOut, SplatPaintSubTool, SplatPaintToolState, draw_splat_paint_toolbar,
     interact_and_draw_splat_paint,
+};
+use crate::place_actors::{
+    PlaceActorsUiState, draw_place_actors_panel, handle_viewport_template_drop,
 };
 use crate::post_process_panel::{PostProcessPanelState, draw_post_process_panel};
 use crate::project_3c_config::Project3CConfigStore;
@@ -272,6 +275,7 @@ pub struct EditorShell {
     pub destruct_tool: DestructToolState,
     pub inspector_ui: InspectorUiState,
     pub outliner_ui: OutlinerUiState,
+    pub place_actors_ui: PlaceActorsUiState,
     pub scene_workspace: SceneWorkspaceManager,
     pub scene_list_ui: SceneListUiState,
     pub content_browser: ContentBrowserState,
@@ -325,6 +329,7 @@ impl EditorShell {
             destruct_tool: DestructToolState::default(),
             inspector_ui: InspectorUiState::default(),
             outliner_ui: OutlinerUiState::default(),
+            place_actors_ui: PlaceActorsUiState::default(),
             scene_workspace: SceneWorkspaceManager::new(),
             scene_list_ui: SceneListUiState::default(),
             content_browser: ContentBrowserState::default(),
@@ -794,6 +799,9 @@ impl EditorShell {
 
         // Detect Play -> Edit exit cleanly (covers Toolbar Stop, Menu Stop, RPC Stop, or scene reload)
         let is_playing_now = host.mode.is_playing();
+        if self.was_playing != is_playing_now {
+            self.place_actors_ui.reset_transient_state();
+        }
         if self.was_playing && !is_playing_now {
             self.gm_console.on_exit_play();
             self.gizmos.on_exit_play(&mut host.debug_cvars);
@@ -1052,6 +1060,7 @@ impl EditorShell {
             destruct_tool: &mut self.destruct_tool,
             inspector_ui: &mut self.inspector_ui,
             outliner_ui: &mut self.outliner_ui,
+            place_actors_ui: &mut self.place_actors_ui,
             scene_list_ui: &mut self.scene_list_ui,
             open_scenes: &open_scenes,
             active_dirty,
@@ -1542,11 +1551,16 @@ impl EditorShell {
             out.confirmed_import = Some(confirmed);
         }
 
-        // Clear Content Browser drag payload at end of frame once pointer is released
+        // Clear Content Browser & Place Actors drag payloads at end of frame once pointer is released
         if self.content_browser.dragged_asset_uri.is_some()
             && !ctx.input(|i| i.pointer.any_down())
         {
             self.content_browser.dragged_asset_uri = None;
+        }
+        if self.place_actors_ui.dragging_template_id.is_some()
+            && !ctx.input(|i| i.pointer.any_down())
+        {
+            self.place_actors_ui.dragging_template_id = None;
         }
 
         out
@@ -1556,6 +1570,7 @@ impl EditorShell {
     pub fn reset_scene_state(&mut self) {
         self.selected_entity = None;
         self.outliner_ui.reset_transient_state();
+        self.place_actors_ui.reset_transient_state();
         self.collapsed_nodes.clear();
         self.viewport_tool_tab = ViewportToolTab::SelectGizmo;
         self.timeline_ui = TimelineUiState::default();
@@ -3323,6 +3338,7 @@ struct StudioTabViewer<'a> {
     destruct_tool: &'a mut DestructToolState,
     inspector_ui: &'a mut InspectorUiState,
     outliner_ui: &'a mut OutlinerUiState,
+    place_actors_ui: &'a mut PlaceActorsUiState,
     scene_list_ui: &'a mut SceneListUiState,
     open_scenes: &'a [OpenSceneSummary],
     active_dirty: bool,
@@ -4382,6 +4398,22 @@ transform: Transform {
                     }
                 }
             }
+
+            // ── Drag-and-Drop from Place Actors into 3D Viewport (raycast surface-snapped) ──
+            let grid_snap = self.gizmos.snap.enabled.then_some(self.gizmos.snap.grid_step);
+            if let Some(msg) = handle_viewport_template_drop(
+                ui,
+                resp.rect,
+                self.host,
+                *self.selected_entity,
+                self.place_actors_ui,
+                &mut self.viewport_tools.level_tools,
+                grid_snap,
+                self.host.renderer.virtual_size(),
+                &mut self.out.commands,
+            ) {
+                self.out.status_message_override = Some(msg);
+            }
         }
     }
 
@@ -4721,13 +4753,38 @@ transform: Transform {
     }
 
     fn ui_place_actors(&mut self, ui: &mut egui::Ui) {
-        draw_place_actors_panel(
+        let actions = draw_place_actors_panel(
             ui,
             self.host,
             *self.selected_entity,
-            self.outliner_ui,
+            self.place_actors_ui,
+            self.viewport_tools.level_tools.active_place_template_id,
             &mut self.out.commands,
         );
+        if let Some(tmpl_id) = actions.select_stamp_template {
+            self.viewport_tools.level_tools.set_stamp_template(tmpl_id);
+            *self.viewport_tool_tab = ViewportToolTab::SelectGizmo;
+            self.terrain_brush.mode = TerrainBrushMode::Off;
+            self.terrain_brush.end_stroke();
+            self.chem_brush.active = false;
+            self.chem_brush.end_stroke();
+            self.destruct_tool.mode = DestructToolMode::Off;
+            if let Some(tmpl) = crate::actor_catalog::find_actor_template(tmpl_id) {
+                self.out.status_message_override = Some(format!(
+                    "Ray Stamp Brush set to '{}' — click in Viewport to place (RMB / Esc to exit)",
+                    tmpl.label
+                ));
+            }
+        } else if actions.clear_stamp_template {
+            self.viewport_tools
+                .level_tools
+                .select_entity_stamp_source(*self.selected_entity);
+            self.viewport_tools.cancel_modal();
+            self.out.status_message_override = Some("Cleared Ray Stamp brush".to_string());
+        }
+        if let Some(msg) = actions.status_message {
+            self.out.status_message_override = Some(msg);
+        }
     }
 
     fn ui_content_browser(&mut self, ui: &mut egui::Ui) {
@@ -5047,6 +5104,7 @@ mod tests {
         shell.outliner_ui.multi_selected.push(stale);
         shell.outliner_ui.renaming = Some((stale, "OldName".into()));
         shell.outliner_ui.dragged_entity = Some(stale);
+        shell.place_actors_ui.dragging_template_id = Some("wb_floor");
         shell.collapsed_nodes.insert(stale);
 
         shell.reset_scene_state();
@@ -5055,6 +5113,7 @@ mod tests {
         assert!(shell.outliner_ui.multi_selected.is_empty());
         assert!(shell.outliner_ui.renaming.is_none());
         assert!(shell.outliner_ui.dragged_entity.is_none());
+        assert!(shell.place_actors_ui.dragging_template_id.is_none());
         assert!(shell.collapsed_nodes.is_empty());
     }
 }

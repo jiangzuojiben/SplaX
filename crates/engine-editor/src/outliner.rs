@@ -109,8 +109,6 @@ pub struct OutlinerUiState {
     pub search: String,
     pub filter: OutlinerTypeFilter,
     pub renaming: Option<(EntityId, String)>,
-    pub place_category: Option<ActorCategory>,
-    pub place_search: String,
     pub quick_add_search: String,
     /// Multi-selection set (`Ctrl`/`Shift`-click) for batch CSG Boolean grouping & operations.
     pub multi_selected: Vec<EntityId>,
@@ -131,8 +129,6 @@ impl Default for OutlinerUiState {
             search: String::new(),
             filter: OutlinerTypeFilter::All,
             renaming: None,
-            place_category: None,
-            place_search: String::new(),
             quick_add_search: String::new(),
             multi_selected: Vec::new(),
             dragged_entity: None,
@@ -1739,10 +1735,7 @@ pub fn draw_quick_add_actor_menu_contents(
             if !needle.is_empty() {
                 let mut hits = 0usize;
                 for t in catalog {
-                    if t.label.to_ascii_lowercase().contains(&needle)
-                        || t.id.contains(&needle)
-                        || t.category.label().to_ascii_lowercase().contains(&needle)
-                    {
+                    if t.matches_query(&needle) {
                         hits += 1;
                         if draw_actor_menu_row(ui, t.icon, t.category.color(), t.label, t.tooltip) {
                             let bp = (t.build)(entity_count, selected_entity);
@@ -1794,71 +1787,6 @@ fn draw_actor_menu_row(
         theme::TEXT_PRIMARY,
     );
     resp.on_hover_text(tooltip).clicked()
-}
-
-/// Draw the dockable UE5 `Place Actors` panel (left category tabs + searchable actor list).
-pub fn draw_place_actors_panel(
-    ui: &mut Ui,
-    host: &EngineHost,
-    selected_entity: Option<EntityId>,
-    state: &mut OutlinerUiState,
-    commands_out: &mut Vec<(EngineCommand, Option<String>)>,
-) {
-    let is_playing = host.mode.is_playing();
-    let entity_count = host.active_world().entity_count();
-
-    ui.horizontal(|ui| {
-        draw_inline_icon(ui, 13.0, IconKind::Search, theme::TEXT_MUTED);
-        ui.add(
-            egui::TextEdit::singleline(&mut state.place_search)
-                .desired_width(ui.available_width() - 24.0)
-                .hint_text("Search Place Actors..."),
-        );
-    });
-    ui.separator();
-
-    ui.add_enabled_ui(!is_playing, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(state.place_category.is_none(), "All")
-                .clicked()
-            {
-                state.place_category = None;
-            }
-            for &cat in ActorCategory::ALL {
-                if ui
-                    .selectable_label(state.place_category == Some(cat), cat.label())
-                    .clicked()
-                {
-                    state.place_category = Some(cat);
-                }
-            }
-        });
-        ui.separator();
-
-        let needle = state.place_search.trim().to_ascii_lowercase();
-        egui::ScrollArea::vertical()
-            .id_salt("place_actors_scroll")
-            .show(ui, |ui| {
-                for t in actor_catalog() {
-                    if let Some(cat) = state.place_category {
-                        if t.category != cat {
-                            continue;
-                        }
-                    }
-                    if !needle.is_empty()
-                        && !t.label.to_ascii_lowercase().contains(&needle)
-                        && !t.id.contains(&needle)
-                    {
-                        continue;
-                    }
-                    if draw_actor_menu_row(ui, t.icon, t.category.color(), t.label, t.tooltip) {
-                        let bp = (t.build)(entity_count, selected_entity);
-                        commands_out.push((EngineCommand::SpawnEntity { blueprint: bp }, None));
-                    }
-                }
-            });
-    });
 }
 
 /// Build an entity patch attaching a `res://scripts/...luau` URI cleanly as `ScriptComp`.

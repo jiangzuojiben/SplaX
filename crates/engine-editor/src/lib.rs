@@ -21,6 +21,7 @@ pub mod living_world_tools;
 pub mod menubar;
 pub mod outliner;
 pub mod paint_tool;
+pub mod place_actors;
 pub mod post_process_panel;
 pub mod profile_canvas;
 pub mod project_3c_config;

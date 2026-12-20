@@ -4,7 +4,7 @@
 //! Deliberately decoupled from `egui` and GPU resources so every transform and
 //! `CommandBus` Undo/Redo path can be verified deterministically in unit tests.
 
-use crate::actor_catalog::{ActorTemplate, actor_catalog};
+use crate::actor_catalog::ActorTemplate;
 use engine_assets::asset_server::AssetServer;
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
@@ -167,7 +167,7 @@ pub struct SurfaceHit {
 
 /// Find a `Place Actors` template by its stable ASCII ID.
 pub fn find_actor_template(id: &str) -> Option<&'static ActorTemplate> {
-    actor_catalog().iter().find(|tmpl| tmpl.id == id)
+    crate::actor_catalog::find_actor_template(id)
 }
 
 /// Cast a ray from `camera` through normalized screen UV `(u, v)` (`aspect = width / height`)
