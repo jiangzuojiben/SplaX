@@ -8,8 +8,9 @@ use crate::host::EngineHost;
 use engine_chemistry::EnvironmentFieldComp;
 use engine_contact::{
     ContactEvent, ContactMarkTier, ContactMatrixAsset, ContactMatrixRegistry, ContactResponsePlan,
-    ContactRule, LAYER_PROJECT, LAYER_RUNTIME, PRIORITY_PROJECT, PRIORITY_RUNTIME,
-    SurfaceMaterialComp, SurfaceProvider, SurfaceQueryResult, SurfaceSource, TrailChannelSpec,
+    ContactRule, LAYER_ENGINE_DEFAULT, LAYER_PROJECT, LAYER_RUNTIME, PRIORITY_ENGINE_DEFAULT,
+    PRIORITY_PROJECT, PRIORITY_RUNTIME, SurfaceMaterialComp, SurfaceProvider, SurfaceQueryResult,
+    SurfaceSource, TrailChannelSpec,
 };
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{EffectiveActive, EntityId, GlobalTransform};
@@ -68,7 +69,9 @@ pub struct ContactRuntime {
 impl Default for ContactRuntime {
     fn default() -> Self {
         Self {
-            registry: ContactMatrixRegistry::new_with_defaults(),
+            // Blank projects start clean (zero hardcoded gameplay audio/VFX rules).
+            // Projects opt in via `splax.project.ron` (`vfx.contact_matrix` or `vfx.use_starter_contact_matrix`).
+            registry: ContactMatrixRegistry::new_empty(),
             custom_providers: Vec::new(),
             pending_script_events: Vec::new(),
             active_dispatch_chain_depth: 0,
@@ -97,7 +100,7 @@ impl ContactRuntime {
 
 /// Unified physical surface material resolver across the ECS world (zero `Vec::collect()+sort()`!):
 /// `CustomProvider` -> `EnvironmentFieldComp (frost/moisture/oil)` -> `SurfaceMaterialComp`
-/// -> `DestructibleVoxelComp` -> `PixelMaterialComp (surface_material / metallic >= 0.65)`
+/// -> `DestructibleVoxelComp` -> `PixelMaterialComp (explicit surface_material or optional data-driven metallic fallback)`
 /// -> `TerrainComp (water / BiomeLayer)` -> `"stone"`.
 ///
 /// Selects the deterministic minimum `EntityId` when multiple chemistry fields or terrains exist.
@@ -106,6 +109,18 @@ pub fn resolve_world_surface_material_detailed(
     custom_providers: &[Arc<dyn SurfaceProvider>],
     entity_opt: Option<EntityId>,
     world_pos: Vec3,
+) -> SurfaceQueryResult {
+    resolve_world_surface_material_with_fallback(world, custom_providers, entity_opt, world_pos, None)
+}
+
+/// Variant of `resolve_world_surface_material_detailed` accepting an optional data-driven
+/// `(metallic_threshold, surface_name)` fallback configured by the active `ContactMatrixRegistry`.
+pub fn resolve_world_surface_material_with_fallback(
+    world: &GameWorld,
+    custom_providers: &[Arc<dyn SurfaceProvider>],
+    entity_opt: Option<EntityId>,
+    world_pos: Vec3,
+    metallic_fallback: Option<(f32, &str)>,
 ) -> SurfaceQueryResult {
     // 0. Custom pluggable SurfaceProviders
     for prov in custom_providers {
@@ -197,11 +212,13 @@ pub fn resolve_world_surface_material_detailed(
                         };
                     }
                 }
-                if pm.metallic >= 0.65 {
-                    return SurfaceQueryResult {
-                        material: "metal".into(),
-                        source: SurfaceSource::PixelMaterial,
-                    };
+                if let Some((thr, surf)) = metallic_fallback {
+                    if pm.metallic >= thr {
+                        return SurfaceQueryResult {
+                            material: surf.to_string(),
+                            source: SurfaceSource::PixelMaterial,
+                        };
+                    }
                 }
             }
         }
@@ -249,12 +266,27 @@ pub fn resolve_world_surface_material(
 }
 
 impl EngineHost {
-    /// Load (or reload) the project `.contacts.ron` declared in `splax.project.ron` into the
-    /// `project` layer (`PRIORITY_PROJECT = 100`, overlaid on `engine_default`).
-    /// Returns an explicit `Err` when reading or parsing fails (so RPC `engine.contact_reload` surfaces errors).
+    /// Load (or reload) the project contact matrix configuration declared in `splax.project.ron`:
+    /// - `vfx.use_starter_contact_matrix` controls mounting/unmounting the opt-in `engine_default` starter preset.
+    /// - `vfx.contact_matrix` mounts/reloads the `project` layer (`PRIORITY_PROJECT = 100`).
+    /// Always clears any stale `project` layer before loading so a failed or missing matrix in project B
+    /// can never silently inherit project A's rules.
     pub fn load_project_contact_matrix(&mut self) -> Result<usize, String> {
+        if self.project.manifest.vfx.use_starter_contact_matrix {
+            self.contacts.registry.mount_layer(
+                LAYER_ENGINE_DEFAULT,
+                PRIORITY_ENGINE_DEFAULT,
+                false,
+                ContactMatrixAsset::default_gameplay_matrix(),
+            );
+        } else {
+            self.contacts.registry.unmount_layer(LAYER_ENGINE_DEFAULT);
+        }
+
+        // Always drop stale project layer first (prevents inheriting previous project's rules on error/absence).
+        self.contacts.registry.unmount_layer(LAYER_PROJECT);
+
         let Some(ref mat_uri) = self.project.manifest.vfx.contact_matrix.clone() else {
-            self.contacts.registry.unmount_layer(LAYER_PROJECT);
             return Ok(self.contacts.registry.total_active_rules());
         };
         let src = self
@@ -276,11 +308,12 @@ impl EngineHost {
         world_pos: Vec3,
         entity: Option<EntityId>,
     ) -> SurfaceQueryResult {
-        resolve_world_surface_material_detailed(
+        resolve_world_surface_material_with_fallback(
             self.active_world(),
             &self.contacts.custom_providers,
             entity,
             world_pos,
+            self.contacts.registry.metallic_fallback(),
         )
     }
 
@@ -369,21 +402,29 @@ impl EngineHost {
         };
 
         // Auto-resolve omitted surface tags strictly from the explicit target `world`!
+        let metallic_fb = self
+            .contacts
+            .registry
+            .metallic_fallback()
+            .map(|(thr, surf)| (thr, surf.to_string()));
+        let metallic_fb_ref = metallic_fb.as_ref().map(|(thr, s)| (*thr, s.as_str()));
         if ev.surface_a.trim().is_empty() {
-            ev.surface_a = resolve_world_surface_material_detailed(
+            ev.surface_a = resolve_world_surface_material_with_fallback(
                 world,
                 &self.contacts.custom_providers,
                 ev.entity_a.map(EntityId),
                 pos,
+                metallic_fb_ref,
             )
             .material;
         }
         if ev.surface_b.trim().is_empty() {
-            ev.surface_b = resolve_world_surface_material_detailed(
+            ev.surface_b = resolve_world_surface_material_with_fallback(
                 world,
                 &self.contacts.custom_providers,
                 ev.entity_b.map(EntityId),
                 pos - normal * 0.08,
+                metallic_fb_ref,
             )
             .material;
         }
@@ -428,12 +469,12 @@ impl EngineHost {
                         TrailChannelSpec::Press => TrailChannel::Press,
                         TrailChannelSpec::Ripple => TrailChannel::Ripple,
                         TrailChannelSpec::Auto => {
-                            if plan.surface_b == "water" {
-                                TrailChannel::Ripple
-                            } else if plan.surface_b == "grass" {
-                                TrailChannel::Press
-                            } else {
-                                TrailChannel::Print
+                            match self.contacts.registry.resolve_trail_channel(&plan.surface_b) {
+                                TrailChannelSpec::Press => TrailChannel::Press,
+                                TrailChannelSpec::Ripple => TrailChannel::Ripple,
+                                TrailChannelSpec::Print | TrailChannelSpec::Auto => {
+                                    TrailChannel::Print
+                                }
                             }
                         }
                     };
@@ -659,9 +700,13 @@ impl EngineHost {
                 } => match self.project.vfs.read_res_string(uri) {
                     Ok(src) => match ContactMatrixAsset::from_ron(&src) {
                         Ok(asset) => {
-                            self.contacts
-                                .registry
-                                .mount_layer(layer.clone(), *priority, true, asset);
+                            if let Err(err) = self.contacts.registry.try_mount_runtime_layer(
+                                layer,
+                                *priority,
+                                asset,
+                            ) {
+                                log::warn!("[contact] {err}");
+                            }
                         }
                         Err(e) => {
                             log::warn!("[contact] Failed to parse matrix '{uri}': {e}");
@@ -676,15 +721,18 @@ impl EngineHost {
                     asset,
                     priority,
                 } => {
-                    self.contacts.registry.mount_layer(
-                        layer.clone(),
+                    if let Err(err) = self.contacts.registry.try_mount_runtime_layer(
+                        layer,
                         *priority,
-                        true,
                         asset.clone(),
-                    );
+                    ) {
+                        log::warn!("[contact] {err}");
+                    }
                 }
                 ScriptContactAction::UnmountMatrix { layer } => {
-                    self.contacts.registry.unmount_layer(layer);
+                    if let Err(err) = self.contacts.registry.try_unmount_runtime_layer(layer) {
+                        log::warn!("[contact] {err}");
+                    }
                 }
                 ScriptContactAction::SetRule {
                     layer,
@@ -692,18 +740,22 @@ impl EngineHost {
                     priority,
                 } => {
                     let eff_layer = if layer.trim().is_empty() {
-                        LAYER_RUNTIME.to_string()
+                        LAYER_RUNTIME
                     } else {
-                        layer.clone()
+                        layer.as_str()
                     };
                     let eff_prio = if *priority == 0 && eff_layer == LAYER_RUNTIME {
                         PRIORITY_RUNTIME
                     } else {
                         *priority
                     };
-                    self.contacts
-                        .registry
-                        .upsert_rule(eff_layer, eff_prio, true, rule.clone());
+                    if let Err(err) = self.contacts.registry.try_upsert_runtime_rule(
+                        eff_layer,
+                        eff_prio,
+                        rule.clone(),
+                    ) {
+                        log::warn!("[contact] {err}");
+                    }
                 }
                 ScriptContactAction::SetSurfaceParent {
                     layer,
@@ -712,22 +764,23 @@ impl EngineHost {
                     priority,
                 } => {
                     let eff_layer = if layer.trim().is_empty() {
-                        LAYER_RUNTIME.to_string()
+                        LAYER_RUNTIME
                     } else {
-                        layer.clone()
+                        layer.as_str()
                     };
                     let eff_prio = if *priority == 0 && eff_layer == LAYER_RUNTIME {
                         PRIORITY_RUNTIME
                     } else {
                         *priority
                     };
-                    self.contacts.registry.set_surface_parent(
+                    if let Err(err) = self.contacts.registry.try_set_runtime_surface_parent(
                         eff_layer,
                         eff_prio,
-                        true,
                         child.clone(),
                         parent.clone(),
-                    );
+                    ) {
+                        log::warn!("[contact] {err}");
+                    }
                 }
             }
         }

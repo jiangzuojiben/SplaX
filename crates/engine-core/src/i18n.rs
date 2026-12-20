@@ -9,7 +9,6 @@
 //! - Deterministic single-pass `{name}` template renderer (`{{` / `}}` literal brace escapes) and
 //!   placeholder extractor shared across Studio, Harness, and CI integrity gates.
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
@@ -26,7 +25,8 @@ static ACTIVE_LANG: AtomicU8 = AtomicU8::new(LANG_UNINITIALIZED);
 static LANG_IO_LOCK: Mutex<()> = Mutex::new(());
 
 /// Supported SplaX Studio & Agent Harness display languages.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum UiLanguage {
     /// Simplified Chinese (default).

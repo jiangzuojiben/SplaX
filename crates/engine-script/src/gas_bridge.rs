@@ -222,6 +222,7 @@ pub struct FrameBridge {
     pub skeleton_views: HashMap<EntityId, SkeletonReadView>,
     pub surface_materials: HashMap<EntityId, String>,
     pub pixel_surface_materials: HashMap<EntityId, String>,
+    pub pixel_metallics: HashMap<EntityId, f32>,
     pub contact_registry: Option<std::sync::Arc<engine_contact::ContactMatrixRegistry>>,
     pub terrains: Vec<(EntityId, Mat4, TerrainComp)>,
     pub chem_fields: Vec<(EntityId, EnvironmentFieldComp)>,
@@ -339,6 +340,7 @@ impl FrameBridge {
         let mut skeleton_views = HashMap::new();
         let mut surface_materials = HashMap::new();
         let mut pixel_surface_materials = HashMap::new();
+        let mut pixel_metallics = HashMap::new();
         let mut terrains = Vec::new();
         let mut chem_fields = Vec::new();
         let mut destruct_snapshots = HashMap::new();
@@ -449,8 +451,8 @@ impl FrameBridge {
                         continue;
                     }
                 }
-                if pm.metallic >= 0.65 {
-                    pixel_surface_materials.insert(id, "metal".into());
+                if pm.metallic.is_finite() && pm.metallic > 0.0 {
+                    pixel_metallics.insert(id, pm.metallic);
                 }
             }
         }
@@ -685,6 +687,7 @@ impl FrameBridge {
             skeleton_views,
             surface_materials,
             pixel_surface_materials,
+            pixel_metallics,
             contact_registry: None,
             terrains,
             chem_fields,
@@ -792,6 +795,16 @@ impl FrameBridge {
             if let Some(mat) = self.pixel_surface_materials.get(&eid) {
                 if !mat.is_empty() {
                     return mat.clone();
+                }
+            }
+            if let (Some(&metallic), Some((thr, surf))) = (
+                self.pixel_metallics.get(&eid),
+                self.contact_registry
+                    .as_deref()
+                    .and_then(|reg| reg.metallic_fallback()),
+            ) {
+                if metallic >= thr {
+                    return surf.to_string();
                 }
             }
         }

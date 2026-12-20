@@ -1,5 +1,4 @@
 use glam::Vec3;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_LOCAL_LIGHTS: usize = 1024;
@@ -16,7 +15,8 @@ pub enum LocalLightKind {
 }
 
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AreaLightShape {
     #[default]
@@ -26,7 +26,8 @@ pub enum AreaLightShape {
 }
 
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AreaLightShadowMode {
     #[default]

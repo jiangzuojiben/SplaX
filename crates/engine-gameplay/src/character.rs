@@ -278,12 +278,10 @@ pub struct CharacterStepInput {
     pub jump_pressed: bool,
     pub jump_held: bool,
     pub sprint: bool,
-    /// GAS `MoveSpeed` multiplier (1.0 = baseline).
+    /// GAS `MoveSpeed` multiplier (1.0 = baseline, already combined with any data-driven slow tags).
     pub gas_speed_mult: f32,
-    /// True if GAS holds `State.Debuff.Stun` or `State.Movement.Rooted`.
+    /// True if GAS holds any configured immobile tag.
     pub gas_movement_blocked: bool,
-    /// True if GAS holds `State.Debuff.Frozen`.
-    pub gas_frozen: bool,
     /// Root entity ID to exclude from collision queries (prevents self/child collision).
     pub ignore_entity_id: Option<u64>,
 }
@@ -298,7 +296,6 @@ impl Default for CharacterStepInput {
             sprint: false,
             gas_speed_mult: 1.0,
             gas_movement_blocked: false,
-            gas_frozen: false,
             ignore_entity_id: None,
         }
     }
@@ -397,8 +394,7 @@ pub fn step_character_controller(
     let gas_mult = if input.gas_movement_blocked {
         0.0
     } else {
-        let base = safe_f32(input.gas_speed_mult, 1.0).clamp(0.0, 4.0);
-        if input.gas_frozen { base * 0.45 } else { base }
+        safe_f32(input.gas_speed_mult, 1.0).clamp(0.0, 4.0)
     };
     let sprint_mult = if input.sprint {
         comp.sprint_multiplier

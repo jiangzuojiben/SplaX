@@ -527,6 +527,21 @@ fn load_project_debug_cvars(project: &ProjectContext) -> engine_debug::CVarRegis
     reg
 }
 
+/// Decode raw project manifest `render_defaults` (`ron::Value`) into `RenderSettings`
+/// at L3 so L1 `engine-vfs` stays strictly decoupled from `engine-render-config`.
+pub(crate) fn parse_manifest_render_defaults(
+    manifest: &engine_vfs::manifest::ProjectManifest,
+) -> Option<RenderSettings> {
+    let raw = manifest.render_defaults.as_ref()?;
+    match raw.clone().into_rust::<RenderSettings>() {
+        Ok(rs) => Some(rs),
+        Err(e) => {
+            log::warn!("Ignoring malformed splax.project.ron render_defaults: {e}");
+            None
+        }
+    }
+}
+
 impl EngineHost {
     pub fn new(
         device: &wgpu::Device,
@@ -612,7 +627,10 @@ impl EngineHost {
                         doc.to_world()
                     });
                     let mut st = EngineState::from_world(world);
-                    if let Some(rs) = doc.render_settings.or_else(|| project.manifest.render_defaults.clone()) {
+                    if let Some(rs) = doc
+                        .render_settings
+                        .or_else(|| parse_manifest_render_defaults(&project.manifest))
+                    {
                         st.settings = rs;
                     }
                     if let Some(cam) = doc.editor_camera {
@@ -634,7 +652,7 @@ impl EngineHost {
                     log::error!("{err}");
                     status_message = err;
                     let mut st = EngineState::new_default();
-                    if let Some(rs) = project.manifest.render_defaults.clone() {
+                    if let Some(rs) = parse_manifest_render_defaults(&project.manifest) {
                         st.settings = rs;
                     }
                     st
@@ -650,7 +668,10 @@ impl EngineHost {
                         doc.to_world()
                     });
                     let mut st = EngineState::from_world(world);
-                    if let Some(rs) = doc.render_settings.or_else(|| project.manifest.render_defaults.clone()) {
+                    if let Some(rs) = doc
+                        .render_settings
+                        .or_else(|| parse_manifest_render_defaults(&project.manifest))
+                    {
                         st.settings = rs;
                     }
                     if let Some(cam) = doc.editor_camera {
@@ -671,7 +692,7 @@ impl EngineHost {
                     );
                     status_message = err;
                     let mut st = EngineState::new_default();
-                    if let Some(rs) = project.manifest.render_defaults.clone() {
+                    if let Some(rs) = parse_manifest_render_defaults(&project.manifest) {
                         st.settings = rs;
                     }
                     st
@@ -679,7 +700,7 @@ impl EngineHost {
             }
         } else {
             let mut st = EngineState::new_default();
-            if let Some(rs) = project.manifest.render_defaults.clone() {
+            if let Some(rs) = parse_manifest_render_defaults(&project.manifest) {
                 st.settings = rs;
             }
             st

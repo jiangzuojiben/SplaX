@@ -1,4 +1,3 @@
-use engine_render_config::render_settings::RenderSettings;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -278,6 +277,9 @@ pub struct GameplayConventions {
     pub kcc_speed_attribute: String,
     #[serde(default = "default_immobile_tags")]
     pub kcc_immobile_tags: Vec<String>,
+    /// Data-driven GAS tag -> KCC horizontal speed multiplier mappings (replaces hardcoded tag substring heuristics).
+    #[serde(default = "default_slow_tags")]
+    pub kcc_slow_tags: BTreeMap<String, f32>,
     #[serde(default = "default_anim_speed")]
     pub anim_param_speed: String,
     #[serde(default = "default_anim_grounded")]
@@ -299,9 +301,13 @@ fn default_immobile_tags() -> Vec<String> {
     vec![
         "State.Debuff.Stun".to_string(),
         "State.Movement.Rooted".to_string(),
-        "State.Debuff.Frozen".to_string(),
-        "State.Frozen".to_string(),
     ]
+}
+fn default_slow_tags() -> BTreeMap<String, f32> {
+    let mut map = BTreeMap::new();
+    map.insert("State.Debuff.Frozen".to_string(), 0.45);
+    map.insert("State.Frozen".to_string(), 0.45);
+    map
 }
 fn default_anim_speed() -> String {
     "Speed".to_string()
@@ -321,6 +327,7 @@ impl Default for GameplayConventions {
         Self {
             kcc_speed_attribute: default_move_speed_attr(),
             kcc_immobile_tags: default_immobile_tags(),
+            kcc_slow_tags: default_slow_tags(),
             anim_param_speed: default_anim_speed(),
             anim_param_grounded: default_anim_grounded(),
             anim_param_vertical_vel: default_anim_vertical_vel(),
@@ -393,9 +400,12 @@ impl Default for ProjectDebugConfig {
 /// Assetized VFX recipes & Contact Response Matrix configuration (`splax.project.ron`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectVfxConfig {
-    /// Optional VFS path to `.contacts.ron` matrix (defaults to built-in gameplay matrix when `None`).
+    /// Optional VFS path to `.contacts.ron` matrix (blank projects stay silent when `None`).
     #[serde(default)]
     pub contact_matrix: Option<String>,
+    /// Explicitly opt in to mounting the built-in starter contact matrix preset (`false` by default).
+    #[serde(default)]
+    pub use_starter_contact_matrix: bool,
     /// Optional `.vfx.ron` recipe URIs to preload on project open.
     #[serde(default)]
     pub preload_recipes: Vec<String>,
@@ -416,6 +426,7 @@ impl Default for ProjectVfxConfig {
     fn default() -> Self {
         Self {
             contact_matrix: None,
+            use_starter_contact_matrix: false,
             preload_recipes: Vec::new(),
             max_particles: default_max_vfx_particles(),
             max_contact_marks: default_max_contact_marks(),
@@ -450,8 +461,11 @@ pub struct ProjectManifest {
     pub scripts: ProjectScriptConfig,
     #[serde(default)]
     pub conventions: GameplayConventions,
+    /// Raw project-level render defaults decoded into `RenderSettings` by L3 `engine-runtime`,
+    /// keeping L1 `engine-vfs` completely decoupled from high-churn `engine-render-config`.
     #[serde(default)]
-    pub render_defaults: Option<RenderSettings>,
+    #[schemars(with = "Option<serde_json::Value>")]
+    pub render_defaults: Option<ron::Value>,
     #[serde(default)]
     pub shipping: ShippingConfig,
     #[serde(default)]

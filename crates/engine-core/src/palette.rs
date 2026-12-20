@@ -1,5 +1,4 @@
 use bytemuck::{Pod, Zeroable};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
@@ -21,7 +20,8 @@ pub struct PaletteShortlistStats {
     pub avg_candidates: f32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PalettePreset {
     pub name: String,
     pub bypass: bool,

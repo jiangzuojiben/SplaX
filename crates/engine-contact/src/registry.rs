@@ -32,6 +32,15 @@ pub enum MergeMode {
     Replace,
 }
 
+/// Check whether a layer ID is reserved for persistent (non-script) layers.
+#[inline]
+pub fn is_reserved_persistent_layer(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.eq_ignore_ascii_case(LAYER_ENGINE_DEFAULT)
+        || trimmed.eq_ignore_ascii_case(LAYER_PROJECT)
+        || trimmed.eq_ignore_ascii_case(LAYER_SCENE)
+}
+
 /// Authored `.contacts.ron` Material Contact Response Matrix.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ContactMatrixAsset {
@@ -41,17 +50,39 @@ pub struct ContactMatrixAsset {
     /// Optional explicit surface inheritance mappings (`"powder_snow": "snow"`, `"snow": "soft_ground"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub surface_parents: BTreeMap<String, String>,
+    /// Optional data-driven `TrailChannelSpec::Auto` surface-to-channel mappings
+    /// (e.g. `"water" => Ripple`, `"grass" => Press`), inherited via `surface_parents`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub surface_trail_channels: BTreeMap<String, TrailChannelSpec>,
+    /// Optional data-driven fallback surface when a `PixelMaterialComp` has no explicit
+    /// `surface_material` and `metallic >= metallic_fallback_threshold`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_fallback_surface: Option<String>,
+    /// Metallic threshold (0..=1) paired with `metallic_fallback_surface` (defaults to `0.65` when surface is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_fallback_threshold: Option<f32>,
     #[serde(default)]
     pub rules: Vec<ContactRule>,
 }
 
 impl Default for ContactMatrixAsset {
     fn default() -> Self {
-        Self::default_gameplay_matrix()
+        Self::empty("Empty")
     }
 }
 
 impl ContactMatrixAsset {
+    pub fn empty(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            merge_mode: MergeMode::Overlay,
+            surface_parents: BTreeMap::new(),
+            surface_trail_channels: BTreeMap::new(),
+            metallic_fallback_surface: None,
+            metallic_fallback_threshold: None,
+            rules: Vec::new(),
+        }
+    }
     pub fn to_ron_pretty(&self) -> Result<String, String> {
         ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())
             .map_err(|e| format!("Failed to serialize ContactMatrixAsset: {e}"))
@@ -81,10 +112,17 @@ impl ContactMatrixAsset {
         surface_parents.insert("mud".into(), "soft_ground".into());
         surface_parents.insert("snow".into(), "soft_ground".into());
 
+        let mut surface_trail_channels = BTreeMap::new();
+        surface_trail_channels.insert("water".into(), TrailChannelSpec::Ripple);
+        surface_trail_channels.insert("grass".into(), TrailChannelSpec::Press);
+
         Self {
             name: "DefaultSplaXContacts".into(),
             merge_mode: MergeMode::Overlay,
             surface_parents,
+            surface_trail_channels,
+            metallic_fallback_surface: Some("metal".into()),
+            metallic_fallback_threshold: Some(0.65),
             rules: vec![
                 // 1. Metal x Stone Slash/Impact -> Golden Sparks + Scratch Mark + Surface Audio + Crisp Rumble
                 ContactRule {
@@ -291,10 +329,20 @@ struct CooldownKey {
 }
 
 /// Multi-layer priority stack of `ContactMatrixAsset`s with merged surface inheritance and scoped cooldown tracking.
+///
+/// Persistent layers (`engine_default`, `project`, `scene`, or any `is_runtime == false` layer)
+/// are physically separated from Play-mode runtime layers (`is_runtime == true`) so scripts can
+/// never overwrite, mutate, or unmount persistent layers, and `reset_runtime()` restores
+/// persistent state verbatim.
 #[derive(Clone, Debug)]
 pub struct ContactMatrixRegistry {
+    persistent_layers: Vec<ContactMatrixLayer>,
+    runtime_layers: Vec<ContactMatrixLayer>,
+    /// Merged, priority-sorted effective layer cache (`persistent_layers` + `runtime_layers`).
     layers: Vec<ContactMatrixLayer>,
     effective_hierarchy: SurfaceHierarchy,
+    effective_trail_channels: BTreeMap<String, TrailChannelSpec>,
+    effective_metallic_fallback: Option<(f32, String)>,
     effective_start_idx: usize,
     version: u64,
     cooldowns: HashMap<CooldownKey, f32>,
@@ -302,19 +350,14 @@ pub struct ContactMatrixRegistry {
 
 impl Default for ContactMatrixRegistry {
     fn default() -> Self {
-        Self::new_with_defaults()
+        Self::new_empty()
     }
 }
 
 impl ContactMatrixRegistry {
+    /// Explicit opt-in constructor mounting the built-in starter gameplay preset onto `engine_default`.
     pub fn new_with_defaults() -> Self {
-        let mut reg = Self {
-            layers: Vec::new(),
-            effective_hierarchy: SurfaceHierarchy::new(),
-            effective_start_idx: 0,
-            version: 1,
-            cooldowns: HashMap::new(),
-        };
+        let mut reg = Self::new_empty();
         reg.mount_layer(
             LAYER_ENGINE_DEFAULT,
             PRIORITY_ENGINE_DEFAULT,
@@ -326,8 +369,12 @@ impl ContactMatrixRegistry {
 
     pub fn new_empty() -> Self {
         Self {
+            persistent_layers: Vec::new(),
+            runtime_layers: Vec::new(),
             layers: Vec::new(),
             effective_hierarchy: SurfaceHierarchy::new(),
+            effective_trail_channels: BTreeMap::new(),
+            effective_metallic_fallback: None,
             effective_start_idx: 0,
             version: 1,
             cooldowns: HashMap::new(),
@@ -343,8 +390,36 @@ impl ContactMatrixRegistry {
         &self.layers
     }
 
+    pub fn persistent_layers(&self) -> &[ContactMatrixLayer] {
+        &self.persistent_layers
+    }
+
+    pub fn runtime_layers(&self) -> &[ContactMatrixLayer] {
+        &self.runtime_layers
+    }
+
     pub fn effective_hierarchy(&self) -> &SurfaceHierarchy {
         &self.effective_hierarchy
+    }
+
+    /// Resolve a data-driven `TrailChannelSpec` for `surface` (walking `effective_hierarchy`).
+    /// Falls back to `TrailChannelSpec::Print` when no layer configures a mapping.
+    pub fn resolve_trail_channel(&self, surface: &str) -> TrailChannelSpec {
+        for cand in self.effective_hierarchy.expand_chain(surface) {
+            if let Some(&ch) = self.effective_trail_channels.get(&cand) {
+                if ch != TrailChannelSpec::Auto {
+                    return ch;
+                }
+            }
+        }
+        TrailChannelSpec::Print
+    }
+
+    /// Return the active data-driven metallic fallback `(threshold, surface_name)`, if configured by any active layer.
+    pub fn metallic_fallback(&self) -> Option<(f32, &str)> {
+        self.effective_metallic_fallback
+            .as_ref()
+            .map(|(thr, name)| (*thr, name.as_str()))
     }
 
     pub fn total_active_rules(&self) -> usize {
@@ -354,7 +429,109 @@ impl ContactMatrixRegistry {
             .sum()
     }
 
+    fn validate_runtime_layer_id(&self, id: &str) -> Result<String, String> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err("Runtime contact layer ID must not be empty".to_string());
+        }
+        if is_reserved_persistent_layer(trimmed) {
+            return Err(format!(
+                "Cannot modify or unmount reserved persistent contact layer '{trimmed}' from runtime scripts"
+            ));
+        }
+        if self
+            .persistent_layers
+            .iter()
+            .any(|l| l.id.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(format!(
+                "Cannot modify or unmount persistent contact layer '{trimmed}' from runtime scripts"
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    /// Checked runtime-only layer mount for scripts (rejects reserved/persistent layer names).
+    pub fn try_mount_runtime_layer(
+        &mut self,
+        id: &str,
+        priority: i32,
+        asset: ContactMatrixAsset,
+    ) -> Result<(), String> {
+        let id_str = self.validate_runtime_layer_id(id)?;
+        if let Some(existing) = self.runtime_layers.iter_mut().find(|l| l.id == id_str) {
+            existing.priority = priority;
+            existing.is_runtime = true;
+            existing.asset = asset;
+        } else {
+            self.runtime_layers.push(ContactMatrixLayer {
+                id: id_str,
+                priority,
+                is_runtime: true,
+                asset,
+            });
+        }
+        self.rebuild_effective_cache();
+        self.version = self.version.saturating_add(1);
+        Ok(())
+    }
+
+    /// Checked runtime-only layer unmount for scripts (rejects reserved/persistent layer names).
+    pub fn try_unmount_runtime_layer(&mut self, id: &str) -> Result<bool, String> {
+        let id_str = self.validate_runtime_layer_id(id)?;
+        let before = self.runtime_layers.len();
+        self.runtime_layers.retain(|l| l.id != id_str);
+        if self.runtime_layers.len() != before {
+            self.rebuild_effective_cache();
+            self.version = self.version.saturating_add(1);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Checked runtime-only rule upsert for scripts (rejects reserved/persistent layer names).
+    pub fn try_upsert_runtime_rule(
+        &mut self,
+        layer_id: &str,
+        default_priority: i32,
+        rule: ContactRule,
+    ) -> Result<(), String> {
+        let id_str = self.validate_runtime_layer_id(layer_id)?;
+        Self::upsert_rule_in_vec(&mut self.runtime_layers, id_str, default_priority, true, rule);
+        self.rebuild_effective_cache();
+        self.version = self.version.saturating_add(1);
+        Ok(())
+    }
+
+    /// Checked runtime-only surface parent registration for scripts (rejects reserved/persistent layer names).
+    pub fn try_set_runtime_surface_parent(
+        &mut self,
+        layer_id: &str,
+        default_priority: i32,
+        child: impl Into<String>,
+        parent: impl Into<String>,
+    ) -> Result<(), String> {
+        let id_str = self.validate_runtime_layer_id(layer_id)?;
+        let c = normalize_surface_tag(&child.into());
+        let p = normalize_surface_tag(&parent.into());
+        if !c.is_empty() && !p.is_empty() && c != "*" && c != p {
+            Self::set_surface_parent_in_vec(
+                &mut self.runtime_layers,
+                id_str,
+                default_priority,
+                true,
+                c,
+                p,
+            );
+            self.rebuild_effective_cache();
+            self.version = self.version.saturating_add(1);
+        }
+        Ok(())
+    }
+
     /// Mount or replace a named matrix layer at `priority`.
+    /// When `is_runtime == true`, reserved/persistent layer names are silently refused to guarantee isolation.
     pub fn mount_layer(
         &mut self,
         id: impl Into<String>,
@@ -363,15 +540,19 @@ impl ContactMatrixRegistry {
         asset: ContactMatrixAsset,
     ) {
         let id_str = id.into();
-        if let Some(existing) = self.layers.iter_mut().find(|l| l.id == id_str) {
+        if is_runtime {
+            let _ = self.try_mount_runtime_layer(&id_str, priority, asset);
+            return;
+        }
+        if let Some(existing) = self.persistent_layers.iter_mut().find(|l| l.id == id_str) {
             existing.priority = priority;
-            existing.is_runtime = is_runtime;
+            existing.is_runtime = false;
             existing.asset = asset;
         } else {
-            self.layers.push(ContactMatrixLayer {
+            self.persistent_layers.push(ContactMatrixLayer {
                 id: id_str,
                 priority,
-                is_runtime,
+                is_runtime: false,
                 asset,
             });
         }
@@ -379,11 +560,12 @@ impl ContactMatrixRegistry {
         self.version = self.version.saturating_add(1);
     }
 
-    /// Unmount a named layer. Returns `true` if a layer was removed.
+    /// Unmount a named layer (engine/host API; removes matching layer from persistent or runtime stack).
     pub fn unmount_layer(&mut self, id: &str) -> bool {
-        let before = self.layers.len();
-        self.layers.retain(|l| l.id != id);
-        if self.layers.len() != before {
+        let before = self.persistent_layers.len() + self.runtime_layers.len();
+        self.persistent_layers.retain(|l| l.id != id);
+        self.runtime_layers.retain(|l| l.id != id);
+        if self.persistent_layers.len() + self.runtime_layers.len() != before {
             self.rebuild_effective_cache();
             self.version = self.version.saturating_add(1);
             true
@@ -392,30 +574,22 @@ impl ContactMatrixRegistry {
         }
     }
 
-    /// Upsert a single rule into a named layer (creating the layer if it doesn't exist yet).
-    /// Matches an existing rule in the same layer with equal `(surface_a, surface_b, kind, symmetric, required_tags)`.
-    pub fn upsert_rule(
-        &mut self,
-        layer_id: impl Into<String>,
+    fn upsert_rule_in_vec(
+        target: &mut Vec<ContactMatrixLayer>,
+        id_str: String,
         default_priority: i32,
         is_runtime: bool,
         rule: ContactRule,
     ) {
-        let id_str = layer_id.into();
-        if !self.layers.iter().any(|l| l.id == id_str) {
-            self.layers.push(ContactMatrixLayer {
+        if !target.iter().any(|l| l.id == id_str) {
+            target.push(ContactMatrixLayer {
                 id: id_str.clone(),
                 priority: default_priority,
                 is_runtime,
-                asset: ContactMatrixAsset {
-                    name: id_str.clone(),
-                    merge_mode: MergeMode::Overlay,
-                    surface_parents: BTreeMap::new(),
-                    rules: Vec::new(),
-                },
+                asset: ContactMatrixAsset::empty(id_str.clone()),
             });
         }
-        if let Some(layer) = self.layers.iter_mut().find(|l| l.id == id_str) {
+        if let Some(layer) = target.iter_mut().find(|l| l.id == id_str) {
             let ra = normalize_surface_tag(&rule.surface_a);
             let rb = normalize_surface_tag(&rule.surface_b);
             if let Some(slot) = layer.asset.rules.iter_mut().find(|r| {
@@ -430,6 +604,44 @@ impl ContactMatrixRegistry {
                 layer.asset.rules.push(rule);
             }
         }
+    }
+
+    fn set_surface_parent_in_vec(
+        target: &mut Vec<ContactMatrixLayer>,
+        id_str: String,
+        default_priority: i32,
+        is_runtime: bool,
+        child_norm: String,
+        parent_norm: String,
+    ) {
+        if !target.iter().any(|l| l.id == id_str) {
+            target.push(ContactMatrixLayer {
+                id: id_str.clone(),
+                priority: default_priority,
+                is_runtime,
+                asset: ContactMatrixAsset::empty(id_str.clone()),
+            });
+        }
+        if let Some(layer) = target.iter_mut().find(|l| l.id == id_str) {
+            layer.asset.surface_parents.insert(child_norm, parent_norm);
+        }
+    }
+
+    /// Upsert a single rule into a named layer (creating the layer if it doesn't exist yet).
+    /// Matches an existing rule in the same layer with equal `(surface_a, surface_b, kind, symmetric, required_tags)`.
+    pub fn upsert_rule(
+        &mut self,
+        layer_id: impl Into<String>,
+        default_priority: i32,
+        is_runtime: bool,
+        rule: ContactRule,
+    ) {
+        let id_str = layer_id.into();
+        if is_runtime {
+            let _ = self.try_upsert_runtime_rule(&id_str, default_priority, rule);
+            return;
+        }
+        Self::upsert_rule_in_vec(&mut self.persistent_layers, id_str, default_priority, false, rule);
         self.rebuild_effective_cache();
         self.version = self.version.saturating_add(1);
     }
@@ -444,39 +656,48 @@ impl ContactMatrixRegistry {
         parent: impl Into<String>,
     ) {
         let id_str = layer_id.into();
-        if !self.layers.iter().any(|l| l.id == id_str) {
-            self.layers.push(ContactMatrixLayer {
-                id: id_str.clone(),
-                priority: default_priority,
-                is_runtime,
-                asset: ContactMatrixAsset {
-                    name: id_str.clone(),
-                    merge_mode: MergeMode::Overlay,
-                    surface_parents: BTreeMap::new(),
-                    rules: Vec::new(),
-                },
-            });
+        if is_runtime {
+            let _ = self.try_set_runtime_surface_parent(&id_str, default_priority, child, parent);
+            return;
         }
         let c = normalize_surface_tag(&child.into());
         let p = normalize_surface_tag(&parent.into());
         if !c.is_empty() && !p.is_empty() && c != "*" && c != p {
-            if let Some(layer) = self.layers.iter_mut().find(|l| l.id == id_str) {
-                layer.asset.surface_parents.insert(c, p);
-            }
+            Self::set_surface_parent_in_vec(
+                &mut self.persistent_layers,
+                id_str,
+                default_priority,
+                false,
+                c,
+                p,
+            );
             self.rebuild_effective_cache();
             self.version = self.version.saturating_add(1);
         }
     }
 
     /// Drop all Play-mode runtime layers and clear cooldowns (call on `stop_play` / scene load).
+    /// Persistent layers remain byte-for-byte untouched.
     pub fn reset_runtime(&mut self) {
-        let before = self.layers.len();
-        self.layers.retain(|l| !l.is_runtime);
+        let had_runtime = !self.runtime_layers.is_empty();
+        self.runtime_layers.clear();
         self.cooldowns.clear();
-        if self.layers.len() != before {
+        if had_runtime {
             self.rebuild_effective_cache();
             self.version = self.version.saturating_add(1);
         }
+    }
+
+    /// Drop ALL persistent and runtime layers (used when switching projects cleanly).
+    pub fn clear_all_layers(&mut self) {
+        let had_any = !self.persistent_layers.is_empty() || !self.runtime_layers.is_empty();
+        self.persistent_layers.clear();
+        self.runtime_layers.clear();
+        self.cooldowns.clear();
+        if had_any {
+            self.rebuild_effective_cache();
+        }
+        self.version = self.version.saturating_add(1);
     }
 
     pub fn clear_cooldowns(&mut self) {
@@ -568,9 +789,22 @@ impl ContactMatrixRegistry {
 
     /// Build a standalone registry from serialized layers (for Web Sidecar / read-only preview).
     pub fn from_layers(layers: Vec<ContactMatrixLayer>, version: u64) -> Self {
+        let mut persistent_layers = Vec::new();
+        let mut runtime_layers = Vec::new();
+        for l in layers {
+            if l.is_runtime {
+                runtime_layers.push(l);
+            } else {
+                persistent_layers.push(l);
+            }
+        }
         let mut reg = Self {
-            layers,
+            persistent_layers,
+            runtime_layers,
+            layers: Vec::new(),
             effective_hierarchy: SurfaceHierarchy::new(),
+            effective_trail_channels: BTreeMap::new(),
+            effective_metallic_fallback: None,
             effective_start_idx: 0,
             version,
             cooldowns: HashMap::new(),
@@ -580,6 +814,9 @@ impl ContactMatrixRegistry {
     }
 
     fn rebuild_effective_cache(&mut self) {
+        self.layers.clear();
+        self.layers.extend(self.persistent_layers.iter().cloned());
+        self.layers.extend(self.runtime_layers.iter().cloned());
         // Stable sort by priority ascending (lower priority first, higher priority overrides)
         self.layers.sort_by_key(|l| l.priority);
         // Find the highest-priority layer with MergeMode::Replace
@@ -589,10 +826,32 @@ impl ContactMatrixRegistry {
             .rposition(|l| l.asset.merge_mode == MergeMode::Replace)
             .unwrap_or(0);
         let mut hierarchy = SurfaceHierarchy::new();
+        let mut trail_channels = BTreeMap::new();
+        let mut metallic_fallback: Option<(f32, String)> = None;
         for layer in &self.layers[self.effective_start_idx..] {
             hierarchy.merge_from(&layer.asset.surface_parents);
+            for (k, &v) in &layer.asset.surface_trail_channels {
+                let norm = normalize_surface_tag(k);
+                if !norm.is_empty() && v != TrailChannelSpec::Auto {
+                    trail_channels.insert(norm, v);
+                }
+            }
+            if let Some(ref surf) = layer.asset.metallic_fallback_surface {
+                let norm = normalize_surface_tag(surf);
+                if !norm.is_empty() {
+                    let thr = layer
+                        .asset
+                        .metallic_fallback_threshold
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.65)
+                        .clamp(0.0, 1.0);
+                    metallic_fallback = Some((thr, norm));
+                }
+            }
         }
         self.effective_hierarchy = hierarchy;
+        self.effective_trail_channels = trail_channels;
+        self.effective_metallic_fallback = metallic_fallback;
     }
 }
 

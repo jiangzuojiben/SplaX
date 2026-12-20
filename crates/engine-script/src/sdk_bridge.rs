@@ -2510,7 +2510,7 @@ fn attach_vfx_and_contact_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
                 if let Some(ref reg) = br.contact_registry {
                     reg.resolve(&ev)
                 } else {
-                    engine_contact::ContactMatrixRegistry::new_with_defaults().resolve(&ev)
+                    engine_contact::ContactMatrixRegistry::new_empty().resolve(&ev)
                 }
             });
             let Some(plan) = plan_opt else {
@@ -2563,9 +2563,23 @@ fn attach_vfx_and_contact_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
         "mount_matrix",
         lua.create_function(
             |lua, (layer, uri_or_tbl, priority_opt): (String, Value, Option<i32>)| -> LuaResult<()> {
-                if layer.trim().is_empty() {
+                let layer_trimmed = layer.trim();
+                if layer_trimmed.is_empty() {
                     return Ok(());
                 }
+                if engine_contact::is_reserved_persistent_layer(layer_trimmed) {
+                    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                        let mut br = b.borrow_mut();
+                        let src = br.current_source_label.clone();
+                        br.logs.push(crate::commands::ScriptLogEntry {
+                            level: crate::commands::ScriptLogLevel::Warn,
+                            source: src,
+                            message: format!("ctx.contact.mount_matrix('{layer_trimmed}') rejected: reserved persistent layer"),
+                        });
+                    }
+                    return Ok(());
+                }
+                let layer = layer_trimmed.to_string();
                 let priority = priority_opt.unwrap_or(engine_contact::PRIORITY_RUNTIME);
                 match uri_or_tbl {
                     Value::String(s) => {
@@ -2617,12 +2631,28 @@ fn attach_vfx_and_contact_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
     contact_api.set(
         "unmount_matrix",
         lua.create_function(|lua, layer: String| -> LuaResult<()> {
-            if !layer.trim().is_empty() {
+            let layer_trimmed = layer.trim();
+            if layer_trimmed.is_empty() {
+                return Ok(());
+            }
+            if engine_contact::is_reserved_persistent_layer(layer_trimmed) {
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut().commands.push(ScriptCommand::ContactAction(
-                        crate::commands::ScriptContactAction::UnmountMatrix { layer },
-                    ));
+                    let mut br = b.borrow_mut();
+                    let src = br.current_source_label.clone();
+                    br.logs.push(crate::commands::ScriptLogEntry {
+                        level: crate::commands::ScriptLogLevel::Warn,
+                        source: src,
+                        message: format!("ctx.contact.unmount_matrix('{layer_trimmed}') rejected: reserved persistent layer"),
+                    });
                 }
+                return Ok(());
+            }
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::ContactAction(
+                    crate::commands::ScriptContactAction::UnmountMatrix {
+                        layer: layer_trimmed.to_string(),
+                    },
+                ));
             }
             Ok(())
         })?,
@@ -2631,9 +2661,23 @@ fn attach_vfx_and_contact_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
         "set_rule",
         lua.create_function(
             |lua, (layer, rule_val, priority_opt): (String, Value, Option<i32>)| -> LuaResult<()> {
-                if layer.trim().is_empty() {
+                let layer_trimmed = layer.trim();
+                if layer_trimmed.is_empty() {
                     return Ok(());
                 }
+                if engine_contact::is_reserved_persistent_layer(layer_trimmed) {
+                    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                        let mut br = b.borrow_mut();
+                        let src = br.current_source_label.clone();
+                        br.logs.push(crate::commands::ScriptLogEntry {
+                            level: crate::commands::ScriptLogLevel::Warn,
+                            source: src,
+                            message: format!("ctx.contact.set_rule('{layer_trimmed}') rejected: reserved persistent layer"),
+                        });
+                    }
+                    return Ok(());
+                }
+                let layer = layer_trimmed.to_string();
                 let priority = priority_opt.unwrap_or(engine_contact::PRIORITY_RUNTIME);
                 match lua.from_value::<engine_contact::ContactRule>(rule_val) {
                     Ok(rule) => {
@@ -2667,9 +2711,23 @@ fn attach_vfx_and_contact_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
         "set_surface_parent",
         lua.create_function(
             |lua, (layer, child, parent, priority_opt): (String, String, String, Option<i32>)| -> LuaResult<()> {
-                if layer.trim().is_empty() || child.trim().is_empty() || parent.trim().is_empty() {
+                let layer_trimmed = layer.trim();
+                if layer_trimmed.is_empty() || child.trim().is_empty() || parent.trim().is_empty() {
                     return Ok(());
                 }
+                if engine_contact::is_reserved_persistent_layer(layer_trimmed) {
+                    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                        let mut br = b.borrow_mut();
+                        let src = br.current_source_label.clone();
+                        br.logs.push(crate::commands::ScriptLogEntry {
+                            level: crate::commands::ScriptLogLevel::Warn,
+                            source: src,
+                            message: format!("ctx.contact.set_surface_parent('{layer_trimmed}') rejected: reserved persistent layer"),
+                        });
+                    }
+                    return Ok(());
+                }
+                let layer = layer_trimmed.to_string();
                 let priority = priority_opt.unwrap_or(engine_contact::PRIORITY_RUNTIME);
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     b.borrow_mut().commands.push(ScriptCommand::ContactAction(

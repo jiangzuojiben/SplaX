@@ -629,8 +629,14 @@ impl LuauRuntime {
                                     return Some(t.to_ascii_lowercase());
                                 }
                             }
-                            if pm.metallic >= 0.65 {
-                                return Some("metal".to_string());
+                            if let Some((thr, surf)) = self
+                                .contact_registry
+                                .as_deref()
+                                .and_then(|reg| reg.metallic_fallback())
+                            {
+                                if pm.metallic >= thr {
+                                    return Some(surf.to_string());
+                                }
                             }
                         }
                         None

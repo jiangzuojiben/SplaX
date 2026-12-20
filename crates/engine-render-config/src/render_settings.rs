@@ -1,6 +1,5 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use engine_core::render_settings::{
@@ -10,7 +9,8 @@ pub use engine_core::render_settings::{
     encode_semantic_motion_slot,
 };
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SortMode {
     CpuCounting,
@@ -18,7 +18,8 @@ pub enum SortMode {
 }
 
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DitherMode {
     None = 0,
@@ -92,7 +93,8 @@ pub struct DebugLegendEntry {
 }
 
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DebugView {
     // ── Legacy 0..=17 (preserved 1:1 for backward compatibility) ──
@@ -548,7 +550,8 @@ fn default_true() -> bool {
 }
 
 /// Real-time Lighting & PostFX channel isolation switches (Unity/UE5 Show Flags).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RenderShowFlags {
     #[serde(default = "default_true")]
     pub direct_sun: bool,
@@ -633,7 +636,8 @@ impl RenderShowFlags {
 }
 
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DebugQuadPreset {
     #[default]
@@ -663,7 +667,8 @@ impl DebugQuadPreset {
 }
 
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DebugCompareMode {
     #[default]
@@ -673,7 +678,8 @@ pub enum DebugCompareMode {
 }
 
 /// Interactive Render Debugger state (UE5 Show Flags + Unity Material Overrides + Split/Quad Compare).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RenderDebugConfig {
     #[serde(default)]
     pub show_flags: RenderShowFlags,
@@ -763,7 +769,8 @@ pub struct RenderDebugUniform {
 
 /// Blending & anti-popping mode for Track B Native Volumetric Gaussian Splats.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum VolSplatBlendMode {
     /// Automatic per-mode: `StylizedHdrToPixel` -> `Stochastic4Spp` (zero popping);
@@ -810,7 +817,8 @@ impl VolSplatBlendMode {
 }
 
 /// Global Smolder Volumetric Rendering configuration.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct VolumeSettings {
     pub enabled: bool,
@@ -862,7 +870,8 @@ impl Default for VolumeSettings {
 
 /// Shadow filtering mode tailored to Pixel Gaussian Splatting & HD-2D.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ShadowFilterMode {
     CrispPixelSnapped = 0,
@@ -894,7 +903,8 @@ impl ShadowFilterMode {
 
 /// Multi-tier real-time Global Illumination & Reflection quality level.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum GiTier {
     /// Tier 1 only: Sky L2 SH diffuse + Split-Sum GGX specular IBL.
@@ -970,7 +980,8 @@ fn default_restir_di_enabled() -> bool {
     true
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct LightingSettings {
     pub shadows_enabled: bool,
@@ -1086,7 +1097,8 @@ impl Default for LightingSettings {
 
 /// Active stylization rendering pipeline mode: None (Raw HDR PBR), Pixel Art, Painterly Impasto, or 3DGS Glyph/ASCII.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StylizationPipelineMode {
     /// Full HDR PBR + Lighting/Shadows/GI -> Exposure & 32^3 Tonemap LUT -> Dither + Ramp/OKLab + 1px Outlines -> Nearest + Bloom.
@@ -1124,7 +1136,8 @@ impl StylizationPipelineMode {
 
 /// Built-in procedural charset or custom `DynamicTexturePool` atlas for `StylizationPipelineMode::GlyphAscii`.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum GlyphCharsetMode {
     #[default]
@@ -1154,7 +1167,8 @@ impl GlyphCharsetMode {
 
 /// Colorization rule for `StylizationPipelineMode::GlyphAscii`.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum GlyphColorMode {
     #[default]
@@ -1180,7 +1194,8 @@ impl GlyphColorMode {
 }
 
 /// Configuration for the 3DGS-Native Screen-Space Glyph / ASCII stylization pipeline.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct GlyphAsciiSettings {
     /// Virtual pixel cell size per glyph (`4..=24`, default `8`).
@@ -1228,7 +1243,8 @@ impl Default for GlyphAsciiSettings {
 
 /// Painting medium profile driving underpainting, stroke physics, and resolve lighting.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PainterlyMedium {
     /// Arcane/Fortiche-inspired sculpted oil painting (planar Kuwahara block-in, crisp silhouette control, warm/cool shifts).
@@ -1269,7 +1285,8 @@ impl PainterlyMedium {
 
 /// Impasto relief lighting source mode for `PainterlyImpasto`.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PainterlyReliefLightMode {
     #[default]
@@ -1289,7 +1306,8 @@ impl PainterlyReliefLightMode {
 }
 
 /// Color/value zone brush override (`hue_range`, `sat_min`, `val_min`) for `PainterlySettings`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct PainterlyBrushZone {
     pub enabled: bool,
@@ -1319,7 +1337,8 @@ impl Default for PainterlyBrushZone {
 
 /// Configuration for the 3DGS-Native Procedural Layered Impasto Painting pipeline
 /// (inspired by Maxime Heckel's `painting9` shader, adapted for 3D-coherent Gaussian splats).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct PainterlySettings {
     // ── Brush Geometry ──
@@ -1693,7 +1712,8 @@ impl PainterlySettings {
 
 /// Working linear color space for grading & tonemapping (UE 5.9 ColorSpace.ush).
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkingColorSpace {
     #[default]
@@ -1717,7 +1737,8 @@ impl WorkingColorSpace {
 
 /// HDR-to-SDR tone mapping operator baked into the 32^3 3D LUT.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TonemapperKind {
     /// UE 5.9 ACES Filmic (`FilmToneMap` with RRT Glow, Red Modifier & customizable Slope/Toe/Shoulder).
@@ -1750,7 +1771,8 @@ impl TonemapperKind {
 }
 
 /// UE 5.9 `TonemapCommon.ush` filmic tone curve parameters.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct FilmCurveParams {
     pub slope: f32,
@@ -1773,7 +1795,8 @@ impl Default for FilmCurveParams {
 }
 
 /// Nuke-style color grading controls for Global / Shadows / Midtones / Highlights (UE 5.9 `ColorCorrect`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct ColorGradingBand {
     /// `[r, g, b, master]` saturation multiplier (default `[1, 1, 1, 1]`).
@@ -1802,7 +1825,8 @@ impl Default for ColorGradingBand {
 
 /// Domain in which an external `.cube` 3D LUT is composited inside the GPU 32^3 LUT baker.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CustomLutDomain {
     /// Post-tonemap display-referred Rec.709 sRGB `.cube` (DaVinci Resolve / Photoshop / UE5 standard).
@@ -1835,7 +1859,8 @@ impl CustomLutDomain {
 }
 
 /// UE 5.9 Color Management & 32^3 3D LUT Grading settings (`#[serde(default)]` backwards compatible).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct ColorManagementSettings {
     pub working_space: WorkingColorSpace,
@@ -1884,7 +1909,8 @@ impl Default for ColorManagementSettings {
 
 /// Exposure control mode (Manual EV100 or UE 5.9 64-bin Log2 Histogram Auto-Exposure).
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ExposureMode {
     #[default]
@@ -1932,7 +1958,8 @@ pub const BUILTIN_BLOOM_KERNELS: &[(&str, &str)] = &[
 
 /// Square FFT grid resolution tier for GPU FFT Convolution Bloom (WebGPU `Limits::default()` safe).
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BloomFftSize {
     /// 256×256 FFT grid (2 KB workgroup smem, 0.75 MB transient buffer — ultra-fast / mobile & web).
@@ -1967,7 +1994,8 @@ impl BloomFftSize {
 
 /// Resolution domain in which FFT Convolution Bloom is composited.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BloomSpace {
     /// Snapped to virtual pixel grid for authentic chunky pixel-art glow.
@@ -1990,7 +2018,8 @@ impl BloomSpace {
 
 /// Chromatic aberration geometry & masking mode (`PostProcessSettings::ca_mode`).
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ChromaticAberrationMode {
     #[default]
@@ -2010,7 +2039,8 @@ impl ChromaticAberrationMode {
 }
 
 /// Anti-aliasing and spatial/temporal upscaling mode.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum UpscalerMode {
     /// Disabled: native 1.0x resolution, zero jitter, zero temporal pass.
     #[default]
@@ -2042,7 +2072,8 @@ impl UpscalerMode {
 }
 
 /// Depth of Field projection mode (`PhysicalLens` thin-lens telephoto/macro OR `TiltShift` miniature band).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum DofMode {
     #[default]
     Off = 0,
@@ -2063,7 +2094,8 @@ impl DofMode {
 }
 
 /// Where Depth of Field runs relative to pixel/painterly stylization.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum DofStage {
     /// Optical HDR bokeh before auto-exposure, bloom, and stylization.
     #[default]
@@ -2084,7 +2116,8 @@ impl DofStage {
 }
 
 /// Depth of Field configuration supporting `PhysicalLens` (telephoto/macro) and `TiltShift`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct DepthOfFieldSettings {
     pub mode: DofMode,
@@ -2143,7 +2176,8 @@ impl Default for DepthOfFieldSettings {
 }
 
 /// HDR Post-Processing settings: EV100 Exposure, UE5-style FFT Convolution Bloom, Lens FX & 8-bit Dither.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct PostProcessSettings {
     pub exposure_mode: ExposureMode,
@@ -2277,7 +2311,8 @@ fn default_sun_intensity() -> f32 {
     1.0
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct LightingAtmospherePreset {
     pub sun_azimuth_deg: Option<f32>,
@@ -2348,7 +2383,8 @@ fn default_sh_strength() -> f32 {
 }
 
 /// Edge-only 2×2 supersampling & majority voting mode applied exclusively to visible silhouette/ID/depth edges.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeSupersampleMode {
     Off,
@@ -2393,7 +2429,8 @@ impl EdgeSupersampleMode {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RenderSettings {
     pub pixel_scale: u32,
     pub sort_mode: SortMode,
@@ -2867,11 +2904,14 @@ mod tests {
         ] {
             assert_eq!(AnimMode::from_u8(mode as u8), mode);
         }
+        #[cfg(feature = "schema")]
+        {
         let schema = schemars::schema_for!(RenderSettings);
         assert_eq!(
             schema.schema.metadata.as_ref().and_then(|m| m.title.as_deref()),
             Some("RenderSettings")
         );
+        }
 
         // Convolution Bloom FFT tier defaults + legacy PostProcessSettings JSON backwards compatibility
         for tier in BloomFftSize::ALL {

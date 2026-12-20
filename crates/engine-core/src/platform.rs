@@ -1,10 +1,10 @@
 //! Cross-platform target descriptors, display safe-area metrics, and GPU quality tiers.
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Canonical runtime / export target platform.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PlatformKind {
     Windows,
@@ -71,7 +71,8 @@ impl PlatformKind {
 }
 
 /// GPU rendering quality tier for scaling gracefully across Desktop, WebGPU, and Mobile GPUs.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RenderQualityTier {
     /// Full desktop fidelity (full-res shadows, full volumetric pass, full MPM particle cap).
@@ -112,7 +113,8 @@ impl RenderQualityTier {
 }
 
 /// Display safe-area insets in logical pixels (notch / dynamic island / gesture bar).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SafeAreaInsets {
     pub top: f32,
     pub right: f32,
@@ -121,7 +123,8 @@ pub struct SafeAreaInsets {
 }
 
 /// Live platform metrics passed from the windowing host (Desktop / Web / Mobile) to runtime & UI.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PlatformMetrics {
     pub platform: PlatformKind,
     pub quality_tier: RenderQualityTier,

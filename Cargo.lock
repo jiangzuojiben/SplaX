@@ -1699,7 +1699,6 @@ name = "engine-vfs"
 version = "0.7.5"
 dependencies = [
  "engine-core",
- "engine-render-config",
  "flate2",
  "log",
  "ron",

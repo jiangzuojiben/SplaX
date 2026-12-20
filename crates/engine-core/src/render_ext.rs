@@ -1,4 +1,3 @@
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 fn default_true() -> bool {
@@ -9,7 +8,8 @@ fn default_fps_24() -> f32 {
 }
 
 /// Texture pixel format for runtime `DynamicTexturePool` & Custom RenderGraph transient textures.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DynamicTextureFormat {
     #[default]
@@ -44,7 +44,8 @@ impl DynamicTextureFormat {
 }
 
 /// Deterministic video / animated frame source driving `VideoSourceComp` into `DynamicTexturePool`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VideoSourceKind {
     /// Deterministic numbered image sequence (`res://video/frame_{:04}.png` or `{index}` placeholder).

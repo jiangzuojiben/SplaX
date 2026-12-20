@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-engine-core.workspace = true
-engine-render-config.workspace = true
+engine-core = { workspace = true, features = ["schema"] }
+engine-render-config = { workspace = true, features = ["schema"] }
 engine-curve.workspace = true
 engine-contact.workspace = true
 engine-vfx.workspace = true

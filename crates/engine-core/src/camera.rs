@@ -2,10 +2,10 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 #[cfg(test)]
 use glam::{Mat3, Vec2, Vec4};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectionMode {
     Perspective,
@@ -59,9 +59,10 @@ pub const MAX_CAMERA_ORTHO_HALF_HEIGHT: f32 = 2000.0;
 /// Safe far-plane ceiling strictly below the renderer's 50,000m WGSL sky/background depth sentinel.
 pub const MAX_CAMERA_FAR: f32 = 45_000.0;
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OrbitCamera {
-    #[schemars(with = "[f32; 3]")]
+    #[cfg_attr(feature = "schema", schemars(with = "[f32; 3]"))]
     pub target: Vec3,
     pub yaw: f32,
     pub pitch: f32,

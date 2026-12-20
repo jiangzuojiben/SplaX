@@ -1,4 +1,3 @@
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use engine_core::render_ext::{DynamicTextureFormat, VideoSourceKind};
@@ -8,7 +7,8 @@ fn default_true() -> bool {
 }
 
 /// Standard RenderGraph hook stages where project-level `.rgraph.ron` pipelines may inject passes.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CustomRenderHook {
     /// Before `project_splats` — may run compute passes reading/modifying `active_splats`.
@@ -80,7 +80,8 @@ pub fn is_engine_3d_upstream_tex(name: &str) -> bool {
     )
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CustomTexSize {
     #[default]
@@ -90,7 +91,8 @@ pub enum CustomTexSize {
     Fixed(u32, u32),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CustomTexDesc {
     pub name: String,
     #[serde(default)]
@@ -102,7 +104,8 @@ pub struct CustomTexDesc {
     pub persistent: bool,
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CustomBufKind {
     #[default]
@@ -110,7 +113,8 @@ pub enum CustomBufKind {
     Storage,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CustomBufDesc {
     pub name: String,
     #[serde(default)]
@@ -125,7 +129,8 @@ fn default_buf_bytes() -> u32 {
     64
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CustomWorkgroupMode {
     #[default]
@@ -135,7 +140,8 @@ pub enum CustomWorkgroupMode {
     Fixed(u32, u32, u32),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CustomPassKind {
     Compute {
@@ -151,7 +157,8 @@ impl Default for CustomPassKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CustomBindingRef {
     /// Standard 48-byte `CustomFrameUniform` (time, dt, virtual_dims, output_dims, view_proj, prev_view_proj).
@@ -183,7 +190,8 @@ pub enum CustomBindingRef {
     ActiveSplatsReadWrite,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CustomPassDesc {
     pub id: String,
     #[serde(default)]
@@ -208,7 +216,8 @@ fn default_entry_point() -> String {
 }
 
 /// Declarative, WebGPU-verified project render graph asset (`.rgraph.ron`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CustomRenderGraphSpec {
     pub name: String,
     #[serde(default)]

@@ -30,17 +30,6 @@ pub(crate) struct CharMoveHold {
     pub remaining: f32,
 }
 
-#[inline]
-fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return false;
-    }
-    h.windows(n.len())
-        .any(|w| w.iter().zip(n.iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b))
-}
-
 /// Auto-bake all active `NavGridComp`s with `auto_bake_on_play == true` when entering Play mode.
 pub(crate) fn bake_auto_nav_grids(pw: &mut GameWorld) {
     let mut nav_entities: Vec<(u64, engine_ecs::hecs::Entity)> = pw
@@ -518,14 +507,16 @@ pub(crate) fn step_play_gameplay_tick(
             .map(|t| (t.pos, t.rot_deg[1]))
             .unwrap_or(([0.0; 3], 0.0));
 
-        // Read GAS movement modifiers & status gates using configurable `GameplayConventions`
-        let (gas_speed_mult, gas_blocked, gas_frozen) = pw
+        // Read GAS movement modifiers & status gates using pure data-driven `GameplayConventions`
+        // (zero tag-name substring heuristics: every `kcc_immobile_tags` entry blocks movement,
+        // and every matching `kcc_slow_tags` entry scales speed by its explicit multiplier).
+        let (gas_speed_mult, gas_blocked) = pw
             .ecs
             .get::<&AbilitySystemComp>(e)
             .ok()
             .map(|asc| {
                 let speed_attr = conventions.kcc_speed_attribute.as_str();
-                let speed = if speed_attr.is_empty() {
+                let mut speed = if speed_attr.is_empty() {
                     1.0
                 } else {
                     match (
@@ -541,19 +532,21 @@ pub(crate) fn step_play_gameplay_tick(
                         _ => 1.0,
                     }
                 };
+                for (tag, &mult) in &conventions.kcc_slow_tags {
+                    if mult.is_finite()
+                        && mult >= 0.0
+                        && asc.has_tag(&GameplayTag::new(tag.as_str()))
+                    {
+                        speed = (speed * mult).clamp(0.0, 4.0);
+                    }
+                }
                 let blocked = conventions
                     .kcc_immobile_tags
                     .iter()
-                    .filter(|t| !contains_ascii_ignore_case(t, "frozen"))
                     .any(|t| asc.has_tag(&GameplayTag::new(t.as_str())));
-                let frozen = conventions
-                    .kcc_immobile_tags
-                    .iter()
-                    .filter(|t| contains_ascii_ignore_case(t, "frozen"))
-                    .any(|t| asc.has_tag(&GameplayTag::new(t.as_str())));
-                (speed, blocked, frozen)
+                (speed, blocked)
             })
-            .unwrap_or((1.0, false, false));
+            .unwrap_or((1.0, false));
 
         // Check active timed CharMove hold (from CLI / RPC `duration`)
         let hold_input = if let Some(h) = char_move_holds.get_mut(&cid) {
@@ -722,7 +715,6 @@ pub(crate) fn step_play_gameplay_tick(
                 sprint,
                 gas_speed_mult,
                 gas_movement_blocked: gas_blocked,
-                gas_frozen,
                 ignore_entity_id: Some(cid.0),
             };
             let res = step_character_controller(&mut cc, cur_pos, cur_yaw, &cw, &step_in);

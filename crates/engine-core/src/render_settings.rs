@@ -1,8 +1,8 @@
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Stable handle referencing a local-space `SplatAsset` inside `AssetServer`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AssetId(pub u64);
 
 impl AssetId {
@@ -15,7 +15,8 @@ impl AssetId {
 
 /// Footprint silhouette shape mapped through each splat's 2D projected covariance.
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, Default)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum FootprintShape {
     #[default]
     SoftGaussian = 0,
@@ -69,7 +70,8 @@ impl FootprintShape {
 
 /// GPU-evaluated procedural animation behavior stored per splat (Edit/ambient preview).
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, Default)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum AnimMode {
     #[default]
     Static = 0,
@@ -118,7 +120,8 @@ pub const fn decode_semantic_motion_slot(anim_mode_byte: u8) -> Option<u8> {
 }
 
 /// Coordinate space of a per-object custom NormalMap (`CustomNormalMapComp` / `depth_to_splat`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NormalMapSpace {
     /// Object / camera-space direct normals (e.g. DSINE / Marigold / StableNormal RGB normal maps).
@@ -142,7 +145,8 @@ fn default_norm_sharpness() -> f32 {
 }
 
 /// 2D-to-3D projection mapping a custom NormalMap image onto an entity's local-space splats.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NormalMapProjection {
     /// Perspective/orthographic camera frustum projection (matches single-image RGB-D / 2.5DGS AI normal maps).
@@ -192,7 +196,8 @@ impl Default for NormalMapProjection {
 
 /// Physical micro-motion primitive assigned per semantic slot (`SemanticMotionComp`).
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SemanticMotionKind {
     /// Rigid anchor (stone sculpture, ladder, cross-section).
@@ -255,7 +260,8 @@ impl SemanticMotionKind {
 
 /// Per-volume stylization override.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum VolumeStylizeMode {
     /// Follow scene `StylizationPipelineMode` (`StylizedHdrToPixel` pixelizes; `PainterlyImpasto` blends smoothly into canvas).
@@ -280,7 +286,8 @@ impl VolumeStylizeMode {
 }
 
 /// Global Frustum-Aligned Froxel Volumetric Fog settings (unified transmittance with Smolder volumes).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct VolumetricFogSettings {
     pub enabled: bool,
@@ -328,7 +335,8 @@ impl Default for VolumetricFogSettings {
 
 /// Per-material ordered dither rule override (`PixelMaterialComp::pixel_dither`).
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MaterialDitherRule {
     #[default]
@@ -361,7 +369,8 @@ impl MaterialDitherRule {
 
 /// Per-material outline warm-edge lighting mode (`PixelMaterialComp::lit_edge_mode`).
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum LitEdgeMode {
     #[default]

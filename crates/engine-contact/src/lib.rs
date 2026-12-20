@@ -14,7 +14,7 @@ pub use kind::ContactKind;
 pub use registry::{
     ContactMatrixAsset, ContactMatrixLayer, ContactMatrixRegistry, LAYER_ENGINE_DEFAULT,
     LAYER_PROJECT, LAYER_RUNTIME, LAYER_SCENE, MergeMode, PRIORITY_ENGINE_DEFAULT,
-    PRIORITY_PROJECT, PRIORITY_RUNTIME, PRIORITY_SCENE,
+    PRIORITY_PROJECT, PRIORITY_RUNTIME, PRIORITY_SCENE, is_reserved_persistent_layer,
 };
 pub use rule::{
     ContactEvent, ContactMarkDef, ContactMarkTier, ContactResponsePlan, ContactRule, CooldownScope,
@@ -176,6 +176,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         };
 
         // Tie broken by first rule defined
@@ -245,6 +246,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         };
         reg.mount_layer(LAYER_PROJECT, PRIORITY_PROJECT, false, proj.clone());
         assert!(reg.version() > base_ver);
@@ -320,6 +322,7 @@ mod tests {
                         ..Default::default()
                     },
                 ],
+                ..Default::default()
             },
         );
 
@@ -376,5 +379,63 @@ mod tests {
         let pg = reg.resolve(&ev_g1).unwrap();
         assert!(reg.check_and_record_cooldown(&pg, &ev_g1, 3.0));
         assert!(!reg.check_and_record_cooldown(&pg, &ev_g2, 3.05));
+    }
+
+    #[test]
+    fn default_registry_is_empty_and_runtime_ops_cannot_mutate_persistent_layers() {
+        // M10: Default registry starts empty (zero hardcoded gameplay audio/VFX rules or metallic/trail assumptions)
+        let empty = ContactMatrixRegistry::default();
+        assert_eq!(empty.total_active_rules(), 0);
+        assert!(empty.metallic_fallback().is_none());
+        assert_eq!(empty.resolve_trail_channel("water"), TrailChannelSpec::Print);
+
+        // H02: Persistent layers are physically isolated from runtime script mutations
+        let mut reg = ContactMatrixRegistry::new_with_defaults();
+        let baseline_persistent = reg.persistent_layers().to_vec();
+        assert_eq!(reg.total_active_rules(), 7);
+        assert_eq!(reg.resolve_trail_channel("water"), TrailChannelSpec::Ripple);
+        assert_eq!(reg.resolve_trail_channel("grass"), TrailChannelSpec::Press);
+        assert_eq!(reg.metallic_fallback(), Some((0.65, "metal")));
+
+        // Runtime mutations targeting reserved/persistent layers MUST fail cleanly
+        assert!(reg.try_unmount_runtime_layer(LAYER_ENGINE_DEFAULT).is_err());
+        assert!(reg.try_unmount_runtime_layer(LAYER_PROJECT).is_err());
+        assert!(
+            reg.try_mount_runtime_layer(
+                LAYER_ENGINE_DEFAULT,
+                PRIORITY_RUNTIME,
+                ContactMatrixAsset::empty("Hijack")
+            )
+            .is_err()
+        );
+        assert!(
+            reg.try_set_runtime_surface_parent(
+                LAYER_ENGINE_DEFAULT,
+                PRIORITY_RUNTIME,
+                "audit_a",
+                "audit_b"
+            )
+            .is_err()
+        );
+        assert!(
+            reg.try_upsert_runtime_rule(
+                LAYER_ENGINE_DEFAULT,
+                PRIORITY_RUNTIME,
+                ContactRule::default()
+            )
+            .is_err()
+        );
+
+        // Runtime-scoped mutations succeed and disappear cleanly on reset_runtime()
+        reg.try_set_runtime_surface_parent("script_overlay", PRIORITY_RUNTIME, "audit_a", "audit_b")
+            .unwrap();
+        assert_eq!(
+            reg.effective_hierarchy().parents.get("audit_a").map(|s| s.as_str()),
+            Some("audit_b")
+        );
+        reg.reset_runtime();
+        assert_eq!(reg.persistent_layers(), baseline_persistent.as_slice());
+        assert!(reg.effective_hierarchy().parents.get("audit_a").is_none());
+        assert_eq!(reg.total_active_rules(), 7);
     }
 }
