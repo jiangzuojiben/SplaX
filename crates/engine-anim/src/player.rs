@@ -1,9 +1,8 @@
 use crate::blend::{BoneMask, LayerBlendMode, MotionLayer, blend_poses};
 use crate::clip::{AnimClip, AnimNotifyEvent};
-use crate::ik::{solve_aim_constraint_with_scratch, solve_two_bone_ik_with_scratch};
 use crate::machine::{ActiveCrossfade, AnimParamValue, AnimStateMachine};
 use crate::skeleton::{SkeletonComp, SkeletonRig, sanitize_clamp};
-use crate::spring::{SquashStretchFx, step_spring_bones_with_scratch};
+use crate::spring::SquashStretchFx;
 use glam::Mat4;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -378,7 +377,9 @@ impl AnimPlayerComp {
         self.state_time = t;
         self.state_prev_time = t;
         self.just_started = false;
-        self.evaluate_pose_into_skeleton(skel, root_world, 0.0);
+        self.sample_base_pose_into_skeleton(skel);
+        skel.apply_pose_overrides();
+        skel.evaluate_modifiers_and_fk(root_world, 0.0, false);
         Ok(())
     }
 
@@ -632,19 +633,16 @@ impl AnimPlayerComp {
             }
         }
 
-        // 5. Advance Squash & Stretch FX (paused when player is paused)
-        if self.playing && dt > 0.0 {
-            if let Some(ref mut sq) = self.squash {
-                sq.elapsed += dt;
-                if sq.is_finished() {
-                    self.squash = None;
-                }
-            }
+        // 5. Hand off any legacy `AnimPlayerComp.squash` trigger into unified `SkeletonComp.squash`
+        if let Some(sq) = self.squash.take() {
+            skel.squash = Some(sq);
         }
 
-        // 6. Sample, blend, solve IK/Aim/Springs, and write matrices onto `SkeletonComp`
-        let spring_dt = if self.playing { dt } else { 0.0 };
-        self.evaluate_pose_into_skeleton(skel, root_world, spring_dt);
+        // 6. Stage 1: Sample clip/crossfade/layers into `skel.local_poses`, merge procedural overrides,
+        //    then run unified Stage 2 (`Squash -> IK -> Aim -> Spring -> Final FK`)!
+        self.sample_base_pose_into_skeleton(skel);
+        skel.apply_pose_overrides();
+        skel.evaluate_modifiers_and_fk(root_world, dt, self.playing);
         out
     }
 
@@ -672,30 +670,18 @@ impl AnimPlayerComp {
         }
     }
 
-    fn evaluate_pose_into_skeleton(&self, skel: &mut SkeletonComp, root_world: Mat4, dt: f32) {
-        let SkeletonComp {
-            rig,
-            ik_targets,
-            aim_constraints,
-            inv_bind_poses,
-            spring_states,
-            local_poses,
-            world_bones,
-            skin_matrices,
-            cached_topo_order,
-            model_scratch,
-            ..
-        } = skel;
-        if cached_topo_order.len() != rig.bones.len() {
-            rig.topological_order_into(cached_topo_order);
-        }
+    fn sample_base_pose_into_skeleton(&self, skel: &mut SkeletonComp) {
+        // Explicit quantize_fps precedence: clip -> player -> skeleton
+        let eff_qfps = self.quantize_fps.or(skel.quantize_fps);
+        let rig = &skel.rig;
+        let local_poses = &mut skel.local_poses;
 
         let (clip_idx, _, state_looping) = self.resolve_active_clip_meta_ref();
         if let Some(idx) = clip_idx {
             self.clips[idx].sample_pose_with_looping_into(
                 rig,
                 self.state_time,
-                self.quantize_fps,
+                eff_qfps,
                 self.smooth_root_motion,
                 state_looping,
                 local_poses,
@@ -710,7 +696,7 @@ impl AnimPlayerComp {
                 let from_poses = from_clip.sample_pose_with_looping(
                     rig,
                     xf.from_time,
-                    self.quantize_fps,
+                    eff_qfps,
                     self.smooth_root_motion,
                     xf.from_looping,
                 );
@@ -732,66 +718,13 @@ impl AnimPlayerComp {
             let ov = clip.sample_pose_with_looping(
                 rig,
                 layer.time,
-                self.quantize_fps,
+                eff_qfps,
                 self.smooth_root_motion,
                 layer.looping,
             );
             let mask = layer.mask.resolve(rig);
             *local_poses = blend_poses(local_poses, &ov, rig, &mask, layer.blend_mode, layer.weight);
         }
-
-        // Apply volume-preserving Squash & Stretch on root bone
-        if let Some(ref sq) = self.squash {
-            if let Some(root_pose) = local_poses.first_mut() {
-                root_pose.scale *= sq.sample_scale();
-            }
-        }
-
-        // Solve Two-Bone IK & Aim constraints in world space (reusing cached topo order + model_scratch)
-        for ik in ik_targets.iter() {
-            solve_two_bone_ik_with_scratch(
-                rig,
-                local_poses,
-                root_world,
-                ik,
-                cached_topo_order,
-                model_scratch,
-            );
-        }
-        for aim in aim_constraints.iter() {
-            solve_aim_constraint_with_scratch(
-                rig,
-                local_poses,
-                root_world,
-                aim,
-                cached_topo_order,
-                model_scratch,
-            );
-        }
-
-        // Step second-order SpringBones (capes, plumes, tails) in O(N) reusing scratch buffers
-        if dt > 0.0 {
-            step_spring_bones_with_scratch(
-                rig,
-                local_poses,
-                spring_states,
-                root_world,
-                dt,
-                cached_topo_order,
-                model_scratch,
-            );
-        }
-
-        // Finalize world & GPU skinning matrices in-place (zero Vec reallocations!)
-        rig.compute_world_and_skin_matrices_with_order_into(
-            local_poses,
-            inv_bind_poses,
-            root_world,
-            cached_topo_order,
-            model_scratch,
-            world_bones,
-            skin_matrices,
-        );
     }
 
     pub fn inspect_snapshot(&self, skel: Option<&SkeletonComp>) -> AnimInspectSnapshot {

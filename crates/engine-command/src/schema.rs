@@ -8,10 +8,10 @@ use engine_curve::{
     ColorGradient, ControlPoint, Curve1D, Easing, Spline3D, SplineComp, SplineFollowerComp,
     SplineSweepComp, SweepProfile,
 };
-use engine_vfx::{
-    ContactEvent, ContactMarkDef, ContactMatrixAsset, ContactRule, RibbonTrailComp,
-    SurfaceMaterialComp, VfxEmitterComp, VfxRecipeAsset,
+use engine_contact::{
+    ContactEvent, ContactMarkDef, ContactMatrixAsset, ContactRule, SurfaceMaterialComp,
 };
+use engine_vfx::{RibbonTrailComp, VfxEmitterComp, VfxRecipeAsset};
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::MpmBodyComp;
 use engine_ecs::registry::global_component_registry;

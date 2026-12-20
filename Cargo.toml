@@ -9,6 +9,7 @@ members = [
     "crates/engine-core",
     "crates/engine-render-config",
     "crates/engine-curve",
+    "crates/engine-contact",
     "crates/engine-vfx",
     "crates/engine-cinematics",
     "crates/engine-vfs",
@@ -112,6 +113,7 @@ mlua = { version = "0.10", features = ["luau", "serialize"] }
 engine-core = { path = "crates/engine-core" }
 engine-render-config = { path = "crates/engine-render-config" }
 engine-curve = { path = "crates/engine-curve" }
+engine-contact = { path = "crates/engine-contact" }
 engine-vfx = { path = "crates/engine-vfx" }
 engine-cinematics = { path = "crates/engine-cinematics" }
 engine-vfs = { path = "crates/engine-vfs" }

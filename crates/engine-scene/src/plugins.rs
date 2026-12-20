@@ -441,7 +441,7 @@ impl EnginePlugin for VfxPlugin {
             .with_sanitize(|c| c.sanitize())
             .with_reset_runtime(|c| c.reset_runtime()),
         );
-        reg.register(TypedComponent::<engine_vfx::SurfaceMaterialComp>::new(
+        reg.register(TypedComponent::<engine_contact::SurfaceMaterialComp>::new(
             "surface_material",
             "Surface Material",
             "Physics",

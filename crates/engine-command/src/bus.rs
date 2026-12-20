@@ -1886,6 +1886,8 @@ fn apply_single_command(
             let skeleton_only_non_spatial = match (&patch_skeleton, &prev_skel) {
                 (Some(Some(new_s)), Some(old_s)) => {
                     !skeleton_needs_rebake
+                        && new_s.skin_mode == old_s.skin_mode
+                        && new_s.quantize_fps == old_s.quantize_fps
                         && new_s.rig.bones == old_s.rig.bones
                         && new_s.rig.sockets == old_s.rig.sockets
                         && new_s.ik_targets == old_s.ik_targets
@@ -5182,6 +5184,100 @@ mod tests {
             bus2.document_revision(),
             initial_rev,
             "exhausting evicted undo_stack must NOT report false clean against initial state"
+        );
+    }
+
+    #[test]
+    fn req04_skin_mode_switch_undo_redo_skips_splat_rebake() {
+        let mut state = EngineState::new_default();
+        let mut bus = CommandBus::new();
+
+        let skel_lbs = engine_anim::SkeletonComp {
+            rig: engine_anim::SkeletonRig {
+                name: "TestRig".into(),
+                bones: vec![engine_anim::BoneDef {
+                    name: "Root".into(),
+                    parent: None,
+                    rest_pos: [0.0; 3],
+                    rest_rot_deg: [0.0; 3],
+                    rest_scale: [1.0; 3],
+                    bound_entity_name: None,
+                    spring: None,
+                }],
+                sockets: Vec::new(),
+                weight_zones: Vec::new(),
+            },
+            skinned: true,
+            skin_mode: engine_anim::SkinMode::Lbs,
+            ..Default::default()
+        };
+
+        let (res, _) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "SkinnedPup".into(),
+                        ..Default::default()
+                    }
+                    .with_comp("skeleton", &skel_lbs),
+                },
+                None,
+            )
+            .unwrap();
+        let eid = res.affected_entity.unwrap();
+
+        let mut skel_dqs = skel_lbs.clone();
+        skel_dqs.skin_mode = engine_anim::SkinMode::Dqs;
+        let mut patch = engine_ecs::world::EntityPatch::default();
+        patch.components.insert(
+            "skeleton".into(),
+            Some(serde_json::to_value(&skel_dqs).unwrap()),
+        );
+
+        let (_, dirty) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::PatchEntity { id: eid, patch },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            dirty,
+            DirtyFlags::TRANSFORMS | DirtyFlags::SYNC_INSTANCES,
+            "Switching skin_mode must only refresh transforms/instances (ZERO splat rebake), got {dirty:?}"
+        );
+        assert_eq!(
+            state
+                .world
+                .get_comp::<engine_anim::SkeletonComp>(eid)
+                .unwrap()
+                .skin_mode,
+            engine_anim::SkinMode::Dqs
+        );
+
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(
+            state
+                .world
+                .get_comp::<engine_anim::SkeletonComp>(eid)
+                .unwrap()
+                .skin_mode,
+            engine_anim::SkinMode::Lbs
+        );
+
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Redo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(
+            state
+                .world
+                .get_comp::<engine_anim::SkeletonComp>(eid)
+                .unwrap()
+                .skin_mode,
+            engine_anim::SkinMode::Dqs
         );
     }
 }

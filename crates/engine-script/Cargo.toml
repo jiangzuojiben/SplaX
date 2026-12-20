@@ -11,6 +11,7 @@ web-luau-sidecar = ["dep:wasm-bindgen", "dep:js-sys"]
 [dependencies]
 engine-core.workspace = true
 engine-curve.workspace = true
+engine-contact.workspace = true
 engine-vfx.workspace = true
 engine-cinematics.workspace = true
 engine-vfs.workspace = true

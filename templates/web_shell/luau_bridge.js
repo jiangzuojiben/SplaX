@@ -823,6 +823,8 @@ export class LuauWebRuntime {
     this.busListeners = [];
     this.initializedEntities = new Set();
     this.initializedAutoloads = new Set();
+    this.contactLayers = [];
+    this.contactMatrixVersion = -1;
     this.mode = "web_luau_transpiler_vm";
   }
 
@@ -892,6 +894,128 @@ export class LuauWebRuntime {
     const clicked = new Set(snap.clicked_ui_nodes || []);
     const inputMap = snap.input_actions || {};
     const entitiesById = new Map((req.entities || []).map((e) => [Number(e.id), e]));
+    if (req.extra && Array.isArray(req.extra.contact_layers)) {
+      this.contactLayers = req.extra.contact_layers;
+      this.contactMatrixVersion = Number(req.extra.contact_matrix_version ?? this.contactMatrixVersion);
+    }
+    const isFiniteVec3 = (v) => {
+      if (!v || typeof v !== "object") return false;
+      const x = Number(v.x ?? v[1] ?? v[0]);
+      const y = Number(v.y ?? v[2] ?? v[1]);
+      const z = Number(v.z ?? v[3] ?? v[2]);
+      return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z);
+    };
+    const parseOptVec3Strict = (v) => {
+      if (v === undefined || v === null) return { ok: true, val: null };
+      if (!isFiniteVec3(v)) return { ok: false, val: null };
+      return { ok: true, val: __toVec3(v) };
+    };
+    const resolveBoneDto = (eid, boneName) => {
+      const ent = entitiesById.get(Number(eid));
+      if (!ent || !Array.isArray(ent.skeleton_bones)) return null;
+      const target = String(boneName || "");
+      const exact = ent.skeleton_bones.find((b) => b.name === target);
+      if (exact) return exact;
+      const lower = target.toLowerCase();
+      return ent.skeleton_bones.find((b) => String(b.name || "").toLowerCase() === lower) || null;
+    };
+    const resolveSurfaceAt = (_pos, eid) => {
+      if (eid !== undefined && eid !== null) {
+        const ent = entitiesById.get(Number(eid));
+        if (ent && typeof ent.surface_material === "string" && ent.surface_material.length > 0) {
+          return ent.surface_material;
+        }
+      }
+      return "stone";
+    };
+    const buildSurfaceAncestors = (tag) => {
+      const parents = new Map();
+      for (const layer of this.contactLayers || []) {
+        const sp = layer?.asset?.surface_parents || {};
+        for (const [k, v] of Object.entries(sp)) {
+          parents.set(String(k).toLowerCase(), String(v).toLowerCase());
+        }
+      }
+      const chain = [];
+      const seen = new Set();
+      let cur = String(tag || "stone").trim().toLowerCase() || "stone";
+      for (let hop = 0; hop < 16 && cur && !seen.has(cur); hop++) {
+        seen.add(cur);
+        chain.push(cur);
+        if (parents.has(cur)) {
+          cur = parents.get(cur);
+        } else {
+          const dot = cur.lastIndexOf(".");
+          if (dot > 0) cur = cur.slice(0, dot);
+          else break;
+        }
+      }
+      return chain;
+    };
+    const ancestorDist = (surface, rulePattern) => {
+      const pat = String(rulePattern || "").trim().toLowerCase();
+      if (pat === "*") return 0;
+      const chain = buildSurfaceAncestors(surface);
+      const idx = chain.indexOf(pat);
+      return idx >= 0 ? idx : -1;
+    };
+    const previewContactPlan = (opts, ownerId) => {
+      const pos = opts && opts.pos ? __toVec3(opts.pos) : [0, 0, 0];
+      const ea = opts?.entity_a !== undefined && opts?.entity_a !== null ? Number(opts.entity_a) : ownerId;
+      const eb = opts?.entity_b !== undefined && opts?.entity_b !== null ? Number(opts.entity_b) : null;
+      const sa = String(opts?.surface_a || "").trim().toLowerCase() || resolveSurfaceAt(pos, ea);
+      const sb = String(opts?.surface_b || "").trim().toLowerCase() || resolveSurfaceAt(pos, eb);
+      const kind = String(opts?.kind || "impact").trim().toLowerCase();
+      const impulse = Number.isFinite(Number(opts?.impulse)) ? Number(opts.impulse) : 5.0;
+      let best = null;
+      for (const layer of this.contactLayers || []) {
+        const prio = Number(layer?.priority ?? 0);
+        const layerId = String(layer?.id ?? "");
+        const rules = layer?.asset?.rules || [];
+        for (let ruleIndex = 0; ruleIndex < rules.length; ruleIndex++) {
+          const rule = rules[ruleIndex];
+          const rKind = typeof rule.kind === "string"
+            ? rule.kind.toLowerCase()
+            : (rule.kind?.custom ? String(rule.kind.custom).toLowerCase() : "");
+          if (rKind !== kind) continue;
+          if (impulse < Number(rule.min_impulse ?? 0)) continue;
+          const tryPair = (ra, rb, swapped) => {
+            const da = ra === "*" ? null : ancestorDist(sa, ra);
+            const db = rb === "*" ? null : ancestorDist(sb, rb);
+            if (da === -1 || db === -1) return;
+            const tier = da !== null && db !== null ? 4 : (da !== null || db !== null ? 2 : 1);
+            const invDist = 65535 - ((da || 0) + (db || 0));
+            const dirBonus = rule.symmetric === false ? 1 : 0;
+            const score = [tier, invDist, dirBonus, prio];
+            const better = !best || score.some((v, i) => v !== best.score[i] && v > best.score[i] && score.slice(0, i).every((x, j) => x === best.score[j]));
+            if (better) best = { score, rule, swapped, layerId, ruleIndex };
+          };
+          tryPair(rule.surface_a, rule.surface_b, false);
+          if (rule.symmetric !== false) tryPair(rule.surface_b, rule.surface_a, true);
+        }
+      }
+      if (!best || best.rule.suppress) return undefined;
+      const r = best.rule;
+      const maxImp = Math.max(Number(r.max_impulse ?? 10), Number(r.min_impulse ?? 0) + 1e-4);
+      const t = Math.max(0, Math.min(1, (impulse - Number(r.min_impulse ?? 0)) / (maxImp - Number(r.min_impulse ?? 0))));
+      return __tbl([], [
+        ["matched_layer", String(best.layerId || "")],
+        ["matched_rule_index", Number(best.ruleIndex || 0)],
+        ["surface_a", sa],
+        ["surface_b", sb],
+        ["kind", kind],
+        ["intensity", t],
+        ["vfx_recipe", r.vfx_recipe ?? undefined],
+        ["audio_event", r.audio_event ?? undefined],
+        ["surface_switch_group", r.surface_switch_group ?? "Surface"],
+        ["surface_switch_state", sb],
+        ["rumble", Array.isArray(r.rumble) ? __tbl(r.rumble) : undefined],
+        ["gameplay_cue", r.gameplay_cue ?? undefined],
+        ["has_contact_mark", Boolean(r.contact_mark)],
+        ["custom_params", r.custom_params ? { ...r.custom_params } : undefined],
+        ["tags", Array.isArray(r.tags) ? __tbl(r.tags) : undefined],
+      ]);
+    };
     const parseMouseBtn = (b) => {
       if (typeof b === "number") return b >= 0 && b < 3 ? b : -1;
       const s = String(b || "").toLowerCase();
@@ -1155,10 +1279,183 @@ export class LuauWebRuntime {
           commands.push({ op: "wind_target", target: target ? __toVec3(target) : null }),
       },
       anim: {
-        play: (eid, clip, loop = true) =>
-          commands.push({ op: "anim_play", entity: Number(eid), clip: String(clip), looping: Boolean(loop) }),
-        set_param: (eid, param, val) =>
-          commands.push({ op: "anim_set_param", entity: Number(eid), param: String(param), value: Number(val) }),
+        play: (a1, a2, a3) => {
+          const eid = typeof a1 === "number" ? Number(a1) : Number(a3 ?? ownerId);
+          const clip = typeof a1 === "number" ? String(a2) : String(a1);
+          const loop = typeof a1 === "number" ? Boolean(a3 ?? true) : true;
+          commands.push({ op: "anim_play", entity: eid, clip, looping: loop });
+        },
+        set_param: (a1, a2, a3) => {
+          const eid = typeof a1 === "number" ? Number(a1) : Number(a3 ?? ownerId);
+          const param = typeof a1 === "number" ? String(a2) : String(a1);
+          const val = typeof a1 === "number" ? Number(a3) : Number(a2);
+          commands.push({ op: "anim_set_param", entity: eid, param, value: val });
+        },
+        set_ik_target: (a1, a2, a3, a4, a5) => {
+          const eid = typeof a1 === "number" ? Number(a1) : Number(a5 ?? ownerId);
+          const ikName = typeof a1 === "number" ? String(a2) : String(a1);
+          const posVal = typeof a1 === "number" ? a3 : a2;
+          const weightVal = typeof a1 === "number" ? a4 : a3;
+          const enabledVal = typeof a1 === "number" ? a5 : a4;
+          if (!isFiniteVec3(posVal)) return;
+          commands.push({
+            op: "anim_set_ik_target",
+            entity: eid,
+            ik_name: ikName,
+            target_world: __toVec3(posVal),
+            weight: weightVal !== undefined && weightVal !== null ? Number(weightVal) : null,
+            enabled: enabledVal !== undefined && enabledVal !== null ? Boolean(enabledVal) : null,
+          });
+        },
+        set_aim_target: (eid, aimName, posVal, weightVal, enabledVal) => {
+          if (!isFiniteVec3(posVal)) return;
+          commands.push({
+            op: "anim_set_aim_target",
+            entity: Number(eid),
+            aim_name: String(aimName),
+            target_world: __toVec3(posVal),
+            weight: weightVal !== undefined && weightVal !== null ? Number(weightVal) : null,
+            enabled: enabledVal !== undefined && enabledVal !== null ? Boolean(enabledVal) : null,
+          });
+        },
+        set_quantize_fps: (fpsOpt, entOpt) =>
+          commands.push({
+            op: "anim_set_quantize_fps",
+            entity: entOpt !== undefined && entOpt !== null ? Number(entOpt) : ownerId,
+            fps: fpsOpt !== undefined && fpsOpt !== null ? Number(fpsOpt) : null,
+          }),
+        squash_stretch: (scaleY, durOpt, entOpt) =>
+          commands.push({
+            op: "anim_squash_stretch",
+            entity: entOpt !== undefined && entOpt !== null ? Number(entOpt) : ownerId,
+            scale_y: Number(scaleY),
+            duration: durOpt !== undefined && durOpt !== null ? Number(durOpt) : null,
+          }),
+        set_bone_pose: (eid, bone, poseTbl) => {
+          if (!bone || !poseTbl || typeof poseTbl !== "object") return false;
+          const pos = parseOptVec3Strict(poseTbl.pos);
+          const rot = parseOptVec3Strict(poseTbl.rot_deg ?? poseTbl.rot);
+          const scale = parseOptVec3Strict(poseTbl.scale);
+          const w = poseTbl.weight !== undefined && poseTbl.weight !== null ? Number(poseTbl.weight) : 1.0;
+          if (!pos.ok || !rot.ok || !scale.ok || !Number.isFinite(w)) return false;
+          commands.push({
+            op: "anim_set_bone_pose",
+            entity: Number(eid),
+            bone: String(bone),
+            pos: pos.val,
+            rot_deg: rot.val,
+            scale: scale.val,
+            mode: poseTbl.mode ? String(poseTbl.mode) : "replace",
+            weight: Math.max(0, Math.min(1, w)),
+          });
+          return true;
+        },
+        set_pose_batch: (eid, posesTbl, defaultMode) => {
+          if (!posesTbl || typeof posesTbl !== "object") return false;
+          const entries = [];
+          const defMode = defaultMode ? String(defaultMode) : "replace";
+          for (const [k, v] of Object.entries(posesTbl)) {
+            if (entries.length >= 256) return false;
+            if (!v || typeof v !== "object") return false;
+            const bone = /^\d+$/.test(k) ? String(v.bone || "") : String(k);
+            if (!bone.trim()) return false;
+            const pos = parseOptVec3Strict(v.pos);
+            const rot = parseOptVec3Strict(v.rot_deg ?? v.rot);
+            const scale = parseOptVec3Strict(v.scale);
+            const w = v.weight !== undefined && v.weight !== null ? Number(v.weight) : 1.0;
+            if (!pos.ok || !rot.ok || !scale.ok || !Number.isFinite(w)) return false;
+            entries.push({
+              bone,
+              pos: pos.val,
+              rot_deg: rot.val,
+              scale: scale.val,
+              mode: v.mode ? String(v.mode) : defMode,
+              weight: Math.max(0, Math.min(1, w)),
+            });
+          }
+          if (entries.length > 0) {
+            commands.push({ op: "anim_set_pose_batch", entity: Number(eid), entries });
+          }
+          return true;
+        },
+        clear_bone_pose: (eid, boneOpt) =>
+          commands.push({
+            op: "anim_clear_bone_pose",
+            entity: Number(eid),
+            bone: boneOpt ? String(boneOpt) : null,
+          }),
+        get_bone_pos: (eid, boneName) => {
+          const b = resolveBoneDto(eid, boneName);
+          return b ? __vecToLua(b.pos) : undefined;
+        },
+        get_bone_transform: (eid, boneName) => {
+          const b = resolveBoneDto(eid, boneName);
+          if (!b) return undefined;
+          return __tbl([], [
+            ["pos", __vecToLua(b.pos)],
+            ["rot_deg", __vecToLua(b.rot_deg)],
+            ["forward", __vecToLua(b.forward)],
+            ["up", __vecToLua(b.up)],
+          ]);
+        },
+        list_bones: (eid) => {
+          const ent = entitiesById.get(Number(eid));
+          const names = Array.isArray(ent?.skeleton_bones) ? ent.skeleton_bones.map((b) => b.name) : [];
+          return __tbl(names);
+        },
+      },
+      contact: {
+        emit: (opts) => {
+          if (!opts || typeof opts !== "object") return;
+          const pos = opts.pos ? __toVec3(opts.pos) : [0, 0, 0];
+          const normal = opts.normal ? __toVec3(opts.normal, [0, 1, 0]) : [0, 1, 0];
+          commands.push({
+            op: "contact_emit",
+            event: {
+              pos,
+              normal,
+              surface_a: String(opts.surface_a || ""),
+              surface_b: String(opts.surface_b || ""),
+              kind: String(opts.kind || "impact"),
+              impulse: Number.isFinite(Number(opts.impulse)) ? Number(opts.impulse) : 5.0,
+              entity_a: opts.entity_a !== undefined && opts.entity_a !== null ? Number(opts.entity_a) : ownerId,
+              entity_b: opts.entity_b !== undefined && opts.entity_b !== null ? Number(opts.entity_b) : null,
+              player_index: opts.player_index !== undefined && opts.player_index !== null ? Number(opts.player_index) : null,
+              tangent: opts.tangent ? __toVec3(opts.tangent) : null,
+              speed: opts.speed !== undefined && opts.speed !== null && Number.isFinite(Number(opts.speed)) ? Number(opts.speed) : null,
+              tags: Array.isArray(opts.tags) ? opts.tags.map(String) : [],
+            },
+          });
+        },
+        resolve_surface: (pos, eid) => resolveSurfaceAt(pos, eid),
+        preview: (opts) => previewContactPlan(opts, ownerId),
+        mount_matrix: (layer, uriOrTbl, priority) => {
+          const prio = priority !== undefined && priority !== null ? Number(priority) : null;
+          if (typeof uriOrTbl === "string") {
+            commands.push({ op: "contact_mount_matrix", layer: String(layer), uri: uriOrTbl, priority: prio });
+          } else if (uriOrTbl && typeof uriOrTbl === "object") {
+            commands.push({ op: "contact_mount_matrix", layer: String(layer), asset: uriOrTbl, priority: prio });
+          }
+        },
+        unmount_matrix: (layer) =>
+          commands.push({ op: "contact_unmount_matrix", layer: String(layer) }),
+        set_rule: (layer, ruleTbl, priority) => {
+          if (!ruleTbl || typeof ruleTbl !== "object") return;
+          commands.push({
+            op: "contact_set_rule",
+            layer: String(layer),
+            rule: ruleTbl,
+            priority: priority !== undefined && priority !== null ? Number(priority) : null,
+          });
+        },
+        set_surface_parent: (layer, child, parent, priority) =>
+          commands.push({
+            op: "contact_set_surface_parent",
+            layer: String(layer),
+            child: String(child),
+            parent: String(parent),
+            priority: priority !== undefined && priority !== null ? Number(priority) : null,
+          }),
       },
       camera: {
         get_pos: () => __vecToLua(snap.camera_eye || [0, 2, 6]),

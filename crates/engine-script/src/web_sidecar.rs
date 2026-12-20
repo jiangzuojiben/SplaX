@@ -5,12 +5,13 @@
 //! compact JSON frame snapshots & `ScriptStepOutput` command lists in a single WASM↔JS call per tick.
 
 use crate::commands::{
-    ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptLogEntry, ScriptLogLevel,
-    ScriptSceneAction, ScriptSequenceAction, ScriptStepOutput, ScriptVfxAction, ScriptWindAction,
+    MAX_POSE_BATCH_BONES, ScriptAudioAction, ScriptBusEvent, ScriptCameraAction,
+    ScriptContactAction, ScriptLogEntry, ScriptLogLevel, ScriptSceneAction, ScriptSequenceAction,
+    ScriptStepOutput, ScriptVfxAction, ScriptWindAction,
 };
 use crate::snapshot::{ScriptBackendKind, ScriptRuntimeSnapshot, normalize_module_name};
-use engine_anim::AnimPlayerComp;
-use engine_ecs::components::{EntityId, GlobalTransform, Name, ScriptComp, Tags, Transform};
+use engine_anim::{AnimPlayerComp, BonePoseOverride, PoseOverrideMode, SkeletonComp};
+use engine_ecs::components::{EntityId, Name, ScriptComp, Tags, Transform};
 use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gameplay::TriggerEvent;
 use engine_gas::{
@@ -23,6 +24,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Serialize)]
+struct SidecarBoneDto {
+    name: String,
+    pos: [f32; 3],
+    rot_deg: [f32; 3],
+    forward: [f32; 3],
+    up: [f32; 3],
+}
+
+#[derive(Serialize)]
 struct SidecarEntityDto {
     id: u64,
     name: String,
@@ -33,6 +43,10 @@ struct SidecarEntityDto {
     scale: [f32; 3],
     script_path: Option<String>,
     params: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    surface_material: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skeleton_bones: Option<Vec<SidecarBoneDto>>,
 }
 
 #[derive(Serialize)]
@@ -109,6 +123,86 @@ enum SidecarCmdDto {
     WindTarget { target: Option<[f32; 3]> },
     AnimPlay { entity: u64, clip: String, #[serde(default)] looping: bool },
     AnimSetParam { entity: u64, param: String, value: f32 },
+    AnimSetBonePose {
+        entity: u64,
+        bone: String,
+        #[serde(default)]
+        pos: Option<[f32; 3]>,
+        #[serde(default)]
+        rot_deg: Option<[f32; 3]>,
+        #[serde(default)]
+        scale: Option<[f32; 3]>,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        weight: Option<f32>,
+    },
+    AnimSetPoseBatch {
+        entity: u64,
+        entries: Vec<SidecarBonePoseEntryDto>,
+    },
+    AnimClearBonePose {
+        entity: u64,
+        #[serde(default)]
+        bone: Option<String>,
+    },
+    AnimSetAimTarget {
+        entity: u64,
+        aim_name: String,
+        target_world: [f32; 3],
+        #[serde(default)]
+        weight: Option<f32>,
+        #[serde(default)]
+        enabled: Option<bool>,
+    },
+    AnimSetIkTarget {
+        entity: u64,
+        ik_name: String,
+        target_world: [f32; 3],
+        #[serde(default)]
+        weight: Option<f32>,
+        #[serde(default)]
+        enabled: Option<bool>,
+    },
+    AnimSetQuantizeFps {
+        entity: u64,
+        #[serde(default)]
+        fps: Option<f32>,
+    },
+    AnimSquashStretch {
+        entity: u64,
+        scale_y: f32,
+        #[serde(default)]
+        duration: Option<f32>,
+    },
+    ContactEmit {
+        event: engine_contact::ContactEvent,
+    },
+    ContactMountMatrix {
+        layer: String,
+        #[serde(default)]
+        uri: Option<String>,
+        #[serde(default)]
+        asset: Option<engine_contact::ContactMatrixAsset>,
+        #[serde(default)]
+        priority: Option<i32>,
+    },
+    ContactUnmountMatrix {
+        layer: String,
+    },
+    ContactSetRule {
+        layer: String,
+        rule: engine_contact::ContactRule,
+        #[serde(default)]
+        priority: Option<i32>,
+    },
+    ContactSetSurfaceParent {
+        layer: String,
+        child: String,
+        parent: String,
+        #[serde(default)]
+        priority: Option<i32>,
+    },
     #[serde(alias = "render_mount_graph")]
     RenderLoadGraph { uri: String },
     RenderSetEnabled { name: String, enabled: bool },
@@ -140,6 +234,21 @@ enum SidecarCmdDto {
     },
 }
 
+#[derive(Deserialize)]
+struct SidecarBonePoseEntryDto {
+    bone: String,
+    #[serde(default)]
+    pos: Option<[f32; 3]>,
+    #[serde(default)]
+    rot_deg: Option<[f32; 3]>,
+    #[serde(default)]
+    scale: Option<[f32; 3]>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    weight: Option<f32>,
+}
+
 /// Web-portable `LuauRuntime` backed by the browser `luau_vm.wasm` sidecar (Option 1A).
 pub struct LuauRuntime {
     pub scripts_root: PathBuf,
@@ -153,6 +262,8 @@ pub struct LuauRuntime {
     autoload_modules: Vec<String>,
     initialized_entities: HashSet<EntityId>,
     runtime_snapshot: ScriptRuntimeSnapshot,
+    contact_registry: Option<Arc<engine_contact::ContactMatrixRegistry>>,
+    last_synced_contact_version: u64,
     audio_backend_label: String,
     audio_bus_peaks_db: HashMap<String, f32>,
     pending_events: Vec<GameplayEvent>,
@@ -174,6 +285,8 @@ impl LuauRuntime {
             autoload_modules: Vec::new(),
             initialized_entities: HashSet::new(),
             runtime_snapshot: ScriptRuntimeSnapshot::default(),
+            contact_registry: None,
+            last_synced_contact_version: u64::MAX,
             audio_backend_label: "WebAudio".to_string(),
             audio_bus_peaks_db: HashMap::new(),
             pending_events: Vec::new(),
@@ -479,11 +592,6 @@ impl LuauRuntime {
                     .get_comp::<Transform>(id)
                     .map(|r| (*r).clone())
                     .unwrap_or_default();
-                let world_pos = world
-                    .hecs_entity(id)
-                    .and_then(|e| world.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0))
-                    .map(|m| m.transform_point3(glam::Vec3::ZERO).to_array())
-                    .unwrap_or(tf.pos);
                 let sc = world.get_comp::<ScriptComp>(id);
                 let (script_path, params) = match sc {
                     Some(s) if s.enabled && !s.script_path.trim().is_empty() => (
@@ -505,6 +613,67 @@ impl LuauRuntime {
                     .get_comp::<engine_ecs::components::GlobalTransform>(id)
                     .map(|g| g.0.transform_point3(glam::Vec3::ZERO).to_array())
                     .unwrap_or(tf.pos);
+                let surface_material = world
+                    .hecs_entity(id)
+                    .and_then(|e| {
+                        if let Ok(sm) = world.ecs.get::<&engine_contact::SurfaceMaterialComp>(e) {
+                            let s = sm.material.trim();
+                            if !s.is_empty() {
+                                return Some(s.to_ascii_lowercase());
+                            }
+                        }
+                        if let Ok(pm) = world.ecs.get::<&engine_splat::PixelMaterialComp>(e) {
+                            if let Some(ref s) = pm.surface_material {
+                                let t = s.trim();
+                                if !t.is_empty() {
+                                    return Some(t.to_ascii_lowercase());
+                                }
+                            }
+                            if pm.metallic >= 0.65 {
+                                return Some("metal".to_string());
+                            }
+                        }
+                        None
+                    });
+                let skeleton_bones = world
+                    .hecs_entity(id)
+                    .and_then(|e| {
+                        let sk = world.ecs.get::<&SkeletonComp>(e).ok()?;
+                        if sk.rig.bones.is_empty() {
+                            return None;
+                        }
+                        let rest_world;
+                        let world_mats = if sk.world_bones.len() == sk.rig.bones.len() {
+                            sk.world_bones.as_slice()
+                        } else {
+                            rest_world = sk.rig.compute_bind_and_inverse_bind().0;
+                            rest_world.as_slice()
+                        };
+                        let mut out = Vec::with_capacity(sk.rig.bones.len());
+                        for (idx, bone) in sk.rig.bones.iter().enumerate() {
+                            let m = world_mats.get(idx).copied().unwrap_or(glam::Mat4::IDENTITY);
+                            let pos = m.transform_point3(glam::Vec3::ZERO).to_array();
+                            let rot_q = if m.determinant().abs() > 1e-8 && m.is_finite() {
+                                let (_s, q, _t) = m.to_scale_rotation_translation();
+                                if q.is_finite() && q.length_squared() > 1e-8 {
+                                    q.normalize()
+                                } else {
+                                    glam::Quat::IDENTITY
+                                }
+                            } else {
+                                glam::Quat::IDENTITY
+                            };
+                            let (yaw, pitch, roll) = rot_q.to_euler(glam::EulerRot::YXZ);
+                            out.push(SidecarBoneDto {
+                                name: bone.name.clone(),
+                                pos,
+                                rot_deg: [pitch.to_degrees(), yaw.to_degrees(), roll.to_degrees()],
+                                forward: (rot_q * -glam::Vec3::Z).normalize_or_zero().to_array(),
+                                up: (rot_q * glam::Vec3::Y).normalize_or_zero().to_array(),
+                            });
+                        }
+                        Some(out)
+                    });
                 SidecarEntityDto {
                     id: id.0,
                     name,
@@ -515,6 +684,8 @@ impl LuauRuntime {
                     scale: tf.scale,
                     script_path,
                     params,
+                    surface_material,
+                    skeleton_bones,
                 }
             })
             .collect()
@@ -527,6 +698,24 @@ impl LuauRuntime {
     }
 
     pub fn clear_spring_arm_probe_provider(&mut self) {}
+
+    pub fn set_contact_registry(&mut self, reg: Option<Arc<engine_contact::ContactMatrixRegistry>>) {
+        self.contact_registry = reg;
+    }
+
+    fn build_contact_sync_extra(&mut self) -> serde_json::Value {
+        if let Some(ref reg) = self.contact_registry {
+            let ver = reg.version();
+            if ver != self.last_synced_contact_version {
+                self.last_synced_contact_version = ver;
+                return serde_json::json!({
+                    "contact_matrix_version": ver,
+                    "contact_layers": reg.snapshot_layers(),
+                });
+            }
+        }
+        serde_json::Value::Null
+    }
 
     /// Parse a sidecar JSON envelope and apply commands one-by-one so one malformed command
     /// only emits an error log without discarding valid sibling commands.
@@ -863,6 +1052,261 @@ impl LuauRuntime {
                         }
                     }
                 }
+                SidecarCmdDto::AnimSetBonePose {
+                    entity,
+                    bone,
+                    pos,
+                    rot_deg,
+                    scale,
+                    mode,
+                    weight,
+                } => {
+                    let valid = pos.as_ref().is_none_or(&all_finite3)
+                        && rot_deg.as_ref().is_none_or(&all_finite3)
+                        && scale.as_ref().is_none_or(&all_finite3)
+                        && weight.is_none_or(|w| w.is_finite());
+                    if valid {
+                        let mode_enum = match mode.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+                            Some("additive") | Some("add") => PoseOverrideMode::Additive,
+                            _ => PoseOverrideMode::Replace,
+                        };
+                        let eid = EntityId(entity);
+                        if let Some(e) = world.hecs_entity(eid) {
+                            if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                                sk.set_bone_pose_override_by_name(
+                                    &bone,
+                                    BonePoseOverride {
+                                        pos: pos.map(glam::Vec3::from),
+                                        rot: rot_deg.map(|d| {
+                                            glam::Quat::from_euler(
+                                                glam::EulerRot::YXZ,
+                                                d[1].to_radians(),
+                                                d[0].to_radians(),
+                                                d[2].to_radians(),
+                                            )
+                                        }),
+                                        scale: scale.map(glam::Vec3::from),
+                                        mode: mode_enum,
+                                        weight: weight.unwrap_or(1.0).clamp(0.0, 1.0),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                SidecarCmdDto::AnimSetPoseBatch { entity, entries } => {
+                    let all_valid = entries.len() <= MAX_POSE_BATCH_BONES
+                        && entries.iter().all(|en| {
+                            !en.bone.trim().is_empty()
+                                && en.pos.as_ref().is_none_or(&all_finite3)
+                                && en.rot_deg.as_ref().is_none_or(&all_finite3)
+                                && en.scale.as_ref().is_none_or(&all_finite3)
+                                && en.weight.is_none_or(|w| w.is_finite())
+                        });
+                    if all_valid {
+                        let eid = EntityId(entity);
+                        if let Some(e) = world.hecs_entity(eid) {
+                            if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                                for en in entries {
+                                    let mode_enum = match en
+                                        .mode
+                                        .as_deref()
+                                        .map(|s| s.to_ascii_lowercase())
+                                        .as_deref()
+                                    {
+                                        Some("additive") | Some("add") => PoseOverrideMode::Additive,
+                                        _ => PoseOverrideMode::Replace,
+                                    };
+                                    sk.set_bone_pose_override_by_name(
+                                        &en.bone,
+                                        BonePoseOverride {
+                                            pos: en.pos.map(glam::Vec3::from),
+                                            rot: en.rot_deg.map(|d| {
+                                                glam::Quat::from_euler(
+                                                    glam::EulerRot::YXZ,
+                                                    d[1].to_radians(),
+                                                    d[0].to_radians(),
+                                                    d[2].to_radians(),
+                                                )
+                                            }),
+                                            scale: en.scale.map(glam::Vec3::from),
+                                            mode: mode_enum,
+                                            weight: en.weight.unwrap_or(1.0).clamp(0.0, 1.0),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                SidecarCmdDto::AnimClearBonePose { entity, bone } => {
+                    let eid = EntityId(entity);
+                    if let Some(e) = world.hecs_entity(eid) {
+                        if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                            match bone {
+                                Some(name) => {
+                                    if let Some(idx) = sk.resolve_bone_index(&name) {
+                                        sk.clear_bone_pose_override(Some(idx));
+                                    }
+                                }
+                                None => sk.clear_bone_pose_override(None),
+                            }
+                        }
+                    }
+                }
+                SidecarCmdDto::AnimSetAimTarget {
+                    entity,
+                    aim_name,
+                    target_world,
+                    weight,
+                    enabled,
+                } => {
+                    if all_finite3(&target_world) {
+                        let eid = EntityId(entity);
+                        if let Some(e) = world.hecs_entity(eid) {
+                            if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                                if let Some(aim) = sk
+                                    .aim_constraints
+                                    .iter_mut()
+                                    .find(|a| a.name.eq_ignore_ascii_case(&aim_name))
+                                {
+                                    aim.target_world = target_world;
+                                    if let Some(w) = weight.filter(|w| w.is_finite()) {
+                                        aim.weight = w.clamp(0.0, 1.0);
+                                    }
+                                    if let Some(en) = enabled {
+                                        aim.enabled = en;
+                                    }
+                                    sk.pose_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                SidecarCmdDto::AnimSetIkTarget {
+                    entity,
+                    ik_name,
+                    target_world,
+                    weight,
+                    enabled,
+                } => {
+                    if all_finite3(&target_world) {
+                        let eid = EntityId(entity);
+                        if let Some(e) = world.hecs_entity(eid) {
+                            if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                                if let Some(ik) = sk
+                                    .ik_targets
+                                    .iter_mut()
+                                    .find(|t| t.name.eq_ignore_ascii_case(&ik_name))
+                                {
+                                    ik.target_world = target_world;
+                                    if let Some(w) = weight.filter(|w| w.is_finite()) {
+                                        ik.weight = w.clamp(0.0, 1.0);
+                                    }
+                                    if let Some(en) = enabled {
+                                        ik.enabled = en;
+                                    }
+                                    sk.pose_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                SidecarCmdDto::AnimSetQuantizeFps { entity, fps } => {
+                    let clean_fps = fps
+                        .filter(|f| f.is_finite() && *f >= 1.0)
+                        .map(|f| f.clamp(1.0, 240.0));
+                    let eid = EntityId(entity);
+                    if let Some(e) = world.hecs_entity(eid) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut AnimPlayerComp>(e) {
+                            ap.quantize_fps = clean_fps;
+                        }
+                        if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                            sk.quantize_fps = clean_fps;
+                            sk.pose_dirty = true;
+                        }
+                    }
+                }
+                SidecarCmdDto::AnimSquashStretch {
+                    entity,
+                    scale_y,
+                    duration,
+                } => {
+                    let sy = if scale_y.is_finite() {
+                        scale_y.clamp(0.35, 2.2)
+                    } else {
+                        0.75
+                    };
+                    let dur = duration
+                        .filter(|d| d.is_finite())
+                        .unwrap_or(0.22)
+                        .clamp(0.02, 2.0);
+                    let eid = EntityId(entity);
+                    if let Some(e) = world.hecs_entity(eid) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut AnimPlayerComp>(e) {
+                            ap.trigger_squash_stretch(sy, dur);
+                        }
+                        if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                            sk.trigger_squash_stretch(sy, dur);
+                        }
+                    }
+                }
+                SidecarCmdDto::ContactEmit { event } => {
+                    out.contact_actions
+                        .push(ScriptContactAction::Emit { event, chain_depth: 0 });
+                }
+                SidecarCmdDto::ContactMountMatrix {
+                    layer,
+                    uri,
+                    asset,
+                    priority,
+                } => {
+                    let prio = priority.unwrap_or(engine_contact::PRIORITY_RUNTIME);
+                    if let Some(asset) = asset {
+                        out.contact_actions
+                            .push(ScriptContactAction::MountMatrixAsset {
+                                layer,
+                                asset,
+                                priority: prio,
+                            });
+                    } else if let Some(uri) = uri {
+                        out.contact_actions
+                            .push(ScriptContactAction::MountMatrixUri {
+                                layer,
+                                uri,
+                                priority: prio,
+                            });
+                    }
+                }
+                SidecarCmdDto::ContactUnmountMatrix { layer } => {
+                    out.contact_actions
+                        .push(ScriptContactAction::UnmountMatrix { layer });
+                }
+                SidecarCmdDto::ContactSetRule {
+                    layer,
+                    rule,
+                    priority,
+                } => {
+                    out.contact_actions.push(ScriptContactAction::SetRule {
+                        layer,
+                        rule,
+                        priority: priority.unwrap_or(engine_contact::PRIORITY_RUNTIME),
+                    });
+                }
+                SidecarCmdDto::ContactSetSurfaceParent {
+                    layer,
+                    child,
+                    parent,
+                    priority,
+                } => {
+                    out.contact_actions
+                        .push(ScriptContactAction::SetSurfaceParent {
+                            layer,
+                            child,
+                            parent,
+                            priority: priority.unwrap_or(engine_contact::PRIORITY_RUNTIME),
+                        });
+                }
                 SidecarCmdDto::RenderLoadGraph { uri } => {
                     out.render_cmds
                         .push(crate::commands::ScriptRenderExtCmd::LoadGraph { uri });
@@ -1051,6 +1495,7 @@ impl LuauRuntime {
                 self.initialized_entities.insert(EntityId(e.id));
             }
         }
+        let extra = self.build_contact_sync_extra();
         let payload = SidecarTickPayload {
             phase: "physics_tick",
             dt,
@@ -1060,7 +1505,7 @@ impl LuauRuntime {
             snapshot: &self.runtime_snapshot,
             autoloads: &self.autoload_modules,
             entities,
-            extra: serde_json::Value::Null,
+            extra,
         };
         if let Some(res) = self.invoke_sidecar_step(&payload) {
             self.apply_sidecar_result(world, res)
@@ -1078,6 +1523,7 @@ impl LuauRuntime {
         keys_just_pressed: &HashSet<String>,
     ) -> ScriptStepOutput {
         self.ensure_modules_synced(world);
+        let extra = self.build_contact_sync_extra();
         let payload = SidecarTickPayload {
             phase: "frame",
             dt,
@@ -1087,7 +1533,7 @@ impl LuauRuntime {
             snapshot: &self.runtime_snapshot,
             autoloads: &self.autoload_modules,
             entities: Self::collect_entities(world),
-            extra: serde_json::Value::Null,
+            extra,
         };
         if let Some(res) = self.invoke_sidecar_step(&payload) {
             self.apply_sidecar_result(world, res)
@@ -1105,6 +1551,7 @@ impl LuauRuntime {
         keys_just_pressed: &HashSet<String>,
     ) -> ScriptStepOutput {
         self.ensure_modules_synced(world);
+        let extra = self.build_contact_sync_extra();
         let payload = SidecarTickPayload {
             phase: "late_frame",
             dt,
@@ -1114,7 +1561,7 @@ impl LuauRuntime {
             snapshot: &self.runtime_snapshot,
             autoloads: &self.autoload_modules,
             entities: Self::collect_entities(world),
-            extra: serde_json::Value::Null,
+            extra,
         };
         if let Some(res) = self.invoke_sidecar_step(&payload) {
             self.apply_sidecar_result(world, res)

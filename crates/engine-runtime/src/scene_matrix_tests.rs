@@ -334,6 +334,7 @@ fn workspace_engine_script_boundary_and_stub_sync_gate() {
         "engine-core",
         "engine-render-config",
         "engine-curve",
+        "engine-contact",
         "engine-vfx",
         "engine-cinematics",
         "engine-vfs",
@@ -388,9 +389,10 @@ fn workspace_engine_script_boundary_and_stub_sync_gate() {
         "engine-ecs must stay L1 (Fan-Out = 1: only engine-core)"
     );
 
-    // 3. 5 L1 headless crates MUST NOT depend on wgpu/egui/mlua/engine-ecs/ureq
+    // 3. 6 L1 headless crates MUST NOT depend on wgpu/egui/mlua/engine-ecs/ureq
     for name in [
         "engine-curve",
+        "engine-contact",
         "engine-vfx",
         "engine-cinematics",
         "engine-debug",

@@ -8,9 +8,10 @@ use engine_gpu::context::GpuContext;
 use engine_samples::builtin_world_by_name;
 use engine_scene::scene_doc::{SceneDoc, resolve_entity_local_asset};
 use engine_terrain::TerrainSplineKind;
+use engine_contact::SurfaceMaterialComp;
 use engine_vfx::{
     PaletteAlignMode, RibbonRenderMode, RibbonTrailComp, SimulationSpace, SubEmitterTrigger,
-    SurfaceMaterialComp, VfxEmitterComp,
+    VfxEmitterComp,
 };
 use serde_json::json;
 use std::path::PathBuf;

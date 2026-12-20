@@ -132,6 +132,10 @@ pub struct ScriptRuntimeSnapshot {
     pub viewport_size: [u32; 2],
     pub clicked_ui_nodes: Vec<String>,
     pub current_scene_uri: String,
+    /// Monotonic version counter of `ContactMatrixRegistry` (used by Web Sidecar to push contact
+    /// layers only when changed; Native receives `Arc<ContactMatrixRegistry>` via non-serde setter).
+    #[serde(default)]
+    pub contact_matrix_version: u64,
 }
 
 impl Default for ScriptRuntimeSnapshot {
@@ -157,6 +161,7 @@ impl Default for ScriptRuntimeSnapshot {
             viewport_size: [640, 360],
             clicked_ui_nodes: Vec::new(),
             current_scene_uri: String::new(),
+            contact_matrix_version: 0,
         }
     }
 }

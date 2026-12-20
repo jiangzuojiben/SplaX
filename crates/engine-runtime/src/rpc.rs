@@ -77,8 +77,10 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.vfx_spawn", "Spawn a data-driven .vfx.ron Effect Recipe or built-in preset at a world position", "object"),
         ("engine.vfx_inspect", "Inspect active VFX instances, live particle count, transient contact marks, and loaded recipes", "object"),
         ("engine.vfx_reload", "Reload project .contacts.ron matrix and preloaded .vfx.ron recipes from VFS", "object"),
-        ("engine.contact_emit", "Emit a physical material ContactEvent through the Contact Response Matrix (VFX + Mark + Audio + Rumble)", "object"),
-        ("engine.contact_inspect", "Inspect the active ContactMatrixAsset rules and multi-modal dispatch statistics", "object"),
+        ("engine.contact_emit", "Emit a physical material ContactEvent through the Contact Response Matrix (VFX + Mark + Audio + Rumble + Cue)", "object"),
+        ("engine.contact_inspect", "Inspect the active ContactMatrixRegistry layers, surface hierarchy, and dispatch statistics", "object"),
+        ("engine.contact_resolve_surface", "Resolve the physical surface material at a world position (and optional entity ID)", "object"),
+        ("engine.contact_reload", "Reload project .contacts.ron matrix from VFS (returns explicit RPC error on failure)", "object"),
         ("engine.wind_inspect", "Inspect active 3D Wind Field configuration, motors, gusts, foliage splats, and GPU dispatch stats", "object"),
         ("engine.wind_sample", "Sample instantaneous 3D wind velocity, turbulence, and gust factor at a world position", "object"),
         ("engine.wind_impulse", "Inject a transient decaying wind impulse into the unified 3D Wind Field", "object"),
@@ -1155,16 +1157,88 @@ impl EngineHost {
             }
 
             "engine.vfx_reload" => {
-                self.load_project_vfx_assets();
+                let contact_res = self.load_project_contact_matrix();
+                self.vfx.max_particles =
+                    self.project.manifest.vfx.max_particles.clamp(256, 32_768) as usize;
+                self.vfx.max_contact_marks =
+                    self.project.manifest.vfx.max_contact_marks.clamp(32, 4096) as usize;
+                let preload = self.project.manifest.vfx.preload_recipes.clone();
+                for uri in preload {
+                    self.load_vfx_recipe_from_vfs(&uri);
+                }
+                match contact_res {
+                    Ok(rule_count) => Ok(serde_json::json!({
+                        "reloaded": true,
+                        "recipe_count": self.vfx.recipes.len(),
+                        "contact_rule_count": rule_count,
+                    })),
+                    Err(e) => Err((-32000, e)),
+                }
+            }
+
+            "engine.contact_reload" => {
+                let res = if let Some(uri) = params
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let layer = params
+                        .get("layer")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(engine_contact::LAYER_PROJECT);
+                    let priority = params
+                        .get("priority")
+                        .and_then(|v| v.as_i64())
+                        .map(|p| p as i32)
+                        .unwrap_or(engine_contact::PRIORITY_PROJECT);
+                    self.project
+                        .vfs
+                        .read_res_string(uri)
+                        .map_err(|e| format!("Failed to read contact matrix '{uri}': {e}"))
+                        .and_then(|src| {
+                            engine_contact::ContactMatrixAsset::from_ron(&src)
+                                .map_err(|e| format!("Failed to parse contact matrix '{uri}': {e}"))
+                        })
+                        .map(|asset| {
+                            let count = asset.rules.len();
+                            self.contacts.registry.mount_layer(layer, priority, false, asset);
+                            count
+                        })
+                } else {
+                    self.load_project_contact_matrix()
+                };
+                match res {
+                    Ok(rule_count) => Ok(serde_json::json!({
+                        "reloaded": true,
+                        "layer_count": self.contacts.registry.layers().len(),
+                        "rule_count": rule_count,
+                        "version": self.contacts.registry.version(),
+                    })),
+                    Err(e) => Err((-32000, e)),
+                }
+            }
+
+            "engine.contact_resolve_surface" => {
+                let pos = params
+                    .get("pos")
+                    .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
+                    .unwrap_or([0.0; 3]);
+                let entity = params
+                    .get("entity")
+                    .and_then(|v| v.as_u64())
+                    .map(EntityId);
+                let res = self.resolve_surface_at(glam::Vec3::from(pos), entity);
                 Ok(serde_json::json!({
-                    "reloaded": true,
-                    "recipe_count": self.vfx.recipes.len(),
-                    "contact_rule_count": self.vfx.contact_matrix.rules.len(),
+                    "material": res.material,
+                    "source": res.source,
                 }))
             }
 
             "engine.contact_emit" => {
-                let ev: engine_vfx::ContactEvent = match serde_json::from_value(params) {
+                let ev: engine_contact::ContactEvent = match serde_json::from_value(params) {
                     Ok(v) => v,
                     Err(e) => {
                         return Some(Err((
@@ -1181,12 +1255,29 @@ impl EngineHost {
                 }))
             }
 
-            "engine.contact_inspect" => Ok(serde_json::json!({
-                "matrix_name": self.vfx.contact_matrix.name,
-                "rule_count": self.vfx.contact_matrix.rules.len(),
-                "rules": self.vfx.contact_matrix.rules,
-                "stats": self.vfx_stats,
-            })),
+            "engine.contact_inspect" => {
+                let active_layers = self.contacts.registry.snapshot_layers();
+                let all_rules: Vec<&engine_contact::ContactRule> = active_layers
+                    .iter()
+                    .flat_map(|l| l.asset.rules.iter())
+                    .collect();
+                let top_name = active_layers
+                    .last()
+                    .map(|l| l.asset.name.as_str())
+                    .unwrap_or("Empty");
+                Ok(serde_json::json!({
+                    "matrix_name": top_name,
+                    "version": self.contacts.registry.version(),
+                    "layer_count": active_layers.len(),
+                    "layers": active_layers,
+                    "surface_parents": self.contacts.registry.effective_hierarchy().parents,
+                    "rule_count": all_rules.len(),
+                    "rules": all_rules,
+                    "gameplay_cues_dispatched": self.contacts.gameplay_cues_dispatched,
+                    "persistent_paints_applied": self.contacts.persistent_paints_applied,
+                    "stats": self.vfx_stats,
+                }))
+            }
 
             "engine.wind_inspect" => {
                 let stats = self.inspect_wind_stats();

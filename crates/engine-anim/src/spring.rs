@@ -102,7 +102,7 @@ pub fn step_spring_bones(
     root_world: Mat4,
     dt: f32,
 ) {
-    if !dt.is_finite() || dt <= 0.0 || !rig.bones.iter().any(|b| b.spring.is_some()) {
+    if !dt.is_finite() || dt < 0.0 || !rig.bones.iter().any(|b| b.spring.is_some()) {
         return;
     }
     let order = rig.topological_order();
@@ -119,6 +119,8 @@ pub fn step_spring_bones(
 }
 
 /// Zero-allocation, O(N) incremental topological spring-bone solver reusing `order` and `model_scratch`.
+/// Separates time integration (`dt > 0.0`) from deflection replay (`dt == 0.0`):
+/// when `dt == 0.0`, initialized springs replay their stored world tip deflection without advancing physics.
 pub fn step_spring_bones_with_scratch(
     rig: &SkeletonRig,
     local_poses: &mut [BonePose],
@@ -128,13 +130,18 @@ pub fn step_spring_bones_with_scratch(
     order: &[usize],
     model_scratch: &mut Vec<Mat4>,
 ) {
-    if !dt.is_finite() || dt <= 0.0 || !rig.bones.iter().any(|b| b.spring.is_some()) {
+    if !dt.is_finite() || dt < 0.0 || !rig.bones.iter().any(|b| b.spring.is_some()) {
         return;
     }
     let n = rig.bones.len();
-    let clamped_dt = dt.min(0.1);
-    let substeps = ((clamped_dt / (1.0 / 120.0)).ceil() as u32).clamp(1, 8);
-    let sub_dt = clamped_dt / substeps as f32;
+    let integrate = dt > 0.0;
+    let (substeps, sub_dt) = if integrate {
+        let clamped_dt = dt.min(0.1);
+        let steps = ((clamped_dt / (1.0 / 120.0)).ceil() as u32).clamp(1, 8);
+        (steps, clamped_dt / steps as f32)
+    } else {
+        (0, 0.0)
+    };
 
     model_scratch.clear();
     model_scratch.resize(n, Mat4::IDENTITY);
@@ -182,33 +189,37 @@ pub fn step_spring_bones_with_scratch(
 
         let st = &mut spring_states[idx];
         if !st.initialized || !st.tip_world_pos.is_finite() || !st.tip_vel.is_finite() {
-            st.tip_world_pos = rest_tip_world;
-            st.tip_vel = Vec3::ZERO;
-            st.initialized = true;
+            if integrate {
+                st.tip_world_pos = rest_tip_world;
+                st.tip_vel = Vec3::ZERO;
+                st.initialized = true;
+            }
             continue;
         }
 
-        let k = sanitize_clamp(sp.stiffness, 4.0, 800.0, default_stiffness());
-        let c = sanitize_clamp(sp.damping, 0.5, 120.0, default_damping());
-        let grav_w = sanitize_clamp(sp.gravity_weight, 0.0, 3.0, default_gravity());
-        let g = Vec3::new(0.0, -9.8 * grav_w, 0.0);
+        if integrate {
+            let k = sanitize_clamp(sp.stiffness, 4.0, 800.0, default_stiffness());
+            let c = sanitize_clamp(sp.damping, 0.5, 120.0, default_damping());
+            let grav_w = sanitize_clamp(sp.gravity_weight, 0.0, 3.0, default_gravity());
+            let g = Vec3::new(0.0, -9.8 * grav_w, 0.0);
 
-        for _ in 0..substeps {
-            let accel = (rest_tip_world - st.tip_world_pos) * k + g;
-            // Unconditionally stable implicit damping: never flips sign regardless of `c * sub_dt`!
-            st.tip_vel = (st.tip_vel + accel * sub_dt) / (1.0 + c * sub_dt);
-            let speed = st.tip_vel.length();
-            if speed > 30.0 {
-                st.tip_vel *= 30.0 / speed;
-            }
-            st.tip_world_pos += st.tip_vel * sub_dt;
-            // Constrain tip distance to world-scaled bone length (zero phantom radial force under scale/squash!)
-            let cur_off = sanitize_vec3(st.tip_world_pos - origin, rest_dir * world_tip_len);
-            let cur_dir = cur_off.normalize_or_zero();
-            if cur_dir.length_squared() > 1e-6 {
-                st.tip_world_pos = origin + cur_dir * world_tip_len;
-            } else {
-                st.tip_world_pos = rest_tip_world;
+            for _ in 0..substeps {
+                let accel = (rest_tip_world - st.tip_world_pos) * k + g;
+                // Unconditionally stable implicit damping: never flips sign regardless of `c * sub_dt`!
+                st.tip_vel = (st.tip_vel + accel * sub_dt) / (1.0 + c * sub_dt);
+                let speed = st.tip_vel.length();
+                if speed > 30.0 {
+                    st.tip_vel *= 30.0 / speed;
+                }
+                st.tip_world_pos += st.tip_vel * sub_dt;
+                // Constrain tip distance to world-scaled bone length (zero phantom radial force under scale/squash!)
+                let cur_off = sanitize_vec3(st.tip_world_pos - origin, rest_dir * world_tip_len);
+                let cur_dir = cur_off.normalize_or_zero();
+                if cur_dir.length_squared() > 1e-6 {
+                    st.tip_world_pos = origin + cur_dir * world_tip_len;
+                } else {
+                    st.tip_world_pos = rest_tip_world;
+                }
             }
         }
 
@@ -221,7 +232,10 @@ pub fn step_spring_bones_with_scratch(
         let max_rad = sanitize_clamp(sp.max_angle_deg, 1.0, 120.0, default_max_angle()).to_radians();
         if angle > max_rad && axis.is_finite() && axis.length_squared() > 1e-6 {
             delta_w = sanitize_quat(Quat::from_axis_angle(axis.normalize(), max_rad));
-            st.tip_world_pos = origin + (delta_w * rest_dir).normalize_or_zero() * world_tip_len;
+            if integrate {
+                st.tip_world_pos =
+                    origin + (delta_w * rest_dir).normalize_or_zero() * world_tip_len;
+            }
         }
 
         // Convert world-space deflection to bone-local delta using shear/mirror-safe orthonormal frame

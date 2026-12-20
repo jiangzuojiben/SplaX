@@ -264,7 +264,7 @@ pub(crate) fn step_play_gameplay_tick(
     dt: f32,
     sim_time: f32,
     out: &mut ScriptStepOutput,
-    contact_events_out: &mut Vec<engine_vfx::ContactEvent>,
+    contact_events_out: &mut Vec<engine_contact::ContactEvent>,
 ) {
     if !world_has_gameplay_components(pw) {
         return;
@@ -766,16 +766,17 @@ pub(crate) fn step_play_gameplay_tick(
             let ground_eid = step_out.ground_entity.map(EntityId);
             let surface_b = crate::vfx_bridge::resolve_world_surface_material(pw, ground_eid, pos);
             let impulse = (step_out.vertical_speed.abs()).clamp(2.0, 20.0);
-            contact_events_out.push(engine_vfx::ContactEvent {
+            contact_events_out.push(engine_contact::ContactEvent {
                 pos: step_out.new_pos,
                 normal: [0.0, 1.0, 0.0],
                 surface_a,
                 surface_b,
-                kind: engine_vfx::ContactKind::Land,
+                kind: engine_contact::ContactKind::Land,
                 impulse,
                 entity_a: Some(cid.0),
                 entity_b: step_out.ground_entity,
                 player_index: Some(0),
+                ..Default::default()
             });
         }
 

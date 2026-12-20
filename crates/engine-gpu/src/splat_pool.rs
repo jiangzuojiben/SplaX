@@ -880,10 +880,21 @@ impl GpuSplatPool {
         }
     }
 
-    /// Clear all per-splat motion deltas in `motion_delta_buf` to zero (call on Stop or before frame passes).
+    /// Clear all per-splat motion deltas in `motion_delta_buf` to zero (call on Stop or full reset).
     pub fn encode_clear_motion_deltas(&self, encoder: &mut wgpu::CommandEncoder) {
         if self.live_allocated && self.motion_delta_buf.size() >= 16 {
             encoder.clear_buffer(&self.motion_delta_buf, 0, None);
+        }
+    }
+
+    /// Clear motion deltas ONLY for base scene splats `[0..base_splat_count)`, preserving
+    /// live overlay particle velocities and `w` trail colors written into `[base_splat_count..]`!
+    pub fn encode_clear_base_motion_deltas(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.live_allocated && self.base_splat_count > 0 {
+            let base_bytes = ((self.base_splat_count as u64) * 16).min(self.motion_delta_buf.size());
+            if base_bytes >= 16 {
+                encoder.clear_buffer(&self.motion_delta_buf, 0, Some(base_bytes));
+            }
         }
     }
 
@@ -2731,20 +2742,47 @@ impl GpuSplatPool {
         self.splat_instance_ids_cpu.truncate(base_s);
         self.splat_instance_ids_cpu.extend_from_slice(overlay_inst_ids);
 
+        let old_inst_count = self.instance_count;
         // Update instance table tail (preserving base [0..base_i] live overrides)
         self.instances_cpu.truncate(base_i);
         self.instances_cpu.extend_from_slice(overlay_instances);
         let needed_insts = self.instances_cpu.len().max(1) as u32;
         if needed_insts > self.instance_capacity {
-            let prev_len_before = self.instances_cpu.len().min(needed_insts as usize);
-            let mut prev_seed = self.instances_cpu.clone();
             let new_cap = needed_insts
                 .next_power_of_two()
                 .max(INITIAL_INSTANCE_CAPACITY);
-            self.instances_buf = allocate_instances_buffer(device, new_cap);
-            self.prev_instances_buf = allocate_instances_buffer(device, new_cap);
-            prev_seed.truncate(prev_len_before);
-            queue.write_buffer(&self.prev_instances_buf, 0, bytemuck::cast_slice(&prev_seed));
+            let new_instances_buf = allocate_instances_buffer(device, new_cap);
+            let new_prev_instances_buf = allocate_instances_buffer(device, new_cap);
+            // Preserve existing GPU `prev_instances_buf` slots [0..preserve_n) so moving root entities
+            // do not lose their previous-frame transforms on overlay instance growth!
+            let preserve_n = (old_inst_count as usize).min(base_i).min(self.instance_capacity as usize);
+            let stride = std::mem::size_of::<GpuInstance>() as u64;
+            if preserve_n > 0 {
+                let copy_bytes = (preserve_n as u64) * stride;
+                if self.prev_instances_buf.size() >= copy_bytes {
+                    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("pool_grow_preserve_prev_instances"),
+                    });
+                    enc.copy_buffer_to_buffer(
+                        &self.prev_instances_buf,
+                        0,
+                        &new_prev_instances_buf,
+                        0,
+                        copy_bytes,
+                    );
+                    queue.submit(Some(enc.finish()));
+                }
+            }
+            if preserve_n < self.instances_cpu.len() {
+                let tail_off = (preserve_n as u64) * stride;
+                queue.write_buffer(
+                    &new_prev_instances_buf,
+                    tail_off,
+                    bytemuck::cast_slice(&self.instances_cpu[preserve_n..]),
+                );
+            }
+            self.instances_buf = new_instances_buf;
+            self.prev_instances_buf = new_prev_instances_buf;
             self.instance_capacity = new_cap;
             self.generation = next_generation();
             queue.write_buffer(

@@ -6,10 +6,8 @@ use engine_scene::scene_doc::SceneDoc;
 use engine_splat::sdf::{CsgOp, SdfShape};
 use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_vfs::{ProjectContext, ProjectManifest};
-use engine_vfx::{
-    ContactMatrixAsset, RibbonRenderMode, RibbonTrailComp, SurfaceMaterialComp, VfxEmitterComp,
-    VfxRecipeAsset,
-};
+use engine_contact::{ContactMatrixAsset, SurfaceMaterialComp};
+use engine_vfx::{RibbonRenderMode, RibbonTrailComp, VfxEmitterComp, VfxRecipeAsset};
 use serde_json::json;
 use std::path::PathBuf;
 

@@ -55,6 +55,7 @@ pub const BRIDGE_FEAT_DEBUG: u32 = 1 << 17;
 pub const BRIDGE_FEAT_SCENE: u32 = 1 << 18;
 pub const BRIDGE_FEAT_SPATIAL: u32 = 1 << 19;
 pub const BRIDGE_FEAT_SPRING_PROBE: u32 = 1 << 20;
+pub const BRIDGE_FEAT_CONTACT: u32 = 1 << 21;
 pub const BRIDGE_FEAT_ALL: u32 = u32::MAX;
 
 /// Conservatively scan Luau module source ONCE at load time to detect which `FrameBridge`
@@ -131,7 +132,71 @@ pub fn scan_source_bridge_features(source: &str) -> u32 {
     if source.contains("scene") {
         f |= BRIDGE_FEAT_SCENE;
     }
+    if source.contains("contact") {
+        f |= BRIDGE_FEAT_CONTACT | BRIDGE_FEAT_CHEM | BRIDGE_FEAT_DESTRUCT | BRIDGE_FEAT_TERRAIN;
+    }
     f
+}
+
+/// Lightweight read-only view of an entity's `SkeletonComp` snapshotted into `FrameBridge`,
+/// avoiding per-step deep clones of authored rigs, clips, weight zones, and runtime caches.
+#[derive(Clone, Debug)]
+pub struct SkeletonReadView {
+    pub bone_names: Vec<String>,
+    pub bone_lookup: HashMap<String, usize>,
+    pub sockets: Vec<engine_anim::SocketDef>,
+    pub world_bones: Vec<Mat4>,
+}
+
+impl SkeletonReadView {
+    pub fn from_skeleton(sk: &SkeletonComp) -> Self {
+        let mut bone_names = Vec::with_capacity(sk.rig.bones.len());
+        let mut bone_lookup = HashMap::with_capacity(sk.rig.bones.len() * 2);
+        for (i, b) in sk.rig.bones.iter().enumerate() {
+            bone_names.push(b.name.clone());
+            bone_lookup.insert(b.name.clone(), i);
+            let lower = b.name.to_ascii_lowercase();
+            bone_lookup.entry(lower).or_insert(i);
+        }
+        let world_bones = if sk.world_bones.len() == sk.rig.bones.len() {
+            sk.world_bones.clone()
+        } else {
+            sk.rig.compute_bind_and_inverse_bind().0
+        };
+        Self {
+            bone_names,
+            bone_lookup,
+            sockets: sk.rig.sockets.clone(),
+            world_bones,
+        }
+    }
+
+    pub fn bone_index(&self, name: &str) -> Option<usize> {
+        self.bone_lookup
+            .get(name)
+            .copied()
+            .or_else(|| self.bone_lookup.get(&name.to_ascii_lowercase()).copied())
+    }
+
+    pub fn bone_world_matrix(&self, name: &str) -> Option<Mat4> {
+        let idx = self.bone_index(name)?;
+        self.world_bones.get(idx).copied()
+    }
+
+    pub fn socket_world_pos(&self, socket_name: &str) -> Option<[f32; 3]> {
+        if let Some(sock) = self
+            .sockets
+            .iter()
+            .find(|s| s.name == socket_name || s.name.eq_ignore_ascii_case(socket_name))
+        {
+            let bidx = self.bone_index(&sock.bone_name).unwrap_or(0);
+            let bone_m = self.world_bones.get(bidx).copied().unwrap_or(Mat4::IDENTITY);
+            let local = Mat4::from_translation(Vec3::from(sock.local_pos));
+            return Some((bone_m * local).transform_point3(Vec3::ZERO).to_array());
+        }
+        self.bone_world_matrix(socket_name)
+            .map(|m| m.transform_point3(Vec3::ZERO).to_array())
+    }
 }
 
 /// Per-step read/write bridge stored temporarily in `Lua::app_data` during Luau callbacks & coroutine resumes.
@@ -154,7 +219,10 @@ pub struct FrameBridge {
     pub colors: HashMap<EntityId, ([u8; 3], u8)>,
     pub ascs: HashMap<EntityId, AbilitySystemComp>,
     pub anim_snapshots: HashMap<EntityId, AnimInspectSnapshot>,
-    pub skeletons: HashMap<EntityId, SkeletonComp>,
+    pub skeleton_views: HashMap<EntityId, SkeletonReadView>,
+    pub surface_materials: HashMap<EntityId, String>,
+    pub pixel_surface_materials: HashMap<EntityId, String>,
+    pub contact_registry: Option<std::sync::Arc<engine_contact::ContactMatrixRegistry>>,
     pub terrains: Vec<(EntityId, Mat4, TerrainComp)>,
     pub chem_fields: Vec<(EntityId, EnvironmentFieldComp)>,
     pub destruct_snapshots: HashMap<EntityId, (f32, usize)>,
@@ -268,7 +336,9 @@ impl FrameBridge {
         let mut colors = HashMap::new();
         let mut ascs = HashMap::new();
         let mut anim_snapshots = HashMap::new();
-        let mut skeletons = HashMap::new();
+        let mut skeleton_views = HashMap::new();
+        let mut surface_materials = HashMap::new();
+        let mut pixel_surface_materials = HashMap::new();
         let mut terrains = Vec::new();
         let mut chem_fields = Vec::new();
         let mut destruct_snapshots = HashMap::new();
@@ -349,11 +419,39 @@ impl FrameBridge {
 
         if (features & BRIDGE_FEAT_ANIM) != 0 {
             for (_, (&id, sk)) in world.ecs.query::<(&EntityId, &SkeletonComp)>().iter() {
-                skeletons.insert(id, sk.clone());
+                skeleton_views.insert(id, SkeletonReadView::from_skeleton(sk));
             }
-            for (_, (&id, ap)) in world.ecs.query::<(&EntityId, &AnimPlayerComp)>().iter() {
-                let sk = skeletons.get(&id);
-                anim_snapshots.insert(id, ap.inspect_snapshot(sk));
+            for (_, (&id, ap, sk_opt)) in world
+                .ecs
+                .query::<(&EntityId, &AnimPlayerComp, Option<&SkeletonComp>)>()
+                .iter()
+            {
+                anim_snapshots.insert(id, ap.inspect_snapshot(sk_opt));
+            }
+        }
+
+        if (features & BRIDGE_FEAT_CONTACT) != 0 {
+            for (_, (&id, sm)) in world
+                .ecs
+                .query::<(&EntityId, &engine_contact::SurfaceMaterialComp)>()
+                .iter()
+            {
+                let trimmed = sm.material.trim();
+                if !trimmed.is_empty() {
+                    surface_materials.insert(id, trimmed.to_ascii_lowercase());
+                }
+            }
+            for (_, (&id, pm)) in world.ecs.query::<(&EntityId, &PixelMaterialComp)>().iter() {
+                if let Some(ref s) = pm.surface_material {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        pixel_surface_materials.insert(id, trimmed.to_ascii_lowercase());
+                        continue;
+                    }
+                }
+                if pm.metallic >= 0.65 {
+                    pixel_surface_materials.insert(id, "metal".into());
+                }
             }
         }
 
@@ -584,7 +682,10 @@ impl FrameBridge {
             colors,
             ascs,
             anim_snapshots,
-            skeletons,
+            skeleton_views,
+            surface_materials,
+            pixel_surface_materials,
+            contact_registry: None,
             terrains,
             chem_fields,
             destruct_snapshots,
@@ -642,6 +743,71 @@ impl FrameBridge {
             commands: Vec::new(),
             logs: Vec::new(),
         }
+    }
+
+    /// Resolve the canonical lowercase surface material at `world_pos` with the exact same
+    /// 5-level priority as `engine_runtime::contact_bridge::resolve_world_surface_material_detailed`:
+    /// 1. Chemistry field coating (`frost > 0.35` -> `"ice"`, `moisture > 0.45` -> `"water"`, `oil > 0.35` -> `"oil"`, min EntityId)
+    /// 2. `entity_hint` `SurfaceMaterialComp`
+    /// 3. `entity_hint` `DestructibleVoxelComp` solid voxel hit
+    /// 4. `entity_hint` `PixelMaterialComp` (`surface_material` or `metallic >= 0.65` -> `"metal"`)
+    /// 5. Active `TerrainComp` water / biome surface (min EntityId)
+    /// 6. Fallback `"stone"`.
+    pub fn resolve_surface_material(
+        &self,
+        world_pos: Vec3,
+        entity_hint: Option<EntityId>,
+    ) -> String {
+        // 1. Chemistry field coating (chem_fields is already sorted by EntityId ascending)
+        for &(_id, ref ef) in &self.chem_fields {
+            if let Some(ref grid) = ef.runtime_grid {
+                let sample = grid.sample_world(world_pos.x, world_pos.z);
+                if sample.cell.frost > 0.35 {
+                    return "ice".into();
+                } else if sample.cell.moisture > 0.45 {
+                    return "water".into();
+                } else if sample.cell.oil > 0.35 {
+                    return "oil".into();
+                }
+            }
+        }
+
+        // 2-4. Entity-level SurfaceMaterialComp -> DestructibleVoxelComp -> PixelMaterialComp
+        if let Some(eid) = entity_hint {
+            if let Some(mat) = self.surface_materials.get(&eid) {
+                if !mat.is_empty() {
+                    return mat.clone();
+                }
+            }
+            if let Some((global, dv)) = self.destruct_volumes.get(&eid) {
+                let local = global.inverse().transform_point3(world_pos);
+                let vol = dv.volume_cow();
+                if let Some([vx, vy, vz]) = vol.local_to_voxel(local) {
+                    let mat_kind = vol.get(vx, vy, vz);
+                    if mat_kind.is_solid() {
+                        return format!("{mat_kind:?}").to_ascii_lowercase();
+                    }
+                }
+            }
+            if let Some(mat) = self.pixel_surface_materials.get(&eid) {
+                if !mat.is_empty() {
+                    return mat.clone();
+                }
+            }
+        }
+
+        // 5. Terrain water / biome surface (terrains is already sorted by EntityId ascending)
+        for &(_id, global, ref tc) in &self.terrains {
+            let sample = tc.sample_world(global, world_pos.x, world_pos.z);
+            if sample.is_underwater {
+                return "water".into();
+            }
+            if let Some(layer) = tc.effective_biomes_slice().get(sample.biome_id as usize) {
+                return layer.effective_surface_material().into();
+            }
+        }
+
+        "stone".into()
     }
 
     /// Sample the active `TerrainComp` containing `(wx, wz)` (falling back to nearest terrain).
@@ -1692,7 +1858,48 @@ fn build_stateless_ctx_prototype(lua: &Lua) -> LuaResult<Table> {
     anim_api.set(
         "play",
         lua.create_function(
-            |lua, (clip_or_state, crossfade_opt, ent_opt): (String, Option<f32>, Option<u64>)| -> LuaResult<()> {
+            |lua, (a1, a2, a3): (Value, Option<Value>, Option<Value>)| -> LuaResult<()> {
+                // Supports BOTH `(entity, clip_or_state, crossfade?)` and legacy `(clip_or_state, crossfade?, entity?)`.
+                let (ent_opt, clip_or_state, crossfade_opt) = match a1 {
+                    Value::Integer(id) => {
+                        let clip = match a2 {
+                            Some(Value::String(s)) => s.to_str()?.to_string(),
+                            _ => return Ok(()),
+                        };
+                        let cf = match a3 {
+                            Some(Value::Number(n)) => Some(n as f32),
+                            Some(Value::Integer(n)) => Some(n as f32),
+                            _ => None,
+                        };
+                        (Some(id.max(0) as u64), clip, cf)
+                    }
+                    Value::Number(id) => {
+                        let clip = match a2 {
+                            Some(Value::String(s)) => s.to_str()?.to_string(),
+                            _ => return Ok(()),
+                        };
+                        let cf = match a3 {
+                            Some(Value::Number(n)) => Some(n as f32),
+                            Some(Value::Integer(n)) => Some(n as f32),
+                            _ => None,
+                        };
+                        (Some(id.max(0.0) as u64), clip, cf)
+                    }
+                    Value::String(s) => {
+                        let cf = match a2 {
+                            Some(Value::Number(n)) => Some(n as f32),
+                            Some(Value::Integer(n)) => Some(n as f32),
+                            _ => None,
+                        };
+                        let ent = match a3 {
+                            Some(Value::Integer(id)) => Some(id.max(0) as u64),
+                            Some(Value::Number(id)) => Some(id.max(0.0) as u64),
+                            _ => None,
+                        };
+                        (ent, s.to_str()?.to_string(), cf)
+                    }
+                    _ => return Ok(()),
+                };
                 let crossfade = finite_f32(crossfade_opt.unwrap_or(0.0), 0.0).clamp(0.0, 5.0);
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     let mut br = b.borrow_mut();
@@ -1710,7 +1917,52 @@ fn build_stateless_ctx_prototype(lua: &Lua) -> LuaResult<Table> {
     anim_api.set(
         "play_layer",
         lua.create_function(
-            |lua, (layer_name, clip_name, opts_opt, ent_opt): (String, String, Option<Table>, Option<u64>)| -> LuaResult<()> {
+            |lua, (a1, a2, a3, a4): (Value, Value, Option<Value>, Option<Value>)| -> LuaResult<()> {
+                // Supports BOTH `(entity, layer, clip, opts?)` and legacy `(layer, clip, opts?, entity?)`.
+                let (ent_opt, layer_name, clip_name, opts_opt) = match a1 {
+                    Value::Integer(id) => {
+                        let Value::String(ls) = a2 else {
+                            return Ok(());
+                        };
+                        let Some(Value::String(cs)) = a3 else {
+                            return Ok(());
+                        };
+                        let opts = match a4 {
+                            Some(Value::Table(t)) => Some(t),
+                            _ => None,
+                        };
+                        (Some(id.max(0) as u64), ls.to_str()?.to_string(), cs.to_str()?.to_string(), opts)
+                    }
+                    Value::Number(id) => {
+                        let Value::String(ls) = a2 else {
+                            return Ok(());
+                        };
+                        let Some(Value::String(cs)) = a3 else {
+                            return Ok(());
+                        };
+                        let opts = match a4 {
+                            Some(Value::Table(t)) => Some(t),
+                            _ => None,
+                        };
+                        (Some(id.max(0.0) as u64), ls.to_str()?.to_string(), cs.to_str()?.to_string(), opts)
+                    }
+                    Value::String(ls) => {
+                        let Value::String(cs) = a2 else {
+                            return Ok(());
+                        };
+                        let opts = match a3 {
+                            Some(Value::Table(t)) => Some(t),
+                            _ => None,
+                        };
+                        let ent = match a4 {
+                            Some(Value::Integer(id)) => Some(id.max(0) as u64),
+                            Some(Value::Number(id)) => Some(id.max(0.0) as u64),
+                            _ => None,
+                        };
+                        (ent, ls.to_str()?.to_string(), cs.to_str()?.to_string(), opts)
+                    }
+                    _ => return Ok(()),
+                };
                 let mut mask: Option<BoneMask> = None;
                 let mut mode: Option<LayerBlendMode> = None;
                 let mut blend_in = 0.08f32;
@@ -1767,13 +2019,88 @@ fn build_stateless_ctx_prototype(lua: &Lua) -> LuaResult<Table> {
     anim_api.set(
         "stop_layer",
         lua.create_function(
-            |lua, (layer_name, ent_opt): (String, Option<u64>)| -> LuaResult<()> {
+            |lua, (a1, a2): (Value, Option<Value>)| -> LuaResult<()> {
+                let (ent_opt, layer_name) = match a1 {
+                    Value::Integer(id) => {
+                        let Some(Value::String(s)) = a2 else {
+                            return Ok(());
+                        };
+                        (Some(id.max(0) as u64), s.to_str()?.to_string())
+                    }
+                    Value::Number(id) => {
+                        let Some(Value::String(s)) = a2 else {
+                            return Ok(());
+                        };
+                        (Some(id.max(0.0) as u64), s.to_str()?.to_string())
+                    }
+                    Value::String(s) => {
+                        let ent = match a2 {
+                            Some(Value::Integer(id)) => Some(id.max(0) as u64),
+                            Some(Value::Number(id)) => Some(id.max(0.0) as u64),
+                            _ => None,
+                        };
+                        (ent, s.to_str()?.to_string())
+                    }
+                    _ => return Ok(()),
+                };
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     let mut br = b.borrow_mut();
                     let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
                     br.commands.push(ScriptCommand::AnimStopLayer {
                         entity,
                         layer_name,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    anim_api.set(
+        "set_param",
+        lua.create_function(
+            |lua, (a1, a2, a3): (Value, Value, Option<Value>)| -> LuaResult<()> {
+                let (ent_opt, param, raw_val) = match a1 {
+                    Value::Integer(id) => {
+                        let Value::String(ps) = a2 else {
+                            return Ok(());
+                        };
+                        let Some(v) = a3 else {
+                            return Ok(());
+                        };
+                        (Some(id.max(0) as u64), ps.to_str()?.to_string(), v)
+                    }
+                    Value::Number(id) => {
+                        let Value::String(ps) = a2 else {
+                            return Ok(());
+                        };
+                        let Some(v) = a3 else {
+                            return Ok(());
+                        };
+                        (Some(id.max(0.0) as u64), ps.to_str()?.to_string(), v)
+                    }
+                    Value::String(ps) => {
+                        let ent = match a3 {
+                            Some(Value::Integer(id)) => Some(id.max(0) as u64),
+                            Some(Value::Number(id)) => Some(id.max(0.0) as u64),
+                            _ => None,
+                        };
+                        (ent, ps.to_str()?.to_string(), a2)
+                    }
+                    _ => return Ok(()),
+                };
+                let value = match raw_val {
+                    Value::Boolean(b) => AnimParamValue::Bool(b),
+                    Value::Integer(n) => AnimParamValue::Float(finite_f32(n as f32, 0.0)),
+                    Value::Number(n) => AnimParamValue::Float(finite_f32(n as f32, 0.0)),
+                    _ => return Ok(()),
+                };
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    let entity = ent_opt.map(EntityId).unwrap_or(br.current_owner);
+                    br.commands.push(ScriptCommand::AnimSetParam {
+                        entity,
+                        param,
+                        value,
                     });
                 }
                 Ok(())
@@ -1852,7 +2179,64 @@ fn build_stateless_ctx_prototype(lua: &Lua) -> LuaResult<Table> {
     anim_api.set(
         "set_ik_target",
         lua.create_function(
-            |lua, (ik_name, pos_val, weight_opt, enabled_opt, ent_opt): (String, Value, Option<f32>, Option<bool>, Option<u64>)| -> LuaResult<()> {
+            |lua, (a1, a2, a3, a4, a5): (Value, Value, Option<Value>, Option<Value>, Option<Value>)| -> LuaResult<()> {
+                // Supports BOTH `(entity, ik_name, pos, weight?, enabled?)` and legacy `(ik_name, pos, weight?, enabled?, entity?)`.
+                let (ent_opt, ik_name, pos_val, weight_opt, enabled_opt) = match a1 {
+                    Value::Integer(id) => {
+                        let Value::String(s) = a2 else {
+                            return Ok(());
+                        };
+                        let Some(pv) = a3 else {
+                            return Ok(());
+                        };
+                        let w = match a4 {
+                            Some(Value::Number(n)) => Some(n as f32),
+                            Some(Value::Integer(n)) => Some(n as f32),
+                            _ => None,
+                        };
+                        let en = match a5 {
+                            Some(Value::Boolean(b)) => Some(b),
+                            _ => None,
+                        };
+                        (Some(id.max(0) as u64), s.to_str()?.to_string(), pv, w, en)
+                    }
+                    Value::Number(id) => {
+                        let Value::String(s) = a2 else {
+                            return Ok(());
+                        };
+                        let Some(pv) = a3 else {
+                            return Ok(());
+                        };
+                        let w = match a4 {
+                            Some(Value::Number(n)) => Some(n as f32),
+                            Some(Value::Integer(n)) => Some(n as f32),
+                            _ => None,
+                        };
+                        let en = match a5 {
+                            Some(Value::Boolean(b)) => Some(b),
+                            _ => None,
+                        };
+                        (Some(id.max(0.0) as u64), s.to_str()?.to_string(), pv, w, en)
+                    }
+                    Value::String(s) => {
+                        let w = match a3 {
+                            Some(Value::Number(n)) => Some(n as f32),
+                            Some(Value::Integer(n)) => Some(n as f32),
+                            _ => None,
+                        };
+                        let en = match a4 {
+                            Some(Value::Boolean(b)) => Some(b),
+                            _ => None,
+                        };
+                        let ent = match a5 {
+                            Some(Value::Integer(id)) => Some(id.max(0) as u64),
+                            Some(Value::Number(id)) => Some(id.max(0.0) as u64),
+                            _ => None,
+                        };
+                        (ent, s.to_str()?.to_string(), a2, w, en)
+                    }
+                    _ => return Ok(()),
+                };
                 let target_world = parse_vec3(&pos_val)?;
                 let weight = weight_opt.map(|w| finite_f32(w, 1.0).clamp(0.0, 1.0));
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {

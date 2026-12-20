@@ -137,6 +137,12 @@ fn compute_resolve_velocity(
                 || any(inst_cur.model[2] != inst_prev.model[2])
                 || any(inst_cur.model[3] != inst_prev.model[3]);
         }
+        let motion_len = arrayLength(&splat_motion_delta);
+        let extra_delta = select(
+            vec3<f32>(0.0),
+            splat_motion_delta[splat_idx].xyz,
+            motion_len > 1u && splat_idx < motion_len,
+        );
         if (inst_moved || has_anim) {
             var cur_wp = s_raw.pos_density.xyz;
             var prev_wp = cur_wp;
@@ -144,16 +150,17 @@ fn compute_resolve_velocity(
                 cur_wp = (inst_cur.model * vec4<f32>(cur_wp, 1.0)).xyz;
                 prev_wp = (inst_prev.model * vec4<f32>(prev_wp, 1.0)).xyz;
             }
+            // Add per-splat deformation delta BEFORE procedural splat animation so rotational
+            // modes (`common/splat_anim.wgsl` case 4u OrbitY) rotate the true previous world pos!
+            prev_wp = prev_wp + extra_delta;
             if (has_anim) {
                 let anim_mode = (bitcast<u32>(s_raw.anim_extra.w) >> 24u) & 0xFFu;
                 cur_wp = evaluate_splat_animation(cur_wp, s_raw.anim_extra, anim_mode, cam.eye_time.w);
                 prev_wp = evaluate_splat_animation(prev_wp, s_raw.anim_extra, anim_mode, bitcast<f32>(temporal.flags.w));
             }
             world_delta = prev_wp - cur_wp;
-        }
-        let motion_len = arrayLength(&splat_motion_delta);
-        if (motion_len > 1u && splat_idx < motion_len) {
-            world_delta = world_delta + splat_motion_delta[splat_idx].xyz;
+        } else {
+            world_delta = extra_delta;
         }
     }
 

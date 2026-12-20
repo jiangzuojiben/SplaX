@@ -1,12 +1,9 @@
-//! Runtime VFX Recipes, Dual-Track Ribbon Trails & Multi-Modal Material Contact Dispatcher.
-//! Connects `engine-vfx` to `GpuSplatPool` Live Overlay, `AudioEngine`, `EnhancedInputEngine` rumble,
-//! `GpuTerrainTrails`, and `SplatPaintLayerComp`.
+//! Runtime VFX Recipes & Dual-Track Ribbon Trails (`vfx_bridge`).
+//! Material Contact Matrix resolution & dispatch lives in `contact_bridge`.
 
 use crate::host::EngineHost;
-use engine_chemistry::EnvironmentFieldComp;
 use engine_render_config::render_settings::SortMode;
 use engine_curve::SplineSweepComp;
-use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
     ClothSheetComp, CsgGroupComp, EffectiveActive, EntityId, GlobalTransform, ParticleVolumeComp,
     SplatAssetRefComp,
@@ -20,14 +17,14 @@ use engine_splat::proc_generators::{
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_splat::types::{GpuInstance, MaterialGpu};
 use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
-use engine_terrain::{TerrainComp, TrailChannel};
 use engine_vfx::{
-    ContactEvent, ContactMarkTier, ContactMatrixAsset, ContactResponsePlan, EmitterShape,
-    RibbonTrailComp, SimTarget, SurfaceMaterialComp, VfxEmitterComp, VfxRecipeAsset,
-    VfxRendererDef, VfxShadingMode, VfxSpawnModule, VfxSystemAsset, VfxUpdateModule,
+    EmitterShape, RibbonTrailComp, SimTarget, VfxEmitterComp, VfxRecipeAsset, VfxRendererDef,
+    VfxShadingMode, VfxSpawnModule, VfxSystemAsset, VfxUpdateModule,
 };
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
+
+pub use crate::contact_bridge::resolve_world_surface_material;
 
 /// Observable runtime counters for OpenRPC `engine.contact_inspect` & automated tests.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -41,101 +38,6 @@ pub struct VfxDispatchStats {
     pub last_surface_switch: Option<(String, String)>,
     pub last_audio_event: Option<String>,
     pub last_vfx_recipe: Option<String>,
-}
-
-/// Unified physical surface material resolver across the entire ECS world:
-/// `EnvironmentFieldComp (frost/moisture/oil)` -> `SurfaceMaterialComp` -> `DestructibleVoxelComp`
-/// -> `TerrainComp (water / BiomeLayer)` -> `PixelMaterialComp.surface_material` -> `"stone"`.
-pub fn resolve_world_surface_material(
-    world: &GameWorld,
-    entity_opt: Option<EntityId>,
-    world_pos: Vec3,
-) -> String {
-    // 1. Dynamic Chemistry surface coating override (ice/water/oil) via sparse hecs query
-    {
-        let mut chem_q = world
-            .ecs
-            .query::<(&EntityId, &EffectiveActive, &EnvironmentFieldComp)>();
-        let mut chems: Vec<(u64, &EnvironmentFieldComp)> = chem_q
-            .iter()
-            .filter_map(|(_, (&id, &eff, ef))| eff.0.then_some((id.0, ef)))
-            .collect();
-        chems.sort_unstable_by_key(|&(id, _)| id);
-        for (_, ef) in chems {
-            if let Some(ref grid) = ef.runtime_grid {
-                let sample = grid.sample_world(world_pos.x, world_pos.z);
-                if sample.cell.frost > 0.35 {
-                    return "ice".into();
-                }
-                if sample.cell.moisture > 0.45 {
-                    return "water".into();
-                }
-                if sample.cell.oil > 0.35 {
-                    return "oil".into();
-                }
-            }
-        }
-    }
-
-    // 2. Explicit entity-level SurfaceMaterialComp / DestructibleVoxelComp / PixelMaterialComp
-    if let Some(eid) = entity_opt {
-        if let Some(e) = world.hecs_entity(eid) {
-            if let Ok(sm) = world.ecs.get::<&SurfaceMaterialComp>(e) {
-                let s = sm.material.trim();
-                if !s.is_empty() {
-                    return s.to_ascii_lowercase();
-                }
-            }
-            if let Ok(dv) = world.ecs.get::<&DestructibleVoxelComp>(e) {
-                let global = world
-                    .ecs
-                    .get::<&GlobalTransform>(e)
-                    .map(|g| g.0)
-                    .unwrap_or(Mat4::IDENTITY);
-                let local = global.inverse().transform_point3(world_pos);
-                let vol = dv.volume_cow();
-                if let Some([vx, vy, vz]) = vol.local_to_voxel(local) {
-                    let mat_kind = vol.get(vx, vy, vz);
-                    if mat_kind.is_solid() {
-                        return format!("{mat_kind:?}").to_ascii_lowercase();
-                    }
-                }
-            }
-            if let Ok(pm) = world.ecs.get::<&PixelMaterialComp>(e) {
-                if let Some(ref s) = pm.surface_material {
-                    if !s.trim().is_empty() {
-                        return s.trim().to_ascii_lowercase();
-                    }
-                }
-                if pm.metallic >= 0.65 {
-                    return "metal".into();
-                }
-            }
-        }
-    }
-
-    // 3. Terrain water / biome surface fallback via sparse hecs query
-    {
-        let mut terrain_q = world
-            .ecs
-            .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &TerrainComp)>();
-        let mut terrains: Vec<(u64, Mat4, &TerrainComp)> = terrain_q
-            .iter()
-            .filter_map(|(_, (&id, &eff, &gt, tc))| eff.0.then_some((id.0, gt.0, tc)))
-            .collect();
-        terrains.sort_unstable_by_key(|&(id, _, _)| id);
-        for (_, global, tc) in terrains {
-            let sample = tc.sample_world(global, world_pos.x, world_pos.z);
-            if sample.is_underwater {
-                return "water".into();
-            }
-            if let Some(layer) = tc.effective_biomes_slice().get(sample.biome_id as usize) {
-                return layer.effective_surface_material().into();
-            }
-        }
-    }
-
-    "stone".into()
 }
 
 /// Helper: convert one `VfxSystemAsset` whose emitters run on `SimTarget::GpuCompute`
@@ -296,14 +198,8 @@ impl EngineHost {
         self.vfx.max_contact_marks =
             self.project.manifest.vfx.max_contact_marks.clamp(32, 4096) as usize;
 
-        if let Some(ref mat_uri) = self.project.manifest.vfx.contact_matrix {
-            match self.project.vfs.read_res_string(mat_uri) {
-                Ok(src) => match ContactMatrixAsset::from_ron(&src) {
-                    Ok(asset) => self.vfx.contact_matrix = asset,
-                    Err(e) => log::warn!("[vfx] Failed to parse contact matrix '{mat_uri}': {e}"),
-                },
-                Err(e) => log::warn!("[vfx] Failed to read contact matrix '{mat_uri}': {e}"),
-            }
+        if let Err(e) = self.load_project_contact_matrix() {
+            log::warn!("[contact] {e}");
         }
 
         let preload = self.project.manifest.vfx.preload_recipes.clone();
@@ -326,144 +222,11 @@ impl EngineHost {
         false
     }
 
-    /// Resolve a `ContactEvent` against `.contacts.ron` and automatically dispatch all 5 feedback modalities:
-    /// VFX Recipe + 3-Tier Contact Mark + Wwise Surface Switch/Audio + Gamepad Rumble + GameplayCue.
-    pub fn dispatch_contact_event(&mut self, mut ev: ContactEvent) -> Option<ContactResponsePlan> {
-        self.vfx_stats.contacts_received = self.vfx_stats.contacts_received.saturating_add(1);
-        let pos = Vec3::from(ev.pos);
-        let normal = Vec3::from(ev.normal).normalize_or_zero();
-        let normal = if normal.length_squared() > 1e-5 {
-            normal
-        } else {
-            Vec3::Y
-        };
-
-        // Auto-resolve omitted surface tags from ECS world!
-        if ev.surface_a.trim().is_empty() {
-            ev.surface_a = resolve_world_surface_material(
-                self.active_world(),
-                ev.entity_a.map(EntityId),
-                pos,
-            );
-        }
-        if ev.surface_b.trim().is_empty() {
-            ev.surface_b = resolve_world_surface_material(
-                self.active_world(),
-                ev.entity_b.map(EntityId),
-                pos - normal * 0.08,
-            );
-        }
-
-        let plan = self.vfx.contact_matrix.resolve(&ev)?;
-        let rule_cd = self
-            .vfx
-            .contact_matrix
-            .rules
-            .get(plan.matched_rule_index)
-            .map(|r| r.cooldown_sec)
-            .unwrap_or(0.04);
-        if !self.vfx.check_and_record_contact_cooldown(
-            &plan.surface_a,
-            &plan.surface_b,
-            plan.kind as u8,
-            self.clock.sim_time as f32,
-            rule_cd,
-        ) {
-            return None;
-        }
-        self.vfx_stats.contacts_matched = self.vfx_stats.contacts_matched.saturating_add(1);
-
-        // 1. VFX Recipe
-        if let Some(ref recipe_uri) = plan.vfx_recipe {
-            if self.vfx.resolve_recipe(recipe_uri).is_none() {
-                self.load_vfx_recipe_from_vfs(recipe_uri);
-            }
-            let scale = (0.75 + 0.45 * plan.intensity).clamp(0.4, 2.5);
-            if self
-                .vfx
-                .spawn_recipe(recipe_uri, None, pos + normal * 0.02, normal, scale)
-                .is_some()
-            {
-                self.vfx_stats.recipes_spawned = self.vfx_stats.recipes_spawned.saturating_add(1);
-                self.vfx_stats.last_vfx_recipe = Some(recipe_uri.clone());
-            }
-        }
-
-        // 2. 3-Tier Contact Mark
-        if let Some(ref mark) = plan.contact_mark {
-            match mark.tier {
-                ContactMarkTier::TerrainTrail => {
-                    let ch = if plan.surface_b == "water" {
-                        TrailChannel::Ripple
-                    } else if plan.surface_b == "grass" {
-                        TrailChannel::Press
-                    } else {
-                        TrailChannel::Print
-                    };
-                    if let Some(ref mut pw) = self.play_world {
-                        for (_, tc) in pw.ecs.query_mut::<&mut TerrainComp>() {
-                            tc.add_trail_contact(engine_terrain::TerrainTrailContact {
-                                pos_xz: [pos.x, pos.z],
-                                radius: mark.radius,
-                                strength: plan.intensity.clamp(0.25, 1.5),
-                                channel: ch,
-                                age: 0.0,
-                                duration: mark.ttl_sec.clamp(0.5, 15.0),
-                            });
-                        }
-                    }
-                    self.vfx_stats.marks_placed = self.vfx_stats.marks_placed.saturating_add(1);
-                }
-                ContactMarkTier::TransientSplat | ContactMarkTier::PersistentPaint => {
-                    // Always place crisp zero-rebake surface-aligned transient splat mark
-                    self.vfx.spawn_contact_mark(pos, normal, mark, plan.intensity);
-                    self.vfx_stats.marks_placed = self.vfx_stats.marks_placed.saturating_add(1);
-                }
-            }
-        }
-
-        // 3. Wwise / Native Audio Switch + Event
-        if let Some(ref audio_ev) = plan.audio_event {
-            let emitter_id = ev.entity_a.or(ev.entity_b).unwrap_or(0);
-            if !plan.surface_switch_group.is_empty() {
-                let _ = self.audio.set_switch(
-                    &plan.surface_switch_group,
-                    &plan.surface_switch_state,
-                    emitter_id,
-                );
-                self.vfx_stats.last_surface_switch = Some((
-                    plan.surface_switch_group.clone(),
-                    plan.surface_switch_state.clone(),
-                ));
-            }
-            let spatial = engine_audio::VoiceSpatialParams {
-                is_3d: true,
-                transform: engine_audio::AudioTransform3D {
-                    pos: ev.pos,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let _ = self
-                .audio
-                .post_event(audio_ev, Some(emitter_id), Some(spatial));
-            self.vfx_stats.audio_events_dispatched =
-                self.vfx_stats.audio_events_dispatched.saturating_add(1);
-            self.vfx_stats.last_audio_event = Some(audio_ev.clone());
-        }
-
-        // 4. Dual-Motor Gamepad Rumble
-        if let Some(rumble) = plan.rumble {
-            let pidx = ev.player_index.unwrap_or(0);
-            self.enhanced_input
-                .play_rumble(pidx, rumble[0], rumble[1], rumble[2]);
-            self.vfx_stats.rumbles_dispatched = self.vfx_stats.rumbles_dispatched.saturating_add(1);
-        }
-
-        Some(plan)
-    }
-
-    pub fn apply_script_vfx_actions(&mut self, actions: &[crate::script_shim::ScriptVfxAction]) {
+    pub fn apply_script_vfx_actions_in_world(
+        &mut self,
+        world: &mut GameWorld,
+        actions: &[crate::script_shim::ScriptVfxAction],
+    ) {
         use crate::script_shim::ScriptVfxAction;
         for act in actions {
             match act {
@@ -490,18 +253,24 @@ impl EngineHost {
                     self.vfx.stop_instance(*handle);
                 }
                 ScriptVfxAction::SetRibbonEmitting { entity, emitting } => {
-                    if let Some(ref mut pw) = self.play_world {
-                        if let Some(e) = pw.hecs_entity(*entity) {
-                            if let Ok(mut rib) = pw.ecs.get::<&mut RibbonTrailComp>(e) {
-                                rib.emitting = *emitting;
-                            }
+                    if let Some(e) = world.hecs_entity(*entity) {
+                        if let Ok(mut rib) = world.ecs.get::<&mut RibbonTrailComp>(e) {
+                            rib.emitting = *emitting;
                         }
                     }
                 }
-                ScriptVfxAction::EmitContact(ev) => {
-                    let _ = self.dispatch_contact_event(ev.clone());
-                }
             }
+        }
+    }
+
+    pub fn apply_script_vfx_actions(&mut self, actions: &[crate::script_shim::ScriptVfxAction]) {
+        if let Some(mut pw) = self.play_world.take() {
+            self.apply_script_vfx_actions_in_world(&mut pw, actions);
+            self.play_world = Some(pw);
+        } else {
+            let mut tmp = std::mem::take(&mut self.state.world);
+            self.apply_script_vfx_actions_in_world(&mut tmp, actions);
+            self.state.world = tmp;
         }
     }
 

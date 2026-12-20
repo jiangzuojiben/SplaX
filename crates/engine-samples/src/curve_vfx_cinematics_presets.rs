@@ -23,10 +23,11 @@ use engine_ecs::world::{GameWorld, SceneMeta};
 use engine_splat::sdf::{CsgOp, SdfShape};
 use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_terrain::{TerrainComp, TerrainGenConfig};
+use engine_contact::SurfaceMaterialComp;
 use engine_vfx::{
     AppearanceDef, BurstDef, EmissionDef, EmitterShape, KinematicsDef, PaletteAlignMode,
     RibbonRenderMode, RibbonTrailComp, SimulationSpace, SubEmitterDef, SubEmitterTrigger,
-    SurfaceMaterialComp, VfxEmitterComp, VfxLayerDef, VfxRecipeAsset, VfxShadingMode,
+    VfxEmitterComp, VfxLayerDef, VfxRecipeAsset, VfxShadingMode,
 };
 use std::collections::BTreeMap;
 

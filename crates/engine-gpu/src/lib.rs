@@ -1,6 +1,7 @@
 pub mod chemistry_surface;
 pub mod context;
 pub mod ocean_fft;
+pub mod play_paint;
 pub mod semantic_motion;
 pub mod skinning;
 pub mod splat_pool;

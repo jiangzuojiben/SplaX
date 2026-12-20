@@ -8,6 +8,21 @@ use engine_ui::UiNode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Maximum number of bone overrides accepted in a single `ctx.anim.set_pose_batch` call.
+/// Exceeding this cap atomically rejects the entire batch with zero partial writes.
+pub const MAX_POSE_BATCH_BONES: usize = 256;
+
+/// Single bone entry inside `ScriptCommand::AnimSetPoseBatch`.
+#[derive(Clone, Debug)]
+pub struct BonePoseBatchEntry {
+    pub bone: String,
+    pub pos: Option<[f32; 3]>,
+    pub rot_deg: Option<[f32; 3]>,
+    pub scale: Option<[f32; 3]>,
+    pub mode: engine_anim::PoseOverrideMode,
+    pub weight: f32,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptLogLevel {
@@ -280,6 +295,30 @@ pub enum ScriptCommand {
         weight: Option<f32>,
         enabled: Option<bool>,
     },
+    AnimSetAimTarget {
+        entity: EntityId,
+        aim_name: String,
+        target_world: [f32; 3],
+        weight: Option<f32>,
+        enabled: Option<bool>,
+    },
+    AnimSetBonePose {
+        entity: EntityId,
+        bone: String,
+        pos: Option<[f32; 3]>,
+        rot_deg: Option<[f32; 3]>,
+        scale: Option<[f32; 3]>,
+        mode: engine_anim::PoseOverrideMode,
+        weight: f32,
+    },
+    AnimSetPoseBatch {
+        entity: EntityId,
+        entries: Vec<BonePoseBatchEntry>,
+    },
+    AnimClearBonePose {
+        entity: EntityId,
+        bone: Option<String>,
+    },
     AnimSetQuantizeFps {
         entity: EntityId,
         fps: Option<f32>,
@@ -489,8 +528,10 @@ pub enum ScriptCommand {
         distance: Option<f32>,
         enabled: Option<bool>,
     },
-    /// Deferred VFX / Contact Matrix action emitted by Luau `ctx.vfx.*` or `ctx.contact.*`.
+    /// Deferred VFX action emitted by Luau `ctx.vfx.*`.
     VfxAction(ScriptVfxAction),
+    /// Deferred Material Contact action emitted by Luau `ctx.contact.*`.
+    ContactAction(ScriptContactAction),
     /// Deferred Unified 3D Wind Field action emitted by Luau `ctx.wind.*`.
     WindAction(ScriptWindAction),
     /// Deferred Water Wave Particle / wake action emitted by Luau `ctx.water.*`.
@@ -581,7 +622,7 @@ pub enum ScriptWaterAction {
     },
 }
 
-/// Deferred VFX / Ribbon / Contact action executed by `EngineHost::vfx`.
+/// Deferred VFX / Ribbon action executed by `EngineHost::vfx`.
 #[derive(Clone, Debug)]
 pub enum ScriptVfxAction {
     Spawn {
@@ -597,7 +638,39 @@ pub enum ScriptVfxAction {
         entity: EntityId,
         emitting: bool,
     },
-    EmitContact(engine_vfx::ContactEvent),
+}
+
+/// Deferred Material Contact Matrix action executed by `EngineHost::contacts` in FIFO order.
+#[derive(Clone, Debug)]
+pub enum ScriptContactAction {
+    Emit {
+        event: engine_contact::ContactEvent,
+        chain_depth: u8,
+    },
+    MountMatrixUri {
+        layer: String,
+        uri: String,
+        priority: i32,
+    },
+    MountMatrixAsset {
+        layer: String,
+        asset: engine_contact::ContactMatrixAsset,
+        priority: i32,
+    },
+    UnmountMatrix {
+        layer: String,
+    },
+    SetRule {
+        layer: String,
+        rule: engine_contact::ContactRule,
+        priority: i32,
+    },
+    SetSurfaceParent {
+        layer: String,
+        child: String,
+        parent: String,
+        priority: i32,
+    },
 }
 
 /// Deferred Debug / CVar / Profiler action emitted by Luau `ctx.debug.*` and applied by `EngineHost`.
@@ -740,6 +813,7 @@ pub struct ScriptStepOutput {
     pub input_actions: Vec<ScriptInputAction>,
     pub debug_actions: Vec<ScriptDebugAction>,
     pub vfx_actions: Vec<ScriptVfxAction>,
+    pub contact_actions: Vec<ScriptContactAction>,
     pub wind_actions: Vec<ScriptWindAction>,
     pub water_actions: Vec<ScriptWaterAction>,
     pub camera_actions: Vec<ScriptCameraAction>,
@@ -773,6 +847,7 @@ impl ScriptStepOutput {
         self.input_actions.extend(other.input_actions);
         self.debug_actions.extend(other.debug_actions);
         self.vfx_actions.extend(other.vfx_actions);
+        self.contact_actions.extend(other.contact_actions);
         self.wind_actions.extend(other.wind_actions);
         self.water_actions.extend(other.water_actions);
         self.camera_actions.extend(other.camera_actions);

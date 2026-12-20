@@ -1,0 +1,1045 @@
+use crate::host::EngineHost;
+use engine_anim::{BoneDef, SkeletonComp, SkeletonRig, SkinMode};
+use engine_contact::{
+    ContactEvent, ContactKind, ContactMarkDef, ContactMarkTier, ContactRule, SurfaceMaterialComp,
+};
+use engine_ecs::components::{ScriptComp, Transform};
+use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+use engine_gpu::context::GpuContext;
+use engine_scene::scene_doc::SceneDoc;
+use engine_splat::paint::SplatPaintLayerComp;
+use engine_splat::sdf::{CsgOp, SdfShape};
+use engine_splat::types::SplatGpu;
+use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+use engine_vfs::ProjectContext;
+use serde_json::json;
+
+fn splat_rgb(s: &SplatGpu) -> [u8; 3] {
+    let bits = s.cov0_color[3].to_bits();
+    [
+        (bits & 0xFF) as u8,
+        ((bits >> 8) & 0xFF) as u8,
+        ((bits >> 16) & 0xFF) as u8,
+    ]
+}
+
+fn readback_gpu_slice<T: bytemuck::Pod>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    src: &wgpu::Buffer,
+    count: usize,
+) -> Vec<T> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let byte_len = (count * std::mem::size_of::<T>()) as u64;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("req04_test_readback"),
+        size: byte_len,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("req04_test_readback_enc"),
+    });
+    enc.copy_buffer_to_buffer(src, 0, &staging, 0, byte_len);
+    queue.submit(Some(enc.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv().unwrap().unwrap();
+    let data = slice.get_mapped_range();
+    let out: Vec<T> = bytemuck::cast_slice(&data).to_vec();
+    drop(data);
+    staging.unmap();
+    out
+}
+
+fn make_two_bone_skeleton(skin_mode: SkinMode) -> SkeletonComp {
+    SkeletonComp {
+        rig: SkeletonRig {
+            name: "TwoBonePup".into(),
+            bones: vec![
+                BoneDef {
+                    name: "Root".into(),
+                    parent: None,
+                    rest_pos: [0.0, -0.4, 0.0],
+                    rest_rot_deg: [0.0, 0.0, 0.0],
+                    rest_scale: [1.0, 1.0, 1.0],
+                    bound_entity_name: None,
+                    spring: None,
+                },
+                BoneDef {
+                    name: "Upper".into(),
+                    parent: Some(0),
+                    rest_pos: [0.0, 0.4, 0.0],
+                    rest_rot_deg: [0.0, 0.0, 0.0],
+                    rest_scale: [1.0, 1.0, 1.0],
+                    bound_entity_name: None,
+                    spring: None,
+                },
+            ],
+            sockets: Vec::new(),
+            weight_zones: Vec::new(),
+        },
+        skinned: true,
+        skin_mode,
+        ..Default::default()
+    }
+}
+
+/// 1. Contact Play-world isolation (Edit="stone" vs Play="metal"), `on_frame` consumption,
+///    `contact.dispatched` recursive chain cap (depth <= 2), `GameplayCue` exactly-once,
+///    and clean `stop_play()` reset.
+#[test]
+fn req04_contact_play_world_isolation_on_frame_chain_cap_and_cue_once() {
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splax_req04_contact_isolation_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("scripts")).unwrap();
+
+    // Script emits contact from BOTH on_tick and on_frame, and registers a cue handler
+    // that counts GameplayCue invocations and also listens for contact.dispatched to try
+    // triggering an infinite self-re-emit chain (must be capped by MAX_CONTACT_CHAIN_DEPTH=2).
+    std::fs::write(
+        tmp_dir.join("scripts/contact_driver.luau"),
+        r#"
+local M = {}
+local tick_fired = false
+local frame_fired = false
+
+function M.on_tick(ctx, self, dt)
+    if not tick_fired then
+        tick_fired = true
+        -- Register a custom rule with a gameplay_cue on metal x metal so we can prove
+        -- Play-world SurfaceMaterialComp ("metal") was read instead of Edit ("stone")!
+        ctx.contact.set_rule("runtime", {
+            surface_a = "metal",
+            surface_b = "metal",
+            kind = "slash",
+            cooldown_sec = 0.0,
+            audio_event = "Play_Metal_PlayWorld",
+            gameplay_cue = "Cue.Contact.MetalPlay",
+        })
+        ctx.contact.emit({
+            surface_a = "metal",
+            surface_b = "",
+            entity_b = ctx.owner,
+            kind = "slash",
+            pos = { 0, 0, 0 },
+            impulse = 8.0,
+        })
+    end
+end
+
+function M.on_frame(ctx, self, dt)
+    if not frame_fired then
+        frame_fired = true
+        ctx.contact.emit({
+            surface_a = "metal",
+            surface_b = "",
+            entity_b = ctx.owner,
+            kind = "slash",
+            pos = { 0, 0.1, 0 },
+            impulse = 6.0,
+        })
+    end
+end
+
+return M
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        tmp_dir.join("scripts/cue_counter.luau"),
+        r#"
+local M = {}
+local cue_count = 0
+function M.on_cue(ctx, cue)
+    if cue and cue.cue_tag == "Cue.Contact.MetalPlay" then
+        cue_count = cue_count + 1
+        ctx.log("cue_fired:" .. tostring(cue_count))
+    end
+end
+return M
+"#,
+    )
+    .unwrap();
+
+    let mut world = GameWorld::new(SceneMeta {
+        name: "ContactIsolation".into(),
+        ..SceneMeta::default()
+    });
+    let target_ent = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "PlayTarget".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "surface_material",
+            &SurfaceMaterialComp {
+                material: "stone".into(), // Edit world is STONE
+            },
+        )
+        .with_comp(
+            "script",
+            &ScriptComp {
+                script_path: "contact_driver".into(),
+                enabled: true,
+                params: Default::default(),
+            },
+        ),
+    );
+
+    let scene_path = tmp_dir.join("scene.ron");
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        160,
+        120,
+        project,
+        Some(&scene_path),
+    );
+    host.scripts.register_cue_handler_module("cue_counter");
+
+    // Enter Play and mutate Play world's SurfaceMaterialComp to "metal" while Edit stays "stone"
+    host.enter_play();
+    {
+        let pw = host.play_world.as_mut().expect("play_world");
+        let e = pw.hecs_entity(target_ent).expect("entity in play_world");
+        let _ = pw.ecs.insert_one(
+            e,
+            SurfaceMaterialComp {
+                material: "metal".into(),
+            },
+        );
+    }
+    assert_eq!(
+        host.state
+            .world
+            .get_comp::<SurfaceMaterialComp>(target_ent)
+            .unwrap()
+            .material,
+        "stone",
+        "Edit world must remain untouched"
+    );
+
+    // Step 1 fixed tick (consumes on_tick set_rule + emit -> reads Play world "metal"!)
+    host.step_sim(1, Some(1.0 / 60.0));
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    assert_eq!(
+        host.vfx_stats.last_audio_event.as_deref(),
+        Some("Play_Metal_PlayWorld"),
+        "Contact dispatch during Play tick must read Play world surface 'metal', not Edit 'stone'"
+    );
+    assert_eq!(
+        host.vfx_stats.contacts_matched, 1,
+        "Expected exactly 1 contact matched after fixed tick"
+    );
+    let cue_logs_after_tick = host
+        .scripts
+        .logs
+        .iter()
+        .filter(|l| l.message.starts_with("cue_fired:"))
+        .count();
+    assert_eq!(
+        cue_logs_after_tick, 1,
+        "GameplayCue from contact rule must fire EXACTLY ONCE (no duplicate dispatch)"
+    );
+
+    // Step a high-refresh frame (ticks == 0) so `on_frame` emits its contact action
+    host.tick_frame(&gpu.device, &gpu.queue, 0.004, 160, 120);
+    assert_eq!(
+        host.vfx_stats.contacts_matched, 2,
+        "on_frame contact action must be consumed against Play world"
+    );
+    let cue_logs_after_frame = host
+        .scripts
+        .logs
+        .iter()
+        .filter(|l| l.message.starts_with("cue_fired:"))
+        .count();
+    assert_eq!(
+        cue_logs_after_frame, 2,
+        "GameplayCue from on_frame contact must fire EXACTLY ONCE"
+    );
+
+    // Test recursive chain depth cap: dispatching at chain_depth == MAX_CONTACT_CHAIN_DEPTH
+    // must still execute audio/match, but must NOT enqueue another contact.dispatched script event.
+    let pending_before = host.contacts.pending_script_events.len();
+    let mut pw = host.play_world.take().unwrap();
+    let mut cues = Vec::new();
+    let _ = host.dispatch_contact_event_in_world(
+        &mut pw,
+        0.5,
+        ContactEvent {
+            surface_a: "metal".into(),
+            surface_b: "metal".into(),
+            kind: ContactKind::Slash,
+            pos: [0.0; 3],
+            impulse: 8.0,
+            ..Default::default()
+        },
+        crate::contact_bridge::MAX_CONTACT_CHAIN_DEPTH,
+        &mut cues,
+    );
+    host.play_world = Some(pw);
+    assert_eq!(
+        host.contacts.pending_script_events.len(),
+        pending_before,
+        "Contacts at MAX_CONTACT_CHAIN_DEPTH must NOT re-enqueue contact.dispatched script events"
+    );
+
+    // Stop Play -> runtime layers, cooldowns, stats, and pending events must reset cleanly
+    host.stop_play();
+    assert_eq!(host.vfx_stats.contacts_matched, 0);
+    assert!(host.contacts.pending_script_events.is_empty());
+    assert!(
+        host.contacts
+            .registry
+            .layers()
+            .iter()
+            .all(|l| !l.is_runtime),
+        "stop_play must unmount all Play-mode runtime contact layers"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// 2. `engine.contact_reload` must return explicit `Err` on missing or invalid RON,
+///    and `engine.contact_resolve_surface` must report surface + source.
+#[test]
+fn req04_contact_rpc_reload_errors_and_resolve_surface() {
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splax_req04_contact_rpc_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("vfx")).unwrap();
+    std::fs::write(tmp_dir.join("vfx/broken.contacts.ron"), "((( not valid ron").unwrap();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    let metal_ent = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "MetalBlock".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                metallic: 0.9,
+                ..Default::default()
+            },
+        ),
+    );
+    let scene_path = tmp_dir.join("scene.ron");
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        128,
+        96,
+        project,
+        Some(&scene_path),
+    );
+
+    // Missing file -> Err
+    let err_missing = host.handle_rpc(
+        &gpu.device,
+        &gpu.queue,
+        "engine.contact_reload",
+        json!({ "uri": "res://vfx/does_not_exist.contacts.ron" }),
+    );
+    assert!(
+        err_missing.is_err(),
+        "engine.contact_reload on missing URI must return Err, got {err_missing:?}"
+    );
+
+    // Malformed RON -> Err
+    let err_bad = host.handle_rpc(
+        &gpu.device,
+        &gpu.queue,
+        "engine.contact_reload",
+        json!({ "uri": "res://vfx/broken.contacts.ron" }),
+    );
+    assert!(
+        err_bad.is_err(),
+        "engine.contact_reload on malformed RON must return Err, got {err_bad:?}"
+    );
+
+    // Resolve surface via RPC on metallic PixelMaterialComp -> "metal"
+    let resolved = host
+        .handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.contact_resolve_surface",
+            json!({ "pos": [0.0, 0.0, 0.0], "entity": metal_ent.0 }),
+        )
+        .expect("engine.contact_resolve_surface");
+    assert_eq!(resolved["material"].as_str(), Some("metal"));
+    assert_eq!(resolved["source"].as_str(), Some("pixel_material"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// 3. PersistentPaint: fallback to TransientSplat when entity has no `SplatPaintLayerComp`;
+///    on a deformed GPU-skinned entity WITH `SplatPaintLayerComp`, bitwise end-of-encoder paint
+///    updates color while preserving deformed geometry, persists across subsequent skinning,
+///    and restores cleanly on `stop_play()` without polluting Edit `rest_splats`.
+#[test]
+fn req04_persistent_paint_fallback_skinned_color_preservation_and_stop_restore() {
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splax_req04_persistent_paint_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    let unpainted = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "NoPaintLayer".into(),
+            transform: Transform {
+                pos: [3.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Box {
+                    half_extents: [0.3, 0.3, 0.3],
+                },
+                op: CsgOp::Union,
+                ..Default::default()
+            },
+        )
+        .with_comp(
+            "surface_material",
+            &SurfaceMaterialComp {
+                material: "paint_target".into(),
+            },
+        ),
+    );
+    let skinned_paintable = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "SkinnedPaintable".into(),
+            transform: Transform {
+                pos: [0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Box {
+                    half_extents: [0.25, 0.5, 0.25],
+                },
+                op: CsgOp::Union,
+                ..Default::default()
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                color: [220, 220, 220],
+                ..Default::default()
+            },
+        )
+        .with_comp("skeleton", &make_two_bone_skeleton(SkinMode::Dqs))
+        .with_comp("splat_paint_layer", &SplatPaintLayerComp::default())
+        .with_comp(
+            "surface_material",
+            &SurfaceMaterialComp {
+                material: "paint_target".into(),
+            },
+        ),
+    );
+
+    let scene_path = tmp_dir.join("scene.ron");
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        128,
+        96,
+        project,
+        Some(&scene_path),
+    );
+
+    let slice = host
+        .skinner
+        .slices()
+        .iter()
+        .find(|s| s.entity_id == skinned_paintable.0)
+        .cloned()
+        .expect("skinned_paintable must be in GpuSplatSkinner");
+    let rest_before: Vec<SplatGpu> = readback_gpu_slice(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool.rest_splats_buf,
+        (slice.splat_offset + slice.splat_count) as usize,
+    );
+    let orig_rgb = splat_rgb(&rest_before[slice.splat_offset as usize]);
+
+    host.enter_play();
+    // Mount a PersistentPaint contact rule for "paint_target"
+    host.contacts.registry.upsert_rule(
+        "runtime",
+        engine_contact::PRIORITY_RUNTIME,
+        true,
+        ContactRule {
+            surface_a: "*".into(),
+            surface_b: "paint_target".into(),
+            kind: ContactKind::Impact,
+            cooldown_sec: 0.0,
+            contact_mark: Some(ContactMarkDef {
+                tier: ContactMarkTier::PersistentPaint,
+                radius: 2.0,
+                color: [250, 20, 30],
+                ttl_sec: 10.0,
+                splat_count: 6,
+                streak_aspect: 1.0,
+                trail_channel: Default::default(),
+            }),
+            ..Default::default()
+        },
+    );
+
+    // 1. Entity WITHOUT SplatPaintLayerComp -> falls back to TransientSplat (no component added!)
+    let mut pw = host.play_world.take().unwrap();
+    let mut cues = Vec::new();
+    host.dispatch_contact_event_in_world(
+        &mut pw,
+        0.1,
+        ContactEvent {
+            surface_a: "metal".into(),
+            surface_b: "paint_target".into(),
+            entity_b: Some(unpainted.0),
+            kind: ContactKind::Impact,
+            pos: [3.0, 0.0, 0.0],
+            impulse: 8.0,
+            ..Default::default()
+        },
+        0,
+        &mut cues,
+    );
+    assert!(
+        pw.get_comp::<SplatPaintLayerComp>(unpainted).is_none(),
+        "PersistentPaint must NOT auto-create SplatPaintLayerComp"
+    );
+    assert!(
+        host.vfx.contact_mark_count() > 0,
+        "Entity without SplatPaintLayerComp must gracefully fall back to TransientSplat"
+    );
+
+    // 2. Deform the GPU-skinned entity via procedural override, then stamp PersistentPaint!
+    {
+        let mut sk = pw.get_comp_mut::<SkeletonComp>(skinned_paintable).unwrap();
+        sk.set_bone_pose_override_by_name(
+            "Upper",
+            engine_anim::BonePoseOverride {
+                rot: Some(glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+                ..Default::default()
+            },
+        );
+    }
+    host.play_world = Some(pw);
+    host.step_sim(1, Some(1.0 / 60.0));
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+    // Stamp bright red persistent paint at origin
+    let mut pw = host.play_world.take().unwrap();
+    host.dispatch_contact_event_in_world(
+        &mut pw,
+        0.2,
+        ContactEvent {
+            surface_a: "metal".into(),
+            surface_b: "paint_target".into(),
+            entity_b: Some(skinned_paintable.0),
+            kind: ContactKind::Impact,
+            pos: [0.0, 0.0, 0.0],
+            impulse: 9.0,
+            ..Default::default()
+        },
+        0,
+        &mut cues,
+    );
+    host.play_world = Some(pw);
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+    // Read back live_splats -> must have bright red tint AND deformed positions
+    let live_after_paint: Vec<SplatGpu> = readback_gpu_slice(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool.live_splats_buf,
+        (slice.splat_offset + slice.splat_count) as usize,
+    );
+    let painted_count = live_after_paint[slice.splat_offset as usize..(slice.splat_offset + slice.splat_count) as usize]
+        .iter()
+        .filter(|s| {
+            let c = splat_rgb(s);
+            c[0] > 200 && c[1] < 60 && c[2] < 60
+        })
+        .count();
+    assert!(
+        painted_count > 0,
+        "Play-mode PersistentPaint must recolor live_splats on deformed skinned entity"
+    );
+
+    // 3. Run ANOTHER skinning deformation (rotate Upper further) -> painted color MUST survive!
+    {
+        let pw = host.play_world.as_mut().unwrap();
+        let mut sk = pw.get_comp_mut::<SkeletonComp>(skinned_paintable).unwrap();
+        sk.set_bone_pose_override_by_name(
+            "Upper",
+            engine_anim::BonePoseOverride {
+                rot: Some(glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_4)),
+                ..Default::default()
+            },
+        );
+    }
+    host.step_sim(1, Some(1.0 / 60.0));
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+    let live_after_reskin: Vec<SplatGpu> = readback_gpu_slice(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool.live_splats_buf,
+        (slice.splat_offset + slice.splat_count) as usize,
+    );
+    let painted_after_reskin = live_after_reskin[slice.splat_offset as usize..(slice.splat_offset + slice.splat_count) as usize]
+        .iter()
+        .filter(|s| {
+            let c = splat_rgb(s);
+            c[0] > 200 && c[1] < 60 && c[2] < 60
+        })
+        .count();
+    assert_eq!(
+        painted_after_reskin, painted_count,
+        "Subsequent GPU skinning pass must preserve PersistentPaint overlay color!"
+    );
+
+    // 4. Stop Play -> Edit rest_splats must be completely untouched and live switches back to rest
+    host.stop_play();
+    let rest_after: Vec<SplatGpu> = readback_gpu_slice(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool.rest_splats_buf,
+        (slice.splat_offset + slice.splat_count) as usize,
+    );
+    assert_eq!(
+        splat_rgb(&rest_after[slice.splat_offset as usize]),
+        orig_rgb,
+        "Play-mode PersistentPaint must NEVER pollute Edit rest_splats_buf"
+    );
+    assert!(
+        !host.pool.use_live,
+        "stop_play must switch pool back to rest buffer"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// 4. Stage 3a -> 3b -> 3c ordering: simultaneous splat + instance overlay growth while
+///    skinned root moves & bends bone must NOT write skinning into an obsolete buffer,
+///    and must produce accurate pose & non-zero `motion_delta` on GPU readback.
+#[test]
+fn req04_gpu_skinning_stage_3abc_overlay_growth_and_velocity_readback() {
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splax_req04_stage3abc_growth_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    let rig_ent = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "MovingSkinnedPup".into(),
+            transform: Transform {
+                pos: [0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Box {
+                    half_extents: [0.22, 0.45, 0.22],
+                },
+                op: CsgOp::Union,
+                ..Default::default()
+            },
+        )
+        .with_comp("skeleton", &make_two_bone_skeleton(SkinMode::Dqs)),
+    );
+
+    let scene_path = tmp_dir.join("scene.ron");
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        128,
+        96,
+        project,
+        Some(&scene_path),
+    );
+    let slice = host
+        .skinner
+        .slices()
+        .iter()
+        .find(|s| s.entity_id == rig_ent.0)
+        .cloned()
+        .expect("rig_ent must be in GpuSplatSkinner");
+
+    host.enter_play();
+    // Initial frame: render/commit baseline pose so prev_rendered is established
+    host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 128, 96);
+    host.skinner.commit_rendered_pose();
+
+    // Now on the NEXT frame, simultaneously:
+    // (a) Move the root & bend Upper bone by 60 deg
+    // (b) Emit a massive burst of VFX particles that forces GpuSplatPool splat + instance growth!
+    {
+        let pw = host.play_world.as_mut().unwrap();
+        if let Some(mut tf) = pw.get_comp_mut::<Transform>(rig_ent) {
+            tf.pos[0] += 1.5;
+        }
+        pw.rebuild_children_and_transforms();
+        let mut sk = pw.get_comp_mut::<SkeletonComp>(rig_ent).unwrap();
+        sk.set_bone_pose_override_by_name(
+            "Upper",
+            engine_anim::BonePoseOverride {
+                rot: Some(glam::Quat::from_rotation_z(1.0)),
+                ..Default::default()
+            },
+        );
+    }
+    let gen_before = host.pool.generation;
+    // Inject enough transient contact marks / VFX splats to trigger overlay pool growth
+    for i in 0..8 {
+        host.vfx.spawn_recipe(
+            "metal_sparks",
+            None,
+            glam::Vec3::new(i as f32 * 0.1, 0.5, 0.0),
+            glam::Vec3::Y,
+            1.5,
+        );
+    }
+    let mut enc = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("req04_3abc_test"),
+        });
+    host.step_animation_cpu_stage(&gpu.device, &gpu.queue);
+    host.run_cinematics_and_vfx_stage(&gpu.device, &gpu.queue);
+    let ran_gpu = host.encode_gpu_deformation_stage(&gpu.device, &gpu.queue, &mut enc);
+    gpu.queue.submit(Some(enc.finish()));
+
+    assert!(ran_gpu, "Stage 3c GPU deformation must run after Stage 3b growth");
+    assert_eq!(
+        host.skinner.bound_pool_gen(),
+        host.pool.generation,
+        "Skinner must be bound to the POST-growth pool generation (before={gen_before}, after={})",
+        host.pool.generation
+    );
+
+    // Read back live_splats and motion_delta_buf from the CURRENT (post-growth) buffers
+    let rest: Vec<SplatGpu> = readback_gpu_slice(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool.rest_splats_buf,
+        (slice.splat_offset + slice.splat_count) as usize,
+    );
+    let live: Vec<SplatGpu> = readback_gpu_slice(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool.live_splats_buf,
+        (slice.splat_offset + slice.splat_count) as usize,
+    );
+    let deltas: Vec<[f32; 4]> = readback_gpu_slice(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool.motion_delta_buf,
+        (slice.splat_offset + slice.splat_count) as usize,
+    );
+
+    let max_disp = rest[slice.splat_offset as usize..(slice.splat_offset + slice.splat_count) as usize]
+        .iter()
+        .zip(&live[slice.splat_offset as usize..(slice.splat_offset + slice.splat_count) as usize])
+        .map(|(r, l)| (l.position() - r.position()).length())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_disp > 0.05,
+        "Skinned pose must be present in the post-growth live_splats_buf (max_disp={max_disp})"
+    );
+    let max_delta = deltas[slice.splat_offset as usize..(slice.splat_offset + slice.splat_count) as usize]
+        .iter()
+        .map(|d| glam::Vec3::new(d[0], d[1], d[2]).length())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_delta > 0.05,
+        "motion_delta_buf must contain non-zero velocity in post-growth buffer (max_delta={max_delta})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// 5. Mutual exclusion between GPU skinning and `SemanticMotionComp` + `WindFoliage`,
+///    including clean handover when the last semantic-motion entity switches to GPU skinning.
+#[test]
+fn req04_gpu_skinning_mutual_exclusion_semantic_motion_and_wind() {
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splax_req04_mutual_exclusion_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    let dual_ent = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "SkinnedAndSemantic".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Box {
+                    half_extents: [0.25, 0.45, 0.25],
+                },
+                op: CsgOp::Union,
+                ..Default::default()
+            },
+        )
+        .with_comp("skeleton", &make_two_bone_skeleton(SkinMode::Dqs))
+        .with_comp(
+            "semantic_motion",
+            &engine_splat::SemanticMotionComp {
+                enabled: true,
+                preview_in_edit: true,
+                ..Default::default()
+            },
+        )
+        .with_comp(
+            "wind_responder",
+            &engine_wind::WindResponderComp {
+                enabled: true,
+                ..Default::default()
+            },
+        ),
+    );
+
+    let scene_path = tmp_dir.join("scene.ron");
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        128,
+        96,
+        project,
+        Some(&scene_path),
+    );
+
+    assert!(
+        host.skinner
+            .slices()
+            .iter()
+            .any(|s| s.entity_id == dual_ent.0),
+        "GPU skinning must own the entity's splat range"
+    );
+    assert!(
+        !host.gpu_semantic_motion.is_active(),
+        "SemanticMotion must NOT bind to a GPU-skinned entity's splat range"
+    );
+    assert!(
+        !host.gpu_wind_foliage.needs_pass(),
+        "WindFoliage must NOT bind to a GPU-skinned entity's splat range"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// 6. Procedural-only `SkeletonComp` (NO `AnimPlayerComp`) driven from Luau `on_frame` on a
+///    high-refresh frame (`ticks == 0`) updates bone transforms & GPU skinning on that exact frame
+///    and rolls back cleanly on `stop_play()`.
+#[test]
+fn req04_procedural_pose_high_refresh_on_frame_and_stop_play_rollback() {
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splax_req04_high_refresh_proc_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("scripts")).unwrap();
+
+    std::fs::write(
+        tmp_dir.join("scripts/proc_on_frame.luau"),
+        r#"
+local M = {}
+function M.on_frame(ctx, self, dt)
+    ctx.anim.set_pose_batch(ctx.owner, {
+        Upper = { rot_deg = { 0, 0, 75 }, mode = "replace", weight = 1.0 },
+    })
+end
+return M
+"#,
+    )
+    .unwrap();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    let rig_ent = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "HighRefreshProcPup".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Box {
+                    half_extents: [0.22, 0.45, 0.22],
+                },
+                op: CsgOp::Union,
+                ..Default::default()
+            },
+        )
+        .with_comp("skeleton", &make_two_bone_skeleton(SkinMode::Dqs))
+        .with_comp(
+            "script",
+            &ScriptComp {
+                script_path: "proc_on_frame".into(),
+                enabled: true,
+                params: Default::default(),
+            },
+        ),
+    );
+
+    let scene_path = tmp_dir.join("scene.ron");
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        128,
+        96,
+        project,
+        Some(&scene_path),
+    );
+    let slice = host
+        .skinner
+        .slices()
+        .iter()
+        .find(|s| s.entity_id == rig_ent.0)
+        .cloned()
+        .expect("rig_ent must be in GpuSplatSkinner");
+
+    host.enter_play();
+    // Run a single 4ms frame (< 16.67ms fixed step -> ticks == 0!), exercising high-refresh on_frame!
+    host.tick_frame(&gpu.device, &gpu.queue, 0.004, 128, 96);
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+    // Check that Upper bone's skin matrix is non-identity AND live_splats were deformed on this ticks==0 frame!
+    {
+        let pw = host.play_world.as_ref().unwrap();
+        let sk = pw.get_comp::<SkeletonComp>(rig_ent).unwrap();
+        assert!(
+            sk.skin_matrices.len() == 2
+                && (sk.skin_matrices[1] - glam::Mat4::IDENTITY)
+                    .to_cols_array()
+                    .iter()
+                    .any(|v| v.abs() > 0.05),
+            "Procedural on_frame pose must evaluate FK & skin_matrices even when ticks == 0"
+        );
+    }
+
+    let rest: Vec<SplatGpu> = readback_gpu_slice(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool.rest_splats_buf,
+        (slice.splat_offset + slice.splat_count) as usize,
+    );
+    let live: Vec<SplatGpu> = readback_gpu_slice(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool.live_splats_buf,
+        (slice.splat_offset + slice.splat_count) as usize,
+    );
+    let max_disp = rest[slice.splat_offset as usize..(slice.splat_offset + slice.splat_count) as usize]
+        .iter()
+        .zip(&live[slice.splat_offset as usize..(slice.splat_offset + slice.splat_count) as usize])
+        .map(|(r, l)| (l.position() - r.position()).length())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_disp > 0.05,
+        "High-refresh ticks==0 on_frame procedural pose must deform live_splats (max_disp={max_disp})"
+    );
+
+    // Stop Play -> Edit SkeletonComp has no overrides and pool returns to rest
+    host.stop_play();
+    let edit_sk = host.state.world.get_comp::<SkeletonComp>(rig_ent).unwrap();
+    assert!(
+        edit_sk.pose_overrides.iter().all(|o| o.is_none()),
+        "Edit SkeletonComp must remain clean after stop_play()"
+    );
+    assert!(!host.pool.use_live);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

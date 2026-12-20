@@ -601,6 +601,11 @@ pub fn imported_skeleton_to_components(
             weight_zones: Vec::new(),
         },
         skinned: has_skin_weights,
+        skin_mode: if has_skin_weights {
+            engine_anim::SkinMode::Dqs
+        } else {
+            engine_anim::SkinMode::Lbs
+        },
         show_gizmos: false,
         authored_inv_bind_poses,
         ..Default::default()
@@ -2343,6 +2348,9 @@ pub struct AssembledScene {
     pub terrain_trail_bindings: Vec<TerrainTrailBinding>,
     pub chemistry_surface_bindings: Vec<ChemistrySurfaceBinding>,
     pub wind_foliage_bindings: Vec<WindFoliageBinding>,
+    /// Entities where GPU skinning claimed exclusive ownership over a splat range that also had
+    /// wind foliage metadata (`(entity_id, splat_offset, splat_count)`).
+    pub skin_wind_conflicts: Vec<(EntityId, u32, u32)>,
     pub dynamic_splat_bindings: Vec<DynamicSplatBinding>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
@@ -2716,6 +2724,7 @@ pub fn assemble_scene_instances(
     let mut terrain_trail_bindings = Vec::new();
     let mut chemistry_surface_bindings = Vec::new();
     let mut wind_foliage_bindings = Vec::new();
+    let mut skin_wind_conflicts = Vec::new();
     let mut dynamic_splat_bindings = Vec::new();
 
     for &id in world.entity_ids() {
@@ -3080,8 +3089,9 @@ pub fn assemble_scene_instances(
         local_splats.extend_from_slice(&asset.splats);
         splat_instance_ids.resize(local_splats.len(), inst_idx);
 
-        // Bake 4-bone Linear Blend Skinning weights for continuous GPU-skinned sculptures
+        // Bake 4-bone skinning weights for continuous GPU-skinned sculptures
         // (prefers exact imported glTF JOINTS_0/WEIGHTS_0 when present, falling back to procedural rig weights)
+        let mut is_gpu_skinned = false;
         if let Some(e) = world.hecs_entity(id) {
             if let Ok(sk) = world.ecs.get::<&SkeletonComp>(e) {
                 if sk.skinned && !sk.rig.bones.is_empty() {
@@ -3116,6 +3126,7 @@ pub fn assemble_scene_instances(
                         bone_count: sk.rig.bones.len() as u32,
                         weights,
                     });
+                    is_gpu_skinned = true;
                 }
             }
         }
@@ -3129,7 +3140,11 @@ pub fn assemble_scene_instances(
             asset.bounds_min,
             asset.bounds_max,
         ) {
-            wind_foliage_bindings.push(wb);
+            if is_gpu_skinned {
+                skin_wind_conflicts.push((id, splat_offset, asset.splats.len() as u32));
+            } else {
+                wind_foliage_bindings.push(wb);
+            }
         }
     }
 
@@ -3171,6 +3186,7 @@ pub fn assemble_scene_instances(
         terrain_trail_bindings,
         chemistry_surface_bindings,
         wind_foliage_bindings,
+        skin_wind_conflicts,
         dynamic_splat_bindings,
         bounds_min,
         bounds_max,

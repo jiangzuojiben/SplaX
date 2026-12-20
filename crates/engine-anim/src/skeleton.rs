@@ -1,5 +1,10 @@
-use crate::ik::{AimConstraint, TwoBoneIkTarget};
-use crate::spring::{SpringBoneParams, SpringBoneRuntime};
+use crate::ik::{
+    AimConstraint, TwoBoneIkTarget, solve_aim_constraint_with_scratch,
+    solve_two_bone_ik_with_scratch,
+};
+use crate::spring::{
+    SpringBoneParams, SpringBoneRuntime, SquashStretchFx, step_spring_bones_with_scratch,
+};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -555,15 +560,75 @@ impl SkeletonRig {
     }
 }
 
+/// GPU Splat skinning mathematical mode.
+/// Serde defaults to `Lbs` when omitted in legacy scenes to preserve exact legacy appearance;
+/// newly authored skinned rigs & glTF imports default to `Dqs` to eliminate 3DGS covariance collapse.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SkinMode {
+    /// Classic Linear Blend Skinning (legacy scene default & fallback for sheared bones).
+    #[default]
+    Lbs,
+    /// Dual Quaternion Skinning + independent scale blending (3DGS/2DGS twist-safe covariance & normals).
+    Dqs,
+}
+
+impl SkinMode {
+    #[inline]
+    pub fn is_lbs(&self) -> bool {
+        *self == Self::Lbs
+    }
+}
+
+/// How a procedural `BonePoseOverride` combines with the base pose (`ClipPlayer` or `RestPose`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PoseOverrideMode {
+    /// Blend/replace base local TRS with the procedural pose using `weight` in `[0, 1]`.
+    #[default]
+    Replace,
+    /// Add local translation, compose local rotation, and multiply local scale onto base pose using `weight`.
+    Additive,
+}
+
+/// Transient per-bone procedural pose override written by Rust or Luau `ctx.anim.set_bone_pose` / `set_pose_batch`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BonePoseOverride {
+    pub pos: Option<Vec3>,
+    pub rot: Option<Quat>,
+    pub scale: Option<Vec3>,
+    pub mode: PoseOverrideMode,
+    pub weight: f32,
+}
+
+impl Default for BonePoseOverride {
+    fn default() -> Self {
+        Self {
+            pos: None,
+            rot: None,
+            scale: None,
+            mode: PoseOverrideMode::Replace,
+            weight: 1.0,
+        }
+    }
+}
+
 /// First-class ECS component defining a character's hierarchical bone rig, IK/Aim constraints,
-/// and GPU skinning mode. Authoring state serializes cleanly while runtime matrices reset on Play/Stop.
+/// procedural pose overrides, and GPU skinning mode. Authoring state serializes cleanly while runtime matrices reset on Play/Stop.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SkeletonComp {
     pub rig: SkeletonRig,
-    /// When `true`, this entity's splats deform continuously via `skin_splats.wgsl` using `rig.weight_zones`.
+    /// When `true`, this entity's splats deform continuously via `skin_splats.wgsl` using per-splat weights or `rig.weight_zones`.
     /// When `false`, child entities mapped via `BoneDef.bound_entity_name` / `BoneSocketComp` drive 96B `GpuInstance`s.
     #[serde(default)]
     pub skinned: bool,
+    /// GPU splat skinning math mode (`lbs` for legacy scene compatibility, `dqs` recommended for 3DGS/2DGS).
+    #[serde(default, skip_serializing_if = "SkinMode::is_lbs")]
+    pub skin_mode: SkinMode,
+    /// Optional fallback stepped pixel-art FPS quantization for procedural rigs without `AnimPlayerComp`.
+    /// Priority when `AnimPlayerComp` is present: `clip.quantize_fps -> player.quantize_fps -> skeleton.quantize_fps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantize_fps: Option<f32>,
     /// Whether to draw 3D bone, socket & IK gizmos for this skeleton in Studio Viewport.
     #[serde(default = "default_true")]
     pub show_gizmos: bool,
@@ -594,11 +659,24 @@ pub struct SkeletonComp {
     pub spring_states: Vec<SpringBoneRuntime>,
     #[serde(skip)]
     #[schemars(skip)]
+    pub pose_overrides: Vec<Option<BonePoseOverride>>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub squash: Option<SquashStretchFx>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub pose_dirty: bool,
+    #[serde(skip)]
+    #[schemars(skip)]
     pub runtime_initialized: bool,
     #[serde(skip)]
     #[schemars(skip)]
     #[doc(hidden)]
     pub cached_topo_order: Vec<usize>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub cached_bone_lookup: HashMap<String, usize>,
     #[serde(skip)]
     #[schemars(skip)]
     #[doc(hidden)]
@@ -614,6 +692,8 @@ impl Default for SkeletonComp {
         Self {
             rig: SkeletonRig::default(),
             skinned: false,
+            skin_mode: SkinMode::Lbs,
+            quantize_fps: None,
             show_gizmos: true,
             ik_targets: Vec::new(),
             aim_constraints: Vec::new(),
@@ -623,14 +703,38 @@ impl Default for SkeletonComp {
             skin_matrices: Vec::new(),
             inv_bind_poses: Vec::new(),
             spring_states: Vec::new(),
+            pose_overrides: Vec::new(),
+            squash: None,
+            pose_dirty: false,
             runtime_initialized: false,
             cached_topo_order: Vec::new(),
+            cached_bone_lookup: HashMap::new(),
             model_scratch: Vec::new(),
         }
     }
 }
 
 impl SkeletonComp {
+    /// Construct a new GPU-skinned `SkeletonComp` configured with `SkinMode::Dqs`.
+    pub fn new_skinned_dqs(rig: SkeletonRig) -> Self {
+        Self {
+            rig,
+            skinned: true,
+            skin_mode: SkinMode::Dqs,
+            ..Default::default()
+        }
+    }
+
+    /// Resolve a bone name case-insensitively in O(1) once runtime is initialized.
+    pub fn resolve_bone_index(&self, name: &str) -> Option<usize> {
+        if self.runtime_initialized && !self.cached_bone_lookup.is_empty() {
+            let key = name.trim().to_ascii_lowercase();
+            self.cached_bone_lookup.get(&key).copied()
+        } else {
+            self.rig.bone_index(name.trim())
+        }
+    }
+
     pub fn ensure_runtime_init(&mut self, root_world: Mat4) {
         let n = self.rig.bones.len();
         if self.runtime_initialized
@@ -639,11 +743,19 @@ impl SkeletonComp {
             && self.world_bones.len() == n
             && self.skin_matrices.len() == n
             && self.spring_states.len() == n
+            && self.pose_overrides.len() == n
             && self.cached_topo_order.len() == n
         {
             return;
         }
         self.rig.topological_order_into(&mut self.cached_topo_order);
+        self.cached_bone_lookup.clear();
+        self.cached_bone_lookup.reserve(n);
+        for (i, b) in self.rig.bones.iter().enumerate() {
+            self.cached_bone_lookup
+                .entry(b.name.to_ascii_lowercase())
+                .or_insert(i);
+        }
         self.rig.rest_poses_into(&mut self.local_poses);
         let inv_bind = if self.authored_inv_bind_poses.len() == n {
             self.authored_inv_bind_poses
@@ -667,7 +779,225 @@ impl SkeletonComp {
             &mut self.skin_matrices,
         );
         self.spring_states = vec![SpringBoneRuntime::default(); n];
+        if self.pose_overrides.len() != n {
+            self.pose_overrides.resize(n, None);
+        }
         self.runtime_initialized = true;
+    }
+
+    /// Write a procedural pose override for bone `bone_idx` and mark `pose_dirty = true`.
+    pub fn set_bone_pose_override(&mut self, bone_idx: usize, mut ov: BonePoseOverride) -> bool {
+        let n = self.rig.bones.len();
+        if bone_idx >= n {
+            return false;
+        }
+        if self.pose_overrides.len() != n {
+            self.pose_overrides.resize(n, None);
+        }
+        ov.weight = sanitize_clamp(ov.weight, 0.0, 1.0, 1.0);
+        ov.pos = ov.pos.filter(|v| v.is_finite());
+        ov.rot = ov.rot.map(sanitize_quat);
+        ov.scale = ov
+            .scale
+            .filter(|v| v.is_finite())
+            .map(|v| Vec3::new(v.x.clamp(1e-3, 100.0), v.y.clamp(1e-3, 100.0), v.z.clamp(1e-3, 100.0)));
+        self.pose_overrides[bone_idx] = Some(ov);
+        self.pose_dirty = true;
+        true
+    }
+
+    pub fn set_bone_pose_override_by_name(&mut self, name: &str, ov: BonePoseOverride) -> bool {
+        let Some(idx) = self.resolve_bone_index(name) else {
+            return false;
+        };
+        self.set_bone_pose_override(idx, ov)
+    }
+
+    /// Clear procedural pose override for one bone (`Some(idx)`) or all bones (`None`).
+    pub fn clear_bone_pose_override(&mut self, bone_idx: Option<usize>) {
+        match bone_idx {
+            Some(idx) => {
+                if let Some(slot) = self.pose_overrides.get_mut(idx) {
+                    if slot.is_some() {
+                        *slot = None;
+                        self.pose_dirty = true;
+                    }
+                }
+            }
+            None => {
+                if self.pose_overrides.iter().any(|o| o.is_some()) {
+                    for slot in &mut self.pose_overrides {
+                        *slot = None;
+                    }
+                    self.pose_dirty = true;
+                }
+            }
+        }
+    }
+
+    pub fn trigger_squash_stretch(&mut self, scale_y: f32, duration: f32) {
+        self.squash = Some(SquashStretchFx::new(scale_y, duration));
+        self.pose_dirty = true;
+    }
+
+    /// Returns `true` when this skeleton has any active procedural overrides, squash, IK, Aim, or Spring bones.
+    pub fn has_active_modifiers_or_overrides(&self) -> bool {
+        self.pose_dirty
+            || self.squash.is_some()
+            || self.pose_overrides.iter().any(|o| o.is_some())
+            || self.ik_targets.iter().any(|t| t.enabled && t.weight > 1e-4)
+            || self
+                .aim_constraints
+                .iter()
+                .any(|a| a.enabled && a.weight > 1e-4)
+            || self.rig.bones.iter().any(|b| b.spring.is_some())
+    }
+
+    /// Merge transient `pose_overrides` into `local_poses` (Stage 1b of the unified Pose Pipeline).
+    pub fn apply_pose_overrides(&mut self) {
+        let n = self.local_poses.len().min(self.pose_overrides.len());
+        for i in 0..n {
+            let Some(ov) = self.pose_overrides[i] else {
+                continue;
+            };
+            let w = sanitize_clamp(ov.weight, 0.0, 1.0, 1.0);
+            if w <= 1e-5 {
+                continue;
+            }
+            let base = &mut self.local_poses[i];
+            match ov.mode {
+                PoseOverrideMode::Replace => {
+                    let target = BonePose {
+                        pos: ov.pos.unwrap_or(base.pos),
+                        rot: ov.rot.unwrap_or(base.rot),
+                        scale: ov.scale.unwrap_or(base.scale),
+                    };
+                    *base = base.lerp(target, w);
+                }
+                PoseOverrideMode::Additive => {
+                    if let Some(dp) = ov.pos {
+                        base.pos = sanitize_vec3(base.pos + dp * w, base.pos);
+                    }
+                    if let Some(dr) = ov.rot {
+                        let q_add = sanitize_quat(Quat::IDENTITY.slerp(sanitize_quat(dr), w));
+                        base.rot = sanitize_quat(base.rot * q_add);
+                    }
+                    if let Some(ds) = ov.scale {
+                        let s_mul = Vec3::ONE.lerp(ds, w);
+                        base.scale = sanitize_vec3(base.scale * s_mul, base.scale);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Unified Stage 2 Pose Modifiers & Forward Kinematics:
+    /// Preserves exact legacy order (`SquashStretch -> TwoBoneIK -> AimConstraint -> SpringBone -> Final FK`).
+    /// Separates time advancement (`advance_modifiers && dt > 0.0`) from deflection/squash replay (`dt == 0.0`),
+    /// so paused frames, `on_frame` single-bone edits, and parent transforms preserve active spring & squash poses.
+    pub fn evaluate_modifiers_and_fk(
+        &mut self,
+        root_world: Mat4,
+        dt: f32,
+        advance_modifiers: bool,
+    ) {
+        let eff_dt = if advance_modifiers && dt.is_finite() && dt > 0.0 {
+            dt
+        } else {
+            0.0
+        };
+
+        // 1. Advance Squash & Stretch timer only when `eff_dt > 0.0`; replay whenever active!
+        if eff_dt > 0.0 {
+            if let Some(ref mut sq) = self.squash {
+                sq.elapsed += eff_dt;
+                if sq.is_finished() {
+                    self.squash = None;
+                }
+            }
+        }
+        if let Some(ref sq) = self.squash {
+            if let Some(root_pose) = self.local_poses.first_mut() {
+                root_pose.scale *= sq.sample_scale();
+            }
+        }
+
+        let SkeletonComp {
+            rig,
+            ik_targets,
+            aim_constraints,
+            inv_bind_poses,
+            spring_states,
+            local_poses,
+            world_bones,
+            skin_matrices,
+            cached_topo_order,
+            model_scratch,
+            ..
+        } = self;
+
+        if cached_topo_order.len() != rig.bones.len() {
+            rig.topological_order_into(cached_topo_order);
+        }
+
+        // 2. Two-Bone IK & Aim constraints in world space (post-squash so feet/hands stay pinned!)
+        for ik in ik_targets.iter() {
+            solve_two_bone_ik_with_scratch(
+                rig,
+                local_poses,
+                root_world,
+                ik,
+                cached_topo_order,
+                model_scratch,
+            );
+        }
+        for aim in aim_constraints.iter() {
+            solve_aim_constraint_with_scratch(
+                rig,
+                local_poses,
+                root_world,
+                aim,
+                cached_topo_order,
+                model_scratch,
+            );
+        }
+
+        // 3. Second-order SpringBones: integrates physics when `eff_dt > 0.0`, replays stored deflection when `eff_dt == 0.0`!
+        step_spring_bones_with_scratch(
+            rig,
+            local_poses,
+            spring_states,
+            root_world,
+            eff_dt,
+            cached_topo_order,
+            model_scratch,
+        );
+
+        // 4. Final world & GPU skinning matrices in-place (zero Vec reallocations)
+        rig.compute_world_and_skin_matrices_with_order_into(
+            local_poses,
+            inv_bind_poses,
+            root_world,
+            cached_topo_order,
+            model_scratch,
+            world_bones,
+            skin_matrices,
+        );
+        self.pose_dirty = false;
+    }
+
+    /// Complete unified evaluation for procedural skeletons WITHOUT an `AnimPlayerComp`:
+    /// `RestPose -> PoseOverrides -> Modifiers (Squash/IK/Aim/Spring) -> Final FK`.
+    pub fn evaluate_procedural_pose(
+        &mut self,
+        root_world: Mat4,
+        dt: f32,
+        advance_modifiers: bool,
+    ) {
+        self.ensure_runtime_init(root_world);
+        self.rig.rest_poses_into(&mut self.local_poses);
+        self.apply_pose_overrides();
+        self.evaluate_modifiers_and_fk(root_world, dt, advance_modifiers);
     }
 
     /// Recompute `world_bones` and `skin_matrices` from current `local_poses` for an updated `root_world`.
@@ -705,7 +1035,11 @@ impl SkeletonComp {
         self.skin_matrices.clear();
         self.inv_bind_poses.clear();
         self.spring_states.clear();
+        self.pose_overrides.clear();
+        self.squash = None;
+        self.pose_dirty = false;
         self.cached_topo_order.clear();
+        self.cached_bone_lookup.clear();
         self.model_scratch.clear();
         self.runtime_initialized = false;
     }

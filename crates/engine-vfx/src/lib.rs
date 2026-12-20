@@ -1,18 +1,13 @@
-//! `engine-vfx`: L1 headless data-driven `.vfx.ron` Effect Recipes, Dual-Track Anisotropic
-//! Splat Ribbon Trails, and `.contacts.ron` Material Contact Response Matrix.
+//! `engine-vfx`: L1 headless data-driven `.vfx.ron` Effect Recipes and Dual-Track Anisotropic
+//! Splat Ribbon Trails.
 
 pub mod components;
-pub mod contacts;
 pub mod recipe;
 pub mod ribbon;
 pub mod simulator;
 pub mod system;
 
-pub use components::{SurfaceMaterialComp, VfxEmitterComp};
-pub use contacts::{
-    ContactEvent, ContactKind, ContactMarkDef, ContactMarkTier, ContactMatrixAsset,
-    ContactResponsePlan, ContactRule,
-};
+pub use components::VfxEmitterComp;
 pub use recipe::{
     AppearanceDef, BurstDef, EmissionDef, EmitterShape, KinematicsDef, MAX_SUB_EMITTER_DEPTH,
     MAX_VFX_LAYERS, PaletteAlignMode, SimulationSpace, SubEmitterDef, SubEmitterTrigger,
@@ -97,32 +92,6 @@ mod tests {
         let mut splats = Vec::new();
         rib.emit_splats(0.15, None, 2, &mut splats);
         assert!(splats.len() >= 14, "expected smooth slash splats, got {}", splats.len());
-    }
-
-    #[test]
-    fn contact_matrix_symmetric_specificity_and_ron_roundtrip() {
-        let mat = ContactMatrixAsset::default_gameplay_matrix();
-        let ron_s = mat.to_ron_pretty().unwrap();
-        let back = ContactMatrixAsset::from_ron(&ron_s).unwrap();
-        assert_eq!(mat, back);
-
-        // Symmetric lookup: stone x metal must match metal x stone rule!
-        let ev = ContactEvent {
-            pos: [0.0, 0.5, 0.0],
-            normal: [0.0, 1.0, 0.0],
-            surface_a: "stone".into(),
-            surface_b: "metal".into(),
-            kind: ContactKind::Slash,
-            impulse: 6.0,
-            entity_a: None,
-            entity_b: None,
-            player_index: Some(0),
-        };
-        let plan = mat.resolve(&ev).expect("should match metal x stone slash");
-        assert_eq!(plan.vfx_recipe.as_deref(), Some("metal_sparks"));
-        assert_eq!(plan.audio_event.as_deref(), Some("Play_Impact_Metal_Stone"));
-        assert!(plan.contact_mark.is_some());
-        assert!(plan.rumble.is_some());
     }
 
     #[test]

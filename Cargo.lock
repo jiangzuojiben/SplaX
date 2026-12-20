@@ -1206,6 +1206,7 @@ dependencies = [
  "engine-audio",
  "engine-chemistry",
  "engine-cinematics",
+ "engine-contact",
  "engine-core",
  "engine-curve",
  "engine-debug",
@@ -1225,6 +1226,19 @@ dependencies = [
  "engine-vfx",
  "engine-volume",
  "glam 0.29.3",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "engine-contact"
+version = "0.7.5"
+dependencies = [
+ "engine-core",
+ "engine-curve",
+ "glam 0.29.3",
+ "ron",
  "schemars",
  "serde",
  "serde_json",
@@ -1312,6 +1326,7 @@ dependencies = [
  "engine-chemistry",
  "engine-cinematics",
  "engine-command",
+ "engine-contact",
  "engine-core",
  "engine-curve",
  "engine-debug",
@@ -1497,6 +1512,7 @@ dependencies = [
  "engine-chemistry",
  "engine-cinematics",
  "engine-command",
+ "engine-contact",
  "engine-core",
  "engine-curve",
  "engine-debug",
@@ -1544,6 +1560,7 @@ dependencies = [
  "engine-audio",
  "engine-chemistry",
  "engine-cinematics",
+ "engine-contact",
  "engine-core",
  "engine-curve",
  "engine-destruct",
@@ -1576,6 +1593,7 @@ dependencies = [
  "engine-audio",
  "engine-chemistry",
  "engine-cinematics",
+ "engine-contact",
  "engine-core",
  "engine-curve",
  "engine-destruct",
@@ -1608,6 +1626,7 @@ dependencies = [
  "engine-audio",
  "engine-chemistry",
  "engine-cinematics",
+ "engine-contact",
  "engine-core",
  "engine-curve",
  "engine-debug",
@@ -1693,6 +1712,7 @@ dependencies = [
 name = "engine-vfx"
 version = "0.7.5"
 dependencies = [
+ "engine-contact",
  "engine-core",
  "engine-curve",
  "engine-splat",
@@ -4088,6 +4108,7 @@ dependencies = [
  "engine-chemistry",
  "engine-cinematics",
  "engine-command",
+ "engine-contact",
  "engine-core",
  "engine-curve",
  "engine-debug",

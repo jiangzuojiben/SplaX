@@ -20,11 +20,11 @@ pub mod web_sidecar;
 pub use aot_js::{AotJsBundle, transpile_luau_module_to_js, transpile_project_scripts_to_static_js};
 pub use authoring_ptc::{AuthoringPtcHost, PtcLimits, PtcRunOutput, run_authoring_ptc};
 pub use commands::{
-    DynamicSplatPointDto, ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptCommand,
-    ScriptDebugAction, ScriptInputAction, ScriptLogEntry, ScriptLogLevel, ScriptPaintAction,
-    ScriptRenderExtCmd, ScriptSceneAction, ScriptSequenceAction, ScriptSplatActiveCountCmd,
-    ScriptSplatPatchCmd, ScriptStepOutput, ScriptTextureCmd, ScriptVfxAction, ScriptWaterAction,
-    ScriptWindAction,
+    BonePoseBatchEntry, DynamicSplatPointDto, MAX_POSE_BATCH_BONES, ScriptAudioAction,
+    ScriptBusEvent, ScriptCameraAction, ScriptCommand, ScriptContactAction, ScriptDebugAction,
+    ScriptInputAction, ScriptLogEntry, ScriptLogLevel, ScriptPaintAction, ScriptRenderExtCmd,
+    ScriptSceneAction, ScriptSequenceAction, ScriptSplatActiveCountCmd, ScriptSplatPatchCmd,
+    ScriptStepOutput, ScriptTextureCmd, ScriptVfxAction, ScriptWaterAction, ScriptWindAction,
 };
 pub use editor_hooks::{
     EditorScriptAction, EditorScriptHost, EditorViewerSnapshot, RelatedAssetAction,
@@ -1166,5 +1166,291 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), MAX_SPRING_ARM_PROBES_PER_FRAME * 2);
         assert_eq!(out_f2.cursor_locked, Some(true));
         assert_eq!(out_f2.cursor_relock_on_next_click, Some(false));
+    }
+
+    #[test]
+    fn req04_procedural_pose_batch_limits_nan_and_deferred_visibility() {
+        let mut rt = LuauRuntime::new("scripts").expect("LuauRuntime::new");
+        rt.register_inline_module(
+            "behaviors/proc_rig",
+            r#"
+            local M = {}
+            function M.on_tick(ctx, self, dt)
+                local bones = ctx.anim.list_bones(ctx.owner)
+                ctx.log("bone_count:" .. tostring(#bones))
+                local tf0 = ctx.anim.get_bone_transform(ctx.owner, "Arm")
+                if tf0 ~= nil then
+                    ctx.log(string.format("arm_y_before:%.2f", tf0.pos.y))
+                end
+
+                -- 1) 256-entry batch succeeds
+                local ok256 = {}
+                for i = 1, 255 do
+                    ok256["Ghost_" .. tostring(i)] = { rot_deg = {0, 0, 0} }
+                end
+                ok256["Arm"] = { rot_deg = {0, 0, 90}, mode = "replace", weight = 1.0 }
+                local r256 = ctx.anim.set_pose_batch(ctx.owner, ok256)
+                ctx.log("batch256:" .. tostring(r256))
+
+                -- Deferred visibility: mid-tick read still sees pre-flush snapshot
+                local tf_mid = ctx.anim.get_bone_transform(ctx.owner, "Arm")
+                if tf_mid ~= nil then
+                    ctx.log(string.format("arm_y_mid:%.2f", tf_mid.pos.y))
+                end
+
+                -- 2) 257-entry batch must be rejected atomically (zero partial writes)
+                local bad257 = {}
+                bad257["Arm"] = { rot_deg = {0, 0, -45} }
+                for i = 1, 256 do
+                    bad257["Extra_" .. tostring(i)] = { rot_deg = {0, 0, 0} }
+                end
+                local r257 = ctx.anim.set_pose_batch(ctx.owner, bad257)
+                ctx.log("batch257:" .. tostring(r257))
+
+                -- 3) NaN entry must be rejected atomically (zero partial writes)
+                local bad_nan = {
+                    Root = { pos = {0, 5, 0} },
+                    Arm = { rot_deg = {0/0, 0, 0} },
+                }
+                local r_nan = ctx.anim.set_pose_batch(ctx.owner, bad_nan)
+                ctx.log("batch_nan:" .. tostring(r_nan))
+
+                -- 4) Squash & quantize_fps on procedural-only SkeletonComp (no AnimPlayerComp)
+                ctx.anim.set_quantize_fps(24, ctx.owner)
+                ctx.anim.squash_stretch(0.8, 0.25, ctx.owner)
+            end
+            return M
+            "#,
+        );
+
+        let mut world = test_world();
+        let skel = engine_anim::SkeletonComp {
+            rig: engine_anim::SkeletonRig {
+                name: "TwoBone".into(),
+                bones: vec![
+                    engine_anim::BoneDef {
+                        name: "Root".into(),
+                        parent: None,
+                        rest_pos: [0.0, 0.0, 0.0],
+                        rest_rot_deg: [0.0, 0.0, 0.0],
+                        rest_scale: [1.0, 1.0, 1.0],
+                        bound_entity_name: None,
+                        spring: None,
+                    },
+                    engine_anim::BoneDef {
+                        name: "Arm".into(),
+                        parent: Some(0),
+                        rest_pos: [0.0, 1.0, 0.0],
+                        rest_rot_deg: [0.0, 0.0, 0.0],
+                        rest_scale: [1.0, 1.0, 1.0],
+                        bound_entity_name: None,
+                        spring: None,
+                    },
+                ],
+                sockets: Vec::new(),
+                weight_zones: Vec::new(),
+            },
+            skinned: true,
+            skin_mode: engine_anim::SkinMode::Dqs,
+            ..Default::default()
+        };
+        let rig_ent = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ProcRig".into(),
+                ..Default::default()
+            }
+            .with_comp("skeleton", &skel)
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "behaviors/proc_rig".into(),
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            ),
+        );
+
+        let out = rt.step_tick(&mut world, 1.0 / 60.0, 0.016, &HashSet::new(), &HashSet::new());
+        assert!(out.logs.iter().any(|l| l.message == "bone_count:2"));
+        assert!(out.logs.iter().any(|l| l.message == "arm_y_before:1.00"));
+        assert!(out.logs.iter().any(|l| l.message == "arm_y_mid:1.00"));
+        assert!(out.logs.iter().any(|l| l.message == "batch256:true"));
+        assert!(out.logs.iter().any(|l| l.message == "batch257:false"));
+        assert!(out.logs.iter().any(|l| l.message == "batch_nan:false"));
+
+        let sk = world.get_comp::<engine_anim::SkeletonComp>(rig_ent).unwrap();
+        assert!(sk.pose_dirty, "batch256 must mark skeleton pose_dirty");
+        assert_eq!(sk.quantize_fps, Some(24.0));
+        assert!(sk.squash.is_some(), "squash_stretch must attach to SkeletonComp without AnimPlayerComp");
+        assert!(sk.pose_overrides[0].is_none(), "atomic NaN rejection must NOT write Root override");
+        let arm_ov = sk.pose_overrides[1].expect("Arm override from batch256 must survive rejected batch257");
+        let (_y, _p, roll) = arm_ov.rot.unwrap().to_euler(glam::EulerRot::YXZ);
+        assert!(
+            (roll.to_degrees() - 90.0).abs() < 0.1,
+            "Arm override must remain +90 deg from batch256 (not overwritten by batch257), got {}",
+            roll.to_degrees()
+        );
+    }
+
+    #[test]
+    fn req04_contact_lua_surface_priority_preview_and_snapshot_serde() {
+        // 1. ScriptRuntimeSnapshot must serialize/deserialize cleanly with zero Arcs
+        let mut snap = ScriptRuntimeSnapshot::default();
+        snap.contact_matrix_version = 7;
+        let json = serde_json::to_string(&snap).expect("snapshot serde_json");
+        let back: ScriptRuntimeSnapshot = serde_json::from_str(&json).expect("snapshot deser");
+        assert_eq!(back.contact_matrix_version, 7);
+
+        // 2. Build ContactMatrixRegistry with custom overlay + suppression rule
+        let mut reg = engine_contact::ContactMatrixRegistry::new_with_defaults();
+        let mut asset = engine_contact::ContactMatrixAsset::default();
+        asset.surface_parents.insert("powder_snow".into(), "snow".into());
+        asset.rules.push(engine_contact::ContactRule {
+            surface_a: "*".into(),
+            surface_b: "powder_snow".into(),
+            kind: engine_contact::ContactKind::Land,
+            suppress: true,
+            ..Default::default()
+        });
+        reg.mount_layer("project", engine_contact::PRIORITY_PROJECT, false, asset);
+
+        let mut rt = LuauRuntime::new("scripts").expect("LuauRuntime::new");
+        rt.set_contact_registry(Some(std::sync::Arc::new(reg)));
+        rt.register_inline_module(
+            "behaviors/contact_probe",
+            r#"
+            local M = {}
+            function M.on_tick(ctx, self, dt)
+                local s_comp = ctx.contact.resolve_surface({0,0,0}, ctx.params.ent_surface)
+                local s_pix = ctx.contact.resolve_surface({0,0,0}, ctx.params.ent_pixel)
+                local s_met = ctx.contact.resolve_surface({0,0,0}, ctx.params.ent_metal)
+                local s_def = ctx.contact.resolve_surface({50,0,50})
+                ctx.log("surf:" .. s_comp .. "," .. s_pix .. "," .. s_met .. "," .. s_def)
+
+                local p_slash = ctx.contact.preview({
+                    pos = {0,0,0},
+                    surface_a = "metal",
+                    surface_b = "stone",
+                    kind = "slash",
+                    impulse = 6.0,
+                })
+                ctx.log("slash_vfx:" .. tostring(p_slash and p_slash.vfx_recipe or "nil"))
+
+                local p_sup = ctx.contact.preview({
+                    pos = {0,0,0},
+                    surface_a = "boot",
+                    surface_b = "powder_snow",
+                    kind = "land",
+                    impulse = 5.0,
+                })
+                ctx.log("suppressed:" .. tostring(p_sup == nil))
+
+                ctx.contact.set_surface_parent("runtime", "deep_powder", "powder_snow")
+                ctx.contact.set_rule("runtime", {
+                    surface_a = "*",
+                    surface_b = "deep_powder",
+                    kind = "footstep",
+                    vfx_recipe = "snow_puff",
+                })
+                ctx.contact.emit({
+                    pos = {1,2,3},
+                    surface_a = "boot",
+                    surface_b = "deep_powder",
+                    kind = "footstep",
+                    impulse = 3.0,
+                })
+            end
+            return M
+            "#,
+        );
+
+        let mut world = test_world();
+        let ent_surface = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "SurfComp".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "surface_material",
+                &engine_contact::SurfaceMaterialComp {
+                    material: "Wood".into(),
+                },
+            )
+            .with_comp(
+                "material",
+                &engine_splat::PixelMaterialComp {
+                    metallic: 0.95,
+                    ..Default::default()
+                },
+            ),
+        );
+        let ent_pixel = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "PixelSurf".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "material",
+                &engine_splat::PixelMaterialComp {
+                    surface_material: Some("Snow".into()),
+                    metallic: 0.9,
+                    ..Default::default()
+                },
+            ),
+        );
+        let ent_metal = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "MetalOnly".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "material",
+                &engine_splat::PixelMaterialComp {
+                    metallic: 0.80,
+                    ..Default::default()
+                },
+            ),
+        );
+
+        let mut params = BTreeMap::new();
+        params.insert("ent_surface".into(), ScriptValue::Number(ent_surface.0 as f64));
+        params.insert("ent_pixel".into(), ScriptValue::Number(ent_pixel.0 as f64));
+        params.insert("ent_metal".into(), ScriptValue::Number(ent_metal.0 as f64));
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Probe".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "behaviors/contact_probe".into(),
+                    enabled: true,
+                    params,
+                },
+            ),
+        );
+
+        let out = rt.step_tick(&mut world, 1.0 / 60.0, 0.016, &HashSet::new(), &HashSet::new());
+        assert!(
+            out.logs.iter().any(|l| l.message == "surf:wood,snow,metal,stone"),
+            "unexpected logs: {:?}",
+            out.logs
+        );
+        assert!(out.logs.iter().any(|l| l.message == "slash_vfx:metal_sparks"));
+        assert!(out.logs.iter().any(|l| l.message == "suppressed:true"));
+        assert_eq!(out.contact_actions.len(), 3, "FIFO set_surface_parent -> set_rule -> emit");
+        assert!(matches!(
+            out.contact_actions[0],
+            ScriptContactAction::SetSurfaceParent { .. }
+        ));
+        assert!(matches!(
+            out.contact_actions[1],
+            ScriptContactAction::SetRule { .. }
+        ));
+        assert!(matches!(
+            out.contact_actions[2],
+            ScriptContactAction::Emit { .. }
+        ));
     }
 }

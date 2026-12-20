@@ -3,7 +3,8 @@
 use crate::CliErr;
 use crate::rpc_client::RpcClient;
 use clap::Subcommand;
-use engine_vfx::{ContactEvent, ContactKind, ContactMatrixAsset, VfxRecipeAsset};
+use engine_contact::{ContactEvent, ContactKind, ContactMatrixAsset};
+use engine_vfx::VfxRecipeAsset;
 use serde_json::json;
 use std::path::Path;
 
@@ -244,11 +245,12 @@ pub fn run_contact_offline(action: &ContactAction) -> Result<serde_json::Value, 
                 normal: [0.0, 1.0, 0.0],
                 surface_a: surface_a.clone(),
                 surface_b: surface_b.clone(),
-                kind: ck,
+                kind: ck.clone(),
                 impulse: *impulse,
                 entity_a: None,
                 entity_b: None,
                 player_index: Some(0),
+                ..Default::default()
             };
             let plan = m.resolve(&ev);
             Ok(json!({

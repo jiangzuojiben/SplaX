@@ -149,6 +149,7 @@ fn commands_mutate_world(cmds: &[ScriptCommand]) -> bool {
                 | ScriptCommand::InputAction(_)
                 | ScriptCommand::DebugAction(_)
                 | ScriptCommand::VfxAction(_)
+                | ScriptCommand::ContactAction(_)
                 | ScriptCommand::WindAction(_)
                 | ScriptCommand::WaterAction(_)
                 | ScriptCommand::SequenceAction(_)
@@ -256,6 +257,7 @@ pub struct LuauRuntime {
     runtime_snapshot: ScriptRuntimeSnapshot,
     spatial_query_factory: Option<SpatialQueryFactory>,
     spring_arm_probe_provider: Option<Arc<dyn crate::snapshot::SpringArmProbeProvider>>,
+    contact_registry: Option<Arc<engine_contact::ContactMatrixRegistry>>,
     initialized_entities: HashSet<EntityId>,
     running_tasks: Vec<RunningAbilityTask>,
     pending_events: Vec<GameplayEvent>,
@@ -369,6 +371,7 @@ impl LuauRuntime {
             runtime_snapshot: ScriptRuntimeSnapshot::default(),
             spatial_query_factory: None,
             spring_arm_probe_provider: None,
+            contact_registry: None,
             initialized_entities: HashSet::new(),
             running_tasks: Vec::new(),
             pending_events: Vec::new(),
@@ -462,6 +465,11 @@ impl LuauRuntime {
 
     pub fn clear_spring_arm_probe_provider(&mut self) {
         self.spring_arm_probe_provider = None;
+    }
+
+    /// Inject a shared read-only snapshot of the active `ContactMatrixRegistry` (zero serde cost!).
+    pub fn set_contact_registry(&mut self, reg: Option<Arc<engine_contact::ContactMatrixRegistry>>) {
+        self.contact_registry = reg;
     }
 
     /// Configure Godot-style Project Autoload Singletons (from `splax.project.ron` `scripts.autoloads`).
@@ -618,6 +626,9 @@ impl LuauRuntime {
         bridge.camera_right_xz = self.runtime_snapshot.camera_right_xz;
         if (features & crate::gas_bridge::BRIDGE_FEAT_SPRING_PROBE) != 0 {
             bridge.spring_arm_probe = self.spring_arm_probe_provider.clone();
+        }
+        if (features & crate::gas_bridge::BRIDGE_FEAT_CONTACT) != 0 {
+            bridge.contact_registry = self.contact_registry.clone();
         }
         bridge.viewport_size = self.runtime_snapshot.viewport_size;
         if (features & BRIDGE_FEAT_UI) != 0 {
@@ -3338,6 +3349,105 @@ impl LuauRuntime {
                                 if let Some(en) = enabled {
                                     ik.enabled = en;
                                 }
+                                sk.pose_dirty = true;
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::AnimSetAimTarget {
+                    entity,
+                    aim_name,
+                    target_world,
+                    weight,
+                    enabled,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                            if let Some(aim) = sk
+                                .aim_constraints
+                                .iter_mut()
+                                .find(|a| a.name.eq_ignore_ascii_case(&aim_name))
+                            {
+                                aim.target_world = target_world;
+                                if let Some(w) = weight {
+                                    aim.weight = w;
+                                }
+                                if let Some(en) = enabled {
+                                    aim.enabled = en;
+                                }
+                                sk.pose_dirty = true;
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::AnimSetBonePose {
+                    entity,
+                    bone,
+                    pos,
+                    rot_deg,
+                    scale,
+                    mode,
+                    weight,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                            sk.set_bone_pose_override_by_name(
+                                &bone,
+                                engine_anim::BonePoseOverride {
+                                    pos: pos.map(glam::Vec3::from),
+                                    rot: rot_deg.map(|d| {
+                                        glam::Quat::from_euler(
+                                            glam::EulerRot::YXZ,
+                                            d[1].to_radians(),
+                                            d[0].to_radians(),
+                                            d[2].to_radians(),
+                                        )
+                                    }),
+                                    scale: scale.map(glam::Vec3::from),
+                                    mode,
+                                    weight,
+                                },
+                            );
+                        }
+                    }
+                }
+                ScriptCommand::AnimSetPoseBatch { entity, entries } => {
+                    if entries.len() <= crate::commands::MAX_POSE_BATCH_BONES {
+                        if let Some(e) = world.hecs_entity(entity) {
+                            if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                                for entry in entries {
+                                    sk.set_bone_pose_override_by_name(
+                                        &entry.bone,
+                                        engine_anim::BonePoseOverride {
+                                            pos: entry.pos.map(glam::Vec3::from),
+                                            rot: entry.rot_deg.map(|d| {
+                                                glam::Quat::from_euler(
+                                                    glam::EulerRot::YXZ,
+                                                    d[1].to_radians(),
+                                                    d[0].to_radians(),
+                                                    d[2].to_radians(),
+                                                )
+                                            }),
+                                            scale: entry.scale.map(glam::Vec3::from),
+                                            mode: entry.mode,
+                                            weight: entry.weight,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::AnimClearBonePose { entity, bone } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                            match bone {
+                                Some(name) => {
+                                    if let Some(idx) = sk.resolve_bone_index(&name) {
+                                        sk.clear_bone_pose_override(Some(idx));
+                                    }
+                                }
+                                None => sk.clear_bone_pose_override(None),
                             }
                         }
                     }
@@ -3346,6 +3456,10 @@ impl LuauRuntime {
                     if let Some(e) = world.hecs_entity(entity) {
                         if let Ok(mut ap) = world.ecs.get::<&mut AnimPlayerComp>(e) {
                             ap.quantize_fps = fps;
+                        }
+                        if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                            sk.quantize_fps = fps;
+                            sk.pose_dirty = true;
                         }
                     }
                 }
@@ -3357,6 +3471,9 @@ impl LuauRuntime {
                     if let Some(e) = world.hecs_entity(entity) {
                         if let Ok(mut ap) = world.ecs.get::<&mut AnimPlayerComp>(e) {
                             ap.trigger_squash_stretch(scale_y, duration);
+                        }
+                        if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+                            sk.trigger_squash_stretch(scale_y, duration);
                         }
                     }
                 }
@@ -4065,6 +4182,9 @@ impl LuauRuntime {
                 }
                 ScriptCommand::VfxAction(act) => {
                     out.vfx_actions.push(act);
+                }
+                ScriptCommand::ContactAction(act) => {
+                    out.contact_actions.push(act);
                 }
                 ScriptCommand::WindAction(act) => {
                     out.wind_actions.push(act);

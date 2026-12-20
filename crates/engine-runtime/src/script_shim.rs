@@ -91,6 +91,7 @@ mod null_backend {
         pub viewport_size: [u32; 2],
         pub clicked_ui_nodes: Vec<String>,
         pub current_scene_uri: String,
+        pub contact_matrix_version: u64,
     }
 
     #[derive(Clone, Debug)]
@@ -203,7 +204,38 @@ mod null_backend {
         Spawn { recipe: String, pos: [f32; 3], normal: [f32; 3], scale: f32 },
         Stop { handle: u64 },
         SetRibbonEmitting { entity: EntityId, emitting: bool },
-        EmitContact(engine_vfx::ContactEvent),
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum ScriptContactAction {
+        Emit {
+            event: engine_contact::ContactEvent,
+            chain_depth: u8,
+        },
+        MountMatrixUri {
+            layer: String,
+            uri: String,
+            priority: i32,
+        },
+        MountMatrixAsset {
+            layer: String,
+            asset: engine_contact::ContactMatrixAsset,
+            priority: i32,
+        },
+        UnmountMatrix {
+            layer: String,
+        },
+        SetRule {
+            layer: String,
+            rule: engine_contact::ContactRule,
+            priority: i32,
+        },
+        SetSurfaceParent {
+            layer: String,
+            child: String,
+            parent: String,
+            priority: i32,
+        },
     }
 
     #[derive(Clone, Debug)]
@@ -308,6 +340,7 @@ mod null_backend {
         pub input_actions: Vec<ScriptInputAction>,
         pub debug_actions: Vec<ScriptDebugAction>,
         pub vfx_actions: Vec<ScriptVfxAction>,
+        pub contact_actions: Vec<ScriptContactAction>,
         pub wind_actions: Vec<ScriptWindAction>,
         pub water_actions: Vec<ScriptWaterAction>,
         pub camera_actions: Vec<ScriptCameraAction>,
@@ -341,6 +374,7 @@ mod null_backend {
             self.input_actions.extend(other.input_actions);
             self.debug_actions.extend(other.debug_actions);
             self.vfx_actions.extend(other.vfx_actions);
+            self.contact_actions.extend(other.contact_actions);
             self.wind_actions.extend(other.wind_actions);
             self.water_actions.extend(other.water_actions);
             self.camera_actions.extend(other.camera_actions);
@@ -387,6 +421,7 @@ mod null_backend {
         pub fn clear_inline_modules(&mut self) {}
         pub fn clear_cue_handler_modules(&mut self) {}
         pub fn set_runtime_snapshot(&mut self, _snapshot: ScriptRuntimeSnapshot) {}
+        pub fn set_contact_registry(&mut self, _reg: Option<Arc<engine_contact::ContactMatrixRegistry>>) {}
         pub fn set_spring_arm_probe_provider(
             &mut self,
             _provider: Option<Arc<dyn SpringArmProbeProvider>>,

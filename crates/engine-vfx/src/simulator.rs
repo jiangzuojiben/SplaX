@@ -1,7 +1,7 @@
 //! Pure-CPU deterministic VFX particle simulator + Tier-2 Transient Contact Mark ring pool.
 //! Emits Dual-Track `SplatGpu` + `MaterialGpu` templates ready for `GpuSplatPool::update_live_overlay_with_materials`.
 
-use crate::contacts::{ContactMarkDef, ContactMatrixAsset};
+use engine_contact::ContactMarkDef;
 use crate::recipe::{
     AppearanceDef, EmitterShape, KinematicsDef, MAX_SUB_EMITTER_DEPTH, PaletteAlignMode,
     SubEmitterDef, SubEmitterTrigger, VfxRecipeAsset, VfxShadingMode,
@@ -178,7 +178,6 @@ pub struct VfxOverlayOutput {
 pub struct VfxSimulator {
     pub recipes: HashMap<String, VfxRecipeAsset>,
     pub systems: HashMap<String, VfxSystemAsset>,
-    pub contact_matrix: ContactMatrixAsset,
     pub max_particles: usize,
     pub max_contact_marks: usize,
     pub instances: Vec<ActiveVfxInstance>,
@@ -189,7 +188,6 @@ pub struct VfxSimulator {
     sys_handle_to_idx: HashMap<u64, usize>,
     pub lightning_bolts: Vec<LiveLightningBolt>,
     pub transient_marks: VecDeque<TransientContactMark>,
-    contact_cooldowns: HashMap<(String, String, u8), f32>,
     next_handle: u64,
     rng: FastRng,
 }
@@ -207,7 +205,6 @@ impl Default for VfxSimulator {
         Self {
             recipes,
             systems,
-            contact_matrix: ContactMatrixAsset::default_gameplay_matrix(),
             max_particles: 8192,
             max_contact_marks: 512,
             instances: Vec::new(),
@@ -218,7 +215,6 @@ impl Default for VfxSimulator {
             sys_handle_to_idx: HashMap::new(),
             lightning_bolts: Vec::new(),
             transient_marks: VecDeque::new(),
-            contact_cooldowns: HashMap::new(),
             next_handle: 1,
             rng: FastRng::new(0xC0DE_C1A0),
         }
@@ -235,7 +231,6 @@ impl VfxSimulator {
         self.sys_handle_to_idx.clear();
         self.lightning_bolts.clear();
         self.transient_marks.clear();
-        self.contact_cooldowns.clear();
         self.next_handle = 1;
         self.rng = FastRng::new(0xC0DE_C1A0);
     }
@@ -519,31 +514,6 @@ impl VfxSimulator {
             .trim_end_matches(".vfx.ron")
             .trim_end_matches(".ron");
         self.recipes.get(stem).cloned()
-    }
-
-    pub fn check_and_record_contact_cooldown(
-        &mut self,
-        surface_a: &str,
-        surface_b: &str,
-        kind_disc: u8,
-        sim_time: f32,
-        cooldown_sec: f32,
-    ) -> bool {
-        if cooldown_sec <= 0.0 {
-            return true;
-        }
-        let key = (
-            surface_a.to_ascii_lowercase(),
-            surface_b.to_ascii_lowercase(),
-            kind_disc,
-        );
-        if let Some(&last_t) = self.contact_cooldowns.get(&key) {
-            if sim_time - last_t < cooldown_sec {
-                return false;
-            }
-        }
-        self.contact_cooldowns.insert(key, sim_time);
-        true
     }
 
     pub fn spawn_recipe(

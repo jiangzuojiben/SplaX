@@ -435,6 +435,7 @@ impl EngineHost {
                 self.elapsed_anim,
                 sc,
             );
+            self.skinner.commit_rendered_pose();
         }
 
         // Synchronized offline audio capture setup
@@ -497,6 +498,7 @@ impl EngineHost {
                 anim_t,
                 sc,
             );
+            self.skinner.commit_rendered_pose();
             self.schedule.metrics.render_runs =
                 self.schedule.metrics.render_runs.saturating_add(1);
             captured.push(CapturedFrame {

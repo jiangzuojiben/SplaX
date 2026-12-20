@@ -237,6 +237,11 @@ pub struct EngineHost {
     /// Dedicated GPU Linear Blend Skinning pass writing `rest_splats_buf` -> `live_splats_buf`
     /// BEFORE `project_splats.wgsl` (preserving its 8/8 WebGPU storage buffer limit).
     pub skinner: GpuSplatSkinner,
+    /// End-of-deformation-stage Play-mode incremental bitwise `PersistentPaint` GPU overlay.
+    pub play_paint_gpu: engine_gpu::play_paint::GpuPlayPaintOverlay,
+    /// Pending base-range `[0..base_splat_count)` clear of `pool.motion_delta_buf`, independent of
+    /// whether `skinner.has_skinned_splats()` is still true (preserves Stage 3b overlay particle deltas!).
+    pub(crate) pending_base_motion_delta_clear: bool,
     /// Dedicated GPU interactive `TerrainTrails` Compute Pass (`Print`/`Press`/`Ripple`)
     /// writing `rest_splats_buf` -> `live_splats_buf` BEFORE `project_splats.wgsl` (4/8 storage buffers).
     pub terrain_trails: GpuTerrainTrails,
@@ -296,9 +301,13 @@ pub struct EngineHost {
     pub debug_draw: engine_debug::DebugDrawQueue,
     /// 240-frame rolling per-stage CPU/Schedule profiler with Perfetto / Chrome Trace export.
     pub profiler: engine_debug::FrameProfiler,
-    /// Data-driven `.vfx.ron` particle simulator, Dual-Track Ribbon Trails & `.contacts.ron` matrix.
+    /// Data-driven `.vfx.ron` particle simulator & Dual-Track Ribbon Trails.
     pub vfx: engine_vfx::VfxSimulator,
     pub vfx_stats: crate::vfx_bridge::VfxDispatchStats,
+    /// Multi-layer L1 `engine-contact` Material Contact Response Matrix & Play-mode contact state.
+    pub contacts: crate::contact_bridge::ContactRuntime,
+    /// Last `ContactMatrixRegistry::version()` pushed to `self.scripts` (avoids cloning when unchanged).
+    last_pushed_contact_matrix_version: u64,
     /// Live Destruction & Elemental Chemistry transient lights, Smolder smoke/steam volumes, and ground impacts.
     pub living_fx: crate::living_fx_bridge::LivingFxRuntime,
     /// Cinemachine-style Virtual Camera Stack Brain runtime.
@@ -696,6 +705,7 @@ impl EngineHost {
         let gpu_wind_foliage = GpuWindFoliage::new(device);
         let gpu_semantic_motion = GpuSemanticMotion::new(device);
         let gpu_vfx = GpuVfxSim::new(device);
+        let play_paint_gpu = engine_gpu::play_paint::GpuPlayPaintOverlay::new(device);
         let mpm = MpmSolver::new(device);
         let vw = width.max(64);
         let vh = height.max(64);
@@ -797,6 +807,8 @@ impl EngineHost {
             clock: FixedTimestep::new(60.0),
             pool,
             skinner,
+            play_paint_gpu,
+            pending_base_motion_delta_clear: false,
             terrain_trails,
             gpu_terrain_field,
             gpu_terrain_clipmap,
@@ -832,6 +844,8 @@ impl EngineHost {
             profiler: engine_debug::FrameProfiler::default(),
             vfx: engine_vfx::VfxSimulator::default(),
             vfx_stats: crate::vfx_bridge::VfxDispatchStats::default(),
+            contacts: crate::contact_bridge::ContactRuntime::default(),
+            last_pushed_contact_matrix_version: u64::MAX,
             living_fx: crate::living_fx_bridge::LivingFxRuntime::default(),
             camera_brain: engine_cinematics::CameraBrainRuntime::default(),
             external_vcam_poses: HashMap::new(),
@@ -2348,6 +2362,8 @@ impl EngineHost {
         queue: &wgpu::Queue,
         bindings: &[SkinnedSplatBinding],
     ) {
+        // Clear stale base motion deltas independently of whether new bindings are empty or reuse slots!
+        self.pending_base_motion_delta_clear = true;
         if bindings.is_empty() {
             self.skinner.clear();
             return;
@@ -2572,6 +2588,7 @@ impl EngineHost {
         self.edit_anim_preview_active = false;
         self.edit_anim_preview_bones.clear();
         self.skinner.reset_bones_to_identity();
+        self.pending_base_motion_delta_clear = true;
         self.pool.set_use_live(false);
         if world_has_mpm(&self.state.world) {
             self.restore_mpm_rest_instances_o1(device, queue);
@@ -3398,6 +3415,9 @@ impl EngineHost {
             let _ = self.scripts.notify_play_stop(&mut pw, self.clock.sim_time);
         }
         self.audio.reset_play_session();
+        self.contacts.reset_runtime();
+        self.play_paint_gpu.clear();
+        self.pending_base_motion_delta_clear = true;
         self.script_playing_id_map.clear();
         self.scripts.reset_for_play();
         self.external_vcam_poses.clear();
@@ -4505,11 +4525,14 @@ impl EngineHost {
                 self.advance_enhanced_input_tick(tick_dt);
                 self.profiler
                     .record_scope_us("Input", "input", t_in.elapsed().as_micros() as u64);
-                let run_scripts = has_script_or_gas || !self.pending_clicked_ui_nodes.is_empty();
+                let run_scripts = has_script_or_gas
+                    || !self.pending_clicked_ui_nodes.is_empty()
+                    || !self.contacts.pending_script_events.is_empty();
                 if run_scripts {
                     sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
                     let _probe_guard = self.publish_probe_snapshot_for_world(&pw);
                     self.push_script_runtime_snapshot_for_phase(&eff_cam, false, None);
+                    self.drain_pending_contact_script_events();
                     let t_sc = engine_core::time::Instant::now();
                     let out = self.scripts.step_tick(
                         &mut pw,
@@ -4534,7 +4557,23 @@ impl EngineHost {
                 }
                 if !merged_out.vfx_actions.is_empty() {
                     let vacts = std::mem::take(&mut merged_out.vfx_actions);
-                    self.apply_script_vfx_actions(&vacts);
+                    self.apply_script_vfx_actions_in_world(&mut pw, &vacts);
+                }
+                if !merged_out.contact_actions.is_empty() {
+                    let cacts = std::mem::take(&mut merged_out.contact_actions);
+                    let mut contact_cues = Vec::new();
+                    self.apply_script_contact_actions_in_world(
+                        &mut pw,
+                        step_time,
+                        &cacts,
+                        &mut contact_cues,
+                    );
+                    self.route_contact_gameplay_cues_in_world(
+                        &mut pw,
+                        step_time,
+                        contact_cues,
+                        Some(&mut merged_out.cues),
+                    );
                 }
                 if let Some(locked) = merged_out.cursor_locked.take() {
                     self.input.cursor_lock_requested = locked;
@@ -4585,6 +4624,25 @@ impl EngineHost {
                     log::debug!("[native-plugin bus] {topic}: {payload}");
                 }
 
+                if !landing_contacts.is_empty() {
+                    let mut landing_cues = Vec::new();
+                    for ev in landing_contacts {
+                        let _ = self.dispatch_contact_event_in_world(
+                            &mut pw,
+                            step_time,
+                            ev,
+                            0,
+                            &mut landing_cues,
+                        );
+                    }
+                    self.route_contact_gameplay_cues_in_world(
+                        &mut pw,
+                        step_time,
+                        landing_cues,
+                        Some(&mut merged_out.cues),
+                    );
+                }
+
                 // Dispatch same-tick Luau audio actions & cues, then step AudioServer / Wwise Spatial Audio!
                 if !merged_out.audio_actions.is_empty() {
                     let actions = std::mem::take(&mut merged_out.audio_actions);
@@ -4617,9 +4675,6 @@ impl EngineHost {
                 self.enhanced_input.clear_edge_triggers();
 
                 self.play_world = Some(pw);
-                for ev in landing_contacts {
-                    let _ = self.dispatch_contact_event(ev);
-                }
                 if merged_out.structure_changed || !merged_out.dirty_instances.is_empty() {
                     self.play_spatial_cache_dirty = true;
                 }
@@ -4788,6 +4843,33 @@ impl EngineHost {
         }
         if !out.debug_actions.is_empty() {
             self.apply_script_debug_actions(&out.debug_actions);
+        }
+        if !out.vfx_actions.is_empty() {
+            self.apply_script_vfx_actions(&out.vfx_actions);
+        }
+        if !out.contact_actions.is_empty() {
+            let sim_time = self.clock.sim_time as f32;
+            let mut contact_cues = Vec::new();
+            if let Some(mut pw) = self.play_world.take() {
+                self.apply_script_contact_actions_in_world(
+                    &mut pw,
+                    sim_time,
+                    &out.contact_actions,
+                    &mut contact_cues,
+                );
+                self.route_contact_gameplay_cues_in_world(&mut pw, sim_time, contact_cues, None);
+                self.play_world = Some(pw);
+            } else {
+                let mut tmp = std::mem::take(&mut self.state.world);
+                self.apply_script_contact_actions_in_world(
+                    &mut tmp,
+                    sim_time,
+                    &out.contact_actions,
+                    &mut contact_cues,
+                );
+                self.route_contact_gameplay_cues_in_world(&mut tmp, sim_time, contact_cues, None);
+                self.state.world = tmp;
+            }
         }
         if !out.wind_actions.is_empty() {
             self.apply_script_wind_actions(&out.wind_actions);
@@ -5221,7 +5303,14 @@ impl EngineHost {
                 viewport_size: [vw.max(64), vh.max(64)],
                 clicked_ui_nodes: clicked,
                 current_scene_uri: self.current_scene_uri.clone(),
+                contact_matrix_version: self.contacts.registry.version(),
             });
+        let cur_contact_ver = self.contacts.registry.version();
+        if cur_contact_ver != self.last_pushed_contact_matrix_version {
+            self.scripts
+                .set_contact_registry(Some(Arc::new(self.contacts.registry.clone())));
+            self.last_pushed_contact_matrix_version = cur_contact_ver;
+        }
     }
 
     fn sync_player_input_components_for_play(&mut self, pw: &GameWorld) {
@@ -5735,6 +5824,9 @@ impl EngineHost {
             let _ = self.scripts.notify_play_stop(&mut old_pw, self.clock.sim_time);
         }
         self.scripts.reset_for_scene_transition();
+        self.contacts.reset_runtime();
+        self.play_paint_gpu.clear();
+        self.pending_base_motion_delta_clear = true;
         self.scripts.clear_spring_arm_probe_provider();
         self.camera_brain.reset();
         self.camera_clock_time = self.clock.sim_time_f64;
@@ -6149,13 +6241,18 @@ impl EngineHost {
                 pw,
                 false,
             );
-            let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
+            let live_skin_palettes: Vec<(EntityId, Vec<Mat4>, bool)> = pw
                 .ecs
                 .query::<(&EntityId, &SkeletonComp)>()
                 .iter()
                 .filter_map(|(_, (eid, sk))| {
-                    (sk.skinned && !sk.skin_matrices.is_empty())
-                        .then(|| (*eid, sk.skin_matrices.clone()))
+                    (sk.skinned && !sk.skin_matrices.is_empty()).then(|| {
+                        (
+                            *eid,
+                            sk.skin_matrices.clone(),
+                            sk.skin_mode == engine_anim::SkinMode::Dqs,
+                        )
+                    })
                 })
                 .collect();
             self.pool.upload_rest_instanced(
@@ -6191,8 +6288,9 @@ impl EngineHost {
                 assembled.gstex_splat_count,
             );
             self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
-            for (eid, mats) in live_skin_palettes {
-                self.skinner.update_entity_bones(eid.0, &mats);
+            for (eid, mats, prefer_dqs) in live_skin_palettes {
+                self.skinner
+                    .update_entity_bones_with_mode(eid.0, &mats, prefer_dqs);
             }
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
@@ -6702,20 +6800,91 @@ impl EngineHost {
         Ok(msg)
     }
 
-    /// Stage 3 (`AnimationStage`): evaluate skeletal clips, state machines, IK/Aim/Springs,
-    /// synchronize bound child entities & `BoneSocketComp` props via O(1) 96B `GpuInstance` writes,
-    /// update moving kinematic MPM colliders, route `AnimNotifyEvent`s to Luau/GAS, and dispatch
-    /// `GpuSplatSkinner` (`rest_splats_buf` -> `live_splats_buf`) BEFORE `RenderStage`.
-    pub(crate) fn run_animation_stage(
+    /// Stage 3a (`AnimationCpuStage`): evaluate skeletal clips, state machines, Procedural pose overrides,
+    /// Squash/IK/Aim/Springs, bound/socketed child transforms, MPM kinematic colliders, AnimNotifies,
+    /// and CPU bone palette updates BEFORE Stage 3b VFX/Overlay upload.
+    pub(crate) fn step_animation_cpu_stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> bool {
+        self.promote_pending_step_ticks();
+        if !self.mode.is_playing() {
+            return false;
+        }
+        let ticks = self.pending_anim_ticks;
+        self.pending_anim_ticks = 0;
+        let tick_dt = self.pending_sim_dt;
+        let sim_time = self.clock.sim_time;
+        self.step_animation_ticks_cpu(device, queue, ticks, tick_dt, sim_time)
+    }
+
+    /// Convert newly appended Play-mode `PersistentPaint` dabs into `PlayPaintPatchGpu` entries
+    /// (against local rest splats in `pool_splats_cpu`) and encode the end-of-encoder bitwise pass.
+    fn encode_play_paint_pass(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        force_replay: bool,
+    ) -> bool {
+        if !self.mode.is_playing() {
+            return false;
+        }
+        if self.contacts.play_paint_dirty && !self.contacts.play_paint_ops.is_empty() {
+            let mut patches = Vec::new();
+            for op in &self.contacts.play_paint_ops {
+                let Some(&inst_idx) = self.entity_to_instance.get(&op.entity) else {
+                    continue;
+                };
+                let Some((start, count)) = self.pool.base_instance_range(inst_idx) else {
+                    continue;
+                };
+                let start_u = start as usize;
+                let end_u = start_u
+                    .saturating_add(count as usize)
+                    .min(self.pool_splats_cpu.len());
+                let center = Vec3::from(op.local_pos);
+                let r2 = (op.radius.max(0.02)) * (op.radius.max(0.02));
+                for idx in start_u..end_u {
+                    let sp = &self.pool_splats_cpu[idx];
+                    if sp.position().distance_squared(center) <= r2 {
+                        patches.push(engine_gpu::play_paint::PlayPaintPatchGpu::new(
+                            idx as u32,
+                            op.color,
+                            None,
+                        ));
+                    }
+                }
+            }
+            self.play_paint_gpu.set_patches(patches);
+            self.contacts.play_paint_dirty = false;
+        }
+        if !self.play_paint_gpu.has_patches() {
+            return false;
+        }
+        self.pool.set_use_live(true);
+        self.pool.ensure_live_allocated(device, queue);
+        self.play_paint_gpu
+            .encode_pass(device, queue, encoder, &self.pool, force_replay)
+    }
+
+    /// Stage 3c (`GpuDeformationStage`): record base motion-delta clear, `rest_to_live_copy`,
+    /// `GpuSplatSkinner`, `TerrainTrails`, `ChemistrySurface`, `GpuWindFoliage`, `GpuSemanticMotion`,
+    /// and end-of-encoder `GpuPlayPaintOverlay` AFTER Stage 3b has finalized all `GpuSplatPool` growth.
+    pub(crate) fn encode_gpu_deformation_stage(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
     ) -> bool {
-        self.promote_pending_step_ticks();
-
         if !self.mode.is_playing() {
             let mut ran = false;
+            if self.pending_base_motion_delta_clear && self.pool.is_live_allocated() {
+                self.pool.encode_clear_base_motion_deltas(encoder);
+                self.pending_base_motion_delta_clear = false;
+                ran = true;
+            }
             if self.edit_anim_preview_active && self.skinner.has_skinned_splats() {
                 self.pool.ensure_live_allocated(device, queue);
                 if self.pending_rest_to_live_copy {
@@ -6739,28 +6908,40 @@ impl EngineHost {
             return ran;
         }
 
-        let ticks = self.pending_anim_ticks;
-        self.pending_anim_ticks = 0;
         let tick_dt = self.pending_sim_dt;
         let sim_time = self.clock.sim_time;
-        let ran_cpu = self.step_animation_ticks_cpu(device, queue, ticks, tick_dt, sim_time);
-
-        let need_live_pass = self.skinner.has_skinned_splats()
+        let has_play_paint =
+            self.contacts.play_paint_dirty || self.play_paint_gpu.has_patches();
+        let need_live_pass = self.pending_base_motion_delta_clear
+            || self.pending_rest_to_live_copy
+            || self.skinner.has_skinned_splats()
             || self.terrain_trails.has_terrain_splats()
             || self.chemistry_surface.needs_pass()
             || self.wind_state.config.enabled
             || self.gpu_wind_foliage.needs_pass()
-            || self.gpu_semantic_motion.needs_dispatch();
+            || self.gpu_semantic_motion.needs_dispatch()
+            || has_play_paint;
         if need_live_pass {
+            let was_live_alloc = self.pool.is_live_allocated();
             self.pool.ensure_live_allocated(device, queue);
+            if !was_live_alloc && self.pool.is_live_allocated() {
+                self.pending_base_motion_delta_clear = true;
+            }
+            let mut cleared_deltas = false;
+            if self.pending_base_motion_delta_clear {
+                // Clears ONLY base [0..base_splat_count), preserving Stage 3b overlay particle deltas & `w` trail colors!
+                self.pool.encode_clear_base_motion_deltas(encoder);
+                self.pending_base_motion_delta_clear = false;
+                cleared_deltas = true;
+            }
+            let mut rest_copied = false;
             if self.pending_rest_to_live_copy {
-                // PhysicsStage now encodes all substeps into the shared frame `encoder`,
-                // so rest->live copy always records directly into `encoder` with zero extra submits!
                 self.encode_rest_to_live_copy(encoder);
                 self.pending_rest_to_live_copy = false;
                 self.skinner.mark_dirty();
                 self.terrain_trails.mark_dirty();
                 self.chemistry_surface.mark_dirty();
+                rest_copied = true;
             }
             let wind_ran = self.encode_wind_gpu_step(device, queue, encoder, tick_dt);
             let skin_dirty = self.skinner.is_dirty();
@@ -6791,12 +6972,37 @@ impl EngineHost {
                 tick_dt,
                 sim_time as f32,
             );
-            if (skinned && skin_dirty) || foliage_ran || sem_ran {
+            let force_paint_replay =
+                rest_copied || skinned || trails_ran || chem_ran || foliage_ran || sem_ran;
+            let paint_ran =
+                self.encode_play_paint_pass(device, queue, encoder, force_paint_replay);
+            if (skinned && skin_dirty) || foliage_ran || sem_ran || paint_ran {
                 self.pool.mark_dynamic_shadow_dirty();
             }
-            return ran_cpu || wind_ran || skinned || trails_ran || chem_ran || foliage_ran || sem_ran;
+            return cleared_deltas
+                || rest_copied
+                || wind_ran
+                || skinned
+                || trails_ran
+                || chem_ran
+                || foliage_ran
+                || sem_ran
+                || paint_ran;
         }
-        ran_cpu
+        false
+    }
+
+    /// Combined test helper (`step_animation_cpu_stage` + `encode_gpu_deformation_stage`).
+    #[cfg(test)]
+    pub(crate) fn run_animation_stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> bool {
+        let ran_cpu = self.step_animation_cpu_stage(device, queue);
+        let ran_gpu = self.encode_gpu_deformation_stage(device, queue, encoder);
+        ran_cpu || ran_gpu
     }
 
     /// Step interactive `TerrainTrails` contact ages on `play_world` and upload active world-space
@@ -7044,13 +7250,18 @@ impl EngineHost {
                 self.rebuild_play_gpu_world(device, queue, &mut pw);
             }
         } else {
-            let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
+            let live_skin_palettes: Vec<(EntityId, Vec<Mat4>, bool)> = pw
                 .ecs
                 .query::<(&EntityId, &SkeletonComp)>()
                 .iter()
                 .filter_map(|(_, (eid, sk))| {
-                    (sk.skinned && !sk.skin_matrices.is_empty())
-                        .then(|| (*eid, sk.skin_matrices.clone()))
+                    (sk.skinned && !sk.skin_matrices.is_empty()).then(|| {
+                        (
+                            *eid,
+                            sk.skin_matrices.clone(),
+                            sk.skin_mode == engine_anim::SkinMode::Dqs,
+                        )
+                    })
                 })
                 .collect();
             let assembled = assemble_scene_instances(
@@ -7091,8 +7302,9 @@ impl EngineHost {
                 assembled.gstex_splat_count,
             );
             self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
-            for (eid, mats) in live_skin_palettes {
-                self.skinner.update_entity_bones(eid.0, &mats);
+            for (eid, mats, prefer_dqs) in live_skin_palettes {
+                self.skinner
+                    .update_entity_bones_with_mode(eid.0, &mats, prefer_dqs);
             }
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
@@ -8006,13 +8218,17 @@ impl EngineHost {
         self.bump_scene_epoch();
         hydrate_world_destructibles(pw, &mut self.state.assets, false);
         pw.rebuild_children_and_transforms();
-        let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
+        let live_skin_palettes: Vec<(EntityId, Vec<Mat4>, bool)> = pw
             .ecs
             .query::<(&EntityId, &SkeletonComp)>()
             .iter()
             .filter_map(|(_, (&eid, sk))| {
                 if sk.skinned && !sk.skin_matrices.is_empty() {
-                    Some((eid, sk.skin_matrices.clone()))
+                    Some((
+                        eid,
+                        sk.skin_matrices.clone(),
+                        sk.skin_mode == engine_anim::SkinMode::Dqs,
+                    ))
                 } else {
                     None
                 }
@@ -8067,8 +8283,9 @@ impl EngineHost {
             }
             let bindings = meta.skinned_bindings.clone();
             self.upload_skin_bindings(device, queue, &bindings);
-            for (eid, mats) in live_skin_palettes {
-                self.skinner.update_entity_bones(eid.0, &mats);
+            for (eid, mats, prefer_dqs) in live_skin_palettes {
+                self.skinner
+                    .update_entity_bones_with_mode(eid.0, &mats, prefer_dqs);
             }
             let trail_bindings = meta.terrain_trail_bindings.clone();
             self.upload_terrain_trail_bindings(device, &trail_bindings);
@@ -8121,8 +8338,9 @@ impl EngineHost {
                 assembled.gstex_splat_count,
             );
             self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
-            for (eid, mats) in live_skin_palettes {
-                self.skinner.update_entity_bones(eid.0, &mats);
+            for (eid, mats, prefer_dqs) in live_skin_palettes {
+                self.skinner
+                    .update_entity_bones_with_mode(eid.0, &mats, prefer_dqs);
             }
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
@@ -8761,10 +8979,18 @@ impl EngineHost {
             return trails_active || living_active;
         }
 
-        // Run `ticks` animation steps (or 1 zero-dt Frame-0 pose pass right after Enter Play!)
+        let any_pose_dirty = ticks == 0
+            && !init_pose
+            && pw
+                .ecs
+                .query::<(&EffectiveActive, &SkeletonComp)>()
+                .iter()
+                .any(|(_, (ea, sk))| ea.0 && sk.pose_dirty);
+
+        // Run `ticks` animation steps (or 1 zero-dt pass on Frame-0 init_pose OR high-refresh `on_frame` pose_dirty!)
         let eval_steps = if ticks > 0 {
             ticks
-        } else if init_pose {
+        } else if init_pose || any_pose_dirty {
             1
         } else {
             0
@@ -8774,12 +9000,19 @@ impl EngineHost {
             return false;
         }
 
+        let only_dirty_on_frame = ticks == 0 && !init_pose && any_pose_dirty;
         let step_dt = if ticks > 0 { tick_dt } else { 0.0 };
-        let mut collected_notifies: Vec<(EntityId, engine_anim::AnimNotifyEvent)> = Vec::new();
+        let start_anim_t = (sim_time - (eval_steps as f32) * step_dt).max(0.0);
+        let mut collected_notifies: Vec<(EntityId, f32, engine_anim::AnimNotifyEvent)> = Vec::new();
 
         // Evaluate all active SkeletonComp + optional AnimPlayerComp strictly IN-PLACE via `query_mut`
         // (ZERO cloning of SkeletonComp / AnimPlayerComp and ZERO `ecs.insert_one` churn!).
-        for _ in 0..eval_steps {
+        for step_idx in 0..eval_steps {
+            let notify_time = if step_dt > 0.0 {
+                start_anim_t + ((step_idx + 1) as f32) * step_dt
+            } else {
+                sim_time
+            };
             let step_notify_start = collected_notifies.len();
             for (_, (eid, ea, global_tr, sk, ap_opt)) in pw.ecs.query_mut::<(
                 &EntityId,
@@ -8791,22 +9024,29 @@ impl EngineHost {
                 if !ea.0 {
                     continue;
                 }
+                if only_dirty_on_frame && !sk.pose_dirty {
+                    continue;
+                }
                 let root_world = global_tr.0;
                 if let Some(ap) = ap_opt {
                     let out = ap.evaluate_tick(sk, root_world, step_dt);
                     for n in out.fired_notifies {
-                        collected_notifies.push((*eid, n));
+                        collected_notifies.push((*eid, notify_time, n));
                     }
                 } else {
-                    // Refresh world_bones even when root moved without AnimPlayerComp!
-                    sk.refresh_world_bones(root_world);
+                    // Unified procedural pose pipeline (RestPose -> PoseOverrides -> Squash -> IK -> Aim -> Spring -> Final FK)
+                    sk.evaluate_procedural_pose(root_world, step_dt, step_dt > 0.0);
                 }
                 if sk.skinned && !sk.skin_matrices.is_empty() {
-                    self.skinner.update_entity_bones(eid.0, &sk.skin_matrices);
+                    self.skinner.update_entity_bones_with_mode(
+                        eid.0,
+                        &sk.skin_matrices,
+                        sk.skin_mode == engine_anim::SkinMode::Dqs,
+                    );
                 }
             }
             if collected_notifies.len() > step_notify_start + 1 {
-                collected_notifies[step_notify_start..].sort_by_key(|(eid, _)| eid.0);
+                collected_notifies[step_notify_start..].sort_by_key(|(eid, _, _)| eid.0);
             }
         }
 
@@ -8826,7 +9066,7 @@ impl EngineHost {
         // Route fired AnimNotifyEvents into LuauRuntime (GameplayEvent & immediate GameplayCue!)
         // AND auto-inject interactive TerrainTrails contacts on Footstep / Slam notifies!
         let mut cue_merged_out = ScriptStepOutput::default();
-        for (eid, notify) in collected_notifies {
+        for (eid, notify_time, notify) in collected_notifies {
             let tag_lower = notify.tag.to_ascii_lowercase();
             if self.project.manifest.conventions.anim_notify_auto_terrain_trails
                 && (tag_lower.contains("footstep") || tag_lower.contains("slam"))
@@ -8908,17 +9148,26 @@ impl EngineHost {
                         position,
                         payload: notify.payload,
                     };
-                    let out = self.scripts.dispatch_gameplay_cue(&mut pw, cue, sim_time);
-                    cue_merged_out.impulses.extend(out.impulses);
-                    cue_merged_out.cues.extend(out.cues);
-                    cue_merged_out.dirty_instances.extend(out.dirty_instances);
-                    cue_merged_out.structure_changed |= out.structure_changed;
-                    cue_merged_out.terrain_craters.extend(out.terrain_craters);
-                    cue_merged_out.terrain_trails.extend(out.terrain_trails);
-                    cue_merged_out.chem_injects.extend(out.chem_injects);
-                    cue_merged_out.destruct_blasts.extend(out.destruct_blasts);
-                    cue_merged_out.audio_actions.extend(out.audio_actions);
-                    cue_merged_out.logs.extend(out.logs);
+                    let out = self.scripts.dispatch_gameplay_cue(&mut pw, cue, notify_time);
+                    if !out.contact_actions.is_empty() {
+                        let cacts = out.contact_actions.clone();
+                        let mut contact_cues = Vec::new();
+                        self.apply_script_contact_actions_in_world(
+                            &mut pw,
+                            notify_time,
+                            &cacts,
+                            &mut contact_cues,
+                        );
+                        self.route_contact_gameplay_cues_in_world(
+                            &mut pw,
+                            notify_time,
+                            contact_cues,
+                            Some(&mut cue_merged_out.cues),
+                        );
+                    }
+                    let mut rest_out = out;
+                    rest_out.contact_actions.clear();
+                    cue_merged_out.extend_from(rest_out);
                 }
             }
         }
@@ -8930,6 +9179,8 @@ impl EngineHost {
         if !cue_merged_out.impulses.is_empty()
             || !cue_merged_out.cues.is_empty()
             || !cue_merged_out.audio_actions.is_empty()
+            || !cue_merged_out.vfx_actions.is_empty()
+            || !cue_merged_out.contact_actions.is_empty()
             || !cue_merged_out.dirty_instances.is_empty()
             || cue_merged_out.structure_changed
             || !cue_merged_out.terrain_craters.is_empty()
@@ -9205,7 +9456,7 @@ impl EngineHost {
                 .play_world
                 .take()
                 .ok_or_else(|| "No active Play world".to_string())?;
-            let res: Result<(bool, Option<Vec<Mat4>>, Vec<EntityId>), String> = (|| {
+            let res: Result<(bool, Option<Vec<Mat4>>, bool, Vec<EntityId>), String> = (|| {
                 let e = pw
                     .hecs_entity(entity)
                     .ok_or_else(|| format!("Entity {} not found", entity.0))?;
@@ -9230,15 +9481,17 @@ impl EngineHost {
                 } else {
                     None
                 };
+                let prefer_dqs = sk.skin_mode == engine_anim::SkinMode::Dqs;
                 let _ = pw.ecs.insert_one(e, sk);
                 let _ = pw.ecs.insert_one(e, ap);
                 let driven = apply_skeleton_attachments(&mut pw, false);
-                Ok((skin_mats.is_some(), skin_mats, driven))
+                Ok((skin_mats.is_some(), skin_mats, prefer_dqs, driven))
             })();
             match res {
-                Ok((is_skinned, skin_mats, driven)) => {
+                Ok((is_skinned, skin_mats, prefer_dqs, driven)) => {
                     if let Some(mats) = skin_mats {
-                        self.skinner.update_entity_bones(entity.0, &mats);
+                        self.skinner
+                            .update_entity_bones_with_mode(entity.0, &mats, prefer_dqs);
                     }
                     if !driven.is_empty() {
                         self.play_world_visuals_dirty = true;
@@ -9298,7 +9551,11 @@ impl EngineHost {
             self.edit_anim_preview_bones.clear();
             self.skinner.reset_bones_to_identity();
             if is_skinned {
-                self.skinner.update_entity_bones(entity.0, &sk.skin_matrices);
+                self.skinner.update_entity_bones_with_mode(
+                    entity.0,
+                    &sk.skin_matrices,
+                    sk.skin_mode == engine_anim::SkinMode::Dqs,
+                );
                 self.pool.set_use_live(true);
             } else {
                 self.pool.set_use_live(false);
@@ -9436,12 +9693,14 @@ impl EngineHost {
                         self.advance_enhanced_input_tick(tick_dt);
                         self.profiler
                             .record_scope_us("Input", "input", t_in.elapsed().as_micros() as u64);
-                        let run_scripts =
-                            has_script_or_gas || !self.pending_clicked_ui_nodes.is_empty();
+                        let run_scripts = has_script_or_gas
+                            || !self.pending_clicked_ui_nodes.is_empty()
+                            || !self.contacts.pending_script_events.is_empty();
                         if run_scripts {
                             sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
                             let _probe_guard = self.publish_probe_snapshot_for_world(&pw);
                             self.push_script_runtime_snapshot_for_phase(&eff_cam, false, None);
+                            self.drain_pending_contact_script_events();
                             let t_sc = engine_core::time::Instant::now();
                             let tick_out = self.scripts.step_tick(
                                 &mut pw,
@@ -9466,7 +9725,23 @@ impl EngineHost {
                         }
                         if !out.vfx_actions.is_empty() {
                             let vacts = std::mem::take(&mut out.vfx_actions);
-                            self.apply_script_vfx_actions(&vacts);
+                            self.apply_script_vfx_actions_in_world(&mut pw, &vacts);
+                        }
+                        if !out.contact_actions.is_empty() {
+                            let cacts = std::mem::take(&mut out.contact_actions);
+                            let mut contact_cues = Vec::new();
+                            self.apply_script_contact_actions_in_world(
+                                &mut pw,
+                                step_time,
+                                &cacts,
+                                &mut contact_cues,
+                            );
+                            self.route_contact_gameplay_cues_in_world(
+                                &mut pw,
+                                step_time,
+                                contact_cues,
+                                Some(&mut out.cues),
+                            );
                         }
                         if !out.wind_actions.is_empty() {
                             let wacts = std::mem::take(&mut out.wind_actions);
@@ -9532,6 +9807,31 @@ impl EngineHost {
                         {
                             log::debug!("[native-plugin bus] {topic}: {payload}");
                         }
+                        let mut lockstep_contact_cues = Vec::new();
+                        for ev in landing_contacts {
+                            let _ = self.dispatch_contact_event_in_world(
+                                &mut pw,
+                                step_time,
+                                ev,
+                                0,
+                                &mut lockstep_contact_cues,
+                            );
+                        }
+                        if !out.contact_actions.is_empty() {
+                            let cacts = std::mem::take(&mut out.contact_actions);
+                            self.apply_script_contact_actions_in_world(
+                                &mut pw,
+                                step_time,
+                                &cacts,
+                                &mut lockstep_contact_cues,
+                            );
+                        }
+                        self.route_contact_gameplay_cues_in_world(
+                            &mut pw,
+                            step_time,
+                            lockstep_contact_cues,
+                            Some(&mut out.cues),
+                        );
                         if !out.audio_actions.is_empty() {
                             let actions = std::mem::take(&mut out.audio_actions);
                             apply_script_audio_actions(
@@ -9559,9 +9859,6 @@ impl EngineHost {
                         self.input.clear_edge_triggers();
                         self.enhanced_input.clear_edge_triggers();
                         self.play_world = Some(pw);
-                        for ev in landing_contacts {
-                            let _ = self.dispatch_contact_event(ev);
-                        }
                         if !out.vfx_actions.is_empty() {
                             let vacts = std::mem::take(&mut out.vfx_actions);
                             self.apply_script_vfx_actions(&vacts);
@@ -9644,17 +9941,31 @@ impl EngineHost {
                 self.reconcile_camera_subframe_tail();
             }
             let cur_has_mpm = self.mode.is_playing() && self.mpm.particle_count() > 0;
-            if self.pending_rest_to_live_copy
+            let has_play_paint =
+                self.contacts.play_paint_dirty || self.play_paint_gpu.has_patches();
+            if self.pending_base_motion_delta_clear
+                || self.pending_rest_to_live_copy
                 || self.skinner.has_skinned_splats()
                 || self.terrain_trails.has_terrain_splats()
                 || self.chemistry_surface.needs_pass()
                 || self.gpu_wind_foliage.needs_pass()
+                || self.gpu_semantic_motion.needs_dispatch()
+                || has_play_paint
                 || live_copied_needs_mpm_sync
             {
+                let was_live_alloc = self.pool.is_live_allocated();
                 self.pool.ensure_live_allocated(device, queue);
+                if !was_live_alloc && self.pool.is_live_allocated() {
+                    self.pending_base_motion_delta_clear = true;
+                }
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("skin_trails_lockstep_final"),
                 });
+                if self.pending_base_motion_delta_clear {
+                    self.pool.encode_clear_base_motion_deltas(&mut enc);
+                    self.pending_base_motion_delta_clear = false;
+                }
+                let mut rest_copied = false;
                 if self.pending_rest_to_live_copy {
                     self.encode_rest_to_live_copy(&mut enc);
                     self.pending_rest_to_live_copy = false;
@@ -9662,6 +9973,7 @@ impl EngineHost {
                     self.terrain_trails.mark_dirty();
                     self.chemistry_surface.mark_dirty();
                     live_copied_needs_mpm_sync = cur_has_mpm;
+                    rest_copied = true;
                 }
                 if live_copied_needs_mpm_sync && cur_has_mpm {
                     // 0-tick MPM sync (`cs_sync_splats` only) preserves live MPM particle positions after rest->live copy!
@@ -9676,7 +9988,10 @@ impl EngineHost {
                         debug_mode,
                     );
                 }
-                if self.skinner.encode_skin_pass(device, queue, &mut enc, &self.pool) {
+                let skinned = self
+                    .skinner
+                    .encode_skin_pass(device, queue, &mut enc, &self.pool);
+                if skinned {
                     any_anim = true;
                 }
                 let trails_ran = self
@@ -9685,6 +10000,7 @@ impl EngineHost {
                 if trails_ran {
                     any_anim = true;
                 }
+                let mut chem_ran = false;
                 if self.chemistry_surface.needs_pass() {
                     self.chemistry_surface.encode_pass(
                         device,
@@ -9693,9 +10009,26 @@ impl EngineHost {
                         &self.pool,
                         trails_ran,
                     );
+                    chem_ran = true;
                     any_anim = true;
                 }
-                if self.encode_wind_foliage_pass(device, queue, &mut enc, tick_dt) {
+                let foliage_ran = self.encode_wind_foliage_pass(device, queue, &mut enc, tick_dt);
+                if foliage_ran {
+                    any_anim = true;
+                }
+                let sem_ran = self.encode_semantic_motion_pass(
+                    device,
+                    queue,
+                    &mut enc,
+                    tick_dt,
+                    self.clock.sim_time as f32,
+                );
+                if sem_ran {
+                    any_anim = true;
+                }
+                let force_paint_replay =
+                    rest_copied || skinned || trails_ran || chem_ran || foliage_ran || sem_ran;
+                if self.encode_play_paint_pass(device, queue, &mut enc, force_paint_replay) {
                     any_anim = true;
                 }
                 queue.submit(Some(enc.finish()));
@@ -9730,22 +10063,8 @@ impl EngineHost {
             self.schedule.metrics.script_gas_runs =
                 self.schedule.metrics.script_gas_runs.saturating_add(1);
         }
-        {
-            let had_rest_copy = self.pending_rest_to_live_copy;
-            let mut anim_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("anim_flush_pass"),
-            });
-            let anim_ran = self.run_animation_stage(device, queue, &mut anim_enc);
-            if anim_ran {
-                queue.submit(Some(anim_enc.finish()));
-                self.schedule.metrics.animation_runs =
-                    self.schedule.metrics.animation_runs.saturating_add(1);
-            }
-            if had_rest_copy && !self.pending_rest_to_live_copy {
-                live_copied_needs_mpm_sync |=
-                    self.mode.is_playing() && self.mpm.particle_count() > 0;
-            }
-        }
+        // Stage 3a (CPU Animation) BEFORE Stage 3b (VFX/Overlay pool growth) BEFORE Stage 3c (GPU Deformation)!
+        let anim_cpu_ran = self.step_animation_cpu_stage(device, queue);
         let queued_late_dt = self.pending_late_frame_dt.take();
         if self.mode.is_playing()
             && (single_tick_ran || self.pending_vfx_ticks > 0 || self.pending_cinematics_ticks > 0)
@@ -9776,6 +10095,9 @@ impl EngineHost {
             // and `CameraBrain::step` at display refresh rate so free-look cameras stay 144Hz-smooth!
             if let Some(late_dt) = queued_late_dt {
                 let ran_late = self.run_late_frame_scripts(device, queue, late_dt);
+                if ran_late {
+                    let _ = self.step_animation_cpu_stage(device, queue);
+                }
                 if ran_late || !self.external_vcam_poses.is_empty() {
                     if let Some(pw) = self.play_world.take() {
                         self.step_camera_brain_for_world(&pw, late_dt);
@@ -9784,6 +10106,24 @@ impl EngineHost {
                 }
                 self.input.mouse_delta = [0.0, 0.0];
                 self.input.mouse_wheel = 0.0;
+            }
+        }
+        {
+            let had_rest_copy = self.pending_rest_to_live_copy;
+            let mut anim_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("anim_flush_pass"),
+            });
+            let anim_gpu_ran = self.encode_gpu_deformation_stage(device, queue, &mut anim_enc);
+            if anim_gpu_ran {
+                queue.submit(Some(anim_enc.finish()));
+            }
+            if anim_cpu_ran || anim_gpu_ran {
+                self.schedule.metrics.animation_runs =
+                    self.schedule.metrics.animation_runs.saturating_add(1);
+            }
+            if had_rest_copy && !self.pending_rest_to_live_copy {
+                live_copied_needs_mpm_sync |=
+                    self.mode.is_playing() && self.mpm.particle_count() > 0;
             }
         }
         if self.pending_rest_to_live_copy {
@@ -10536,6 +10876,7 @@ impl EngineHost {
         frame: WorldRenderFrame,
     ) {
         self.renderer.end_world_frame(encoder, &self.pool);
+        self.skinner.commit_rendered_pose();
         self.schedule.metrics.render_runs = self.schedule.metrics.render_runs.saturating_add(1);
         self.profiler.record_scope_us(
             "Render",
@@ -10578,6 +10919,7 @@ impl EngineHost {
             advance_fluid_sim,
         );
         self.renderer.end_world_frame(&mut world_enc, &self.pool);
+        self.skinner.commit_rendered_pose();
         queue.submit(Some(world_enc.finish()));
         self.schedule.metrics.render_runs = self.schedule.metrics.render_runs.saturating_add(1);
         self.profiler
@@ -10652,6 +10994,7 @@ impl EngineHost {
             self.elapsed_anim,
         );
         self.renderer.end_world_frame(encoder, &self.pool);
+        self.skinner.commit_rendered_pose();
     }
 
     /// Stage 6 (`RenderStage`): encode full RenderGraph WebGPU Pixel Gaussian Splat + UE5.9 PBR + GI pipeline.
@@ -10696,6 +11039,7 @@ impl EngineHost {
             &eff_settings,
             self.elapsed_anim,
         );
+        self.skinner.commit_rendered_pose();
     }
 
     /// Execute `EngineSchedule` Stages 5..6 (`PhysicsStage -> RenderStage`) into the shared CommandEncoder.
@@ -12476,8 +12820,7 @@ fn expand_dirty_with_descendants(
 /// - Walks arbitrary ancestor `Parent` chains when `BoneSocketComp.skeleton_entity` is `None`.
 /// - Recursively memoizes effective parent world transforms so non-driven intermediate holders never lag.
 fn apply_skeleton_attachments(world: &mut GameWorld, use_rest_pose: bool) -> Vec<EntityId> {
-    let mut skel_world_bones: HashMap<EntityId, (engine_anim::SkeletonRig, Vec<Mat4>)> =
-        HashMap::new();
+    let mut active_rigs: HashSet<EntityId> = HashSet::new();
     let mut any_bound_entity_name = false;
 
     for (_, (id, ea, global, sk)) in world
@@ -12490,7 +12833,7 @@ fn apply_skeleton_attachments(world: &mut GameWorld, use_rest_pose: bool) -> Vec
         let root_world = global.0;
         if use_rest_pose {
             sk.refresh_rest_world_bones(root_world);
-        } else {
+        } else if !sk.runtime_initialized || sk.world_bones.len() != sk.rig.bones.len() {
             sk.refresh_world_bones(root_world);
         }
         if !sk.world_bones.is_empty() {
@@ -12503,54 +12846,95 @@ fn apply_skeleton_attachments(world: &mut GameWorld, use_rest_pose: bool) -> Vec
             {
                 any_bound_entity_name = true;
             }
-            skel_world_bones.insert(*id, (sk.rig.clone(), sk.world_bones.clone()));
+            active_rigs.insert(*id);
         }
     }
 
-    if skel_world_bones.is_empty() {
+    if active_rigs.is_empty() {
         return Vec::new();
     }
 
     let mut desired_world: HashMap<EntityId, Mat4> = HashMap::new();
 
-    // 1. Bound child entities (`BoneDef.bound_entity_name`): ONLY build the lowercased `name_to_ids`
-    //    table when at least one active SkeletonComp actually binds a bone to an entity name!
+    // 1. Bound child entities (`BoneDef.bound_entity_name`) — ZERO `SkeletonRig` or `world_bones` cloning!
+    //    First resolves within each rig's descendant subtree; falls back to world name index only if needed.
     if any_bound_entity_name {
-        let mut name_to_ids: HashMap<String, Vec<EntityId>> = HashMap::new();
-        for &id in world.entity_ids() {
-            if !world.is_effective_active(id) {
-                continue;
-            }
-            let Some(e) = world.hecs_entity(id) else {
+        let mut world_name_index: Option<HashMap<String, Vec<EntityId>>> = None;
+        for &rig_id in &active_rigs {
+            let Some(rig_he) = world.hecs_entity(rig_id) else {
                 continue;
             };
-            if let Ok(n) = world.ecs.get::<&Name>(e) {
-                name_to_ids
-                    .entry(n.0.to_ascii_lowercase())
-                    .or_default()
-                    .push(id);
+            let Ok(sk) = world.ecs.get::<&SkeletonComp>(rig_he) else {
+                continue;
+            };
+            let has_bound = sk
+                .rig
+                .bones
+                .iter()
+                .any(|b| b.bound_entity_name.as_deref().is_some_and(|s| !s.is_empty()));
+            if !has_bound {
+                continue;
             }
-        }
-        for (&rig_id, (rig, world_bones)) in &skel_world_bones {
-            for (idx, bone) in rig.bones.iter().enumerate() {
+
+            // Collect descendant subtree names lazily for this rig (multi-puppet safe, avoids world scan!)
+            let mut subtree_names: HashMap<String, EntityId> = HashMap::new();
+            let mut stack: Vec<EntityId> = world
+                .ecs
+                .get::<&engine_ecs::components::Children>(rig_he)
+                .map(|c| c.0.clone())
+                .unwrap_or_default();
+            let mut visited = 0usize;
+            while let Some(cid) = stack.pop() {
+                if visited >= 4096 {
+                    break;
+                }
+                visited += 1;
+                if !world.is_effective_active(cid) {
+                    continue;
+                }
+                if let Some(che) = world.hecs_entity(cid) {
+                    if let Ok(n) = world.ecs.get::<&Name>(che) {
+                        subtree_names
+                            .entry(n.0.to_ascii_lowercase())
+                            .or_insert(cid);
+                    }
+                    if let Ok(ch) = world.ecs.get::<&engine_ecs::components::Children>(che) {
+                        stack.extend(ch.0.iter().copied());
+                    }
+                }
+            }
+
+            for (idx, bone) in sk.rig.bones.iter().enumerate() {
                 let Some(ref target_name) = bone.bound_entity_name else {
                     continue;
                 };
                 if target_name.is_empty() {
                     continue;
                 }
-                let Some(candidates) = name_to_ids.get(&target_name.to_ascii_lowercase()) else {
-                    continue;
-                };
-                let target_id = candidates
-                    .iter()
-                    .copied()
-                    .find(|&cid| cid != rig_id && world.is_same_or_descendant(cid, rig_id))
-                    .or_else(|| candidates.iter().copied().find(|&cid| cid != rig_id));
+                let lower = target_name.to_ascii_lowercase();
+                let target_id = subtree_names.get(&lower).copied().or_else(|| {
+                    let idx_map = world_name_index.get_or_insert_with(|| {
+                        let mut m: HashMap<String, Vec<EntityId>> = HashMap::new();
+                        for &id in world.entity_ids() {
+                            if !world.is_effective_active(id) {
+                                continue;
+                            }
+                            if let Some(e) = world.hecs_entity(id) {
+                                if let Ok(n) = world.ecs.get::<&Name>(e) {
+                                    m.entry(n.0.to_ascii_lowercase()).or_default().push(id);
+                                }
+                            }
+                        }
+                        m
+                    });
+                    idx_map
+                        .get(&lower)
+                        .and_then(|cands| cands.iter().copied().find(|&cid| cid != rig_id))
+                });
                 let Some(target_id) = target_id else {
                     continue;
                 };
-                if let Some(&bm) = world_bones.get(idx) {
+                if let Some(&bm) = sk.world_bones.get(idx) {
                     if bm.is_finite() {
                         desired_world.insert(target_id, bm);
                     }
@@ -12559,7 +12943,7 @@ fn apply_skeleton_attachments(world: &mut GameWorld, use_rest_pose: bool) -> Vec
         }
     }
 
-    // 2. Explicit `BoneSocketComp` attachments (sparse hecs query; walks ancestor Parent chain when `skeleton_entity` is None!)
+    // 2. Explicit `BoneSocketComp` attachments (sparse hecs query; borrows `&SkeletonComp` directly, ZERO clones!)
     for (_, (id, ea, bs, parent_opt)) in world
         .ecs
         .query::<(&EntityId, &EffectiveActive, &BoneSocketComp, Option<&Parent>)>()
@@ -12579,7 +12963,7 @@ fn apply_skeleton_attachments(world: &mut GameWorld, use_rest_pose: bool) -> Vec
                     break;
                 }
                 hops += 1;
-                if skel_world_bones.contains_key(&pid) {
+                if active_rigs.contains(&pid) {
                     found = Some(pid);
                     break;
                 }
@@ -12592,10 +12976,19 @@ fn apply_skeleton_attachments(world: &mut GameWorld, use_rest_pose: bool) -> Vec
         let Some(rid) = rig_id else {
             continue;
         };
-        let Some((rig, world_bones)) = skel_world_bones.get(&rid) else {
+        if !active_rigs.contains(&rid) {
+            continue;
+        }
+        let Some(rig_he) = world.hecs_entity(rid) else {
             continue;
         };
-        if let Some(socket_world) = rig.resolve_bone_or_socket_world(&bs.socket_name, world_bones) {
+        let Ok(sk) = world.ecs.get::<&SkeletonComp>(rig_he) else {
+            continue;
+        };
+        if let Some(socket_world) = sk
+            .rig
+            .resolve_bone_or_socket_world(&bs.socket_name, &sk.world_bones)
+        {
             let target_w = socket_world * bs.local_offset_mat4();
             if target_w.is_finite() {
                 desired_world.insert(*id, target_w);

@@ -685,7 +685,7 @@ impl EngineHost {
 
             // Dispatch forward-crossing impulses
             for imp in &out.impulses {
-                self.dispatch_sequence_impulse(&pw, sid, out.evaluated_time, imp);
+                self.dispatch_sequence_impulse(&mut pw, sid, out.evaluated_time, imp);
             }
         }
 
@@ -860,7 +860,7 @@ impl EngineHost {
 
     fn dispatch_sequence_impulse(
         &mut self,
-        world: &GameWorld,
+        world: &mut GameWorld,
         seq_entity: EntityId,
         seq_time: f32,
         imp: &SequenceImpulse,
@@ -975,19 +975,35 @@ impl EngineHost {
                     let kind = marker
                         .contact_kind
                         .as_deref()
-                        .and_then(engine_vfx::ContactKind::parse)
-                        .unwrap_or(engine_vfx::ContactKind::Impact);
-                    let _ = self.dispatch_contact_event(engine_vfx::ContactEvent {
-                        pos,
-                        normal: [0.0, 1.0, 0.0],
-                        surface_a: sa.clone(),
-                        surface_b: sb.clone(),
-                        kind,
-                        impulse: 7.5,
-                        entity_a: target_eid.map(|id| id.0),
-                        entity_b: None,
-                        player_index: Some(0),
-                    });
+                        .and_then(engine_contact::ContactKind::parse)
+                        .unwrap_or(engine_contact::ContactKind::Impact);
+                    let mut cues = Vec::new();
+                    let _ = self.dispatch_contact_event_in_world(
+                        world,
+                        sim_time,
+                        engine_contact::ContactEvent {
+                            pos,
+                            normal: [0.0, 1.0, 0.0],
+                            surface_a: sa.clone(),
+                            surface_b: sb.clone(),
+                            kind,
+                            impulse: 7.5,
+                            entity_a: target_eid.map(|id| id.0),
+                            entity_b: None,
+                            player_index: Some(0),
+                            ..Default::default()
+                        },
+                        0,
+                        &mut cues,
+                    );
+                    for cue in &cues {
+                        crate::audio::dispatch_gameplay_cue_audio(
+                            world,
+                            &mut self.audio,
+                            cue,
+                            &self.project.manifest.audio.cue_routing,
+                        );
+                    }
                 }
                 self.cinematics_events.push(CinematicsEventRecord {
                     sim_time,

@@ -1753,10 +1753,8 @@ pub(crate) fn attach_sdk_apis(
             lua.create_function(|lua, (eid, bone_name): (u64, String)| -> LuaResult<Value> {
                 let pos_opt = lua.app_data_ref::<RefCell<FrameBridge>>().and_then(|b| {
                     let br = b.borrow();
-                    let sk = br.skeletons.get(&EntityId(eid))?;
-                    let idx = sk.rig.bones.iter().position(|bn| bn.name == bone_name)?;
-                    sk.world_bones
-                        .get(idx)
+                    let sk = br.skeleton_views.get(&EntityId(eid))?;
+                    sk.bone_world_matrix(&bone_name)
                         .map(|m| m.transform_point3(Vec3::ZERO).to_array())
                 });
                 match pos_opt {
@@ -1766,30 +1764,225 @@ pub(crate) fn attach_sdk_apis(
             })?,
         )?;
         anim_api.set(
+            "get_bone_transform",
+            lua.create_function(|lua, (eid, bone_name): (u64, String)| -> LuaResult<Value> {
+                let mat_opt = lua.app_data_ref::<RefCell<FrameBridge>>().and_then(|b| {
+                    let br = b.borrow();
+                    br.skeleton_views
+                        .get(&EntityId(eid))?
+                        .bone_world_matrix(&bone_name)
+                });
+                let Some(m) = mat_opt else {
+                    return Ok(Value::Nil);
+                };
+                let pos = m.transform_point3(Vec3::ZERO).to_array();
+                let rot_q = if m.determinant().abs() > 1e-8 && m.is_finite() {
+                    let (_s, q, _t) = m.to_scale_rotation_translation();
+                    if q.is_finite() && q.length_squared() > 1e-8 {
+                        q.normalize()
+                    } else {
+                        glam::Quat::IDENTITY
+                    }
+                } else {
+                    glam::Quat::IDENTITY
+                };
+                let (yaw, pitch, roll) = rot_q.to_euler(glam::EulerRot::YXZ);
+                let rot_deg = [pitch.to_degrees(), yaw.to_degrees(), roll.to_degrees()];
+                let forward = (rot_q * -Vec3::Z).normalize_or_zero().to_array();
+                let up = (rot_q * Vec3::Y).normalize_or_zero().to_array();
+                let tbl = lua.create_table()?;
+                tbl.set("pos", vec3_to_table(lua, pos)?)?;
+                tbl.set("rot_deg", vec3_to_table(lua, rot_deg)?)?;
+                tbl.set("forward", vec3_to_table(lua, forward)?)?;
+                tbl.set("up", vec3_to_table(lua, up)?)?;
+                Ok(Value::Table(tbl))
+            })?,
+        )?;
+        anim_api.set(
+            "list_bones",
+            lua.create_function(|lua, eid: u64| -> LuaResult<Table> {
+                let tbl = lua.create_table()?;
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    if let Some(sk) = b.borrow().skeleton_views.get(&EntityId(eid)) {
+                        for (i, name) in sk.bone_names.iter().enumerate() {
+                            tbl.set(i + 1, name.as_str())?;
+                        }
+                    }
+                }
+                Ok(tbl)
+            })?,
+        )?;
+        anim_api.set(
+            "set_bone_pose",
+            lua.create_function(
+                |lua, (eid, bone, pose_tbl): (u64, String, Table)| -> LuaResult<bool> {
+                    if bone.trim().is_empty() {
+                        return Ok(false);
+                    }
+                    let parsed = parse_bone_pose_table(&pose_tbl, engine_anim::PoseOverrideMode::Replace);
+                    match parsed {
+                        Ok((pos, rot_deg, scale, mode, weight)) => {
+                            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                                b.borrow_mut().commands.push(ScriptCommand::AnimSetBonePose {
+                                    entity: EntityId(eid),
+                                    bone,
+                                    pos,
+                                    rot_deg,
+                                    scale,
+                                    mode,
+                                    weight,
+                                });
+                            }
+                            Ok(true)
+                        }
+                        Err(reason) => {
+                            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                                let mut br = b.borrow_mut();
+                                let src = br.current_source_label.clone();
+                                br.logs.push(crate::commands::ScriptLogEntry {
+                                    level: crate::commands::ScriptLogLevel::Warn,
+                                    source: src,
+                                    message: format!("ctx.anim.set_bone_pose('{bone}') rejected: {reason}"),
+                                });
+                            }
+                            Ok(false)
+                        }
+                    }
+                },
+            )?,
+        )?;
+        anim_api.set(
+            "set_pose_batch",
+            lua.create_function(
+                |lua, (eid, poses_tbl, default_mode_opt): (u64, Table, Option<String>)| -> LuaResult<bool> {
+                    let default_mode = parse_pose_mode_opt(default_mode_opt.as_deref())
+                        .unwrap_or(engine_anim::PoseOverrideMode::Replace);
+                    let mut entries = Vec::new();
+                    let mut reject_reason: Option<String> = None;
+
+                    for pair in poses_tbl.pairs::<Value, Value>() {
+                        let Ok((k, v)) = pair else {
+                            reject_reason = Some("failed reading pose batch table entry".into());
+                            break;
+                        };
+                        if entries.len() >= crate::commands::MAX_POSE_BATCH_BONES {
+                            reject_reason = Some(format!(
+                                "batch exceeds MAX_POSE_BATCH_BONES ({})",
+                                crate::commands::MAX_POSE_BATCH_BONES
+                            ));
+                            break;
+                        }
+                        let Value::Table(entry_tbl) = v else {
+                            reject_reason = Some("pose batch entry must be a table".into());
+                            break;
+                        };
+                        let bone = match k {
+                            Value::String(s) => s.to_str().map(|x| x.to_string()).unwrap_or_default(),
+                            Value::Integer(_) | Value::Number(_) => {
+                                entry_tbl.get::<String>("bone").unwrap_or_default()
+                            }
+                            _ => String::new(),
+                        };
+                        if bone.trim().is_empty() {
+                            reject_reason = Some("pose batch entry missing bone name".into());
+                            break;
+                        }
+                        match parse_bone_pose_table(&entry_tbl, default_mode) {
+                            Ok((pos, rot_deg, scale, mode, weight)) => {
+                                entries.push(crate::commands::BonePoseBatchEntry {
+                                    bone,
+                                    pos,
+                                    rot_deg,
+                                    scale,
+                                    mode,
+                                    weight,
+                                });
+                            }
+                            Err(err) => {
+                                reject_reason = Some(format!("bone '{bone}': {err}"));
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(reason) = reject_reason {
+                        if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                            let mut br = b.borrow_mut();
+                            let src = br.current_source_label.clone();
+                            br.logs.push(crate::commands::ScriptLogEntry {
+                                level: crate::commands::ScriptLogLevel::Warn,
+                                source: src,
+                                message: format!("ctx.anim.set_pose_batch rejected atomically: {reason}"),
+                            });
+                        }
+                        return Ok(false);
+                    }
+
+                    if !entries.is_empty() {
+                        if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                            b.borrow_mut().commands.push(ScriptCommand::AnimSetPoseBatch {
+                                entity: EntityId(eid),
+                                entries,
+                            });
+                        }
+                    }
+                    Ok(true)
+                },
+            )?,
+        )?;
+        anim_api.set(
+            "clear_bone_pose",
+            lua.create_function(
+                |lua, (eid, bone_opt): (u64, Option<String>)| -> LuaResult<()> {
+                    let bone = bone_opt.filter(|s| !s.trim().is_empty());
+                    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                        b.borrow_mut().commands.push(ScriptCommand::AnimClearBonePose {
+                            entity: EntityId(eid),
+                            bone,
+                        });
+                    }
+                    Ok(())
+                },
+            )?,
+        )?;
+        anim_api.set(
+            "set_aim_target",
+            lua.create_function(
+                |lua,
+                 (eid, aim_name, pos_val, weight_opt, enabled_opt): (
+                    u64,
+                    String,
+                    Value,
+                    Option<f32>,
+                    Option<bool>,
+                )|
+                 -> LuaResult<()> {
+                    let Some(target_world) = parse_vec3_value(pos_val) else {
+                        return Ok(());
+                    };
+                    let weight = weight_opt
+                        .filter(|w| w.is_finite())
+                        .map(|w| w.clamp(0.0, 1.0));
+                    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                        b.borrow_mut().commands.push(ScriptCommand::AnimSetAimTarget {
+                            entity: EntityId(eid),
+                            aim_name,
+                            target_world,
+                            weight,
+                            enabled: enabled_opt,
+                        });
+                    }
+                    Ok(())
+                },
+            )?,
+        )?;
+        anim_api.set(
             "get_socket_pos",
             lua.create_function(|lua, (eid, socket_name): (u64, String)| -> LuaResult<Value> {
                 let pos_opt = lua.app_data_ref::<RefCell<FrameBridge>>().and_then(|b| {
                     let br = b.borrow();
-                    let sk = br.skeletons.get(&EntityId(eid))?;
-                    if let Some(sock) = sk.rig.sockets.iter().find(|s| s.name == socket_name) {
-                        let bidx = sk
-                            .rig
-                            .bones
-                            .iter()
-                            .position(|bn| bn.name == sock.bone_name)
-                            .unwrap_or(0);
-                        let bone_m = sk
-                            .world_bones
-                            .get(bidx)
-                            .copied()
-                            .unwrap_or(Mat4::IDENTITY);
-                        let local = Mat4::from_translation(Vec3::from(sock.local_pos));
-                        return Some((bone_m * local).transform_point3(Vec3::ZERO).to_array());
-                    }
-                    let idx = sk.rig.bones.iter().position(|bn| bn.name == socket_name)?;
-                    sk.world_bones
-                        .get(idx)
-                        .map(|m| m.transform_point3(Vec3::ZERO).to_array())
+                    let sk = br.skeleton_views.get(&EntityId(eid))?;
+                    sk.socket_world_pos(&socket_name)
                 });
                 match pos_opt {
                     Some(p) => Ok(Value::Table(vec3_to_table(lua, p)?)),
@@ -2255,49 +2448,354 @@ fn attach_vfx_and_contact_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
     contact_api.set(
         "emit",
         lua.create_function(|lua, opts: Table| -> LuaResult<()> {
-            let pos = opts
-                .get::<Value>("pos")
-                .ok()
-                .and_then(parse_vec3_value)
-                .unwrap_or([0.0; 3]);
-            let normal = opts
-                .get::<Value>("normal")
-                .ok()
-                .and_then(parse_vec3_value)
-                .unwrap_or([0.0, 1.0, 0.0]);
-            let surface_a = opts.get::<String>("surface_a").unwrap_or_default();
-            let surface_b = opts.get::<String>("surface_b").unwrap_or_default();
-            let kind = opts
-                .get::<String>("kind")
-                .ok()
-                .and_then(|s| engine_vfx::ContactKind::parse(&s))
-                .unwrap_or(engine_vfx::ContactKind::Impact);
-            let impulse = opts.get::<f32>("impulse").unwrap_or(5.0);
-            let explicit_entity_a = opts.get::<u64>("entity_a").ok();
-            let entity_b = opts.get::<u64>("entity_b").ok();
-            let player_index = opts.get::<u8>("player_index").ok();
+            let Some(mut ev) = parse_contact_event_table(&opts) else {
+                return Ok(());
+            };
             if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                 let mut br = b.borrow_mut();
-                let entity_a = explicit_entity_a.or(Some(br.current_owner.0));
-                br.commands.push(ScriptCommand::VfxAction(
-                    ScriptVfxAction::EmitContact(engine_vfx::ContactEvent {
-                        pos,
-                        normal,
-                        surface_a,
-                        surface_b,
-                        kind,
-                        impulse,
-                        entity_a,
-                        entity_b,
-                        player_index,
-                    }),
+                if ev.entity_a.is_none() {
+                    ev.entity_a = Some(br.current_owner.0);
+                }
+                br.commands.push(ScriptCommand::ContactAction(
+                    crate::commands::ScriptContactAction::Emit {
+                        event: ev,
+                        chain_depth: 0,
+                    },
                 ));
             }
             Ok(())
         })?,
     )?;
+    contact_api.set(
+        "resolve_surface",
+        lua.create_function(
+            |lua, (pos_v, entity_opt): (Value, Option<u64>)| -> LuaResult<String> {
+                let Some(pos) = parse_vec3_value(pos_v) else {
+                    return Ok("stone".into());
+                };
+                let res = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| {
+                        b.borrow()
+                            .resolve_surface_material(Vec3::from(pos), entity_opt.map(EntityId))
+                    })
+                    .unwrap_or_else(|| "stone".into());
+                Ok(res)
+            },
+        )?,
+    )?;
+    contact_api.set(
+        "preview",
+        lua.create_function(|lua, opts: Table| -> LuaResult<Value> {
+            let Some(mut ev) = parse_contact_event_table(&opts) else {
+                return Ok(Value::Nil);
+            };
+            let plan_opt = lua.app_data_ref::<RefCell<FrameBridge>>().and_then(|b| {
+                let br = b.borrow();
+                if ev.entity_a.is_none() {
+                    ev.entity_a = Some(br.current_owner.0);
+                }
+                if ev.surface_a.trim().is_empty() {
+                    ev.surface_a = br.resolve_surface_material(
+                        Vec3::from(ev.pos),
+                        ev.entity_a.map(EntityId),
+                    );
+                }
+                if ev.surface_b.trim().is_empty() {
+                    ev.surface_b = br.resolve_surface_material(
+                        Vec3::from(ev.pos),
+                        ev.entity_b.map(EntityId),
+                    );
+                }
+                if let Some(ref reg) = br.contact_registry {
+                    reg.resolve(&ev)
+                } else {
+                    engine_contact::ContactMatrixRegistry::new_with_defaults().resolve(&ev)
+                }
+            });
+            let Some(plan) = plan_opt else {
+                return Ok(Value::Nil);
+            };
+            let tbl = lua.create_table()?;
+            tbl.set("matched_layer", plan.matched_layer.as_str())?;
+            tbl.set("matched_rule_index", plan.matched_rule_index)?;
+            tbl.set("surface_a", plan.surface_a.as_str())?;
+            tbl.set("surface_b", plan.surface_b.as_str())?;
+            tbl.set("kind", plan.kind.as_str())?;
+            tbl.set("intensity", plan.intensity)?;
+            if let Some(ref r) = plan.vfx_recipe {
+                tbl.set("vfx_recipe", r.as_str())?;
+            }
+            if let Some(ref ae) = plan.audio_event {
+                tbl.set("audio_event", ae.as_str())?;
+            }
+            tbl.set("surface_switch_group", plan.surface_switch_group.as_str())?;
+            tbl.set("surface_switch_state", plan.surface_switch_state.as_str())?;
+            if let Some(r) = plan.rumble {
+                let rt = lua.create_table()?;
+                rt.set(1, r[0])?;
+                rt.set(2, r[1])?;
+                rt.set(3, r[2])?;
+                tbl.set("rumble", rt)?;
+            }
+            if let Some(ref cue) = plan.gameplay_cue {
+                tbl.set("gameplay_cue", cue.as_str())?;
+            }
+            tbl.set("has_contact_mark", plan.contact_mark.is_some())?;
+            if !plan.custom_params.is_empty() {
+                let pt = lua.create_table()?;
+                for (k, v) in &plan.custom_params {
+                    pt.set(k.as_str(), *v)?;
+                }
+                tbl.set("custom_params", pt)?;
+            }
+            if !plan.tags.is_empty() {
+                let tt = lua.create_table()?;
+                for (i, t) in plan.tags.iter().enumerate() {
+                    tt.set(i + 1, t.as_str())?;
+                }
+                tbl.set("tags", tt)?;
+            }
+            Ok(Value::Table(tbl))
+        })?,
+    )?;
+    contact_api.set(
+        "mount_matrix",
+        lua.create_function(
+            |lua, (layer, uri_or_tbl, priority_opt): (String, Value, Option<i32>)| -> LuaResult<()> {
+                if layer.trim().is_empty() {
+                    return Ok(());
+                }
+                let priority = priority_opt.unwrap_or(engine_contact::PRIORITY_RUNTIME);
+                match uri_or_tbl {
+                    Value::String(s) => {
+                        let uri = s.to_str()?.to_string();
+                        if !uri.trim().is_empty() {
+                            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                                b.borrow_mut().commands.push(ScriptCommand::ContactAction(
+                                    crate::commands::ScriptContactAction::MountMatrixUri {
+                                        layer,
+                                        uri,
+                                        priority,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    Value::Table(_) => {
+                        match lua.from_value::<engine_contact::ContactMatrixAsset>(uri_or_tbl) {
+                            Ok(asset) => {
+                                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                                    b.borrow_mut().commands.push(ScriptCommand::ContactAction(
+                                        crate::commands::ScriptContactAction::MountMatrixAsset {
+                                            layer,
+                                            asset,
+                                            priority,
+                                        },
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                                    let mut br = b.borrow_mut();
+                                    let src = br.current_source_label.clone();
+                                    br.logs.push(crate::commands::ScriptLogEntry {
+                                        level: crate::commands::ScriptLogLevel::Warn,
+                                        source: src,
+                                        message: format!("ctx.contact.mount_matrix('{layer}') invalid asset table: {err}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    contact_api.set(
+        "unmount_matrix",
+        lua.create_function(|lua, layer: String| -> LuaResult<()> {
+            if !layer.trim().is_empty() {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::ContactAction(
+                        crate::commands::ScriptContactAction::UnmountMatrix { layer },
+                    ));
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    contact_api.set(
+        "set_rule",
+        lua.create_function(
+            |lua, (layer, rule_val, priority_opt): (String, Value, Option<i32>)| -> LuaResult<()> {
+                if layer.trim().is_empty() {
+                    return Ok(());
+                }
+                let priority = priority_opt.unwrap_or(engine_contact::PRIORITY_RUNTIME);
+                match lua.from_value::<engine_contact::ContactRule>(rule_val) {
+                    Ok(rule) => {
+                        if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                            b.borrow_mut().commands.push(ScriptCommand::ContactAction(
+                                crate::commands::ScriptContactAction::SetRule {
+                                    layer,
+                                    rule,
+                                    priority,
+                                },
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                            let mut br = b.borrow_mut();
+                            let src = br.current_source_label.clone();
+                            br.logs.push(crate::commands::ScriptLogEntry {
+                                level: crate::commands::ScriptLogLevel::Warn,
+                                source: src,
+                                message: format!("ctx.contact.set_rule('{layer}') invalid rule table: {err}"),
+                            });
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    contact_api.set(
+        "set_surface_parent",
+        lua.create_function(
+            |lua, (layer, child, parent, priority_opt): (String, String, String, Option<i32>)| -> LuaResult<()> {
+                if layer.trim().is_empty() || child.trim().is_empty() || parent.trim().is_empty() {
+                    return Ok(());
+                }
+                let priority = priority_opt.unwrap_or(engine_contact::PRIORITY_RUNTIME);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::ContactAction(
+                        crate::commands::ScriptContactAction::SetSurfaceParent {
+                            layer,
+                            child,
+                            parent,
+                            priority,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
     ctx.set("contact", contact_api)?;
     Ok(())
+}
+
+fn parse_pose_mode_opt(s: Option<&str>) -> Option<engine_anim::PoseOverrideMode> {
+    match s?.trim().to_ascii_lowercase().as_str() {
+        "additive" | "add" => Some(engine_anim::PoseOverrideMode::Additive),
+        "replace" | "override" => Some(engine_anim::PoseOverrideMode::Replace),
+        _ => None,
+    }
+}
+
+fn parse_bone_pose_table(
+    tbl: &Table,
+    default_mode: engine_anim::PoseOverrideMode,
+) -> Result<
+    (
+        Option<[f32; 3]>,
+        Option<[f32; 3]>,
+        Option<[f32; 3]>,
+        engine_anim::PoseOverrideMode,
+        f32,
+    ),
+    String,
+> {
+    let parse_opt_vec3 = |key: &str| -> Result<Option<[f32; 3]>, String> {
+        match tbl.get::<Value>(key) {
+            Ok(Value::Nil) | Err(_) => Ok(None),
+            Ok(v) => parse_vec3_value(v)
+                .map(Some)
+                .ok_or_else(|| format!("invalid or non-finite vec3 for '{key}'")),
+        }
+    };
+    let pos = parse_opt_vec3("pos")?;
+    let rot_deg = match parse_opt_vec3("rot_deg")? {
+        Some(r) => Some(r),
+        None => parse_opt_vec3("rot")?,
+    };
+    let scale = parse_opt_vec3("scale")?;
+    let mode = match tbl.get::<Value>("mode") {
+        Ok(Value::String(s)) => parse_pose_mode_opt(s.to_str().ok().as_deref())
+            .ok_or_else(|| "invalid pose mode (expected 'replace' or 'additive')".to_string())?,
+        Ok(Value::Nil) | Err(_) => default_mode,
+        _ => return Err("pose 'mode' must be a string".into()),
+    };
+    let weight = match tbl.get::<Value>("weight") {
+        Ok(Value::Number(n)) => {
+            let f = n as f32;
+            if !f.is_finite() {
+                return Err("non-finite pose 'weight'".into());
+            }
+            f.clamp(0.0, 1.0)
+        }
+        Ok(Value::Integer(n)) => (n as f32).clamp(0.0, 1.0),
+        Ok(Value::Nil) | Err(_) => 1.0,
+        _ => return Err("pose 'weight' must be a number".into()),
+    };
+    Ok((pos, rot_deg, scale, mode, weight))
+}
+
+fn parse_contact_event_table(opts: &Table) -> Option<engine_contact::ContactEvent> {
+    let pos = match opts.get::<Value>("pos") {
+        Ok(Value::Nil) | Err(_) => [0.0; 3],
+        Ok(v) => parse_vec3_value(v)?,
+    };
+    let normal = match opts.get::<Value>("normal") {
+        Ok(Value::Nil) | Err(_) => [0.0, 1.0, 0.0],
+        Ok(v) => parse_vec3_value(v)?,
+    };
+    let surface_a = opts.get::<String>("surface_a").unwrap_or_default();
+    let surface_b = opts.get::<String>("surface_b").unwrap_or_default();
+    let kind = opts
+        .get::<String>("kind")
+        .ok()
+        .and_then(|s| engine_contact::ContactKind::parse(&s))
+        .unwrap_or(engine_contact::ContactKind::Impact);
+    let impulse = opts
+        .get::<f32>("impulse")
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(5.0);
+    let entity_a = opts.get::<u64>("entity_a").ok();
+    let entity_b = opts.get::<u64>("entity_b").ok();
+    let player_index = opts.get::<u8>("player_index").ok();
+    let tangent = opts
+        .get::<Value>("tangent")
+        .ok()
+        .and_then(parse_vec3_value);
+    let speed = opts.get::<f32>("speed").ok().filter(|v| v.is_finite());
+    let mut tags = Vec::new();
+    if let Ok(t_tbl) = opts.get::<Table>("tags") {
+        for s in t_tbl.sequence_values::<String>().flatten() {
+            if !s.trim().is_empty() {
+                tags.push(s);
+            }
+        }
+    }
+    Some(engine_contact::ContactEvent {
+        pos,
+        normal,
+        surface_a,
+        surface_b,
+        kind,
+        impulse,
+        entity_a,
+        entity_b,
+        player_index,
+        tangent,
+        speed,
+        tags,
+    })
 }
 
 fn parse_vec3_value(v: Value) -> Option<[f32; 3]> {

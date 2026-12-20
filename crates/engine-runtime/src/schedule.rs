@@ -481,7 +481,15 @@ impl EngineSchedule {
         }
     }
 
-    /// Execute world-level GPU producer stages (`Animation -> Cinematics/VFX -> Physics`) into `encoder`.
+    /// Execute world-level GPU producer stages (`AnimationCPU -> Cinematics/VFX Overlay -> GPU Deformation -> Physics`)
+    /// into `encoder`.
+    ///
+    /// Ordering contract:
+    /// - Stage 3a (CPU Animation) runs BEFORE Stage 3b (VFX/Overlay) so socketed `RibbonTrailComp` &
+    ///   `VfxEmitterComp` observe exact post-animation `GlobalTransform`s.
+    /// - Stage 3b (VFX/Overlay upload) completes ALL `GpuSplatPool` splat & instance reallocations BEFORE
+    ///   Stage 3c encodes GPU skinning/deformation compute passes into `encoder`, preventing orphaned writes
+    ///   into pre-growth GPU buffers!
     pub(crate) fn run_pre_render_world_stages(
         &mut self,
         host: &mut EngineHost,
@@ -489,16 +497,20 @@ impl EngineSchedule {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
     ) {
-        // Stage 3: AnimationStage — evaluate skeletal clips, state machines, IK/Springs, bound/socketed
-        // child transforms, MPM kinematic colliders, AnimNotifies, and GPU continuous splat skinning!
-        let anim_ran = host.run_animation_stage(device, queue, encoder);
-        if anim_ran {
-            self.metrics.animation_runs = self.metrics.animation_runs.saturating_add(1);
-        }
+        // Stage 3a: CPU Animation — skeletal clips, state machines, Procedural overrides, IK/Aim/Springs,
+        // bound/socketed transforms, MPM kinematic colliders, AnimNotifies, and CPU bone palette updates.
+        let anim_cpu_ran = host.step_animation_cpu_stage(device, queue);
 
         // Stage 3b: Cinematics & VFX Runtime — advance Sequencers, CameraBrain, VfxSimulator,
-        // bouncing micro-debris, 3D lightning bolts, and upload unified GPU Live Overlay!
+        // bouncing micro-debris, 3D lightning bolts, and upload unified GPU Live Overlay (all pool growth happens here!).
         host.run_cinematics_and_vfx_stage(device, queue);
+
+        // Stage 3c: GPU Live Deformation — rest->live copy, GPU splat skinning, terrain trails,
+        // chemistry surface, wind foliage, semantic motion, and Play-mode incremental paint overlay.
+        let anim_gpu_ran = host.encode_gpu_deformation_stage(device, queue, encoder);
+        if anim_cpu_ran || anim_gpu_ran {
+            self.metrics.animation_runs = self.metrics.animation_runs.saturating_add(1);
+        }
 
         // Stage 7: PhysicsStage — unified WGSL MLS-MPM / Rigid / Cloth substeps
         let stepped = host.encode_physics_stage(device, queue, encoder);

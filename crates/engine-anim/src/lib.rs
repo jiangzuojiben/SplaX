@@ -17,8 +17,8 @@ pub use machine::{
 };
 pub use player::{AnimInspectSnapshot, AnimPlayerComp, AnimTickOutput, LayerSnapshot};
 pub use skeleton::{
-    BoneDef, BonePose, BoneSocketComp, SkeletonComp, SkeletonRig, SocketDef, WeightZone,
-    euler_deg_to_quat, quat_to_euler_deg,
+    BoneDef, BonePose, BonePoseOverride, BoneSocketComp, PoseOverrideMode, SkeletonComp,
+    SkeletonRig, SkinMode, SocketDef, WeightZone, euler_deg_to_quat, quat_to_euler_deg,
 };
 pub use spring::{SpringBoneParams, SpringBoneRuntime, SquashStretchFx, step_spring_bones};
 
@@ -572,5 +572,170 @@ mod tests {
         ov[0].scale = Vec3::new(0.5, 2.0, 1.0);
         let blended = blend_poses(&base, &ov, &zero_rig, &[true; 6], LayerBlendMode::Additive, 1.0);
         assert!(blended[0].scale.is_finite());
+    }
+
+    #[test]
+    fn procedural_pipeline_without_player_runs_overrides_squash_ik_aim_and_spring() {
+        let rig = sample_humanoid_rig();
+        let mut skel = SkeletonComp::new_skinned_dqs(rig);
+        assert_eq!(skel.skin_mode, SkinMode::Dqs);
+        skel.ik_targets.push(TwoBoneIkTarget {
+            name: "HandIK".into(),
+            root_bone: "RightArm".into(),
+            mid_bone: "RightForearm".into(),
+            end_bone: "RightHand".into(),
+            target_world: [0.55, 1.35, 0.25],
+            pole_world: Some([0.4, 1.2, -0.5]),
+            weight: 1.0,
+            enabled: true,
+        });
+        skel.aim_constraints.push(AimConstraint {
+            name: "TorsoAim".into(),
+            bone_name: "Torso".into(),
+            target_world: [1.0, 1.2, 2.0],
+            aim_axis: [0.0, 0.0, 1.0],
+            up_axis: [0.0, 1.0, 0.0],
+            weight: 0.5,
+            max_angle_deg: 60.0,
+            enabled: true,
+        });
+
+        // Procedural Replace on Pelvis + Additive rotation on Torso + SquashStretch
+        assert!(skel.set_bone_pose_override_by_name(
+            "Pelvis",
+            BonePoseOverride {
+                pos: Some(Vec3::new(0.0, 1.0, 0.0)),
+                rot: None,
+                scale: None,
+                mode: PoseOverrideMode::Replace,
+                weight: 1.0,
+            }
+        ));
+        skel.trigger_squash_stretch(0.7, 0.4);
+
+        // Advance several ticks moving root to build up Cape spring deflection
+        for i in 0..8 {
+            let root = Mat4::from_translation(Vec3::new(i as f32 * 0.25, 0.0, 0.0));
+            skel.evaluate_procedural_pose(root, 1.0 / 60.0, true);
+        }
+        let cape_idx = skel.resolve_bone_index("Cape").unwrap();
+        let cape_rot_after_move = skel.local_poses[cape_idx].rot;
+        let squash_scale_after_move = skel.local_poses[0].scale;
+        assert!(
+            cape_rot_after_move.angle_between(glam::Quat::IDENTITY) > 0.02,
+            "Spring cape must deflect under procedural root motion without AnimPlayerComp"
+        );
+        assert!(
+            (squash_scale_after_move.y - 1.0).abs() > 0.01,
+            "SquashStretch must apply on procedural rig without AnimPlayerComp"
+        );
+
+        // Re-evaluate at dt = 0.0 after editing another bone (Pelvis): MUST preserve Cape spring & Squash!
+        let last_root = Mat4::from_translation(Vec3::new(7.0 * 0.25, 0.0, 0.0));
+        skel.set_bone_pose_override_by_name(
+            "Pelvis",
+            BonePoseOverride {
+                pos: Some(Vec3::new(0.0, 1.05, 0.0)),
+                ..Default::default()
+            },
+        );
+        skel.evaluate_procedural_pose(last_root, 0.0, true);
+        assert!(
+            skel.local_poses[cape_idx]
+                .rot
+                .angle_between(glam::Quat::IDENTITY)
+                > 0.02,
+            "dt = 0.0 procedural re-evaluation must preserve active spring deflection"
+        );
+        assert!(
+            (skel.local_poses[0].scale.y - squash_scale_after_move.y).abs() < 1e-4,
+            "dt = 0.0 procedural re-evaluation must preserve active squash scale without advancing timer"
+        );
+    }
+
+    #[test]
+    fn paused_and_zero_dt_replay_preserves_spring_squash_and_avoids_duplicate_notifies() {
+        let rig = sample_humanoid_rig();
+        let mut skel = SkeletonComp {
+            rig: rig.clone(),
+            ..Default::default()
+        };
+        let clip = AnimClip {
+            name: "Walk".into(),
+            duration: 1.0,
+            looping: true,
+            quantize_fps: None,
+            tracks: vec![BoneTrack {
+                bone_name: "Pelvis".into(),
+                keyframes: vec![
+                    Keyframe::pos(0.0, [0.0, 0.8, 0.0], Easing::Linear),
+                    Keyframe::pos(1.0, [2.0, 0.8, 0.0], Easing::Linear),
+                ],
+            }],
+            notifies: vec![AnimNotifyEvent {
+                time: 0.05,
+                tag: "Footstep".into(),
+                kind: AnimNotifyKind::GameplayEvent,
+                magnitude: 1.0,
+                payload: serde_json::Value::Null,
+            }],
+        };
+        let mut player = AnimPlayerComp {
+            clips: vec![clip],
+            default_clip: Some("Walk".into()),
+            quantize_fps: None,
+            ..Default::default()
+        };
+        player.trigger_squash_stretch(0.75, 0.5);
+
+        let mut total_notifies = 0usize;
+        for i in 0..6 {
+            let root = Mat4::from_translation(Vec3::new(i as f32 * 0.3, 0.0, 0.0));
+            let out = player.evaluate_tick(&mut skel, root, 1.0 / 60.0);
+            total_notifies += out.fired_notifies.len();
+        }
+        assert_eq!(total_notifies, 1, "Footstep notify should fire once at t=0.05");
+        let cape_idx = skel.resolve_bone_index("Cape").unwrap();
+        let cape_rot_moving = skel.local_poses[cape_idx].rot;
+        let squash_y_moving = skel.local_poses[0].scale.y;
+        assert!(cape_rot_moving.angle_between(glam::Quat::IDENTITY) > 0.02);
+
+        // Pause player and evaluate with dt > 0 AND with dt == 0 + parent move
+        player.playing = false;
+        let out_paused = player.evaluate_tick(
+            &mut skel,
+            Mat4::from_translation(Vec3::new(1.5, 0.0, 0.0)),
+            1.0 / 60.0,
+        );
+        assert!(out_paused.fired_notifies.is_empty());
+        assert!(skel.local_poses[cape_idx].rot.angle_between(glam::Quat::IDENTITY) > 0.02);
+        assert!((skel.local_poses[0].scale.y - squash_y_moving).abs() < 1e-4);
+
+        let out_zero = player.evaluate_tick(
+            &mut skel,
+            Mat4::from_translation(Vec3::new(1.5, 0.0, 0.0)),
+            0.0,
+        );
+        assert!(out_zero.fired_notifies.is_empty());
+        assert!(skel.local_poses[cape_idx].rot.angle_between(glam::Quat::IDENTITY) > 0.02);
+        assert!((skel.local_poses[0].scale.y - squash_y_moving).abs() < 1e-4);
+    }
+
+    #[test]
+    fn skin_mode_legacy_ron_defaults_to_lbs_and_dqs_roundtrips() {
+        let legacy_json = r#"{"rig":{"name":"Legacy","bones":[]},"skinned":true}"#;
+        let legacy: SkeletonComp = serde_json::from_str(legacy_json).expect("legacy SkeletonComp");
+        assert_eq!(legacy.skin_mode, SkinMode::Lbs);
+        let reser = serde_json::to_string(&legacy).expect("serialize legacy");
+        assert!(
+            !reser.contains("skin_mode"),
+            "Default LBS skin_mode should be omitted from serialized output"
+        );
+
+        let dqs = SkeletonComp::new_skinned_dqs(sample_humanoid_rig());
+        let dqs_json = serde_json::to_string(&dqs).expect("serialize dqs");
+        assert!(dqs_json.contains("\"skin_mode\":\"dqs\""));
+        let back: SkeletonComp = serde_json::from_str(&dqs_json).expect("deserialize dqs");
+        assert_eq!(back.skin_mode, SkinMode::Dqs);
     }
 }

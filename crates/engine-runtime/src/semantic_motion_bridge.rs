@@ -36,6 +36,8 @@ impl EngineHost {
         explicit_rest_splats: Option<&[SplatGpu]>,
     ) {
         let is_playing = self.mode.is_playing();
+        let skin_slices = self.skinner.slices();
+        let mut any_handed_to_skinning = false;
         let mut bindings: Vec<SemanticMotionEntityBinding> = {
             let world = self.active_world();
             world
@@ -51,6 +53,22 @@ impl EngineHost {
                     }
                     let &inst_idx = self.entity_to_instance.get(&id)?;
                     let (splat_start, splat_count) = self.pool.base_instance_range(inst_idx)?;
+                    let splat_end = splat_start.saturating_add(splat_count);
+                    let owned_by_skin = skin_slices.iter().any(|sl| {
+                        let sl_end = sl.splat_offset.saturating_add(sl.splat_count);
+                        sl.entity_id == id.0
+                            || (splat_start < sl_end && sl.splat_offset < splat_end)
+                    });
+                    if owned_by_skin {
+                        any_handed_to_skinning = true;
+                        log::warn!(
+                            "[skinning] Entity #{} has both GPU-skinned SkeletonComp and SemanticMotionComp; GPU skinning owns splat range [{}..{}) (skipping semantic motion)",
+                            id.0,
+                            splat_start,
+                            splat_end
+                        );
+                        return None;
+                    }
                     Some(SemanticMotionEntityBinding {
                         entity_id: id.0,
                         model: gt.0,
@@ -64,7 +82,11 @@ impl EngineHost {
         bindings.sort_unstable_by_key(|b| b.entity_id);
 
         if bindings.is_empty() {
-            if self.gpu_semantic_motion.is_active() {
+            if any_handed_to_skinning {
+                // Handed over to GPU skinning: clear directly so semantic_motion never runs a
+                // post-skinning restore-to-rest pass over the skinned splat range!
+                self.gpu_semantic_motion.clear();
+            } else if self.gpu_semantic_motion.is_active() {
                 self.gpu_semantic_motion.deactivate();
             } else {
                 self.gpu_semantic_motion.clear();

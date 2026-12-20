@@ -1,4 +1,4 @@
-//! Open ECS components for VFX emitters (`vfx_emitter`) and physical surface tagging (`surface_material`).
+//! Open ECS component for VFX emitters (`vfx_emitter`).
 
 use crate::recipe::VfxRecipeAsset;
 use crate::system::{SimTarget, VfxParamValue, VfxSystemAsset};
@@ -83,24 +83,5 @@ impl VfxEmitterComp {
 
     pub fn reset_runtime(&mut self) {
         self.runtime_handle = None;
-    }
-}
-
-/// Optional physical surface material tag (`type_id = "surface_material"`) for colliders, triggers, and weapons.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SurfaceMaterialComp {
-    #[serde(default = "default_surface")]
-    pub material: String,
-}
-
-fn default_surface() -> String {
-    "stone".into()
-}
-
-impl Default for SurfaceMaterialComp {
-    fn default() -> Self {
-        Self {
-            material: default_surface(),
-        }
     }
 }

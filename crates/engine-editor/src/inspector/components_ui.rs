@@ -3701,6 +3701,7 @@ impl ComponentInspector for SkeletonInspector {
                     }],
                     ..Default::default()
                 },
+                skin_mode: engine_anim::SkinMode::Dqs,
                 ..Default::default()
             }))
     }
@@ -3732,9 +3733,40 @@ impl ComponentInspector for SkeletonInspector {
         ui.horizontal(|ui| {
             changed |= ui
                 .checkbox(&mut sk.skinned, "GPU Skinned Splats")
-                .on_hover_text("Enable continuous WGSL Linear Blend Skinning pass on this entity's splats")
+                .on_hover_text("Enable continuous WGSL GPU skinning pass on this entity's splats")
                 .changed();
             changed |= ui.checkbox(&mut sk.show_gizmos, "Show Gizmos").changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Skin Mode");
+            let cur_lbl = match sk.skin_mode {
+                engine_anim::SkinMode::Dqs => "DQS (Splat-Safe)",
+                engine_anim::SkinMode::Lbs => "LBS (Legacy)",
+            };
+            egui::ComboBox::from_id_salt(("skel_skin_mode", id.0))
+                .selected_text(cur_lbl)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(
+                            &mut sk.skin_mode,
+                            engine_anim::SkinMode::Dqs,
+                            "DQS (Splat-Safe)",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .selectable_value(
+                            &mut sk.skin_mode,
+                            engine_anim::SkinMode::Lbs,
+                            "LBS (Legacy)",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
         });
 
         ui.weak(format!(
@@ -9483,7 +9515,7 @@ impl ComponentInspector for SurfaceMaterialInspector {
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
         EntityPatch::default()
-            .with_set("surface_material", &engine_vfx::SurfaceMaterialComp::default())
+            .with_set("surface_material", &engine_contact::SurfaceMaterialComp::default())
     }
     fn remove(&self) -> EntityPatch {
         EntityPatch::default().with_remove("surface_material")
@@ -9496,7 +9528,7 @@ impl ComponentInspector for SurfaceMaterialInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut sm) = bp.get_comp::<engine_vfx::SurfaceMaterialComp>("surface_material") else {
+        let Some(mut sm) = bp.get_comp::<engine_contact::SurfaceMaterialComp>("surface_material") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;

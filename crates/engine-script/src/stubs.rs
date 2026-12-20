@@ -452,16 +452,44 @@ export type AudioApi = {
     get_bus_peak_db: (bus_name: string) -> number,
 }
 
+export type BonePoseInput = {
+    pos: Vec3?,
+    rot_deg: Vec3?,
+    rot: Vec3?,
+    scale: Vec3?,
+    mode: string?,
+    weight: number?,
+}
+
+export type BoneWorldTransform = {
+    pos: Vec3,
+    rot_deg: Vec3,
+    forward: Vec3,
+    up: Vec3,
+}
+
 export type AnimApi = {
     play: (entity: EntityId, clip_or_state: string, crossfade: number?) -> (),
     play_layer: (entity: EntityId, layer_name: string, clip_name: string, opts: { [string]: any }?) -> (),
     stop_layer: (entity: EntityId, layer_name: string) -> (),
     set_param: (entity: EntityId, name: string, value: number | boolean) -> (),
+    set_float: (name: string, value: number, entity: EntityId?) -> (),
+    set_bool: (name: string, value: boolean, entity: EntityId?) -> (),
+    set_int: (name: string, value: number, entity: EntityId?) -> (),
+    set_trigger: (name: string, entity: EntityId?) -> (),
     set_ik_target: (entity: EntityId, ik_name: string, world_pos: Vec3, weight: number?, enabled: boolean?) -> (),
-    set_quantize_fps: (entity: EntityId, fps: number?) -> (),
-    squash_stretch: (entity: EntityId, scale_y: number, duration: number?) -> (),
+    set_aim_target: (entity: EntityId, aim_name: string, world_pos: Vec3, weight: number?, enabled: boolean?) -> (),
+    set_quantize_fps: (fps: number?, entity: EntityId?) -> (),
+    squash_stretch: (scale_y: number, duration: number?, entity: EntityId?) -> (),
+    set_bone_pose: (entity: EntityId, bone_name: string, pose: BonePoseInput) -> boolean,
+    set_pose_batch: (entity: EntityId, poses: { [string]: BonePoseInput }, default_mode: string?) -> boolean,
+    clear_bone_pose: (entity: EntityId, bone_name: string?) -> (),
     get_bone_pos: (entity: EntityId, bone_name: string) -> Vec3?,
+    get_bone_transform: (entity: EntityId, bone_name: string) -> BoneWorldTransform?,
+    list_bones: (entity: EntityId) -> { string },
     get_socket_pos: (entity: EntityId, socket_name: string) -> Vec3?,
+    get_state: (entity: EntityId?) -> string?,
+    get_time: (entity: EntityId?) -> number?,
     attach_to_socket: (entity: EntityId, target_skeleton: EntityId, socket_name: string) -> (),
     detach_socket: (entity: EntityId) -> (),
 }
@@ -578,8 +606,47 @@ export type VfxApi = {
     set_ribbon_emitting: (entity: EntityId, emitting: boolean) -> (),
 }
 
+export type ContactEmitOpts = {
+    pos: Vec3,
+    normal: Vec3?,
+    surface_a: string?,
+    surface_b: string?,
+    entity_a: EntityId?,
+    entity_b: EntityId?,
+    kind: string?,
+    impulse: number?,
+    player_index: number?,
+    tangent: Vec3?,
+    speed: number?,
+    tags: { string }?,
+}
+
+export type ContactPlanPreview = {
+    matched_layer: string,
+    matched_rule_index: number,
+    surface_a: string,
+    surface_b: string,
+    kind: string,
+    intensity: number,
+    vfx_recipe: string?,
+    audio_event: string?,
+    surface_switch_group: string,
+    surface_switch_state: string,
+    rumble: { number }?,
+    gameplay_cue: string?,
+    has_contact_mark: boolean,
+    custom_params: { [string]: number }?,
+    tags: { string }?,
+}
+
 export type ContactApi = {
-    emit: (opts: { pos: Vec3, normal: Vec3?, surface_a: string?, surface_b: string?, entity_a: EntityId?, entity_b: EntityId?, kind: string?, impulse: number?, player_index: number? }) -> (),
+    emit: (opts: ContactEmitOpts) -> (),
+    resolve_surface: (pos: Vec3, entity: EntityId?) -> string,
+    preview: (opts: ContactEmitOpts) -> ContactPlanPreview?,
+    mount_matrix: (layer: string, uri_or_table: string | { [string]: any }, priority: number?) -> (),
+    unmount_matrix: (layer: string) -> (),
+    set_rule: (layer: string, rule: { [string]: any }, priority: number?) -> (),
+    set_surface_parent: (layer: string, child: string, parent: string, priority: number?) -> (),
 }
 
 export type RenderApi = {

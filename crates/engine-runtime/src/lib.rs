@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod cinematics_bridge;
+pub mod contact_bridge;
 pub(crate) mod gameplay;
 pub mod grading_harness;
 pub mod harness_bridge;
@@ -44,6 +45,8 @@ mod input_tests;
 mod living_world_tests;
 #[cfg(all(test, feature = "scripting"))]
 mod render_physics_scene_tests;
+#[cfg(all(test, feature = "scripting"))]
+mod req04_anim_contact_tests;
 #[cfg(all(test, feature = "scripting"))]
 mod scene_matrix_tests;
 #[cfg(all(test, feature = "scripting"))]

@@ -561,7 +561,34 @@ impl EngineHost {
             self.gpu_wind_foliage.clear();
             return;
         }
-        let gpu_bindings = Self::map_wind_foliage_bindings(bindings);
+        let skinned_slices = self.skinner.slices();
+        let filtered: Vec<WindFoliageBinding> = bindings
+            .iter()
+            .filter(|b| {
+                let b_start = b.splat_offset;
+                let b_end = b.splat_offset.saturating_add(b.splat_count);
+                let overlaps_skin = skinned_slices.iter().any(|s| {
+                    let s_start = s.splat_offset;
+                    let s_end = s.splat_offset.saturating_add(s.splat_count);
+                    s.entity_id == b.entity_id.0 || (b_start < s_end && s_start < b_end)
+                });
+                if overlaps_skin {
+                    log::warn!(
+                        "[skinning] Skipping wind foliage binding for entity #{} range [{}..{}) because GPU skinning owns that range",
+                        b.entity_id.0,
+                        b_start,
+                        b_end
+                    );
+                }
+                !overlaps_skin
+            })
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            self.gpu_wind_foliage.clear();
+            return;
+        }
+        let gpu_bindings = Self::map_wind_foliage_bindings(&filtered);
         self.gpu_wind_foliage
             .upload_bindings_filtered(device, &gpu_bindings, rest_splats);
     }
