@@ -16,7 +16,8 @@ use crate::graphics_settings_panel::draw_graphics_settings_panel;
 use crate::inspector::{InspectorUiState, draw_entity_inspector};
 pub use crate::layout::{EditorTab, WorkspacePreset};
 use crate::layout::{
-    build_preset_dock, focus_or_open_tab, layout_file_path, load_layout_ron, save_layout_ron,
+    LayoutMenuState, build_preset_dock, delete_named_layout, focus_or_open_tab, layout_file_path,
+    load_layout_ron, load_named_layout, named_layouts_dir, save_layout_ron, save_named_layout,
     toggle_tab,
 };
 use crate::living_world_tools::{
@@ -259,6 +260,7 @@ pub struct EditorShell {
     pub env_panel_ui: EnvironmentPanelState,
     pub post_panel_ui: PostProcessPanelState,
     pub project_ui: ProjectUiState,
+    pub layout_ui: LayoutMenuState,
     pub collapsed_nodes: HashSet<EntityId>,
     pub checkpoint_name: String,
     pub ipc_endpoint: String,
@@ -302,6 +304,7 @@ impl EditorShell {
             env_panel_ui: EnvironmentPanelState::default(),
             post_panel_ui: PostProcessPanelState::default(),
             project_ui: ProjectUiState::default(),
+            layout_ui: LayoutMenuState::default(),
             collapsed_nodes: HashSet::new(),
             checkpoint_name: "checkpoint_1".to_string(),
             ipc_endpoint: ipc_endpoint.into(),
@@ -460,7 +463,7 @@ impl EditorShell {
     /// Persist the current dock layout to `.splax/studio_layout.ron`.
     pub fn save_project_layout(&self, project_root: Option<&Path>) -> Result<(), String> {
         let Some(path) = layout_file_path(project_root) else {
-            return Err("Read-only project (.splaxpak): cannot save studio_layout.ron".into());
+            return Err("No writable layout storage directory available".into());
         };
         save_layout_ron(&self.dock_state, &path)
     }
@@ -755,6 +758,7 @@ impl EditorShell {
                     &self.dock_state,
                     self.selected_entity,
                     &mut self.project_ui,
+                    &mut self.layout_ui,
                     &mut self.export_gltf_mode,
                     &self.ipc_endpoint,
                     &mut menu_actions,
@@ -773,10 +777,7 @@ impl EditorShell {
                 draw_main_toolbar(
                     ui,
                     host,
-                    self.viewport_tool_tab,
                     self.play_tool,
-                    self.selected_entity,
-                    &mut self.outliner_ui.quick_add_search,
                     &mut self.project_ui,
                     &mut menu_actions,
                 );
@@ -1126,6 +1127,7 @@ impl EditorShell {
         }
         if let Some(preset) = menu_actions.switch_preset {
             self.dock_state = build_preset_dock(preset);
+            self.layout_ui.active_layout_name = None;
             out.status_message_override = Some(format!("Switched workspace to '{}'", preset.label()));
         }
         if let Some(tab) = menu_actions.toggle_tab {
@@ -1135,9 +1137,100 @@ impl EditorShell {
             focus_or_open_tab(&mut self.dock_state, tab);
         }
         if menu_actions.save_layout {
-            match self.save_project_layout(host.project.vfs.project_root()) {
+            let root = host.project.vfs.project_root();
+            if let Some(active_name) = self.layout_ui.active_layout_name.clone() {
+                match save_named_layout(&self.dock_state, root, &active_name) {
+                    Ok((saved_name, _)) => {
+                        self.layout_ui.dirty_rescan = true;
+                        out.status_message_override =
+                            Some(format!("Saved layout '{saved_name}'"));
+                    }
+                    Err(e) => {
+                        out.status_message_override = Some(e);
+                    }
+                }
+            } else {
+                match self.save_project_layout(root) {
+                    Ok(()) => {
+                        self.layout_ui.dirty_rescan = true;
+                        out.status_message_override =
+                            Some("Saved layout to .splax/studio_layout.ron".into());
+                    }
+                    Err(e) => {
+                        out.status_message_override = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(name) = menu_actions.save_named_layout {
+            match save_named_layout(&self.dock_state, host.project.vfs.project_root(), &name) {
+                Ok((saved_name, _)) => {
+                    self.layout_ui.active_layout_name = Some(saved_name.clone());
+                    self.layout_ui.dirty_rescan = true;
+                    out.status_message_override = Some(format!("Saved layout '{saved_name}'"));
+                }
+                Err(e) => {
+                    out.status_message_override = Some(e);
+                }
+            }
+        }
+        if let Some(name) = menu_actions.load_named_layout {
+            match load_named_layout(host.project.vfs.project_root(), &name) {
+                Ok(dock) => {
+                    self.dock_state = dock;
+                    self.layout_ui.active_layout_name = Some(name.clone());
+                    out.status_message_override = Some(format!("Loaded layout '{name}'"));
+                }
+                Err(e) => {
+                    out.status_message_override = Some(e);
+                }
+            }
+        }
+        if let Some(name) = menu_actions.delete_named_layout {
+            match delete_named_layout(host.project.vfs.project_root(), &name) {
                 Ok(()) => {
-                    out.status_message_override = Some("Saved layout to .splax/studio_layout.ron".into());
+                    if self.layout_ui.active_layout_name.as_deref() == Some(name.as_str()) {
+                        self.layout_ui.active_layout_name = None;
+                    }
+                    self.layout_ui.dirty_rescan = true;
+                    out.status_message_override = Some(format!("Deleted layout '{name}'"));
+                }
+                Err(e) => {
+                    out.status_message_override = Some(e);
+                }
+            }
+        }
+        if let Some(path) = menu_actions.load_layout_file {
+            match load_layout_ron(&path) {
+                Some(dock) => {
+                    let root = host.project.vfs.project_root();
+                    self.dock_state = dock;
+                    let is_managed_named = named_layouts_dir(root)
+                        .is_some_and(|dir| path.parent() == Some(dir.as_path()));
+                    self.layout_ui.active_layout_name = if is_managed_named {
+                        path.file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(str::to_string)
+                    } else {
+                        None
+                    };
+                    let _ = self.save_project_layout(root);
+                    out.status_message_override =
+                        Some(format!("Loaded layout from '{}'", path.display()));
+                }
+                None => {
+                    out.status_message_override = Some(format!(
+                        "Failed to load valid layout from '{}'",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        if let Some(path) = menu_actions.export_layout_file {
+            match save_layout_ron(&self.dock_state, &path) {
+                Ok(()) => {
+                    out.status_message_override =
+                        Some(format!("Exported layout to '{}'", path.display()));
                 }
                 Err(e) => {
                     out.status_message_override = Some(e);
@@ -1146,6 +1239,7 @@ impl EditorShell {
         }
         if menu_actions.reset_layout {
             self.dock_state = build_preset_dock(WorkspacePreset::DefaultUe5);
+            self.layout_ui.active_layout_name = None;
             out.status_message_override = Some("Reset workspace to Default UE5 Layout".into());
         }
         if menu_actions.toggle_content_drawer {
@@ -2188,6 +2282,8 @@ impl EditorShell {
         if apply_project_actions(device, queue, host, &mut self.project_ui) {
             self.reset_scene_state();
             self.content_browser.dirty_rescan = true;
+            self.layout_ui.invalidate_for_project_switch();
+            self.load_project_layout(host.project.vfs.project_root());
             self.asset_preview.invalidate_all();
         }
         if self.sequencer_ui.pending_reset_preview {
@@ -2600,16 +2696,105 @@ impl StudioTabViewer<'_> {
 
             ui.separator();
 
-            // W / E / R Transform Gizmo Mode + World/Local Space + Grid/Angle Snap
-            for (mode, short, tip) in [
-                (GizmoMode::Translate, "W", "Translate Gizmo (W) — XYZ axes + XY/XZ/YZ planes"),
-                (GizmoMode::Rotate, "E", "Rotate Gizmo (E) — XYZ rings + angle arc"),
-                (GizmoMode::Scale, "R", "Scale Gizmo (R) — XYZ handles + uniform center"),
+            // Viewport Editor Mode selector (relocated from Main Toolbar)
+            let cur_tab = *self.viewport_tool_tab;
+            let mode_icon = match cur_tab {
+                ViewportToolTab::SelectGizmo => IconKind::Select,
+                ViewportToolTab::SplatPaint => IconKind::Paint,
+                ViewportToolTab::TerrainSculpt => IconKind::Terrain,
+                ViewportToolTab::ChemBrush => IconKind::Chem,
+                ViewportToolTab::DestructTool => IconKind::Destruct,
+            };
+            icons::draw_inline_icon(ui, 13.0, mode_icon, theme::ACCENT_BLUE);
+            let mut selected_mode = cur_tab;
+            egui::ComboBox::from_id_salt("viewport_editor_mode_combo")
+                .width(108.0)
+                .selected_text(cur_tab.label())
+                .show_ui(ui, |ui| {
+                    for tab in [
+                        ViewportToolTab::SelectGizmo,
+                        ViewportToolTab::SplatPaint,
+                        ViewportToolTab::TerrainSculpt,
+                        ViewportToolTab::ChemBrush,
+                        ViewportToolTab::DestructTool,
+                    ] {
+                        ui.selectable_value(&mut selected_mode, tab, tab.label());
+                    }
+                });
+            if selected_mode != cur_tab {
+                let was_painting = cur_tab == ViewportToolTab::SplatPaint;
+                *self.viewport_tool_tab = selected_mode;
+                if was_painting
+                    && selected_mode != ViewportToolTab::SplatPaint
+                    && self.splat_paint.is_dragging()
+                {
+                    self.splat_paint.end_stroke();
+                    self.out.cancel_paint_preview = true;
+                }
+                match selected_mode {
+                    ViewportToolTab::SelectGizmo | ViewportToolTab::SplatPaint => {
+                        self.terrain_brush.mode = TerrainBrushMode::Off;
+                        self.terrain_brush.end_stroke();
+                        self.chem_brush.active = false;
+                        self.chem_brush.end_stroke();
+                        self.destruct_tool.mode = DestructToolMode::Off;
+                    }
+                    ViewportToolTab::TerrainSculpt => {
+                        self.chem_brush.active = false;
+                        self.chem_brush.end_stroke();
+                        self.destruct_tool.mode = DestructToolMode::Off;
+                    }
+                    ViewportToolTab::ChemBrush => {
+                        self.terrain_brush.mode = TerrainBrushMode::Off;
+                        self.terrain_brush.end_stroke();
+                        self.destruct_tool.mode = DestructToolMode::Off;
+                    }
+                    ViewportToolTab::DestructTool => {
+                        self.terrain_brush.mode = TerrainBrushMode::Off;
+                        self.terrain_brush.end_stroke();
+                        self.chem_brush.active = false;
+                        self.chem_brush.end_stroke();
+                    }
+                }
+            }
+
+            ui.separator();
+
+            // W / E / R Transform Gizmo Mode (crisp vector icons) + World/Local Space + Grid/Angle Snap
+            for (mode, icon, short, tip) in [
+                (
+                    GizmoMode::Translate,
+                    IconKind::GizmoMove,
+                    "W",
+                    "Translate Gizmo (W) — XYZ axes + XY/XZ/YZ planes",
+                ),
+                (
+                    GizmoMode::Rotate,
+                    IconKind::GizmoRotate,
+                    "E",
+                    "Rotate Gizmo (E) — XYZ rings + angle arc",
+                ),
+                (
+                    GizmoMode::Scale,
+                    IconKind::GizmoScale,
+                    "R",
+                    "Scale Gizmo (R) — XYZ handles + uniform center",
+                ),
             ] {
-                if ui
-                    .selectable_label(self.gizmos.mode == mode, short)
-                    .on_hover_text(tip)
-                    .clicked()
+                let active = self.gizmos.mode == mode;
+                if icons::icon_label_button(
+                    ui,
+                    icon,
+                    if active {
+                        theme::ACCENT_BLUE
+                    } else {
+                        theme::TEXT_SECONDARY
+                    },
+                    short,
+                    active,
+                )
+                .on_hover_text(tip)
+                .clicked()
                 {
                     self.gizmos.mode = mode;
                 }
@@ -2621,15 +2806,24 @@ impl StudioTabViewer<'_> {
             {
                 self.gizmos.space = self.gizmos.space.toggle();
             }
-            if ui
-                .selectable_label(self.gizmos.snap.enabled, "🧲 Snap")
-                .on_hover_text(format!(
-                    "Toggle Grid ({:.2}m) / Angle ({:.0}°) / Scale ({:.2}) Snap (or hold Ctrl while dragging)",
-                    self.gizmos.snap.grid_step,
-                    self.gizmos.snap.angle_step_deg,
-                    self.gizmos.snap.scale_step
-                ))
-                .clicked()
+            if icons::icon_label_button(
+                ui,
+                IconKind::Magnet,
+                if self.gizmos.snap.enabled {
+                    theme::ACCENT_BLUE
+                } else {
+                    theme::TEXT_SECONDARY
+                },
+                "Snap",
+                self.gizmos.snap.enabled,
+            )
+            .on_hover_text(format!(
+                "Toggle Grid ({:.2}m) / Angle ({:.0}°) / Scale ({:.2}) Snap (or hold Ctrl while dragging)",
+                self.gizmos.snap.grid_step,
+                self.gizmos.snap.angle_step_deg,
+                self.gizmos.snap.scale_step
+            ))
+            .clicked()
             {
                 self.gizmos.snap.enabled = !self.gizmos.snap.enabled;
             }

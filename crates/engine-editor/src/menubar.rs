@@ -3,9 +3,8 @@
 use crate::actor_catalog::actor_catalog;
 use crate::content_browser::ContentBrowserState;
 use crate::icons::{self, IconKind};
-use crate::layout::{EditorTab, WorkspacePreset, is_tab_open};
+use crate::layout::{EditorTab, LayoutMenuState, WorkspacePreset, is_tab_open, named_layouts_dir};
 use crate::living_world_tools::ViewportToolTab;
-use crate::outliner::draw_quick_add_actor_menu_contents;
 use crate::project_panel::ProjectUiState;
 use crate::shell::PlayTool;
 use crate::theme;
@@ -148,6 +147,11 @@ pub struct MenuBarActions {
     pub focus_tab: Option<EditorTab>,
     pub save_layout: bool,
     pub reset_layout: bool,
+    pub save_named_layout: Option<String>,
+    pub load_named_layout: Option<String>,
+    pub delete_named_layout: Option<String>,
+    pub load_layout_file: Option<PathBuf>,
+    pub export_layout_file: Option<PathBuf>,
     pub toggle_content_drawer: bool,
     pub toggle_log_drawer: bool,
     pub open_command_palette: bool,
@@ -177,11 +181,17 @@ pub fn draw_menu_bar(
     dock_state: &DockState<EditorTab>,
     selected_entity: Option<EntityId>,
     project_ui: &mut ProjectUiState,
+    layout_ui: &mut LayoutMenuState,
     export_gltf_mode: &mut GltfExportMode,
     ipc_endpoint: &str,
     out: &mut MenuBarActions,
 ) {
     let is_playing = host.mode.is_playing();
+    let project_root = host
+        .project
+        .vfs
+        .project_root()
+        .map(std::path::Path::to_path_buf);
 
     egui::menu::bar(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -470,15 +480,6 @@ pub fn draw_menu_bar(
                 out.toggle_log_drawer = true;
                 ui.close_menu();
             }
-            ui.separator();
-            if ui.button("Save Layout (.splax/studio_layout.ron)").clicked() {
-                out.save_layout = true;
-                ui.close_menu();
-            }
-            if ui.button("Reset to Default UE5 Layout").clicked() {
-                out.reset_layout = true;
-                ui.close_menu();
-            }
         });
 
         // ── TOOLS ──
@@ -596,8 +597,161 @@ pub fn draw_menu_bar(
             }
         });
 
-        // Right-aligned Project name & IPC endpoint pill
+        // Right-aligned Window Layout Save/Load Menu + IPC endpoint + Project name
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            layout_ui.ensure_scanned(project_root.as_deref());
+            let layout_btn_text = if let Some(ref active) = layout_ui.active_layout_name {
+                format!("Layout: {active}")
+            } else {
+                "Layout".to_string()
+            };
+            ui.menu_button(
+                egui::RichText::new(format!("{layout_btn_text} v"))
+                    .size(11.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+                |ui| {
+                    ui.set_min_width(250.0);
+
+                    if ui.button("Save Current Layout").clicked() {
+                        out.save_layout = true;
+                        ui.close_menu();
+                    }
+
+                    // Inline Save Named Layout row
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut layout_ui.save_name_draft)
+                                .hint_text("New layout name...")
+                                .desired_width(155.0),
+                        );
+                        let enter_pressed = resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let can_save = !layout_ui.save_name_draft.trim().is_empty();
+                        if ui
+                            .add_enabled(can_save, egui::Button::new("Save As"))
+                            .clicked()
+                            || (enter_pressed && can_save)
+                        {
+                            let name = layout_ui.save_name_draft.trim().to_string();
+                            layout_ui.save_name_draft.clear();
+                            out.save_named_layout = Some(name);
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("Saved Layouts")
+                            .size(10.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    if layout_ui.saved_layouts_cache.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No saved layouts yet")
+                                .size(11.0)
+                                .italics()
+                                .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        let names = layout_ui.saved_layouts_cache.clone();
+                        for name in names {
+                            let is_active =
+                                layout_ui.active_layout_name.as_deref() == Some(name.as_str());
+                            ui.horizontal(|ui| {
+                                let label = if is_active {
+                                    format!("* {name}")
+                                } else {
+                                    format!("  {name}")
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(label).color(if is_active {
+                                                theme::ACCENT_BLUE
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            }),
+                                        )
+                                        .min_size(egui::vec2(196.0, 20.0))
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    out.load_named_layout = Some(name.clone());
+                                    ui.close_menu();
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icons::small_icon_button(
+                                            ui,
+                                            IconKind::Trash,
+                                            theme::TEXT_MUTED,
+                                            18.0,
+                                        )
+                                        .on_hover_text("Delete this saved layout")
+                                        .clicked()
+                                        {
+                                            out.delete_named_layout = Some(name.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    }
+
+                    ui.separator();
+                    if ui.button("Load Layout from File...").clicked() {
+                        ui.close_menu();
+                        let mut dlg = rfd::FileDialog::new()
+                            .add_filter("SplaX Layout (.ron)", &["ron"]);
+                        if let Some(dir) = named_layouts_dir(project_root.as_deref()) {
+                            if dir.is_dir() {
+                                dlg = dlg.set_directory(dir);
+                            }
+                        }
+                        if let Some(p) = dlg.pick_file() {
+                            out.load_layout_file = Some(p);
+                        }
+                    }
+                    if ui.button("Export Layout to File...").clicked() {
+                        ui.close_menu();
+                        let mut dlg = rfd::FileDialog::new()
+                            .set_file_name("studio_layout.ron")
+                            .add_filter("SplaX Layout (.ron)", &["ron"]);
+                        if let Some(dir) = named_layouts_dir(project_root.as_deref()) {
+                            if dir.is_dir() {
+                                dlg = dlg.set_directory(dir);
+                            }
+                        }
+                        if let Some(p) = dlg.save_file() {
+                            out.export_layout_file = Some(p);
+                        }
+                    }
+
+                    ui.separator();
+                    ui.menu_button("Built-in Presets", |ui| {
+                        ui.set_min_width(210.0);
+                        for &preset in WorkspacePreset::ALL {
+                            if ui
+                                .button(preset.label())
+                                .on_hover_text(preset.description())
+                                .clicked()
+                            {
+                                out.switch_preset = Some(preset);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if ui.button("Reset to Default Layout").clicked() {
+                        out.reset_layout = true;
+                        ui.close_menu();
+                    }
+                },
+            );
+            icons::draw_inline_icon(ui, 12.0, IconKind::Grid, theme::ACCENT_BLUE);
+            ui.separator();
             if !ipc_endpoint.is_empty() {
                 ui.label(
                     egui::RichText::new(format!("IPC {ipc_endpoint}"))
@@ -616,14 +770,10 @@ pub fn draw_menu_bar(
 }
 
 /// Draw the UE5-style Main Toolbar directly below the menu bar.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_main_toolbar(
     ui: &mut egui::Ui,
     host: &EngineHost,
-    viewport_tool_tab: ViewportToolTab,
     play_tool: PlayTool,
-    selected_entity: Option<EntityId>,
-    quick_add_search: &mut String,
     project_ui: &mut ProjectUiState,
     out: &mut MenuBarActions,
 ) {
@@ -649,60 +799,7 @@ pub fn draw_main_toolbar(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
 
-        // ── Left Group: Save | Editor Mode ▾ | + Add ▾ | Undo / Redo ──
-        if icons::icon_label_button(ui, IconKind::Save, theme::TEXT_PRIMARY, "Save", false)
-            .on_hover_text("Save Current Scene (Ctrl+S)")
-            .clicked()
-        {
-            out.quick_save_scene = true;
-        }
-
-        ui.separator();
-
-        // Editor Mode selector (UE5 Select / Paint / Terrain / Chem / Destruct)
-        let mode_icon = viewport_mode_icon(viewport_tool_tab);
-        icons::draw_inline_icon(ui, 13.0, mode_icon, theme::ACCENT_BLUE);
-        let mut selected_mode = viewport_tool_tab;
-        egui::ComboBox::from_id_salt("ue5_editor_mode_combo")
-            .width(104.0)
-            .selected_text(viewport_tool_tab.label())
-            .show_ui(ui, |ui| {
-                for tab in [
-                    ViewportToolTab::SelectGizmo,
-                    ViewportToolTab::SplatPaint,
-                    ViewportToolTab::TerrainSculpt,
-                    ViewportToolTab::ChemBrush,
-                    ViewportToolTab::DestructTool,
-                ] {
-                    ui.selectable_value(&mut selected_mode, tab, tab.label());
-                }
-            });
-        if selected_mode != viewport_tool_tab {
-            out.set_viewport_tool_tab = Some(selected_mode);
-        }
-
-        // Quick `+ Add` Actor picker (UE5 toolbar quick-create)
-        ui.add_enabled_ui(!is_playing, |ui| {
-            ui.menu_button(
-                egui::RichText::new("+ Add")
-                    .strong()
-                    .color(theme::PLAY_GREEN),
-                |ui| {
-                    let count = host.state.world.entity_count();
-                    draw_quick_add_actor_menu_contents(
-                        ui,
-                        count,
-                        selected_entity,
-                        quick_add_search,
-                        &mut out.commands,
-                    );
-                },
-            );
-        });
-
-        ui.separator();
-
-        // Undo / Redo vector icon buttons
+        // ── Left Group: Undo / Redo ──
         ui.add_enabled_ui(host.bus.can_undo(), |ui| {
             if icons::small_icon_button(ui, IconKind::Undo, theme::TEXT_PRIMARY, 22.0)
                 .on_hover_text("Undo (Ctrl+Z)")
@@ -720,6 +817,10 @@ pub fn draw_main_toolbar(
             }
         });
 
+        // Keep Play / Pause / Step / Stop anchored near their original horizontal slot
+        // instead of collapsing to the far left after streamlining the toolbar.
+        let keep_slot_space = (ui.available_width() - 540.0).clamp(12.0, 200.0);
+        ui.add_space(keep_slot_space);
         ui.separator();
 
         // ── Center Group: Play / Pause / Step / Stop (+ Play Tools) ──
@@ -908,16 +1009,6 @@ pub fn draw_main_toolbar(
             );
         });
     });
-}
-
-fn viewport_mode_icon(tab: ViewportToolTab) -> IconKind {
-    match tab {
-        ViewportToolTab::SelectGizmo => IconKind::Select,
-        ViewportToolTab::SplatPaint => IconKind::Paint,
-        ViewportToolTab::TerrainSculpt => IconKind::Terrain,
-        ViewportToolTab::ChemBrush => IconKind::Chem,
-        ViewportToolTab::DestructTool => IconKind::Destruct,
-    }
 }
 
 /// Spawn `splax build --target <target> --json` on a background thread and stream output to `LogHub`.
