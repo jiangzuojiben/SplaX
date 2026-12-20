@@ -14,7 +14,7 @@ use engine_gameplay::{
 };
 use engine_gas::{AbilitySystemComp, GameplayTag};
 use engine_scene::collision::build_gameplay_collision_world;
-use crate::script_shim::{LuauRuntime, ScriptStepOutput};
+use crate::script_shim::ScriptStepOutput;
 use engine_splat::ProceduralSdfComp;
 use engine_terrain::{TerrainComp, TrailChannel};
 use engine_vfs::{GameplayConventions, InputActionMap};
@@ -238,11 +238,12 @@ pub(crate) fn camera_horizontal_basis(
 
 /// Execute one fixed-timestep Gameplay tick on `play_world`:
 /// `NavGrid hazard refresh -> NavAgent RVO steering -> CharacterController (3-source KCC + GAS + Chem + Anim sync)
-///  -> Hierarchy transform update -> TriggerVolume Enter/Stay/Exit -> Luau trigger callbacks`.
+///  -> Hierarchy transform update -> TriggerVolume Enter/Stay/Exit collection`.
+/// Returns `(transforms_mutated, trigger_events)` so `EngineHost` can refresh `WorldSpatialCache`
+/// AFTER gameplay movement and BEFORE dispatching Luau `on_trigger_*` callbacks!
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_play_gameplay_tick(
     pw: &mut GameWorld,
-    scripts: &mut LuauRuntime,
     input: &InputState,
     enhanced_input: &mut engine_input::EnhancedInputEngine,
     input_actions: &InputActionMap,
@@ -251,12 +252,11 @@ pub(crate) fn step_play_gameplay_tick(
     move_basis_yaw_override: Option<f32>,
     char_move_holds: &mut HashMap<EntityId, CharMoveHold>,
     dt: f32,
-    sim_time: f32,
     out: &mut ScriptStepOutput,
     contact_events_out: &mut Vec<engine_contact::ContactEvent>,
-) {
+) -> (bool, Vec<engine_gameplay::TriggerEvent>) {
     if !world_has_gameplay_components(pw) {
-        return;
+        return (false, Vec::new());
     }
 
     // 1. Build unified 3-source collision world (Terrain + Static SDF/CSG + Destructible Voxels + Chemistry)
@@ -1020,25 +1020,7 @@ pub(crate) fn step_play_gameplay_tick(
             }
         }
 
-        if !all_events.is_empty() {
-            let trig_out = scripts.dispatch_trigger_events(
-                pw,
-                &all_events,
-                dt,
-                sim_time,
-                &input.pressed,
-                &input.just_pressed,
-            );
-            out.impulses.extend(trig_out.impulses);
-            out.cues.extend(trig_out.cues);
-            out.dirty_instances.extend(trig_out.dirty_instances);
-            out.structure_changed |= trig_out.structure_changed;
-            out.terrain_craters.extend(trig_out.terrain_craters);
-            out.terrain_trails.extend(trig_out.terrain_trails);
-            out.chem_injects.extend(trig_out.chem_injects);
-            out.destruct_blasts.extend(trig_out.destruct_blasts);
-            out.audio_actions.extend(trig_out.audio_actions);
-            out.logs.extend(trig_out.logs);
-        }
+        return (any_transform_changed, all_events);
     }
+    (any_transform_changed, Vec::new())
 }

@@ -332,8 +332,12 @@ pub struct EngineHost {
     /// Play-session cached `WorldSpatialCache` (reuses `Arc<HeightfieldGrid>`, invalidated on topology/transform/terrain edits).
     pub(crate) play_spatial_cache: Option<Arc<engine_scene::spatial::WorldSpatialCache>>,
     pub(crate) play_spatial_cache_dirty: bool,
-    /// Cached Web-only read-only surface snapshot `(contact_matrix_version, Arc<WorldSurfaceSnapshot>)`.
-    pub(crate) play_surface_snapshot: Option<(u64, Arc<crate::cinematics_bridge::WorldSurfaceSnapshot>)>,
+    /// Cached Web-only read-only surface snapshot `(contact_matrix_version, surface_data_revision, Arc<WorldSurfaceSnapshot>)`.
+    pub(crate) play_surface_snapshot:
+        Option<(u64, u64, Arc<crate::cinematics_bridge::WorldSurfaceSnapshot>)>,
+    /// Monotonic revision incremented on chemistry, destructible voxel, terrain, or spatial rebuilds
+    /// so `play_surface_snapshot` never serves stale surface material samples after independent field updates.
+    pub(crate) surface_data_revision: u64,
     /// Cached read-only ContactMatrixRegistry Arc `(contact_matrix_version, Arc<ContactMatrixRegistry>)`.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) cached_contact_registry_arc: Option<(u64, Arc<engine_contact::ContactMatrixRegistry>)>,
@@ -900,6 +904,7 @@ impl EngineHost {
             play_spatial_cache: None,
             play_spatial_cache_dirty: true,
             play_surface_snapshot: None,
+            surface_data_revision: 0,
             cached_contact_registry_arc: None,
             cinematics_events: Vec::new(),
             edit_seq_preview_camera: None,
@@ -2562,6 +2567,9 @@ impl EngineHost {
         world: &mut GameWorld,
         sim_time: f32,
     ) -> bool {
+        // F07: Any chemistry field upload (inject, step, script, wildfire) bumps `surface_data_revision`
+        // so Web `WorldSurfaceSnapshot` rebuilds on next hook instead of serving stale frost/water/oil cells.
+        self.surface_data_revision = self.surface_data_revision.wrapping_add(1);
         let Some(cid) = find_active_chemistry_entity(world) else {
             self.chemistry_surface.deactivate_and_restore();
             return false;
@@ -4620,6 +4628,17 @@ impl EngineHost {
                     self.scripts.clear_spring_arm_probe_provider();
                     self.profiler
                         .record_scope_us("ScriptAndGas", "script", t_sc.elapsed().as_micros() as u64);
+                    // F06/F07: Invalidate spatial/surface caches immediately when `step_tick` mutates
+                    // transforms, topology, chemistry, voxels, or terrain so same-tick triggers & cues see live data!
+                    if out.structure_changed || !out.dirty_instances.is_empty() {
+                        self.play_spatial_cache_dirty = true;
+                    }
+                    if !out.chem_injects.is_empty()
+                        || !out.destruct_blasts.is_empty()
+                        || !out.terrain_craters.is_empty()
+                    {
+                        self.surface_data_revision = self.surface_data_revision.wrapping_add(1);
+                    }
                     merged_out.extend_from(out);
                 }
                 if !merged_out.input_actions.is_empty() {
@@ -4666,14 +4685,11 @@ impl EngineHost {
                     self.apply_script_cinematics_actions(&cacts, &sacts);
                     pw = self.play_world.take().expect("play_world restored");
                 }
-                // Standard Gameplay Tick (2.5D NavGrid + NavAgent RVO + 3-source KCC + Anim sync + Luau TriggerVolumes)
-                // Publish spatial/surface snapshot across TriggerVolume callbacks so Web raycast/surface queries stay live!
+                // Standard Gameplay Tick (2.5D NavGrid + NavAgent RVO + 3-source KCC + Anim sync + TriggerVolumes)
                 let t_gp = engine_core::time::Instant::now();
                 let mut landing_contacts = Vec::new();
-                let _gp_probe_guard = self.publish_probe_snapshot_for_world(&pw);
-                step_play_gameplay_tick(
+                let (gp_moved, trigger_events) = step_play_gameplay_tick(
                     &mut pw,
-                    &mut self.scripts,
                     &self.input,
                     &mut self.enhanced_input,
                     &self.project.manifest.input_actions,
@@ -4682,12 +4698,37 @@ impl EngineHost {
                     self.move_basis_yaw_override,
                     &mut self.char_move_holds,
                     tick_dt,
-                    step_time,
                     &mut merged_out,
                     &mut landing_contacts,
                 );
-                drop(_gp_probe_guard);
-                self.scripts.clear_spring_arm_probe_provider();
+                if gp_moved {
+                    self.play_spatial_cache_dirty = true;
+                }
+                // F06: Dispatch Luau TriggerVolume callbacks AFTER gameplay movement & transform rebuild
+                // with a freshly rebuilt `WorldSpatialCache` snapshot!
+                if !trigger_events.is_empty() {
+                    let _trig_guard = self.publish_probe_snapshot_for_world(&pw);
+                    let trig_out = self.scripts.dispatch_trigger_events(
+                        &mut pw,
+                        &trigger_events,
+                        tick_dt,
+                        step_time,
+                        &self.input.pressed,
+                        &self.input.just_pressed,
+                    );
+                    drop(_trig_guard);
+                    self.scripts.clear_spring_arm_probe_provider();
+                    if trig_out.structure_changed || !trig_out.dirty_instances.is_empty() {
+                        self.play_spatial_cache_dirty = true;
+                    }
+                    if !trig_out.chem_injects.is_empty()
+                        || !trig_out.destruct_blasts.is_empty()
+                        || !trig_out.terrain_craters.is_empty()
+                    {
+                        self.surface_data_revision = self.surface_data_revision.wrapping_add(1);
+                    }
+                    merged_out.extend_from(trig_out);
+                }
                 self.profiler
                     .record_scope_us("Gameplay", "gameplay", t_gp.elapsed().as_micros() as u64);
                 engine_ecs::plugin::NativeExtensionHost::tick_all(
@@ -4854,6 +4895,7 @@ impl EngineHost {
         }
         for &([x, z], radius, depth) in &out.terrain_craters {
             self.play_spatial_cache_dirty = true;
+            self.surface_data_revision = self.surface_data_revision.wrapping_add(1);
             // Luau `flush_commands` already stamped the crater onto `play_world` so same-tick
             // callbacks observe it; reconcile GPU splats + MPM heightfield + shockwave trails ONCE!
             let _ = self.apply_play_terrain_crater_inner(device, queue, x, z, radius, depth, true);
@@ -4867,6 +4909,8 @@ impl EngineHost {
             }
         }
         for &(entity_opt, pos, radius, power) in &out.destruct_blasts {
+            self.surface_data_revision = self.surface_data_revision.wrapping_add(1);
+            self.play_spatial_cache_dirty = true;
             let _ = self.handle_destruct_blast(device, queue, entity_opt, pos, radius, power);
         }
         if !out.audio_actions.is_empty() {
@@ -7651,6 +7695,8 @@ impl EngineHost {
         }
 
         if total_removed > 0 || islands_spawned > 0 {
+            self.surface_data_revision = self.surface_data_revision.wrapping_add(1);
+            self.play_spatial_cache_dirty = true;
             if self.mpm.particle_count() > 0 && islands_spawned == 0 && !any_mpm_voxel_modified {
                 if !self.rebuild_mpm_static_tail_gpu(device, queue, pw) {
                     self.rebuild_play_gpu_world(device, queue, pw);
@@ -9799,6 +9845,15 @@ impl EngineHost {
                             self.scripts.clear_spring_arm_probe_provider();
                             self.profiler
                                 .record_scope_us("ScriptAndGas", "script", t_sc.elapsed().as_micros() as u64);
+                            if tick_out.structure_changed || !tick_out.dirty_instances.is_empty() {
+                                self.play_spatial_cache_dirty = true;
+                            }
+                            if !tick_out.chem_injects.is_empty()
+                                || !tick_out.destruct_blasts.is_empty()
+                                || !tick_out.terrain_craters.is_empty()
+                            {
+                                self.surface_data_revision = self.surface_data_revision.wrapping_add(1);
+                            }
                             out.extend_from(tick_out);
                         }
                         if !out.input_actions.is_empty() {
@@ -9863,10 +9918,8 @@ impl EngineHost {
                         }
                         let t_gp = engine_core::time::Instant::now();
                         let mut landing_contacts = Vec::new();
-                        let _gp_probe_guard = self.publish_probe_snapshot_for_world(&pw);
-                        step_play_gameplay_tick(
+                        let (gp_moved, trigger_events) = step_play_gameplay_tick(
                             &mut pw,
-                            &mut self.scripts,
                             &self.input,
                             &mut self.enhanced_input,
                             &self.project.manifest.input_actions,
@@ -9875,12 +9928,35 @@ impl EngineHost {
                             self.move_basis_yaw_override,
                             &mut self.char_move_holds,
                             tick_dt,
-                            step_time,
                             &mut out,
                             &mut landing_contacts,
                         );
-                        drop(_gp_probe_guard);
-                        self.scripts.clear_spring_arm_probe_provider();
+                        if gp_moved {
+                            self.play_spatial_cache_dirty = true;
+                        }
+                        if !trigger_events.is_empty() {
+                            let _trig_guard = self.publish_probe_snapshot_for_world(&pw);
+                            let trig_out = self.scripts.dispatch_trigger_events(
+                                &mut pw,
+                                &trigger_events,
+                                tick_dt,
+                                step_time,
+                                &self.input.pressed,
+                                &self.input.just_pressed,
+                            );
+                            drop(_trig_guard);
+                            self.scripts.clear_spring_arm_probe_provider();
+                            if trig_out.structure_changed || !trig_out.dirty_instances.is_empty() {
+                                self.play_spatial_cache_dirty = true;
+                            }
+                            if !trig_out.chem_injects.is_empty()
+                                || !trig_out.destruct_blasts.is_empty()
+                                || !trig_out.terrain_craters.is_empty()
+                            {
+                                self.surface_data_revision = self.surface_data_revision.wrapping_add(1);
+                            }
+                            out.extend_from(trig_out);
+                        }
                         self.profiler
                             .record_scope_us("Gameplay", "gameplay", t_gp.elapsed().as_micros() as u64);
                         self.step_play_water_ecosystem(&mut pw, &eff_cam, tick_dt, step_time);

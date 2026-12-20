@@ -443,7 +443,7 @@ pub fn pack_directory_with_options(
                         if let Some(ltf) = overrides.log_to_file {
                             manifest.debug.log_to_file = ltf;
                         }
-                        if let Ok(cooked) = ron::to_string(&manifest) {
+                        if let Ok(cooked) = manifest.to_ron_string() {
                             raw = cooked.into_bytes();
                         }
                     }

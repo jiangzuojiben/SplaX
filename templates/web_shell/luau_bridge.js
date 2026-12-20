@@ -940,9 +940,47 @@ export class LuauWebRuntime {
     this.interruptLimit = 200000;
     this.memoryLimitBytes = 64 * 1024 * 1024;
     this.maxStepMs = 50;
-    this.heapBytes = 0;
+    this.liveHeapBytes = 0;
     this._budget = null;
     this.mode = "web_luau_transpiler_vm";
+  }
+
+  _measureReachableHeap(cap = this.memoryLimitBytes + 1) {
+    const seen = new WeakSet();
+    const stack = [this.gameState];
+    for (const v of this.entityStates.values()) stack.push(v);
+    for (const v of this.autoloadStates.values()) stack.push(v);
+    for (const v of this.loadedModules.values()) stack.push(v);
+    let total = 0;
+    while (stack.length > 0 && total <= cap) {
+      const cur = stack.pop();
+      if (cur === null || cur === undefined) continue;
+      const t = typeof cur;
+      if (t === "string") {
+        total += cur.length * 2 + 16;
+        continue;
+      }
+      if (t !== "object") {
+        continue;
+      }
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      const keys = Object.keys(cur);
+      total += 64 + keys.length * 64;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const val = cur[k];
+        if (val !== null && val !== undefined) {
+          const vt = typeof val;
+          if (vt === "string") {
+            total += val.length * 2 + 16;
+          } else if (vt === "object") {
+            stack.push(val);
+          }
+        }
+      }
+    }
+    return total;
   }
 
   setLimits(limits) {
@@ -990,11 +1028,17 @@ export class LuauWebRuntime {
       ticks: 0,
       depth: 0,
       maxDepth: 128,
+      memBytes: this.liveHeapBytes,
       interruptLimit: this.interruptLimit,
       memoryLimitBytes: this.memoryLimitBytes,
       deadlineMs: now() + this.maxStepMs,
       now,
     };
+  }
+
+  _endBudget() {
+    this._budget = null;
+    this.liveHeapBytes = this._measureReachableHeap(this.memoryLimitBytes + 1);
   }
 
   _tickBudget() {
@@ -1011,10 +1055,16 @@ export class LuauWebRuntime {
 
   _allocBudget(bytes) {
     if (!Number.isFinite(bytes) || bytes <= 0) return;
-    this.heapBytes += bytes;
-    const limit = this._budget ? this._budget.memoryLimitBytes : this.memoryLimitBytes;
-    if (this.heapBytes > limit) {
+    const b = this._budget;
+    const limit = b ? b.memoryLimitBytes : this.memoryLimitBytes;
+    const next = (b ? b.memBytes : this.liveHeapBytes) + bytes;
+    if (next > limit) {
       throw new Error(`Luau memory budget exceeded (${limit} bytes)`);
+    }
+    if (b) {
+      b.memBytes = next;
+    } else {
+      this.liveHeapBytes = next;
     }
   }
 
@@ -1049,9 +1099,10 @@ export class LuauWebRuntime {
       this.initializedAutoloads.clear();
       this.loadedModules.clear();
       this.busListeners = [];
-      this.heapBytes = 0;
+      this.liveHeapBytes = 0;
     } else {
       this.busListeners = this.busListeners.filter((l) => l.persistent);
+      this.liveHeapBytes = this._measureReachableHeap(this.memoryLimitBytes + 1);
     }
   }
 
@@ -1386,15 +1437,14 @@ export class LuauWebRuntime {
       if (!best || best.rule.suppress) return undefined;
       const r = best.rule;
       const minImp = Number(r.min_impulse ?? 0);
-      const maxImp = Math.max(Number(r.max_impulse ?? 10), minImp + 1e-4);
-      const rawT = Math.max(0, Math.min(1, (impulse - minImp) / (maxImp - minImp)));
+      const denom = Math.max(Number(r.max_impulse ?? 10) - minImp, 0.1);
+      const rawT = Math.max(0, Math.min(1, (impulse - minImp) / denom));
       const intensity = Math.max(0.1, Math.min(2.0, evalCurve1D(r.intensity_curve, rawT)));
-      const rumbleScale = Math.min(1.0, intensity);
       const scaledRumble = Array.isArray(r.rumble) && r.rumble.length >= 3
         ? __tbl([
-            Math.max(0, Math.min(1, Number(r.rumble[0]) * rumbleScale)),
-            Math.max(0, Math.min(1, Number(r.rumble[1]) * rumbleScale)),
-            Number(r.rumble[2]),
+            Math.max(0, Math.min(1, Number(r.rumble[0]) * intensity)),
+            Math.max(0, Math.min(1, Number(r.rumble[1]) * intensity)),
+            Math.max(0.02, Math.min(1.5, Number(r.rumble[2]))),
           ])
         : undefined;
       return __tbl([], [
@@ -2065,6 +2115,24 @@ export class LuauWebRuntime {
       },
     });
 
+    // F05: Recursively convert incoming JSON values (payloads, tags, vectors) into 1-based Luau tables
+    // so `p.tags[1]`, `p.pos[1]`, etc. match Native `mlua::LuaSerdeExt::to_value` verbatim!
+    const jsToLuaValue = (v) => {
+      if (v === null || v === undefined) return undefined;
+      if (Array.isArray(v)) {
+        return __tbl(v.map((el) => jsToLuaValue(el)));
+      }
+      if (typeof v === "object") {
+        const out = {};
+        for (const [k, val] of Object.entries(v)) {
+          const conv = jsToLuaValue(val);
+          if (conv !== undefined) out[k] = conv;
+        }
+        return out;
+      }
+      return v;
+    };
+
     // Invoke a hook with `(ctx, self, ...extra)` (on_ready, on_physics_tick, on_frame, on_late_frame, on_scene_loaded)
     const invokeHook = (mod, ctx, selfTbl, fnName, extraArgs) => {
       if (!mod || typeof mod[fnName] !== "function") return;
@@ -2074,7 +2142,7 @@ export class LuauWebRuntime {
       } catch (err) {
         logs.push({ level: "error", source: sourceTag.value, message: `${fnName}: ${err?.message || err}` });
       } finally {
-        this._budget = null;
+        this._endBudget();
       }
     };
 
@@ -2088,7 +2156,7 @@ export class LuauWebRuntime {
       } catch (err) {
         logs.push({ level: "error", source: sourceTag.value, message: `${fnName}: ${err?.message || err}` });
       } finally {
-        this._budget = null;
+        this._endBudget();
       }
     };
 
@@ -2106,13 +2174,14 @@ export class LuauWebRuntime {
           target_entity: Number(cue.target_entity ?? cue.target ?? 0),
           magnitude: Number(cue.magnitude ?? 0),
           position: cue.position ? __vecToLua(cue.position) : undefined,
-          payload: cue.payload ?? undefined,
+          normal: cue.normal ? __vecToLua(cue.normal) : undefined,
+          payload: jsToLuaValue(cue.payload),
         };
         for (const modName of req.extra?.cue_handlers || []) {
           sourceTag.value = modName;
           this._beginBudget();
           const mod = this._compileModule(modName, logs, sourceTag);
-          this._budget = null;
+          this._endBudget();
           if (!mod) continue;
           const st = this.autoloadStates.get(modName) || {};
           const ctx = makeCtx(normCue.source_entity, modName, true, {}, st);
@@ -2143,7 +2212,7 @@ export class LuauWebRuntime {
           sourceTag.value = ent.script_path;
           this._beginBudget();
           const mod = this._compileModule(ent.script_path, logs, sourceTag);
-          this._budget = null;
+          this._endBudget();
           if (!mod) continue;
           const paramsObj = ent.params && typeof ent.params === "object" ? ent.params : {};
           if (ent.active !== false && !this.initializedEntities.has(ent.id)) {
@@ -2177,7 +2246,7 @@ export class LuauWebRuntime {
         sourceTag.value = ent.script_path;
         this._beginBudget();
         const mod = this._compileModule(ent.script_path, logs, sourceTag);
-        this._budget = null;
+        this._endBudget();
         if (!mod) continue;
         const paramsObj = ent.params && typeof ent.params === "object" ? ent.params : {};
         if (!this.initializedEntities.has(ent.id)) {
@@ -2191,7 +2260,7 @@ export class LuauWebRuntime {
         }
         const st = this.entityStates.get(ent.id) || { id: targetId, name: ent.name || "" };
         const ctx = makeCtx(targetId, ent.script_path, false, paramsObj, st);
-        const payloadArg = gev.payload === null || gev.payload === undefined ? undefined : gev.payload;
+        const payloadArg = jsToLuaValue(gev.payload);
         invokeDirectHook(mod, ctx, "on_event", [String(gev.tag || ""), Number(gev.magnitude ?? 0), payloadArg]);
       }
     }
@@ -2200,7 +2269,7 @@ export class LuauWebRuntime {
       sourceTag.value = modName;
       this._beginBudget();
       const mod = this._compileModule(modName, logs, sourceTag);
-      this._budget = null;
+      this._endBudget();
       if (!mod) continue;
       if (!this.initializedAutoloads.has(modName)) {
         this.initializedAutoloads.add(modName);
@@ -2226,7 +2295,7 @@ export class LuauWebRuntime {
       sourceTag.value = ent.script_path;
       this._beginBudget();
       const mod = this._compileModule(ent.script_path, logs, sourceTag);
-      this._budget = null;
+      this._endBudget();
       if (!mod) continue;
       const paramsObj = ent.params && typeof ent.params === "object" ? ent.params : {};
       if (!this.initializedEntities.has(ent.id)) {

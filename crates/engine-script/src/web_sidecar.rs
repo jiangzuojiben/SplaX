@@ -1558,6 +1558,9 @@ impl LuauRuntime {
                 }
             }
         }
+        if out.structure_changed || !out.dirty_instances.is_empty() {
+            world.rebuild_children_and_transforms();
+        }
         out
     }
 

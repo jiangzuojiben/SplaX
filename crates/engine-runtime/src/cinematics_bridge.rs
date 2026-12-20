@@ -41,7 +41,8 @@ static NEXT_PROBE_CALL_GEN: AtomicU64 = AtomicU64::new(1);
 /// is set — ZERO `TerrainComp` / `EnvironmentFieldComp` grid cloning on Native or clean frames!).
 /// Matches Native 5-level surface priority including `DestructibleVoxelComp`.
 pub struct WorldSurfaceSnapshot {
-    pub entity_surfaces: HashMap<u64, String>,
+    pub explicit_entity_surfaces: HashMap<u64, String>,
+    pub pixel_entity_surfaces: HashMap<u64, String>,
     pub destruct_volumes: HashMap<u64, (Mat4, engine_destruct::DestructibleVoxelComp)>,
     pub terrains: Vec<(u64, Mat4, engine_terrain::TerrainComp)>,
     pub chem_fields: Vec<(u64, engine_chemistry::EnvironmentFieldComp)>,
@@ -54,7 +55,7 @@ impl WorldSurfaceSnapshot {
         custom_providers: Vec<Arc<dyn engine_contact::SurfaceProvider>>,
         metallic_fallback: Option<(f32, &str)>,
     ) -> Arc<Self> {
-        let mut entity_surfaces = HashMap::new();
+        let mut explicit_entity_surfaces = HashMap::new();
         for (_, (&id, sm)) in world
             .ecs
             .query::<(&EntityId, &engine_contact::SurfaceMaterialComp)>()
@@ -62,23 +63,21 @@ impl WorldSurfaceSnapshot {
         {
             let s = sm.material.trim();
             if !s.is_empty() {
-                entity_surfaces.insert(id.0, s.to_ascii_lowercase());
+                explicit_entity_surfaces.insert(id.0, s.to_ascii_lowercase());
             }
         }
+        let mut pixel_entity_surfaces = HashMap::new();
         for (_, (&id, pm)) in world.ecs.query::<(&EntityId, &PixelMaterialComp)>().iter() {
-            if entity_surfaces.contains_key(&id.0) {
-                continue;
-            }
             if let Some(ref s) = pm.surface_material {
                 let t = s.trim();
                 if !t.is_empty() {
-                    entity_surfaces.insert(id.0, t.to_ascii_lowercase());
+                    pixel_entity_surfaces.insert(id.0, t.to_ascii_lowercase());
                     continue;
                 }
             }
             if let Some((thr, surf)) = metallic_fallback {
                 if pm.metallic >= thr {
-                    entity_surfaces.insert(id.0, surf.to_string());
+                    pixel_entity_surfaces.insert(id.0, surf.to_string());
                 }
             }
         }
@@ -115,7 +114,8 @@ impl WorldSurfaceSnapshot {
         chem_fields.sort_unstable_by_key(|(id, _)| *id);
 
         Arc::new(Self {
-            entity_surfaces,
+            explicit_entity_surfaces,
+            pixel_entity_surfaces,
             destruct_volumes,
             terrains,
             chem_fields,
@@ -124,7 +124,7 @@ impl WorldSurfaceSnapshot {
     }
 
     /// Resolve world surface material at `pos` with optional `entity_hint` matching Native 5-level priority
-    /// (`CustomProvider -> ChemistryField -> SurfaceMaterialComp -> DestructibleVoxelComp -> PixelMaterial -> Terrain -> "stone"`).
+    /// (`CustomProvider -> ChemistryField -> explicit SurfaceMaterialComp -> solid DestructibleVoxelComp -> PixelMaterialComp/metallic -> Terrain -> "stone"`).
     pub fn resolve_surface(&self, pos: [f32; 3], entity_hint: Option<u64>) -> String {
         for prov in &self.custom_providers {
             if let Some(mat) = prov.resolve_surface(pos, entity_hint) {
@@ -147,7 +147,7 @@ impl WorldSurfaceSnapshot {
             }
         }
         if let Some(eid) = entity_hint {
-            if let Some(mat) = self.entity_surfaces.get(&eid) {
+            if let Some(mat) = self.explicit_entity_surfaces.get(&eid) {
                 if !mat.is_empty() {
                     return mat.clone();
                 }
@@ -160,6 +160,11 @@ impl WorldSurfaceSnapshot {
                     if mat_kind.is_solid() {
                         return format!("{mat_kind:?}").to_ascii_lowercase();
                     }
+                }
+            }
+            if let Some(mat) = self.pixel_entity_surfaces.get(&eid) {
+                if !mat.is_empty() {
+                    return mat.clone();
                 }
             }
         }
@@ -1339,6 +1344,7 @@ impl EngineHost {
             self.play_spatial_cache.as_deref(),
         ));
         self.play_spatial_cache = Some(Arc::clone(&rebuilt));
+        self.surface_data_revision = self.surface_data_revision.wrapping_add(1);
         self.play_surface_snapshot = None;
         self.play_spatial_cache_dirty = false;
         rebuilt
@@ -1347,7 +1353,8 @@ impl EngineHost {
     /// Build & install an immutable `RuntimeSpatialProbeSnapshot` for the duration of a script hook,
     /// returning an RAII guard that automatically revokes the active slot on drop.
     /// N05: On Native, skips building the Web-only `WorldSurfaceSnapshot` completely (zero grid clones!).
-    /// On `wasm32`, caches `Arc<WorldSurfaceSnapshot>` behind `play_spatial_cache_dirty` + `contact_matrix_version`.
+    /// On `wasm32`, caches `Arc<WorldSurfaceSnapshot>` behind `(contact_matrix_version, surface_data_revision)`
+    /// so chemistry/voxel/terrain/spatial mutations invalidate cleanly without per-hook grid cloning.
     pub(crate) fn publish_probe_snapshot_for_world(
         &mut self,
         world: &GameWorld,
@@ -1356,8 +1363,13 @@ impl EngineHost {
         #[cfg(target_arch = "wasm32")]
         let (surface_snap, contact_reg) = {
             let ver = self.contacts.registry.version();
+            let surf_rev = self.surface_data_revision;
             let surf = match &self.play_surface_snapshot {
-                Some((cached_ver, s)) if *cached_ver == ver => Arc::clone(s),
+                Some((cached_ver, cached_rev, s))
+                    if *cached_ver == ver && *cached_rev == surf_rev =>
+                {
+                    Arc::clone(s)
+                }
                 _ => {
                     let metallic_fb = self
                         .contacts
@@ -1370,7 +1382,7 @@ impl EngineHost {
                         self.contacts.custom_providers.clone(),
                         metallic_fb_ref,
                     );
-                    self.play_surface_snapshot = Some((ver, Arc::clone(&built)));
+                    self.play_surface_snapshot = Some((ver, surf_rev, Arc::clone(&built)));
                     built
                 }
             };

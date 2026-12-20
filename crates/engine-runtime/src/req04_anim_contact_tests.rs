@@ -1375,8 +1375,12 @@ fn req04_audit_r2_manifest_roundtrip_and_legacy_kcc_migration() {
         .expect("N01: saved & reloaded RON render_defaults must still decode into RenderSettings");
     assert_eq!(decoded_reloaded.pixel_scale, 9);
 
-    // N01 (JSON): JSON manifest render_defaults also decodes cleanly
-    let json_val = serde_json::to_value(&rs).expect("serialize RenderSettings to JSON");
+    // N01 (JSON): JSON manifest render_defaults decodes cleanly AND survives save_ron -> load_from_path (F03)!
+    let mut rs_lin = RenderSettings::default();
+    rs_lin.pixel_scale = 9;
+    rs_lin.color.custom_lut_domain =
+        engine_render_config::render_settings::CustomLutDomain::LinearWorking;
+    let json_val = serde_json::to_value(&rs_lin).expect("serialize RenderSettings to JSON");
     let raw_json = serde_json::json!({
         "name": "N01Json",
         "render_defaults": json_val,
@@ -1387,6 +1391,126 @@ fn req04_audit_r2_manifest_roundtrip_and_legacy_kcc_migration() {
     let decoded_json = crate::host::parse_manifest_render_defaults(&man_json)
         .expect("N01: JSON render_defaults must decode cleanly");
     assert_eq!(decoded_json.pixel_scale, 9);
+    assert_eq!(
+        decoded_json.color.custom_lut_domain,
+        engine_render_config::render_settings::CustomLutDomain::LinearWorking
+    );
+    let json_as_ron_path = tmp_dir.join("json_saved.project.ron");
+    man_json
+        .save_ron(&json_as_ron_path)
+        .expect("F03: save_ron on JSON-loaded manifest");
+    let json_reloaded = ProjectManifest::load_from_path(&json_as_ron_path)
+        .expect("F03: reload RON saved from JSON manifest");
+    let decoded_json_reloaded = crate::host::parse_manifest_render_defaults(&json_reloaded)
+        .expect("F03: JSON -> save_ron -> load_from_path must still decode into RenderSettings");
+    assert_eq!(decoded_json_reloaded.pixel_scale, 9);
+    assert_eq!(
+        decoded_json_reloaded.color.custom_lut_domain,
+        engine_render_config::render_settings::CustomLutDomain::LinearWorking
+    );
+
+    // F01: Shipping `.splaxpak` override cooking MUST preserve `render_defaults` (both SrgbDisplay & LinearWorking)!
+    for (tag, dom) in [
+        ("lin", engine_render_config::render_settings::CustomLutDomain::LinearWorking),
+        ("srgb", engine_render_config::render_settings::CustomLutDomain::SrgbDisplay),
+    ] {
+        let proj_dir = tmp_dir.join(format!("pak_proj_{tag}"));
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let mut rs_case = RenderSettings::default();
+        rs_case.pixel_scale = 9;
+        rs_case.color.custom_lut_domain = dom;
+        let case_payload = ron::to_string(&rs_case).unwrap();
+        std::fs::write(
+            proj_dir.join("splax.project.ron"),
+            format!("(name: \"PakTest_{tag}\", render_defaults: Some({case_payload}))"),
+        )
+        .unwrap();
+        let pak_path = tmp_dir.join(format!("out_{tag}.splaxpak"));
+        let mut pack_opts = engine_vfs::pak::SplaxPakCookOptions::default();
+        pack_opts.shipping_overrides = Some(engine_vfs::export::ShippingOverrides {
+            ipc_enabled: false,
+            allow_cheats: false,
+            hot_reload: false,
+            log_to_file: Some(false),
+        });
+        engine_vfs::pak::pack_directory_with_options(&proj_dir, &pak_path, &pack_opts)
+            .expect("F01: pack_directory_with_options with shipping_overrides");
+        let archive = engine_vfs::pak::SplaxPakArchive::open_file(&pak_path)
+            .expect("F01: open cooked splaxpak");
+        let cooked_bytes = archive
+            .read_bytes("splax.project.ron")
+            .expect("F01: read cooked splax.project.ron");
+        let cooked_str = std::str::from_utf8(&cooked_bytes).unwrap();
+        let cooked_man = ProjectManifest::from_str_auto(
+            cooked_str,
+            std::path::Path::new("splax.project.ron"),
+        )
+        .expect("F01: parse cooked splax.project.ron");
+        assert!(!cooked_man.shipping.ipc_enabled);
+        let cooked_rs = crate::host::parse_manifest_render_defaults(&cooked_man)
+            .expect("F01: shipping override cook must NOT drop render_defaults!");
+        assert_eq!(cooked_rs.pixel_scale, 9);
+        assert_eq!(cooked_rs.color.custom_lut_domain, dom);
+    }
+
+    // F04: Valid RON comments adjacent to `Some(...)` MUST NOT break `render_defaults` extraction!
+    for comment_variant in [
+        format!("(render_defaults:Some({payload}) /*notes*/,)"),
+        format!("(render_defaults:Some /*notes*/ ({payload}),)"),
+        format!("(render_defaults: /*lead*/ Some /*mid*/ ( /*in*/ {payload} /*in2*/ ) /*tail*/,)"),
+    ] {
+        let cman = ProjectManifest::from_str_auto(
+            &comment_variant,
+            std::path::Path::new("comment.project.ron"),
+        )
+        .expect("F04: parse RON with comments around Some");
+        let crs = crate::host::parse_manifest_render_defaults(&cman)
+            .expect("F04: commented Some(...) must decode cleanly into RenderSettings");
+        assert_eq!(crs.pixel_scale, 9);
+    }
+
+    // F08: `WorldSurfaceSnapshot` priority must match Native (`SurfaceMaterialComp > solid DestructibleVoxelComp > PixelMaterialComp`)!
+    {
+        let mut sw = GameWorld::new(SceneMeta::default());
+        let dv = engine_destruct::DestructibleVoxelComp::default();
+        let voxel_center = dv.volume_cow().voxel_center_local(0, 0, 0).to_array();
+        let mut pm = engine_splat::PixelMaterialComp::default();
+        pm.surface_material = Some("audit_pixel".into());
+        let ent_voxel_and_pixel = sw.spawn_blueprint(
+            EntityBlueprint {
+                name: "VoxelAndPixel".into(),
+                ..Default::default()
+            }
+            .with_comp("destructible_voxel", &dv)
+            .with_comp("pixel_material", &pm),
+        );
+        let ent_explicit_and_voxel = sw.spawn_blueprint(
+            EntityBlueprint {
+                name: "ExplicitAndVoxel".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "surface_material",
+                &engine_contact::SurfaceMaterialComp {
+                    material: "explicit_mat".into(),
+                },
+            )
+            .with_comp("destructible_voxel", &dv)
+            .with_comp("pixel_material", &pm),
+        );
+        sw.rebuild_children_and_transforms();
+        let surf_snap = crate::cinematics_bridge::WorldSurfaceSnapshot::build(&sw, Vec::new(), None);
+        assert_eq!(
+            surf_snap.resolve_surface(voxel_center, Some(ent_voxel_and_pixel.0)),
+            "stone",
+            "F08: solid DestructibleVoxelComp must take priority over PixelMaterialComp (matching Native)"
+        );
+        assert_eq!(
+            surf_snap.resolve_surface(voxel_center, Some(ent_explicit_and_voxel.0)),
+            "explicit_mat",
+            "F08: explicit SurfaceMaterialComp must take priority over DestructibleVoxelComp"
+        );
+    }
 
     // N06 (Legacy migration): omitted `kcc_slow_tags` migrates Frozen tags out of `kcc_immobile_tags`
     let old_ron = r#"(conventions:(kcc_immobile_tags:["State.Debuff.Stun","State.Movement.Rooted","State.Debuff.Frozen","State.Frozen"]))"#;
@@ -1529,6 +1653,136 @@ fn req04_audit_r2_host_reload_quota_native_zero_clone_and_kcc_surface() {
     assert!(
         host.play_surface_snapshot.is_none(),
         "N05: Native build must resolve surfaces directly against &GameWorld without cloning play_surface_snapshot"
+    );
+
+    // F07: Independent chemistry field injection must advance `surface_data_revision`
+    {
+        let pw = host.play_world.as_mut().unwrap();
+        pw.spawn_blueprint(
+            EntityBlueprint {
+                name: "ChemField".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "environment_field",
+                &engine_chemistry::EnvironmentFieldComp::default(),
+            ),
+        );
+        pw.rebuild_children_and_transforms();
+    }
+    let rev_before_chem = host.surface_data_revision;
+    host.handle_chemistry_inject(
+        &gpu.device,
+        &gpu.queue,
+        None,
+        [0.0, 0.0],
+        2.0,
+        engine_chemistry::ElementKind::Frost,
+        1.0,
+    )
+    .expect("F07: chemistry inject frost");
+    assert!(
+        host.surface_data_revision > rev_before_chem,
+        "F07: handle_chemistry_inject must advance surface_data_revision ({rev_before_chem} -> {})",
+        host.surface_data_revision
+    );
+
+    // F06: Same-tick `SetPos` before TriggerVolume callbacks must invalidate `WorldSpatialCache`
+    // so raycast inside `on_trigger_enter` sees post-move geometry (miss), NOT stale pre-move hit!
+    {
+        let pw = host.play_world.as_mut().unwrap();
+        let mover_id = pw.spawn_blueprint(
+            EntityBlueprint {
+                name: "MovingBox".into(),
+                transform: Transform {
+                    pos: [0.0, 2.0, -3.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [0.5, 0.5, 0.5],
+                    },
+                    op: CsgOp::Union,
+                    ..Default::default()
+                },
+            )
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "f06_mover".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ),
+        );
+        let _trig_id = pw.spawn_blueprint(
+            EntityBlueprint {
+                name: "TrigZone".into(),
+                transform: Transform {
+                    pos: [8.0, 2.0, -3.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "trigger_volume",
+                &engine_gameplay::TriggerVolumeComp {
+                    enabled: true,
+                    shape: engine_gameplay::TriggerShape::Sphere { radius: 2.0 },
+                    detect_all_entities: true,
+                    ..Default::default()
+                },
+            )
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "f06_trigger".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ),
+        );
+        pw.rebuild_children_and_transforms();
+        let _ = mover_id;
+    }
+    host.play_spatial_cache_dirty = true;
+    host.scripts.register_inline_module(
+        "f06_mover",
+        r#"local M = {}
+function M.on_physics_tick(ctx, self, dt)
+    if not self.moved then
+        self.moved = true
+        ctx.world.set_pos(ctx.owner, {8.0, 2.0, -3.0})
+    end
+end
+return M"#,
+    );
+    host.scripts.register_inline_module(
+        "f06_trigger",
+        r#"local M = {}
+function M.on_trigger_enter(ctx, other_id, trigger_id)
+    local h_old = ctx.world.raycast({0.0, 2.0, 0.0}, {0.0, 0.0, -1.0}, 10.0)
+    local h_new = ctx.world.raycast({8.0, 2.0, 0.0}, {0.0, 0.0, -1.0}, 10.0)
+    ctx.log("f06_trig=" .. tostring(h_old ~= nil) .. ":" .. tostring(h_new ~= nil))
+end
+return M"#,
+    );
+    host.scripts.logs.clear();
+    host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 128, 96);
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    let f06_logs: Vec<String> = host
+        .scripts
+        .logs
+        .iter()
+        .map(|l| l.message.clone())
+        .collect();
+    assert!(
+        f06_logs.iter().any(|m| m == "f06_trig=false:true"),
+        "F06: on_trigger_enter raycast must MISS old pos (0,2,-3) and HIT new pos (8,2,-3), got logs={f06_logs:?}"
     );
     host.stop_play();
 

@@ -620,13 +620,71 @@ impl ProjectManifest {
         } else {
             let mut m: Self = ron::from_str(text)
                 .map_err(|e| format!("Invalid RON project manifest: {e}"))?;
-            if let Some(raw_ron) = extract_ron_option_field(text, "render_defaults") {
-                m.render_defaults = Some(RawRenderDefaults::Ron(raw_ron));
+            if let Some(raw_inner) = extract_ron_option_field(text, "render_defaults") {
+                if raw_inner.starts_with('"') {
+                    if let Ok(json_str) = ron::from_str::<String>(&raw_inner) {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                            m.render_defaults = Some(RawRenderDefaults::Json(val));
+                        }
+                    }
+                } else {
+                    m.render_defaults = Some(RawRenderDefaults::Ron(raw_inner));
+                }
             }
             m
         };
         manifest.sanitize();
         Ok(manifest)
+    }
+
+    /// Serialize to compact RON while preserving `render_defaults` (both verbatim RON enums
+    /// and format-tagged JSON payloads) losslessly — used by shipping `.splaxpak` cooking.
+    pub fn to_ron_string(&self) -> Result<String, String> {
+        let base = ron::to_string(self)
+            .map_err(|e| format!("Failed to serialize splax.project.ron: {e}"))?;
+        Ok(self.splice_render_defaults_ron(base, false))
+    }
+
+    /// Serialize to pretty-printed RON while preserving `render_defaults` losslessly.
+    pub fn to_ron_string_pretty(&self) -> Result<String, String> {
+        let pretty = ron::ser::PrettyConfig::new()
+            .depth_limit(6)
+            .separate_tuple_members(true)
+            .enumerate_arrays(false);
+        let base = ron::ser::to_string_pretty(self, pretty)
+            .map_err(|e| format!("Failed to serialize splax.project.ron: {e}"))?;
+        Ok(self.splice_render_defaults_ron(base, true))
+    }
+
+    fn splice_render_defaults_ron(&self, mut text: String, pretty: bool) -> String {
+        if let Some(ref rd) = self.render_defaults {
+            let raw_expr = match rd {
+                RawRenderDefaults::Ron(s) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                // F03: Preserve JSON render_defaults losslessly across JSON -> save_ron -> load_from_path
+                // by storing the compact JSON text inside a RON string literal (`Some("...")`), which
+                // `from_str_auto` restores back to `RawRenderDefaults::Json(Value)`.
+                RawRenderDefaults::Json(v) => serde_json::to_string(v)
+                    .ok()
+                    .and_then(|json_str| ron::to_string(&json_str).ok()),
+            };
+            if let Some(expr) = raw_expr {
+                if let Some(last_paren) = text.rfind(')') {
+                    let prefix = text[..last_paren].trim_end();
+                    let needs_comma = !prefix.ends_with(',') && !prefix.ends_with('(');
+                    if pretty {
+                        let sep = if needs_comma { ",\n" } else { "\n" };
+                        text = format!("{prefix}{sep}    render_defaults: Some({expr}),\n)\n");
+                    } else {
+                        let sep = if needs_comma { "," } else { "" };
+                        text = format!("{prefix}{sep}render_defaults:Some({expr}))");
+                    }
+                }
+            }
+        }
+        text
     }
 
     pub fn save_ron(&self, path: &Path) -> Result<(), String> {
@@ -636,26 +694,7 @@ impl ProjectManifest {
                     .map_err(|e| format!("Failed to create dir '{}': {e}", parent.display()))?;
             }
         }
-        let pretty = ron::ser::PrettyConfig::new()
-            .depth_limit(6)
-            .separate_tuple_members(true)
-            .enumerate_arrays(false);
-        let mut text = ron::ser::to_string_pretty(self, pretty)
-            .map_err(|e| format!("Failed to serialize splax.project.ron: {e}"))?;
-        if let Some(ref rd) = self.render_defaults {
-            let raw_expr = match rd {
-                RawRenderDefaults::Ron(s) => Some(s.trim().to_string()),
-                RawRenderDefaults::Json(v) => ron::to_string(v).ok(),
-            };
-            if let Some(expr) = raw_expr {
-                if let Some(last_paren) = text.rfind(')') {
-                    let prefix = text[..last_paren].trim_end();
-                    let needs_comma = !prefix.ends_with(',') && !prefix.ends_with('(');
-                    let sep = if needs_comma { ",\n" } else { "\n" };
-                    text = format!("{prefix}{sep}    render_defaults: Some({expr}),\n)\n");
-                }
-            }
-        }
+        let text = self.to_ron_string_pretty()?;
         std::fs::write(path, text)
             .map_err(|e| format!("Failed to write '{}': {e}", path.display()))
     }
@@ -677,8 +716,9 @@ impl ProjectManifest {
 }
 
 /// Extract the exact verbatim RON inner expression of a top-level `Option<T>` struct field
-/// (e.g. `render_defaults: Some((...))` or `render_defaults: (...)`), preserving every enum
-/// variant and nested structure with zero type erasure!
+/// (e.g. `render_defaults: Some((...))`, `render_defaults: Some /*note*/ ((...)) /*note*/`,
+/// or `render_defaults: (...)`), preserving every enum variant and nested structure with
+/// zero type erasure and full RON whitespace/comment tolerance!
 fn extract_ron_option_field(src: &str, field_name: &str) -> Option<String> {
     let bytes = src.as_bytes();
     let n = bytes.len();
@@ -734,15 +774,30 @@ fn extract_ron_option_field(src: &str, field_name: &str) -> Option<String> {
         pos
     };
 
+    let scan_char = |mut pos: usize| -> usize {
+        if pos < n && bytes[pos] == b'\'' {
+            pos += 1;
+            while pos < n {
+                if bytes[pos] == b'\\' {
+                    pos = (pos + 2).min(n);
+                } else if bytes[pos] == b'\'' {
+                    return pos + 1;
+                } else {
+                    pos += 1;
+                }
+            }
+        }
+        pos
+    };
+
     while i < n {
         i = skip_ws_and_comments(i);
         if i >= n {
             break;
         }
         match bytes[i] {
-            b'"' => {
-                i = scan_string(i);
-            }
+            b'"' => i = scan_string(i),
+            b'\'' => i = scan_char(i),
             b'(' | b'[' | b'{' => {
                 depth += 1;
                 i += 1;
@@ -760,39 +815,96 @@ fn extract_ron_option_field(src: &str, field_name: &str) -> Option<String> {
                 let after_ident = skip_ws_and_comments(i);
                 if ident == field_name && after_ident < n && bytes[after_ident] == b':' {
                     let val_start = skip_ws_and_comments(after_ident + 1);
+                    if val_start >= n {
+                        return None;
+                    }
+                    // Check for leading `None` or `Some` identifier using true token boundaries
+                    if bytes[val_start].is_ascii_alphabetic() || bytes[val_start] == b'_' {
+                        let mut id_end = val_start;
+                        while id_end < n
+                            && (bytes[id_end].is_ascii_alphanumeric() || bytes[id_end] == b'_')
+                        {
+                            id_end += 1;
+                        }
+                        let head_ident = &src[val_start..id_end];
+                        if head_ident == "None" {
+                            return None;
+                        }
+                        if head_ident == "Some" {
+                            let lp = skip_ws_and_comments(id_end);
+                            if lp < n && bytes[lp] == b'(' {
+                                let inner_start = skip_ws_and_comments(lp + 1);
+                                let mut j = inner_start;
+                                let mut pdepth = 1i32;
+                                while j < n {
+                                    j = skip_ws_and_comments(j);
+                                    if j >= n {
+                                        break;
+                                    }
+                                    match bytes[j] {
+                                        b'"' => j = scan_string(j),
+                                        b'\'' => j = scan_char(j),
+                                        b'(' | b'[' | b'{' => {
+                                            pdepth += 1;
+                                            j += 1;
+                                        }
+                                        b')' | b']' | b'}' => {
+                                            pdepth -= 1;
+                                            if pdepth == 0 {
+                                                let inner = src[inner_start..j].trim();
+                                                return (!inner.is_empty()).then(|| inner.to_string());
+                                            }
+                                            j += 1;
+                                        }
+                                        _ => j += 1,
+                                    }
+                                }
+                                return None;
+                            }
+                        }
+                    }
+
+                    // Implicit-Some form (`render_defaults: (...)`): scan to matching `,` or `)` at vdepth 0
                     let mut j = val_start;
+                    let mut last_token_end = val_start;
                     let mut vdepth = 0i32;
                     while j < n {
-                        j = skip_ws_and_comments(j);
-                        if j >= n {
+                        let next = skip_ws_and_comments(j);
+                        if next >= n {
                             break;
                         }
-                        match bytes[j] {
-                            b'"' => j = scan_string(j),
+                        match bytes[next] {
+                            b'"' => {
+                                j = scan_string(next);
+                                last_token_end = j;
+                            }
+                            b'\'' => {
+                                j = scan_char(next);
+                                last_token_end = j;
+                            }
                             b'(' | b'[' | b'{' => {
                                 vdepth += 1;
-                                j += 1;
+                                j = next + 1;
+                                last_token_end = j;
                             }
                             b')' | b']' | b'}' => {
                                 if vdepth == 0 {
                                     break;
                                 }
                                 vdepth -= 1;
-                                j += 1;
+                                j = next + 1;
+                                last_token_end = j;
                             }
                             b',' if vdepth == 0 => break,
-                            _ => j += 1,
+                            _ => {
+                                j = next + 1;
+                                last_token_end = j;
+                            }
                         }
                     }
-                    let raw = src[val_start..j].trim();
+                    let raw = src[val_start..last_token_end].trim();
                     if raw.is_empty() || raw == "None" {
                         return None;
-                    }
-                    if let Some(rest) = raw.strip_prefix("Some") {
-                        let rest = rest.trim();
-                        if rest.starts_with('(') && rest.ends_with(')') && rest.len() >= 2 {
-                            return Some(rest[1..rest.len() - 1].trim().to_string());
-                        }
                     }
                     return Some(raw.to_string());
                 }

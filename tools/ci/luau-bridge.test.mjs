@@ -52,6 +52,59 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
   );
   assert.equal(dynOut.logs.some((l) => l.message.startsWith('survived:')), false);
 
+  // F02: Long-running script creating ONLY temporary locals (`local v = {1, 2, 3}`) MUST NOT trip
+  // the 65536-byte memory budget even across 500+ frames (dead temporaries reclaimed every step!)
+  const rtTemp = new LuauWebRuntime();
+  rtTemp.registerModule('temp_vec', [
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  local v = {1, 2, 3}',
+    '  local s = v[1] + v[2] + v[3]',
+    'end',
+    'return M',
+  ].join('\n'));
+  for (let frame = 0; frame < 500; frame++) {
+    const out = JSON.parse(rtTemp.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: frame * 0.016, keys_pressed: [], keys_just_pressed: [],
+      snapshot: {}, autoloads: [],
+      entities: [{ id: 1, active: true, script_path: 'temp_vec' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    assert.equal(
+      out.logs.some((l) => l.level === 'error'),
+      false,
+      `F02: temporary local vec must never exceed memory budget (failed at frame ${frame}): ${JSON.stringify(out.logs)}`,
+    );
+  }
+
+  // F02: Rejected oversized temporary allocation must roll back cleanly so next frame succeeds!
+  rtTemp.registerModule('spike', [
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  if not self.done then',
+    '    self.done = true',
+    '    local big = {}',
+    '    for i = 1, 5000 do big[i] = i end',
+    '  else',
+    '    local ok_vec = {1, 2, 3}',
+    '    ctx.log("recovered:" .. tostring(ok_vec[2]))',
+    '  end',
+    'end',
+    'return M',
+  ].join('\n'));
+  const spike1 = JSON.parse(rtTemp.stepJson(JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0,
+    entities: [{ id: 9, active: true, script_path: 'spike' }],
+    extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+  })));
+  assert.ok(spike1.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')));
+  const spike2 = JSON.parse(rtTemp.stepJson(JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0.016,
+    entities: [{ id: 9, active: true, script_path: 'spike' }],
+    extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+  })));
+  assert.ok(spike2.logs.some((l) => l.message === 'recovered:2'), `Expected clean recovery, got ${JSON.stringify(spike2.logs)}`);
+
   // Cross-step persistent heap retention MUST accumulate across steps (not reset to 0 each step!)
   const rtPersist = new LuauWebRuntime();
   rtPersist.registerModule('leak', [
@@ -79,13 +132,13 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
   assert.ok(hitPersistentBudget, 'Cross-step retained allocations must eventually exceed persistent memory_limit_bytes');
 });
 
-test('H04 + N03: exact Native signatures for targeted on_event, on_cue, and dual-sided on_trigger_*', () => {
-  // H04: on_event(ctx, tag, mag, payload) goes ONLY to active ev.target (entity 1), NOT entity 2!
+test('H04 + N03 + F05: exact Native signatures and 1-based nested payload arrays for on_event, on_cue, and on_trigger_*', () => {
+  // H04 + F05: on_event(ctx, tag, mag, payload) goes ONLY to active ev.target (entity 1) with 1-based arrays!
   const rtEv = new LuauWebRuntime();
   rtEv.registerModule('ev_mod', [
     'local M = {}',
     'function M.on_event(ctx, tag, mag, payload)',
-    '  ctx.log(tostring(ctx.owner) .. ":" .. type(tag) .. ":" .. tostring(tag) .. ":" .. type(mag) .. ":" .. type(payload))',
+    '  ctx.log(tostring(ctx.owner) .. ":" .. type(tag) .. ":" .. tostring(tag) .. ":" .. type(mag) .. ":" .. type(payload) .. ":" .. tostring(payload.tags[1]) .. ":" .. tostring(payload.tags[2]) .. ":" .. tostring(payload.pos[1]))',
     'end',
     'return M',
   ].join('\n'));
@@ -97,21 +150,21 @@ test('H04 + N03: exact Native signatures for targeted on_event, on_cue, and dual
     ],
     extra: {
       gameplay_events: [
-        { tag: 'contact.dispatched', target: 1, instigator: 2, magnitude: 1.5, payload: { surface: 'snow' } },
+        { tag: 'contact.dispatched', target: 1, instigator: 2, magnitude: 1.5, payload: { tags: ['wet', 'ice'], pos: [10, 20, 30] } },
       ],
     },
   })));
   assert.deepEqual(
     evOut.logs.map((l) => l.message),
-    ['1:string:contact.dispatched:number:table'],
+    ['1:string:contact.dispatched:number:table:wet:ice:10'],
   );
 
-  // N03a: on_cue(ctx, cue) sets ctx.owner = source_entity, ctx.target = target_entity, preserves cue.cue_tag
+  // N03a + F05: on_cue(ctx, cue) sets ctx.owner = source_entity, ctx.target = target_entity, preserves cue.cue_tag & 1-based payload arrays
   const rtCue = new LuauWebRuntime();
   rtCue.registerModule('cue_mod', [
     'local M = {}',
     'function M.on_cue(ctx, cue)',
-    '  ctx.log(tostring(ctx.owner) .. ":" .. tostring(ctx.target) .. ":" .. tostring(cue.cue_tag))',
+    '  ctx.log(tostring(ctx.owner) .. ":" .. tostring(ctx.target) .. ":" .. tostring(cue.cue_tag) .. ":" .. tostring(cue.payload.tags[1]) .. ":" .. tostring(cue.payload.tags[2]))',
     'end',
     'return M',
   ].join('\n'));
@@ -123,10 +176,10 @@ test('H04 + N03: exact Native signatures for targeted on_event, on_cue, and dual
     ],
     extra: {
       cue_handlers: ['cue_mod'],
-      cue: { tag: 'test.cue', target: 2, instigator: 1, magnitude: 1, payload: {} },
+      cue: { tag: 'test.cue', target: 2, instigator: 1, magnitude: 1, payload: { tags: ['wet', 'ice'] } },
     },
   })));
-  assert.deepEqual(cueOut.logs.map((l) => l.message), ['1:2:test.cue']);
+  assert.deepEqual(cueOut.logs.map((l) => l.message), ['1:2:test.cue:wet:ice']);
 
   // N03b: dual-sided on_trigger_stay(ctx, counterparty, trigger_id, dt) + inactive on_trigger_exit
   const rtTrig = new LuauWebRuntime();
@@ -259,6 +312,49 @@ test('H02 + M05 + M06: contact empty required_tags=[], Curve1D preview, [0.1,2.0
     out.logs.some((l) => l.message === 'curve=0.8,Stone,2,nil'),
     `Unexpected curve log: ${JSON.stringify(out.logs)}`,
   );
+
+  // F09: Offline rumble full-intensity scaling (`[0.3,0.4,2.0]` * intensity 2 -> `[0.6,0.8,1.5]`) & 0.1 denom floor
+  const rtRumble = new LuauWebRuntime();
+  rtRumble.registerModule('rumble_mod', [
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  local p = ctx.contact.preview({ surface_a = "boot", surface_b = "stone", kind = "footstep", impulse = 10.0 })',
+    '  local pTiny = ctx.contact.preview({ surface_a = "boot", surface_b = "wood", kind = "footstep", impulse = 0.05 })',
+    '  ctx.log("f09=" .. tostring(p.intensity) .. ":" .. tostring(p.rumble[1]) .. ":" .. tostring(p.rumble[2]) .. ":" .. tostring(p.rumble[3]) .. ":" .. tostring(p.surface_switch_state) .. ":" .. tostring(pTiny.intensity))',
+    'end',
+    'return M',
+  ].join('\n'));
+  const rumbleOut = JSON.parse(rtRumble.stepJson(JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0,
+    entities: [{ id: 1, active: true, script_path: 'rumble_mod' }],
+    extra: {
+      contact_matrix_version: 4,
+      contact_layers: [{
+        id: 'proj', priority: 100, is_runtime: false,
+        asset: {
+          name: 'P', merge_mode: 'overlay',
+          rules: [
+            {
+              surface_a: 'boot', surface_b: 'stone', kind: 'footstep',
+              min_impulse: 0.0, max_impulse: 10.0,
+              intensity_curve: { keys: [{ time: 0.0, value: 2.0 }, { time: 1.0, value: 2.0 }] },
+              rumble: [0.3, 0.4, 2.0],
+            },
+            {
+              surface_a: 'boot', surface_b: 'wood', kind: 'footstep',
+              min_impulse: 0.0, max_impulse: 0.001,
+              intensity_curve: { keys: [{ time: 0.0, value: 0.2 }, { time: 1.0, value: 1.0 }] },
+            },
+          ],
+        },
+      }],
+    },
+  })));
+  const f09Log = rumbleOut.logs.find((l) => l.message.startsWith('f09='));
+  assert.ok(f09Log, `Missing f09 log: ${JSON.stringify(rumbleOut.logs)}`);
+  const [intensityStr, rLow, rHigh, rDur, swState, tinyStr] = f09Log.message.slice(4).split(':');
+  assert.equal(`${intensityStr}:${rLow}:${rHigh}:${rDur}:${swState}`, '2:0.6:0.8:1.5:Stone');
+  assert.ok(Math.abs(Number(tinyStr) - 0.6) < 1e-6, `Expected tiny intensity ~0.6, got ${tinyStr}`);
 
   // M05 + M06: WASM envelope `{available: true, hit: ...}` (both hit and true-miss) + `__splaxPreviewContact`
   const rtWasm = new LuauWebRuntime();
