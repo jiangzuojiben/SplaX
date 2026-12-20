@@ -1,8 +1,11 @@
-/// Offscreen sRGB render target displayed inside the docked `egui_dock` Viewport pane
+/// Offscreen sRGB render target displayed inside a docked `egui_dock` Viewport / RunTime pane
 /// with `FilterMode::Nearest` so pixel-art splats remain 100% razor-sharp.
 pub struct EditorViewport {
     pub width: u32,
     pub height: u32,
+    /// Monotonically incremented whenever the backing `wgpu::Texture` is recreated on resize
+    /// so per-viewport `BindGroupCache` keys never alias a recycled physical allocation.
+    pub generation: u64,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub texture_id: egui::TextureId,
@@ -25,6 +28,7 @@ impl EditorViewport {
         Self {
             width: w,
             height: h,
+            generation: 1,
             texture,
             view,
             texture_id,
@@ -52,6 +56,7 @@ impl EditorViewport {
         );
         self.width = w;
         self.height = h;
+        self.generation = self.generation.wrapping_add(1).max(1);
         self.texture = texture;
         self.view = view;
     }

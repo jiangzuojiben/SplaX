@@ -212,36 +212,8 @@ fn clear_rgba16f_black(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureV
     });
 }
 
-/// Persistent GPU resources & compute pipelines for UE5 MegaLights unified Punctual + Area lighting.
-pub struct MegaLightsSystem {
-    pub sample_bgl: wgpu::BindGroupLayout,
-    pub sample_layout_key: LayoutKey,
-    pub sample_pipeline: wgpu::ComputePipeline,
-
-    pub restir_bgl: wgpu::BindGroupLayout,
-    pub restir_layout_key: LayoutKey,
-    pub restir_temporal_pipeline: wgpu::ComputePipeline,
-    pub restir_spatial_pipeline: wgpu::ComputePipeline,
-
-    pub trace_bgl: wgpu::BindGroupLayout,
-    pub trace_layout_key: LayoutKey,
-    pub trace_pipeline: wgpu::ComputePipeline,
-
-    pub shade_bgl0: wgpu::BindGroupLayout,
-    pub shade_bgl1: wgpu::BindGroupLayout,
-    pub shade_layout0_key: LayoutKey,
-    pub shade_layout1_key: LayoutKey,
-    pub shade_pipeline: wgpu::ComputePipeline,
-
-    pub denoise_bgl: wgpu::BindGroupLayout,
-    pub denoise_layout_key: LayoutKey,
-    pub temporal_pipeline: wgpu::ComputePipeline,
-    pub atrous_pipeline: wgpu::ComputePipeline,
-
-    pub ml_u_buf: wgpu::Buffer,
-    pub atrous_u_bufs: [wgpu::Buffer; 3],
-    pub u_pid: PhysicalId,
-
+/// Per-viewport half-resolution MegaLights sampling, ReSTIR DI reservoir & spatiotemporal denoiser target set.
+pub struct MegaLightsViewTargets {
     pub light_samples_buf: wgpu::Buffer,
     pub light_samples_cap: u64,
     pub light_samples_pid: PhysicalId,
@@ -288,10 +260,256 @@ pub struct MegaLightsSystem {
     pub had_output_cleared: bool,
 }
 
+impl MegaLightsViewTargets {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let init_cap = 64u64 * 64 * 4;
+        let light_samples_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("megalights_samples"),
+            size: init_cap * (std::mem::size_of::<LightSampleGpu>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let init_res_cap = 64u64 * 64;
+        let make_res_buf = |label: &str, cap: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: cap * (std::mem::size_of::<DiReservoirGpu>() as u64),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let reservoirs_buf = [
+            make_res_buf("megalights_res_0", init_res_cap),
+            make_res_buf("megalights_res_1", init_res_cap),
+        ];
+        let reservoirs_tmp_buf = make_res_buf("megalights_res_tmp", init_res_cap);
+
+        let (diff_raw_tex, diff_raw_view) = create_half_rgba16f(device, "ml_diff_raw", 64, 64);
+        let (spec_raw_tex, spec_raw_view) = create_half_rgba16f(device, "ml_spec_raw", 64, 64);
+        let (dh0, dh0v) = create_half_rgba16f(device, "ml_diff_hist_0", 64, 64);
+        let (dh1, dh1v) = create_half_rgba16f(device, "ml_diff_hist_1", 64, 64);
+        let (sh0, sh0v) = create_half_rgba16f(device, "ml_spec_hist_0", 64, 64);
+        let (sh1, sh1v) = create_half_rgba16f(device, "ml_spec_hist_1", 64, 64);
+        let (diff_out_tex, diff_out_view) = create_half_rgba16f(device, "ml_diff_out", 64, 64);
+        let (spec_out_tex, spec_out_view) = create_half_rgba16f(device, "ml_spec_out", 64, 64);
+        let (g0, g0v) = create_half_rgba16f(device, "ml_geom_0", 64, 64);
+        let (g1, g1v) = create_half_rgba16f(device, "ml_geom_1", 64, 64);
+        let (gu0, gu0v) = create_half_rgba16f(device, "ml_guide_0", 64, 64);
+        let (gu1, gu1v) = create_half_rgba16f(device, "ml_guide_1", 64, 64);
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("megalights_init_clear"),
+        });
+        clear_rgba16f_black(&mut enc, &diff_out_view, "ml_diff_out_clear");
+        clear_rgba16f_black(&mut enc, &spec_out_view, "ml_spec_out_clear");
+        queue.submit(Some(enc.finish()));
+
+        Self {
+            light_samples_buf,
+            light_samples_cap: init_cap,
+            light_samples_pid: PhysicalId::next(),
+            light_samples_gen: 1,
+            reservoirs_buf,
+            reservoirs_tmp_buf,
+            reservoirs_cap: init_res_cap,
+            reservoirs_pid: PhysicalId::next(),
+            reservoirs_gen: 1,
+            restir_enabled: true,
+            half_w: 64,
+            half_h: 64,
+            target_gen: 1,
+            diff_raw_tex,
+            diff_raw_view,
+            spec_raw_tex,
+            spec_raw_view,
+            diff_hist_tex: [dh0, dh1],
+            diff_hist_view: [dh0v, dh1v],
+            spec_hist_tex: [sh0, sh1],
+            spec_hist_view: [sh0v, sh1v],
+            diff_out_tex,
+            diff_out_view,
+            spec_out_tex,
+            spec_out_view,
+            geom_tex: [g0, g1],
+            geom_view: [g0v, g1v],
+            guide_tex: [gu0, gu1],
+            guide_view: [gu0v, gu1v],
+            diff_out_pid: PhysicalId::next(),
+            spec_out_pid: PhysicalId::next(),
+            history_valid: false,
+            ping: 0,
+            frame_counter: 0,
+            last_quad_offset: [0, 0],
+            last_light_sig: 0,
+            had_output_cleared: true,
+        }
+    }
+
+    pub fn invalidate_history(&mut self) {
+        self.history_valid = false;
+    }
+
+    pub fn ensure_trace_res(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        full_w: u32,
+        full_h: u32,
+        force_full_res: bool,
+    ) {
+        let pixels = (full_w.max(1) as u64) * (full_h.max(1) as u64);
+        let use_full =
+            force_full_res || pixels <= crate::shadow_bvh::FULL_RES_SHADOW_PIXEL_THRESHOLD;
+        let hw = if use_full {
+            full_w.max(1)
+        } else {
+            full_w.div_ceil(2).max(1)
+        };
+        let hh = if use_full {
+            full_h.max(1)
+        } else {
+            full_h.div_ceil(2).max(1)
+        };
+        if hw == self.half_w && hh == self.half_h {
+            return;
+        }
+        let (diff_raw_tex, diff_raw_view) = create_half_rgba16f(device, "ml_diff_raw", hw, hh);
+        let (spec_raw_tex, spec_raw_view) = create_half_rgba16f(device, "ml_spec_raw", hw, hh);
+        let (dh0, dh0v) = create_half_rgba16f(device, "ml_diff_hist_0", hw, hh);
+        let (dh1, dh1v) = create_half_rgba16f(device, "ml_diff_hist_1", hw, hh);
+        let (sh0, sh0v) = create_half_rgba16f(device, "ml_spec_hist_0", hw, hh);
+        let (sh1, sh1v) = create_half_rgba16f(device, "ml_spec_hist_1", hw, hh);
+        let (diff_out_tex, diff_out_view) = create_half_rgba16f(device, "ml_diff_out", hw, hh);
+        let (spec_out_tex, spec_out_view) = create_half_rgba16f(device, "ml_spec_out", hw, hh);
+        let (g0, g0v) = create_half_rgba16f(device, "ml_geom_0", hw, hh);
+        let (g1, g1v) = create_half_rgba16f(device, "ml_geom_1", hw, hh);
+        let (gu0, gu0v) = create_half_rgba16f(device, "ml_guide_0", hw, hh);
+        let (gu1, gu1v) = create_half_rgba16f(device, "ml_guide_1", hw, hh);
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("megalights_resize_clear"),
+        });
+        clear_rgba16f_black(&mut enc, &diff_out_view, "ml_diff_out_clear");
+        clear_rgba16f_black(&mut enc, &spec_out_view, "ml_spec_out_clear");
+        queue.submit(Some(enc.finish()));
+
+        self.diff_raw_tex = diff_raw_tex;
+        self.diff_raw_view = diff_raw_view;
+        self.spec_raw_tex = spec_raw_tex;
+        self.spec_raw_view = spec_raw_view;
+        self.diff_hist_tex = [dh0, dh1];
+        self.diff_hist_view = [dh0v, dh1v];
+        self.spec_hist_tex = [sh0, sh1];
+        self.spec_hist_view = [sh0v, sh1v];
+        self.diff_out_tex = diff_out_tex;
+        self.diff_out_view = diff_out_view;
+        self.spec_out_tex = spec_out_tex;
+        self.spec_out_view = spec_out_view;
+        self.geom_tex = [g0, g1];
+        self.geom_view = [g0v, g1v];
+        self.guide_tex = [gu0, gu1];
+        self.guide_view = [gu0v, gu1v];
+        self.half_w = hw;
+        self.half_h = hh;
+        self.diff_out_pid = PhysicalId::next();
+        self.spec_out_pid = PhysicalId::next();
+        self.target_gen = self.target_gen.wrapping_add(1).max(1);
+        self.history_valid = false;
+        self.had_output_cleared = true;
+    }
+
+    pub fn ensure_cleared_when_idle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.had_output_cleared {
+            return;
+        }
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("megalights_idle_clear"),
+        });
+        clear_rgba16f_black(&mut enc, &self.diff_out_view, "ml_diff_out_clear");
+        clear_rgba16f_black(&mut enc, &self.spec_out_view, "ml_spec_out_clear");
+        queue.submit(Some(enc.finish()));
+        self.had_output_cleared = true;
+        self.history_valid = false;
+    }
+
+    fn ensure_samples_capacity(&mut self, device: &wgpu::Device, needed: u64) {
+        let min_need = needed.max(1024);
+        if min_need <= self.light_samples_cap {
+            return;
+        }
+        let cap = min_need.next_power_of_two().min(
+            MAX_LIGHT_SAMPLES_BYTES / (std::mem::size_of::<LightSampleGpu>() as u64),
+        );
+        let actual_cap = cap.max(min_need);
+        self.light_samples_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("megalights_samples"),
+            size: actual_cap * (std::mem::size_of::<LightSampleGpu>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.light_samples_cap = actual_cap;
+        self.light_samples_pid = PhysicalId::next();
+        self.light_samples_gen = self.light_samples_gen.wrapping_add(1).max(1);
+    }
+
+    fn ensure_reservoirs_capacity(&mut self, device: &wgpu::Device, needed_pixels: u64) {
+        let min_need = needed_pixels.max(1024);
+        if min_need <= self.reservoirs_cap {
+            return;
+        }
+        let cap = min_need.next_power_of_two();
+        let bytes = cap * (std::mem::size_of::<DiReservoirGpu>() as u64);
+        let mk = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        self.reservoirs_buf = [mk("megalights_res_0"), mk("megalights_res_1")];
+        self.reservoirs_tmp_buf = mk("megalights_res_tmp");
+        self.reservoirs_cap = cap;
+        self.reservoirs_pid = PhysicalId::next();
+        self.reservoirs_gen = self.reservoirs_gen.wrapping_add(1).max(1);
+        self.history_valid = false;
+    }
+}
+
+/// Device-shared compute pipelines & uniform buffers for UE5 MegaLights unified Punctual + Area lighting.
+pub struct MegaLightsSystem {
+    pub sample_bgl: wgpu::BindGroupLayout,
+    pub sample_layout_key: LayoutKey,
+    pub sample_pipeline: wgpu::ComputePipeline,
+
+    pub restir_bgl: wgpu::BindGroupLayout,
+    pub restir_layout_key: LayoutKey,
+    pub restir_temporal_pipeline: wgpu::ComputePipeline,
+    pub restir_spatial_pipeline: wgpu::ComputePipeline,
+
+    pub trace_bgl: wgpu::BindGroupLayout,
+    pub trace_layout_key: LayoutKey,
+    pub trace_pipeline: wgpu::ComputePipeline,
+
+    pub shade_bgl0: wgpu::BindGroupLayout,
+    pub shade_bgl1: wgpu::BindGroupLayout,
+    pub shade_layout0_key: LayoutKey,
+    pub shade_layout1_key: LayoutKey,
+    pub shade_pipeline: wgpu::ComputePipeline,
+
+    pub denoise_bgl: wgpu::BindGroupLayout,
+    pub denoise_layout_key: LayoutKey,
+    pub temporal_pipeline: wgpu::ComputePipeline,
+    pub atrous_pipeline: wgpu::ComputePipeline,
+
+    pub ml_u_buf: wgpu::Buffer,
+    pub atrous_u_bufs: [wgpu::Buffer; 3],
+    pub u_pid: PhysicalId,
+}
+
 impl MegaLightsSystem {
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         sample_wgsl: &str,
         restir_wgsl: &str,
         trace_wgsl: &str,
@@ -531,48 +749,6 @@ impl MegaLightsSystem {
             })
         });
 
-        let init_cap = 64u64 * 64 * 4;
-        let light_samples_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("megalights_samples"),
-            size: init_cap * (std::mem::size_of::<LightSampleGpu>() as u64),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let init_res_cap = 64u64 * 64;
-        let make_res_buf = |label: &str, cap: u64| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: cap * (std::mem::size_of::<DiReservoirGpu>() as u64),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let reservoirs_buf = [
-            make_res_buf("megalights_res_0", init_res_cap),
-            make_res_buf("megalights_res_1", init_res_cap),
-        ];
-        let reservoirs_tmp_buf = make_res_buf("megalights_res_tmp", init_res_cap);
-
-        let (diff_raw_tex, diff_raw_view) = create_half_rgba16f(device, "ml_diff_raw", 64, 64);
-        let (spec_raw_tex, spec_raw_view) = create_half_rgba16f(device, "ml_spec_raw", 64, 64);
-        let (dh0, dh0v) = create_half_rgba16f(device, "ml_diff_hist_0", 64, 64);
-        let (dh1, dh1v) = create_half_rgba16f(device, "ml_diff_hist_1", 64, 64);
-        let (sh0, sh0v) = create_half_rgba16f(device, "ml_spec_hist_0", 64, 64);
-        let (sh1, sh1v) = create_half_rgba16f(device, "ml_spec_hist_1", 64, 64);
-        let (diff_out_tex, diff_out_view) = create_half_rgba16f(device, "ml_diff_out", 64, 64);
-        let (spec_out_tex, spec_out_view) = create_half_rgba16f(device, "ml_spec_out", 64, 64);
-        let (g0, g0v) = create_half_rgba16f(device, "ml_geom_0", 64, 64);
-        let (g1, g1v) = create_half_rgba16f(device, "ml_geom_1", 64, 64);
-        let (gu0, gu0v) = create_half_rgba16f(device, "ml_guide_0", 64, 64);
-        let (gu1, gu1v) = create_half_rgba16f(device, "ml_guide_1", 64, 64);
-
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("megalights_init_clear"),
-        });
-        clear_rgba16f_black(&mut enc, &diff_out_view, "ml_diff_out_clear");
-        clear_rgba16f_black(&mut enc, &spec_out_view, "ml_spec_out_clear");
-        queue.submit(Some(enc.finish()));
-
         Self {
             sample_bgl,
             sample_layout_key: LayoutKey::next(),
@@ -596,177 +772,15 @@ impl MegaLightsSystem {
             ml_u_buf,
             atrous_u_bufs,
             u_pid: PhysicalId::next(),
-            light_samples_buf,
-            light_samples_cap: init_cap,
-            light_samples_pid: PhysicalId::next(),
-            light_samples_gen: 1,
-            reservoirs_buf,
-            reservoirs_tmp_buf,
-            reservoirs_cap: init_res_cap,
-            reservoirs_pid: PhysicalId::next(),
-            reservoirs_gen: 1,
-            restir_enabled: true,
-            half_w: 64,
-            half_h: 64,
-            target_gen: 1,
-            diff_raw_tex,
-            diff_raw_view,
-            spec_raw_tex,
-            spec_raw_view,
-            diff_hist_tex: [dh0, dh1],
-            diff_hist_view: [dh0v, dh1v],
-            spec_hist_tex: [sh0, sh1],
-            spec_hist_view: [sh0v, sh1v],
-            diff_out_tex,
-            diff_out_view,
-            spec_out_tex,
-            spec_out_view,
-            geom_tex: [g0, g1],
-            geom_view: [g0v, g1v],
-            guide_tex: [gu0, gu1],
-            guide_view: [gu0v, gu1v],
-            diff_out_pid: PhysicalId::next(),
-            spec_out_pid: PhysicalId::next(),
-            history_valid: false,
-            ping: 0,
-            frame_counter: 0,
-            last_quad_offset: [0, 0],
-            last_light_sig: 0,
-            had_output_cleared: true,
         }
     }
 
-    pub fn invalidate_history(&mut self) {
-        self.history_valid = false;
-    }
-
-    pub fn ensure_trace_res(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        full_w: u32,
-        full_h: u32,
-        force_full_res: bool,
-    ) {
-        let pixels = (full_w.max(1) as u64) * (full_h.max(1) as u64);
-        let use_full =
-            force_full_res || pixels <= crate::shadow_bvh::FULL_RES_SHADOW_PIXEL_THRESHOLD;
-        let hw = if use_full {
-            full_w.max(1)
-        } else {
-            full_w.div_ceil(2).max(1)
-        };
-        let hh = if use_full {
-            full_h.max(1)
-        } else {
-            full_h.div_ceil(2).max(1)
-        };
-        if hw == self.half_w && hh == self.half_h {
-            return;
-        }
-        let (diff_raw_tex, diff_raw_view) = create_half_rgba16f(device, "ml_diff_raw", hw, hh);
-        let (spec_raw_tex, spec_raw_view) = create_half_rgba16f(device, "ml_spec_raw", hw, hh);
-        let (dh0, dh0v) = create_half_rgba16f(device, "ml_diff_hist_0", hw, hh);
-        let (dh1, dh1v) = create_half_rgba16f(device, "ml_diff_hist_1", hw, hh);
-        let (sh0, sh0v) = create_half_rgba16f(device, "ml_spec_hist_0", hw, hh);
-        let (sh1, sh1v) = create_half_rgba16f(device, "ml_spec_hist_1", hw, hh);
-        let (diff_out_tex, diff_out_view) = create_half_rgba16f(device, "ml_diff_out", hw, hh);
-        let (spec_out_tex, spec_out_view) = create_half_rgba16f(device, "ml_spec_out", hw, hh);
-        let (g0, g0v) = create_half_rgba16f(device, "ml_geom_0", hw, hh);
-        let (g1, g1v) = create_half_rgba16f(device, "ml_geom_1", hw, hh);
-        let (gu0, gu0v) = create_half_rgba16f(device, "ml_guide_0", hw, hh);
-        let (gu1, gu1v) = create_half_rgba16f(device, "ml_guide_1", hw, hh);
-
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("megalights_resize_clear"),
-        });
-        clear_rgba16f_black(&mut enc, &diff_out_view, "ml_diff_out_clear");
-        clear_rgba16f_black(&mut enc, &spec_out_view, "ml_spec_out_clear");
-        queue.submit(Some(enc.finish()));
-
-        self.diff_raw_tex = diff_raw_tex;
-        self.diff_raw_view = diff_raw_view;
-        self.spec_raw_tex = spec_raw_tex;
-        self.spec_raw_view = spec_raw_view;
-        self.diff_hist_tex = [dh0, dh1];
-        self.diff_hist_view = [dh0v, dh1v];
-        self.spec_hist_tex = [sh0, sh1];
-        self.spec_hist_view = [sh0v, sh1v];
-        self.diff_out_tex = diff_out_tex;
-        self.diff_out_view = diff_out_view;
-        self.spec_out_tex = spec_out_tex;
-        self.spec_out_view = spec_out_view;
-        self.geom_tex = [g0, g1];
-        self.geom_view = [g0v, g1v];
-        self.guide_tex = [gu0, gu1];
-        self.guide_view = [gu0v, gu1v];
-        self.half_w = hw;
-        self.half_h = hh;
-        self.target_gen = self.target_gen.wrapping_add(1).max(1);
-        self.history_valid = false;
-        self.had_output_cleared = true;
-    }
-
-    pub fn ensure_cleared_when_idle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if self.had_output_cleared {
-            return;
-        }
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("megalights_idle_clear"),
-        });
-        clear_rgba16f_black(&mut enc, &self.diff_out_view, "ml_diff_out_clear");
-        clear_rgba16f_black(&mut enc, &self.spec_out_view, "ml_spec_out_clear");
-        queue.submit(Some(enc.finish()));
-        self.had_output_cleared = true;
-        self.history_valid = false;
-    }
-
-    fn ensure_samples_capacity(&mut self, device: &wgpu::Device, needed: u64) {
-        let min_need = needed.max(1024);
-        if min_need <= self.light_samples_cap {
-            return;
-        }
-        let cap = min_need.next_power_of_two().min(
-            MAX_LIGHT_SAMPLES_BYTES / (std::mem::size_of::<LightSampleGpu>() as u64),
-        );
-        let actual_cap = cap.max(min_need);
-        self.light_samples_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("megalights_samples"),
-            size: actual_cap * (std::mem::size_of::<LightSampleGpu>() as u64),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.light_samples_cap = actual_cap;
-        self.light_samples_gen = self.light_samples_gen.wrapping_add(1).max(1);
-    }
-
-    fn ensure_reservoirs_capacity(&mut self, device: &wgpu::Device, needed_pixels: u64) {
-        let min_need = needed_pixels.max(1024);
-        if min_need <= self.reservoirs_cap {
-            return;
-        }
-        let cap = min_need.next_power_of_two();
-        let bytes = cap * (std::mem::size_of::<DiReservoirGpu>() as u64);
-        let mk = |label: &str| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        self.reservoirs_buf = [mk("megalights_res_0"), mk("megalights_res_1")];
-        self.reservoirs_tmp_buf = mk("megalights_res_tmp");
-        self.reservoirs_cap = cap;
-        self.reservoirs_gen = self.reservoirs_gen.wrapping_add(1).max(1);
-        self.history_valid = false;
-    }
-
-    /// Prepare MegaLights uniforms and advance temporal state.
+    /// Prepare MegaLights uniforms and advance the given viewport's temporal state.
     /// Returns `(cur_slot, prev_slot, is_crisp)`.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_frame(
-        &mut self,
+        &self,
+        view: &mut MegaLightsViewTargets,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         full_w: u32,
@@ -785,28 +799,28 @@ impl MegaLightsSystem {
         jitter_delta_px: [f32; 2],
         jitter_active: bool,
     ) -> (usize, usize, bool) {
-        self.ensure_trace_res(device, queue, full_w, full_h, is_crisp);
+        view.ensure_trace_res(device, queue, full_w, full_h, is_crisp);
 
         if !allow_temporal_history {
-            self.history_valid = false;
+            view.history_valid = false;
         }
-        let hist_valid = self.history_valid && allow_temporal_history;
+        let hist_valid = view.history_valid && allow_temporal_history;
         let spp = select_megalights_spp(
             is_crisp,
             hist_valid,
             is_offline_single_frame,
-            self.half_w,
-            self.half_h,
+            view.half_w,
+            view.half_h,
         );
-        let half_pixels = (self.half_w as u64) * (self.half_h as u64);
+        let half_pixels = (view.half_w as u64) * (view.half_h as u64);
         let needed_samples = half_pixels * (spp as u64);
-        self.ensure_samples_capacity(device, needed_samples);
-        self.ensure_reservoirs_capacity(device, half_pixels);
-        self.restir_enabled = restir_di_enabled;
+        view.ensure_samples_capacity(device, needed_samples);
+        view.ensure_reservoirs_capacity(device, half_pixels);
+        view.restir_enabled = restir_di_enabled;
 
         // Fixed quadrant (0, 0) eliminates 4-frame cross-quadrant temporal disocclusion & period-4 flicker
         let quad_phase = 0u32;
-        self.last_quad_offset = [0, 0];
+        view.last_quad_offset = [0, 0];
 
         let mut flags = 0u32;
         if shadows_enabled {
@@ -833,13 +847,13 @@ impl MegaLightsSystem {
         let s_mult = splat_scale.max(0.2);
         let base_u = MegaLightsUniform {
             dims: [
-                self.half_w as f32,
-                self.half_h as f32,
+                view.half_w as f32,
+                view.half_h as f32,
                 full_w.max(1) as f32,
                 full_h.max(1) as f32,
             ],
             params_a: [s_mult, 1.0 / (s_mult * s_mult), 0.004, 0.15],
-            counts_flags: [spp, self.frame_counter, bvh_node_count, flags],
+            counts_flags: [spp, view.frame_counter, bvh_node_count, flags],
             denoise_params: [1.0, 0.05, 0.04, 32.0],
             jitter_params: [
                 jitter_delta_px[0],
@@ -857,13 +871,13 @@ impl MegaLightsSystem {
             queue.write_buffer(&self.atrous_u_bufs[i], 0, bytemuck::bytes_of(&au));
         }
 
-        let prev_slot = self.ping;
-        let cur_slot = 1 - self.ping;
-        self.ping = cur_slot;
-        self.history_valid = allow_temporal_history;
-        self.frame_counter = self.frame_counter.wrapping_add(1);
-        self.last_light_sig = light_sig;
-        self.had_output_cleared = false;
+        let prev_slot = view.ping;
+        let cur_slot = 1 - view.ping;
+        view.ping = cur_slot;
+        view.history_valid = allow_temporal_history;
+        view.frame_counter = view.frame_counter.wrapping_add(1);
+        view.last_light_sig = light_sig;
+        view.had_output_cleared = false;
         (cur_slot, prev_slot, is_crisp)
     }
 }

@@ -33,6 +33,8 @@ mod curve_vfx_cinematics_scene_tests;
 #[cfg(all(test, feature = "scripting"))]
 mod debug_tests;
 #[cfg(all(test, feature = "scripting"))]
+mod dual_viewport_tests;
+#[cfg(all(test, feature = "scripting"))]
 mod gameplay_tests;
 #[cfg(all(test, feature = "scripting"))]
 mod infra_debug_scene_tests;

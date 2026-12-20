@@ -21,6 +21,12 @@ pub mod settings;
 pub mod shadow_bvh;
 pub mod targets;
 pub mod ui_overlay;
+pub mod viewport_state;
 pub mod volume;
 pub mod volume_sim;
 pub mod water;
+
+pub use viewport_state::{
+    ExtractPolicy, VIEWPORT_IDLE_EVICT_FRAMES, ViewportDiagnostics, ViewportId,
+    ViewportRenderDesc, WorldFrameSnapshot,
+};

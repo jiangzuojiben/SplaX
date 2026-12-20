@@ -1224,6 +1224,7 @@ pub fn draw_shortcuts_modal(ctx: &egui::Context, open: &mut bool) {
                 .spacing([18.0, 6.0])
                 .show(ui, |ui| {
                     for (key, desc) in [
+                        ("F5", "Play / Stop in RunTime Window"),
                         ("Ctrl + Space", "Toggle UE5 Content Drawer"),
                         ("Ctrl + P", "Open Command Palette"),
                         ("Ctrl + S", "Quick Save Scene"),

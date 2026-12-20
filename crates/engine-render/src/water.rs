@@ -155,11 +155,25 @@ impl WaterRenderer {
         sun_dir: Vec3,
         sun_color: Vec3,
     ) {
-        self.active_underwater = Self::check_underwater(&draws, camera_pos, sun_dir, sun_color);
+        self.active_draws = draws;
+        self.sync_view_camera(queue, camera_pos, sun_dir, sun_color);
+    }
+
+    /// Re-evaluate ONLY the per-camera underwater meniscus uniform against the current frame's
+    /// already-synced `active_draws` (allows multi-viewport cameras on opposite sides of a water
+    /// surface to render independently without re-dispatching ocean FFT or water splats).
+    pub fn sync_view_camera(
+        &mut self,
+        queue: &wgpu::Queue,
+        camera_pos: Vec3,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+    ) {
+        self.active_underwater =
+            Self::check_underwater(&self.active_draws, camera_pos, sun_dir, sun_color);
         if let Some(ref uw) = self.active_underwater {
             queue.write_buffer(&self.underwater_uniform_buf, 0, bytemuck::bytes_of(uw));
         }
-        self.active_draws = draws;
     }
 
     pub fn clear_frame(&mut self) {

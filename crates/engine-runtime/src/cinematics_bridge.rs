@@ -838,8 +838,26 @@ impl EngineHost {
         world: &GameWorld,
         dt: f32,
     ) -> Option<ResolvedCameraPose> {
-        // O(1) immediate early-exit when no VirtualCameraComp exists in the scene!
+        Self::evaluate_camera_brain_on_runtime(&mut self.camera_brain, world, dt)
+    }
+
+    /// Read-only Edit-mode preview evaluation of the highest-priority active `VirtualCameraComp`
+    /// (`Fixed`, `FollowTarget`, `DollyOnSpline`, `LookAtTarget`, `SpringArm`) without mutating
+    /// `self.camera_brain`. Used by Studio's `RunTime` window in Edit mode.
+    pub fn evaluate_camera_brain_preview(&self, world: &GameWorld) -> Option<ResolvedCameraPose> {
+        let mut preview_brain = engine_cinematics::CameraBrainRuntime::default();
+        Self::evaluate_camera_brain_on_runtime(&mut preview_brain, world, 0.0)
+    }
+
+    fn evaluate_camera_brain_on_runtime(
+        brain: &mut engine_cinematics::CameraBrainRuntime,
+        world: &GameWorld,
+        dt: f32,
+    ) -> Option<ResolvedCameraPose> {
+        // O(1) immediate early-exit when no VirtualCameraComp exists in the scene; clear any stale pose!
         if world.ecs.query::<&VirtualCameraComp>().iter().next().is_none() {
+            brain.current_pose = None;
+            brain.active_vcam = None;
             return None;
         }
 
@@ -858,6 +876,8 @@ impl EngineHost {
             })
             .collect();
         if virtual_cameras.is_empty() {
+            brain.current_pose = None;
+            brain.active_vcam = None;
             return None;
         }
         virtual_cameras.sort_unstable_by_key(|(id, _, _)| *id);
@@ -1009,7 +1029,7 @@ impl EngineHost {
             virtual_cameras: &virtual_cameras,
             spring_arm_probe: &spring_arm_probe,
         };
-        self.camera_brain.step(dt, &brain_cfg, &input)
+        brain.step(dt, &brain_cfg, &input)
     }
 
     /// Non-destructive Edit-mode Sequencer scrub preview: clones `self.state.world` onto a transient

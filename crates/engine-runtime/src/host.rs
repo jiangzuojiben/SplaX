@@ -179,6 +179,46 @@ pub struct SpxgStreamRuntimeStats {
     pub complete: bool,
 }
 
+pub use engine_render::{ExtractPolicy, ViewportId};
+
+/// Selects which viewport drives world-level camera-anchored producers (terrain clipmap ring
+/// center, ocean FFT LOD, and Option 2B World RC Clipmap anchor) in a multi-viewport frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AnchorViewportPolicy {
+    /// Anchor to `ViewportId::Primary` (`editor_camera()`), used in Edit mode or Scene-only view.
+    Primary,
+    /// Anchor to `ViewportId::Runtime` (`play_camera()`), used in Play mode or RunTime-only view.
+    Runtime,
+}
+
+/// Active multi-viewport world frame returned by `EngineHost::begin_render_frame` and
+/// finalized by `EngineHost::end_render_frame`.
+pub struct WorldRenderFrame {
+    pub eff_settings: RenderSettings,
+    pub world_snap: engine_render::WorldFrameSnapshot,
+    pub anchor_camera: OrbitCamera,
+    pub anchor_id: engine_render::ViewportId,
+    pub start_instant: engine_core::time::Instant,
+}
+
+/// Per-viewport render request passed to `EngineHost::encode_viewport_render`.
+pub struct ViewportRenderRequest<'a> {
+    pub id: engine_render::ViewportId,
+    pub output_view: &'a wgpu::TextureView,
+    pub output_w: u32,
+    pub output_h: u32,
+    pub output_format: wgpu::TextureFormat,
+    pub target_generation: u64,
+    pub camera: OrbitCamera,
+    pub is_gi_anchor: bool,
+    pub allow_cluster_cull: bool,
+    pub allow_custom_hooks: bool,
+    pub extract_policy: engine_render::ExtractPolicy,
+    pub render_ui_overlay: bool,
+    pub use_export_pipeline: bool,
+    pub profile_gpu: bool,
+}
+
 /// Core runtime host shared identically by `splax-studio` (Editor), `splax-player` (Standalone),
 /// and headless integration tests. Zero dependency on `winit` or `egui`.
 pub struct EngineHost {
@@ -342,7 +382,17 @@ pub struct EngineHost {
     /// Saved Edit-mode render settings & camera restored on `stop_play()` so Play-mode `ctx.scene.load()` never corrupts Edit state.
     saved_edit_settings: Option<RenderSettings>,
     saved_edit_camera: Option<OrbitCamera>,
+    /// Mutable Play-only fallback camera written by script camera actions (`entity == None`) and
+    /// Play scene transitions so `state.camera` (Scene Editor camera) is never mutated during Play.
+    play_fallback_camera: Option<OrbitCamera>,
+    /// Monotonic scene/entity epoch stamped into viewport RT5 picking extractions so despawns,
+    /// entity ID reuse, Play/Stop transitions, and scene loads invalidate stale picks.
+    pub scene_epoch: u64,
+    /// Gameplay / HUD viewport dimensions (used for Play UI click hit-testing & script screen size).
     last_viewport_size: (u32, u32),
+    /// Primary viewport physical render dimensions (decoupled from Runtime gameplay size so
+    /// `DirtyFlags::VIRTUAL_SIZE` never resizes Primary to Runtime's dimensions).
+    primary_render_size: (u32, u32),
     /// Last loaded FFT Convolution Bloom kernel URI/path synced into `self.renderer`.
     loaded_bloom_kernel_uri: String,
     loaded_dir_cookie_uri: String,
@@ -813,7 +863,10 @@ impl EngineHost {
             script_playing_id_map: HashMap::new(),
             saved_edit_settings: None,
             saved_edit_camera: None,
+            play_fallback_camera: None,
+            scene_epoch: 1,
             last_viewport_size: (vw, vh),
+            primary_render_size: (vw, vh),
             loaded_bloom_kernel_uri: String::new(),
             loaded_dir_cookie_uri: String::new(),
             video_cache: crate::video_bridge::VideoPlaybackCache::default(),
@@ -964,8 +1017,28 @@ impl EngineHost {
         self.project = project;
     }
 
+    /// Gameplay / HUD viewport dimensions recorded by `tick_frame`.
+    pub fn gameplay_viewport_size(&self) -> (u32, u32) {
+        self.last_viewport_size
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn last_viewport_size(&self) -> (u32, u32) {
         self.last_viewport_size
+    }
+
+    pub(crate) fn primary_render_size(&self) -> (u32, u32) {
+        self.primary_render_size
+    }
+
+    /// Explicitly update `ViewportId::Primary`'s tracked physical render dimensions (used by Studio's Scene tab).
+    pub fn set_primary_render_size(&mut self, w: u32, h: u32) {
+        self.primary_render_size = (w.max(64), h.max(64));
+    }
+
+    /// Increment `scene_epoch` to invalidate any stale RT5 picking snapshots across viewports.
+    pub fn bump_scene_epoch(&mut self) {
+        self.scene_epoch = self.scene_epoch.wrapping_add(1).max(1);
     }
 
     /// CPU mirror of `pool.rest_splats_buf` (needed by offline CLI `render_frame_to_rgba8` for CpuCounting parity).
@@ -1495,6 +1568,7 @@ impl EngineHost {
     }
 
     pub(crate) fn sync_world_to_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.bump_scene_epoch();
         if let Err(e) = engine_scene::scene_doc::expand_prefab_refs_in_world(
             &mut self.state.world,
             self.project.vfs.as_ref(),
@@ -3026,10 +3100,132 @@ impl EngineHost {
         resolve_effective_render_settings(self.active_world(), base)
     }
 
-    /// Effective frame camera: respects Edit Sequencer preview, active Cinemachine `CameraBrainRuntime`
-    /// in Play / game-camera preview, legacy primary `CameraComp`, or free editor `state.camera`.
+    /// Apply active camera shake offset (if any) to a camera pose.
+    fn apply_camera_shake(&self, mut cam: OrbitCamera) -> OrbitCamera {
+        if let Some((amp, rem, dur, freq)) = self.camera_shake {
+            let decay = (rem / dur.max(1e-4)).clamp(0.0, 1.0);
+            let phase = (dur - rem) * freq * std::f32::consts::TAU;
+            let mag = amp * decay;
+            cam.target.x += phase.sin() * mag;
+            cam.target.y += (phase * 1.37).cos() * mag * 0.7;
+        }
+        cam
+    }
+
+    /// Editor / Scene viewport camera (`ViewportId::Primary` in Studio).
+    ///
+    /// Strictly separated from the Play camera: never hijacked by `CameraBrainRuntime`,
+    /// `CameraComp`, `ScriptCameraAction`, or `camera_shake` while in Play mode.
+    pub fn editor_camera(&self) -> OrbitCamera {
+        if let Some(ref seq_cam) = self.edit_seq_preview_camera {
+            return seq_cam.clone();
+        }
+        if !self.mode.is_playing() && self.preview_game_camera {
+            return self.play_camera();
+        }
+        self.state.camera.clone()
+    }
+
+    /// Play / RunTime viewport camera (`ViewportId::Runtime` in Studio, Play gameplay input basis,
+    /// and fallback spatial audio listener).
+    ///
+    /// Priority:
+    /// 1. Edit Sequencer scrub preview camera
+    /// 2. In Play: live `camera_brain.current_pose`; in Edit: read-only `evaluate_camera_brain_preview`
+    /// 3. Active primary `CameraComp` entity
+    /// 4. Mutable `play_fallback_camera` (script / Play scene transition writes) or `state.camera`
+    pub fn play_camera(&self) -> OrbitCamera {
+        let cam = if let Some(ref seq_cam) = self.edit_seq_preview_camera {
+            seq_cam.clone()
+        } else if self.mode.is_playing() {
+            if let Some(ref pose) = self.camera_brain.current_pose {
+                pose.to_orbit_camera()
+            } else if let Some((c, _)) = self.active_primary_camera() {
+                c
+            } else {
+                self.play_fallback_camera
+                    .clone()
+                    .unwrap_or_else(|| self.state.camera.clone())
+            }
+        } else if let Some(pose) = self.evaluate_camera_brain_preview(&self.state.world) {
+            pose.to_orbit_camera()
+        } else if let Some((c, _)) = self.active_primary_camera() {
+            c
+        } else {
+            self.state.camera.clone()
+        };
+        self.apply_camera_shake(cam)
+    }
+
+    /// Returns `true` if the active world defines at least one active `VirtualCameraComp` or `CameraComp`.
+    pub fn has_play_camera(&self) -> bool {
+        let w = self.active_world();
+        let has_vcam = w
+            .ecs
+            .query::<(&EffectiveActive, &engine_cinematics::VirtualCameraComp)>()
+            .iter()
+            .any(|(_, (&eff, _))| eff.0);
+        has_vcam || self.active_primary_camera().is_some()
+    }
+
+    /// Human-readable name of the camera currently driving `play_camera()` (for Studio `RunTime` badge).
+    pub fn active_play_camera_name(&self) -> String {
+        let w = self.active_world();
+        if self.mode.is_playing() {
+            if let Some(vcam_id) = self.camera_brain.active_vcam {
+                if let Some(e) = w.hecs_entity(EntityId(vcam_id)) {
+                    if let Ok(nm) = w.ecs.get::<&Name>(e) {
+                        return nm.0.clone();
+                    }
+                }
+                return format!("VCam_{vcam_id}");
+            }
+        } else {
+            let mut best_vcam: Option<(i32, u64, String)> = None;
+            for (_, (&id, &eff, nm, vc)) in w
+                .ecs
+                .query::<(
+                    &EntityId,
+                    &EffectiveActive,
+                    Option<&Name>,
+                    &engine_cinematics::VirtualCameraComp,
+                )>()
+                .iter()
+            {
+                if !eff.0 {
+                    continue;
+                }
+                let name = nm
+                    .map(|n| n.0.clone())
+                    .unwrap_or_else(|| format!("VCam_{}", id.0));
+                if best_vcam
+                    .as_ref()
+                    .map(|(bp, bid, _)| vc.priority > *bp || (vc.priority == *bp && id.0 < *bid))
+                    .unwrap_or(true)
+                {
+                    best_vcam = Some((vc.priority, id.0, name));
+                }
+            }
+            if let Some((_, _, name)) = best_vcam {
+                return name;
+            }
+        }
+        if let Some((_, eid)) = self.active_primary_camera() {
+            if let Some(e) = w.hecs_entity(eid) {
+                if let Ok(nm) = w.ecs.get::<&Name>(e) {
+                    return nm.0.clone();
+                }
+            }
+            return format!("Camera_{}", eid.0);
+        }
+        "Fallback (Editor Cam)".to_string()
+    }
+
+    /// Effective single-view frame camera (used by standalone `splax-player`, `splax-player-web`,
+    /// CLI, and single-view tests). Preserves free-orbit `state.camera` control in standalone
+    /// players even when a static primary `CameraComp` exists in the scene.
     pub fn effective_camera(&self) -> OrbitCamera {
-        let mut cam = if let Some(ref seq_cam) = self.edit_seq_preview_camera {
+        let cam = if let Some(ref seq_cam) = self.edit_seq_preview_camera {
             seq_cam.clone()
         } else if (self.mode.is_playing() || self.preview_game_camera)
             && self.camera_brain.current_pose.is_some()
@@ -3043,19 +3239,18 @@ impl EngineHost {
             if let Some((c, _)) = self.active_primary_camera() {
                 c
             } else {
-                self.state.camera.clone()
+                self.play_fallback_camera
+                    .clone()
+                    .unwrap_or_else(|| self.state.camera.clone())
             }
+        } else if self.mode.is_playing() {
+            self.play_fallback_camera
+                .clone()
+                .unwrap_or_else(|| self.state.camera.clone())
         } else {
             self.state.camera.clone()
         };
-        if let Some((amp, rem, dur, freq)) = self.camera_shake {
-            let decay = (rem / dur.max(1e-4)).clamp(0.0, 1.0);
-            let phase = (dur - rem) * freq * std::f32::consts::TAU;
-            let mag = amp * decay;
-            cam.target.x += phase.sin() * mag;
-            cam.target.y += (phase * 1.37).cos() * mag * 0.7;
-        }
-        cam
+        self.apply_camera_shake(cam)
     }
 
     pub fn enter_play(&mut self) {
@@ -3068,6 +3263,8 @@ impl EngineHost {
         let mut pw = clone_play_world_initialized(&self.state.world);
         self.saved_edit_settings = Some(self.state.settings.clone());
         self.saved_edit_camera = Some(self.state.camera.clone());
+        self.play_fallback_camera = None;
+        self.bump_scene_epoch();
         self.script_playing_id_map.clear();
         self.audio.reset_play_session();
         sync_audio_bank_for_play(&mut pw, &mut self.audio);
@@ -3181,6 +3378,8 @@ impl EngineHost {
         if let Some(cam) = self.saved_edit_camera.take() {
             self.state.camera = cam;
         }
+        self.play_fallback_camera = None;
+        self.bump_scene_epoch();
         if self.play_world_structure_dirty {
             self.state.dirty.full_asset_rebuild = true;
         } else if self.play_world_visuals_dirty {
@@ -3235,8 +3434,7 @@ impl EngineHost {
         self.pool.set_use_live(false);
         self.mpm.clear_pending_impulse();
         self.renderer.reset_volume_sim();
-        self.renderer.reset_painterly_history();
-        self.renderer.reset_temporal_history();
+        self.renderer.reset_all_viewport_histories();
         self.pending_rest_to_live_copy = false;
         self.pending_mpm_live_sync = false;
         self.dynamic_splat_active_counts.clear();
@@ -3806,6 +4004,12 @@ impl EngineHost {
         {
             self.sync_world_to_gpu(device, queue);
         }
+        let is_world_replacement = matches!(
+            cmd,
+            EngineCommand::LoadSceneDoc { .. }
+                | EngineCommand::LoadPreset { .. }
+                | EngineCommand::Rollback { .. }
+        );
         let preset_name_for_uri = match &cmd {
             EngineCommand::LoadPreset { name } => Some(name.clone()),
             _ => None,
@@ -3814,6 +4018,11 @@ impl EngineHost {
             .bus
             .execute_with_policy(&mut self.state, source, cmd, coalesce_key, policy)?;
         if !policy.dry_run {
+            if is_world_replacement {
+                self.camera_brain.reset();
+                self.renderer.reset_all_viewport_histories();
+                self.bump_scene_epoch();
+            }
             if let Some(preset_name) = preset_name_for_uri {
                 self.current_scene_uri = self.resolve_scene_uri_for_preset(&preset_name);
             }
@@ -3992,13 +4201,9 @@ impl EngineHost {
 
         let vw = viewport_w.max(64);
         let vh = viewport_h.max(64);
+        // Record gameplay / HUD viewport dimensions ONLY; per-viewport render sizing happens inside
+        // `encode_viewport_frame` / `encode_render_stage` so Runtime dimensions never clear Scene history.
         self.last_viewport_size = (vw, vh);
-        self.renderer.ensure_virtual_size(
-            device,
-            vw,
-            vh,
-            self.state.settings.effective_pixel_scale(),
-        );
         // Execute any deferred SPXG v2 milestone/completion static shadow + GI burst on a low-upload tick
         // so PCIe page uploads and static shadow rebuilds never collide on the same frame!
         let spxg_page_budget = if self.pending_spxg_milestone_refresh {
@@ -4062,7 +4267,7 @@ impl EngineHost {
             }) || !self.project.manifest.scripts.autoloads.is_empty()
                 || self.scripts.running_task_count() > 0;
             if has_frame_scripts {
-                let eff_cam = self.effective_camera();
+                let eff_cam = self.play_camera();
                 if let Some(mut pw) = self.play_world.take() {
                     self.push_script_runtime_snapshot(&eff_cam);
                     let frame_out = self.scripts.step_frame(
@@ -4118,7 +4323,7 @@ impl EngineHost {
         let start_t = (self.clock.sim_time - (ticks as f32) * tick_dt).max(0.0);
 
         let mut merged_out = ScriptStepOutput::default();
-        let eff_cam = self.effective_camera();
+        let eff_cam = self.play_camera();
         if let Some(mut pw) = self.play_world.take() {
             let has_script_or_gas = pw
                 .ecs
@@ -5104,6 +5309,9 @@ impl EngineHost {
                             pw.rebuild_children_and_transforms();
                         }
                     } else {
+                        let fallback = self
+                            .play_fallback_camera
+                            .get_or_insert_with(|| self.state.camera.clone());
                         let eye = Vec3::from(*pos);
                         if let Some(r) = rot_deg {
                             let pitch = r[0].to_radians();
@@ -5114,16 +5322,16 @@ impl EngineHost {
                                 -yaw.cos() * pitch.cos(),
                             )
                             .normalize_or_zero();
-                            let dist = self.state.camera.distance.max(1.0);
-                            self.state.camera.target = eye + fwd * dist;
-                            self.state.camera.yaw = yaw;
-                            self.state.camera.pitch = pitch;
+                            let dist = fallback.distance.max(1.0);
+                            fallback.target = eye + fwd * dist;
+                            fallback.yaw = yaw;
+                            fallback.pitch = pitch;
                         } else {
-                            let delta = eye - self.state.camera.target;
+                            let delta = eye - fallback.target;
                             let dist = delta.length().max(0.25);
-                            self.state.camera.distance = dist;
-                            self.state.camera.yaw = delta.x.atan2(delta.z);
-                            self.state.camera.pitch = (delta.y / dist).clamp(-0.98, 0.98).asin();
+                            fallback.distance = dist;
+                            fallback.yaw = delta.x.atan2(delta.z);
+                            fallback.pitch = (delta.y / dist).clamp(-0.98, 0.98).asin();
                         }
                     }
                 }
@@ -5154,13 +5362,16 @@ impl EngineHost {
                         }
                     }
                     if !applied_ent {
-                        let eye = self.state.camera.eye_position();
-                        self.state.camera.target = tgt;
+                        let fallback = self
+                            .play_fallback_camera
+                            .get_or_insert_with(|| self.state.camera.clone());
+                        let eye = fallback.eye_position();
+                        fallback.target = tgt;
                         let delta = eye - tgt;
                         let dist = delta.length().max(0.25);
-                        self.state.camera.distance = dist;
-                        self.state.camera.yaw = delta.x.atan2(delta.z);
-                        self.state.camera.pitch = (delta.y / dist).clamp(-0.98, 0.98).asin();
+                        fallback.distance = dist;
+                        fallback.yaw = delta.x.atan2(delta.z);
+                        fallback.pitch = (delta.y / dist).clamp(-0.98, 0.98).asin();
                     }
                 }
                 ScriptCameraAction::SetFov { entity, fov_deg } => {
@@ -5174,7 +5385,10 @@ impl EngineHost {
                             }
                         }
                     } else {
-                        self.state.camera.fov_y_deg = fov;
+                        let fallback = self
+                            .play_fallback_camera
+                            .get_or_insert_with(|| self.state.camera.clone());
+                        fallback.fov_y_deg = fov;
                     }
                 }
                 ScriptCameraAction::SetActive { entity } => {
@@ -5238,8 +5452,12 @@ impl EngineHost {
             self.state.settings = rs;
         }
         if let Some(cam) = doc.editor_camera {
-            self.state.camera = cam;
+            // Keep Editor `state.camera` untouched during Play scene transitions!
+            self.play_fallback_camera = Some(cam);
         }
+        self.camera_brain.reset();
+        self.renderer.reset_all_viewport_histories();
+        self.bump_scene_epoch();
         let mut new_pw = clone_play_world_initialized(&new_edit_world);
         self.current_scene_uri = uri.to_string();
         sync_audio_bank_for_play(&mut new_pw, &mut self.audio);
@@ -5321,6 +5539,35 @@ impl EngineHost {
         );
         self.renderer
             .set_ui_overlay_batch(batch.vertices, batch.indices);
+    }
+
+    /// Build 2D pixel-art retained UI overlay quads for a specific viewport (creating its
+    /// `ViewportRenderState` if needed) so Studio's `RunTime` viewport renders HUD without polluting `Scene`.
+    pub fn sync_ui_overlay_to_renderer_for(
+        &mut self,
+        device: &wgpu::Device,
+        viewport_id: engine_render::ViewportId,
+        eff_cam: &OrbitCamera,
+        out_w: u32,
+        out_h: u32,
+    ) {
+        let batch = crate::ui_bridge::build_world_ui_overlay_batch(
+            self.active_world(),
+            eff_cam,
+            out_w,
+            out_h,
+            self.input.mouse_pos,
+            self.input.mouse_pressed[0],
+            false,
+        );
+        self.renderer.set_ui_overlay_batch_for_device(
+            device,
+            viewport_id,
+            out_w,
+            out_h,
+            batch.vertices,
+            batch.indices,
+        );
     }
 
     pub(crate) fn handle_audio_post_event(
@@ -7449,6 +7696,7 @@ impl EngineHost {
         queue: &wgpu::Queue,
         pw: &mut GameWorld,
     ) {
+        self.bump_scene_epoch();
         hydrate_world_destructibles(pw, &mut self.state.assets, false);
         pw.rebuild_children_and_transforms();
         let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
@@ -8841,7 +9089,7 @@ impl EngineHost {
                 let step_time = start_t + ((t + 1) as f32) * tick_dt;
                 if rem_script > 0 {
                     rem_script -= 1;
-                    let eff_cam = self.effective_camera();
+                    let eff_cam = self.play_camera();
                     if let Some(mut pw) = self.play_world.take() {
                         let has_script_or_gas = pw
                             .ecs
@@ -9727,6 +9975,307 @@ impl EngineHost {
         }
     }
 
+    /// Returns `true` if the active world contains any active RTT `CameraComp` rendering into a dynamic texture slot.
+    pub(crate) fn active_world_has_rtt_cameras(&self) -> bool {
+        !engine_scene::scene_doc::resolve_rtt_cameras(self.active_world(), &self.state.camera)
+            .is_empty()
+    }
+
+    /// Run world-level lighting, LUT, terrain, water, chemistry, custom graph, BVH, and 1x fluid
+    /// producers into `world_enc`, submit `world_enc`, render any RTT sub-cameras in strict
+    /// producer-before-consumer order, and refresh dependent light textures.
+    fn run_world_producers_and_rtt_passes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut world_enc: wgpu::CommandEncoder,
+        anchor_cam: &OrbitCamera,
+        eff_settings: &RenderSettings,
+    ) -> engine_render::WorldFrameSnapshot {
+        let dir_cookie_uri = self.sync_scene_lighting_inner(eff_settings);
+        self.sync_dir_cookie_uri(device, queue, &dir_cookie_uri);
+        self.sync_bloom_kernel(device, queue, eff_settings);
+        self.sync_external_cube_lut_from_settings(queue, eff_settings);
+        self.flush_dynamic_surfaces_and_videos(device, queue);
+        self.sync_and_dispatch_gpu_terrain(device, queue, &mut world_enc, anchor_cam.eye_position());
+        self.sync_and_dispatch_gpu_water(device, queue, &mut world_enc, anchor_cam, eff_settings);
+        self.sync_chemistry_debug_heatmap(device, queue, eff_settings);
+        self.sync_custom_render_passes(device, queue);
+
+        let advance_fluid_sim = !matches!(self.mode, EngineMode::Play { paused: true });
+        let mut world_snap = self.renderer.prepare_world_producers(
+            device,
+            queue,
+            &mut world_enc,
+            &self.pool,
+            eff_settings,
+            self.elapsed_anim,
+            advance_fluid_sim,
+        );
+        // Submit ALL world producers (skinning, physics, terrain, water, BVH, 1x fluid sim) BEFORE
+        // any RTT sub-camera or viewport reads them!
+        queue.submit(Some(world_enc.finish()));
+
+        let rtt_cams =
+            engine_scene::scene_doc::resolve_rtt_cameras(self.active_world(), anchor_cam);
+        let had_rtt = !rtt_cams.is_empty();
+        for (slot, sub_cam) in rtt_cams {
+            self.sync_water_view_camera(queue, &sub_cam, eff_settings);
+            let mut rtt_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rtt_sub_camera_encoder"),
+            });
+            self.renderer.render_sub_camera_to_slot_with_world(
+                device,
+                queue,
+                &mut rtt_enc,
+                &slot,
+                &mut world_snap,
+                &self.pool,
+                &self.pool_splats_cpu,
+                &sub_cam,
+                eff_settings,
+                self.elapsed_anim,
+            );
+            queue.submit(Some(rtt_enc.finish()));
+        }
+        if had_rtt {
+            let mut refresh_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rtt_refresh_light_textures_encoder"),
+            });
+            self.renderer
+                .refresh_dirty_light_textures(device, &mut refresh_enc);
+            queue.submit(Some(refresh_enc.finish()));
+        }
+        world_snap
+    }
+
+    /// Begin a multi-viewport frame: runs dirty sync, Stage 2 scripts, Stage 3 animation,
+    /// Stage 3b cinematics/VFX, Stage 7 physics, world terrain/water/BVH/1x fluid producers,
+    /// submits them, and renders any RTT sub-cameras before returning `WorldRenderFrame`.
+    pub fn begin_render_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        anchor_policy: AnchorViewportPolicy,
+    ) -> WorldRenderFrame {
+        let start_instant = engine_core::time::Instant::now();
+        let mut sched = std::mem::take(&mut self.schedule);
+        sched.run_pre_render_script_stage(self, device, queue);
+        let mut world_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("multi_viewport_world_producers_encoder"),
+        });
+        sched.run_pre_render_world_stages(self, device, queue, &mut world_enc);
+        self.schedule = sched;
+
+        // Resolve anchor camera AFTER scripts, animation, cinematics/CameraBrain, and physics!
+        let (anchor_id, anchor_camera) = match anchor_policy {
+            AnchorViewportPolicy::Primary => {
+                (engine_render::ViewportId::Primary, self.editor_camera())
+            }
+            AnchorViewportPolicy::Runtime => {
+                (engine_render::ViewportId::Runtime, self.play_camera())
+            }
+        };
+        let eff_settings = self.effective_render_settings();
+        let world_snap = self.run_world_producers_and_rtt_passes(
+            device,
+            queue,
+            world_enc,
+            &anchor_camera,
+            &eff_settings,
+        );
+        WorldRenderFrame {
+            eff_settings,
+            world_snap,
+            anchor_camera,
+            anchor_id,
+            start_instant,
+        }
+    }
+
+    /// Encode ONE viewport within an active `WorldRenderFrame` into `encoder`.
+    /// Callers MUST submit `encoder` via `queue.submit` before encoding the next viewport so
+    /// per-viewport uniform writes (`cam_buf`, `lighting_buf`, etc.) stay cleanly ordered.
+    pub fn encode_viewport_render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &mut WorldRenderFrame,
+        req: &ViewportRenderRequest<'_>,
+    ) {
+        if req.id == engine_render::ViewportId::Primary {
+            self.primary_render_size = (req.output_w.max(64), req.output_h.max(64));
+        }
+        self.sync_water_view_camera(queue, &req.camera, &frame.eff_settings);
+        if req.render_ui_overlay {
+            self.sync_ui_overlay_to_renderer_for(
+                device,
+                req.id,
+                &req.camera,
+                req.output_w.max(64),
+                req.output_h.max(64),
+            );
+        } else {
+            self.renderer
+                .set_ui_overlay_batch_for(req.id, Vec::new(), Vec::new());
+        }
+        let desc = engine_render::ViewportRenderDesc {
+            id: req.id,
+            output_view: req.output_view,
+            output_w: req.output_w,
+            output_h: req.output_h,
+            output_format: req.output_format,
+            target_generation: req.target_generation,
+            is_gi_anchor: req.is_gi_anchor,
+            allow_cluster_cull: req.allow_cluster_cull,
+            allow_custom_hooks: req.allow_custom_hooks,
+            extract_policy: req.extract_policy,
+            render_ui_overlay: req.render_ui_overlay,
+            use_export_pipeline: req.use_export_pipeline,
+            profile_gpu: req.profile_gpu,
+            scene_epoch: self.scene_epoch,
+        };
+        self.renderer.encode_viewport_frame(
+            device,
+            queue,
+            encoder,
+            &desc,
+            Some(&mut frame.world_snap),
+            &self.pool,
+            &self.pool_splats_cpu,
+            &req.camera,
+            &frame.eff_settings,
+            self.elapsed_anim,
+        );
+    }
+
+    /// Finalize a multi-viewport frame: snapshots `prev_instances_buf` once, runs idle viewport
+    /// eviction, updates `render_runs`, and closes `self.profiler` once.
+    pub fn end_render_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: WorldRenderFrame,
+    ) {
+        self.renderer.end_world_frame(encoder, &self.pool);
+        self.schedule.metrics.render_runs = self.schedule.metrics.render_runs.saturating_add(1);
+        self.profiler.record_scope_us(
+            "Render",
+            "gpu",
+            frame.start_instant.elapsed().as_micros() as u64,
+        );
+        self.profiler.end_frame();
+    }
+
+    /// Zero-visible-viewport frame step (e.g. minimized window or both Scene & RunTime closed):
+    /// drains script/anim/physics ticks, runs & submits world simulation producers (draining or
+    /// discarding fluid impulses so the 16-force cap never overflows), snapshots `prev_instances_buf`,
+    /// preserves `render_runs`, and closes `self.profiler` cleanly once.
+    pub fn step_frame_without_viewports(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        let start_instant = engine_core::time::Instant::now();
+        let mut sched = std::mem::take(&mut self.schedule);
+        sched.run_pre_render_script_stage(self, device, queue);
+        let mut world_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hidden_frame_world_producers_encoder"),
+        });
+        sched.run_pre_render_world_stages(self, device, queue, &mut world_enc);
+        self.schedule = sched;
+
+        let eff_settings = self.effective_render_settings();
+        let dir_cookie_uri = self.sync_scene_lighting_inner(&eff_settings);
+        self.sync_dir_cookie_uri(device, queue, &dir_cookie_uri);
+        self.flush_dynamic_surfaces_and_videos(device, queue);
+        let advance_fluid_sim = !matches!(self.mode, EngineMode::Play { paused: true });
+        let _ = self.renderer.prepare_world_producers(
+            device,
+            queue,
+            &mut world_enc,
+            &self.pool,
+            &eff_settings,
+            self.elapsed_anim,
+            advance_fluid_sim,
+        );
+        self.renderer.end_world_frame(&mut world_enc, &self.pool);
+        queue.submit(Some(world_enc.finish()));
+        self.schedule.metrics.render_runs = self.schedule.metrics.render_runs.saturating_add(1);
+        self.profiler
+            .record_scope_us("Render", "gpu", start_instant.elapsed().as_micros() as u64);
+        self.profiler.end_frame();
+    }
+
+    /// Ordered single-view + RTT path called by `EngineSchedule::run_gpu_frame_stages` when RTT
+    /// cameras exist, preserving caller-owned `encoder` semantics for `splax-player*` & `splax` CLI.
+    pub(crate) fn encode_single_view_with_rtt_stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pre_enc: wgpu::CommandEncoder,
+        encoder: &mut wgpu::CommandEncoder,
+        output_view: &wgpu::TextureView,
+    ) {
+        let eff_cam = self.effective_camera();
+        let eff_settings = self.effective_render_settings();
+        let (vw, vh) = self.last_viewport_size;
+        let out_w = vw.max(64);
+        let out_h = vh.max(64);
+        self.primary_render_size = (out_w, out_h);
+        self.renderer.ensure_virtual_size_for(
+            device,
+            engine_render::ViewportId::Primary,
+            out_w,
+            out_h,
+            eff_settings.effective_pixel_scale(),
+        );
+        let mut world_snap = self.run_world_producers_and_rtt_passes(
+            device,
+            queue,
+            pre_enc,
+            &eff_cam,
+            &eff_settings,
+        );
+        self.sync_water_view_camera(queue, &eff_cam, &eff_settings);
+        self.sync_ui_overlay_to_renderer_for(
+            device,
+            engine_render::ViewportId::Primary,
+            &eff_cam,
+            out_w,
+            out_h,
+        );
+        let desc = engine_render::ViewportRenderDesc {
+            id: engine_render::ViewportId::Primary,
+            output_view,
+            output_w: out_w,
+            output_h: out_h,
+            output_format: self.renderer.output_format(),
+            target_generation: 0,
+            is_gi_anchor: true,
+            allow_cluster_cull: true,
+            allow_custom_hooks: true,
+            extract_policy: engine_render::ExtractPolicy::FullDebugAndCapture,
+            render_ui_overlay: true,
+            use_export_pipeline: false,
+            profile_gpu: true,
+            scene_epoch: self.scene_epoch,
+        };
+        self.renderer.encode_viewport_frame(
+            device,
+            queue,
+            encoder,
+            &desc,
+            Some(&mut world_snap),
+            &self.pool,
+            &self.pool_splats_cpu,
+            &eff_cam,
+            &eff_settings,
+            self.elapsed_anim,
+        );
+        self.renderer.end_world_frame(encoder, &self.pool);
+    }
+
     /// Stage 6 (`RenderStage`): encode full RenderGraph WebGPU Pixel Gaussian Splat + UE5.9 PBR + GI pipeline.
     pub(crate) fn encode_render_stage(
         &mut self,
@@ -9737,6 +10286,17 @@ impl EngineHost {
     ) {
         let eff_cam = self.effective_camera();
         let eff_settings = self.effective_render_settings();
+        let (vw, vh) = self.last_viewport_size;
+        let out_w = vw.max(64);
+        let out_h = vh.max(64);
+        self.primary_render_size = (out_w, out_h);
+        self.renderer.ensure_virtual_size_for(
+            device,
+            engine_render::ViewportId::Primary,
+            out_w,
+            out_h,
+            eff_settings.effective_pixel_scale(),
+        );
         let dir_cookie_uri = self.sync_scene_lighting_inner(&eff_settings);
         self.sync_dir_cookie_uri(device, queue, &dir_cookie_uri);
         self.sync_bloom_kernel(device, queue, &eff_settings);
@@ -9746,23 +10306,7 @@ impl EngineHost {
         self.sync_and_dispatch_gpu_water(device, queue, encoder, &eff_cam, &eff_settings);
         self.sync_chemistry_debug_heatmap(device, queue, &eff_settings);
         self.sync_custom_render_passes(device, queue);
-        let rtt_cams =
-            engine_scene::scene_doc::resolve_rtt_cameras(self.active_world(), &eff_cam);
-        for (slot, sub_cam) in rtt_cams {
-            self.renderer.render_sub_camera_to_slot(
-                device,
-                queue,
-                encoder,
-                &slot,
-                &self.pool,
-                &self.pool_splats_cpu,
-                &sub_cam,
-                &eff_settings,
-                self.elapsed_anim,
-            );
-        }
-        let (vw, vh) = self.last_viewport_size;
-        self.sync_ui_overlay_to_renderer(&eff_cam, vw.max(64), vh.max(64));
+        self.sync_ui_overlay_to_renderer(&eff_cam, out_w, out_h);
         self.renderer.encode_frame(
             device,
             queue,

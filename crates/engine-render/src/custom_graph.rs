@@ -4,6 +4,7 @@ use crate::graph::{
     RgPassFlags, RgTextureDesc, RgTextureId,
 };
 use crate::targets::VirtualTargets;
+use crate::viewport_state::ViewportId;
 use bytemuck::{Pod, Zeroable};
 use engine_render_config::render_ext::{
     CustomBindingRef, CustomBufKind, CustomPassKind, CustomRenderGraphSpec, CustomRenderHook,
@@ -364,7 +365,7 @@ struct CompiledCustomPass {
 pub struct CompiledCustomGraph {
     pub spec: CustomRenderGraphSpec,
     local_tex_descs: HashMap<String, (CustomTexSize, wgpu::TextureFormat, bool)>,
-    persistent_texs: HashMap<String, PersistentTexPair>,
+    persistent_texs: HashMap<(ViewportId, String), PersistentTexPair>,
     param_bufs: HashMap<String, CompiledParamBuf>,
     passes: Vec<CompiledCustomPass>,
 }
@@ -486,6 +487,12 @@ impl CustomRenderGraphRuntime {
         }
     }
 
+    pub fn release_viewport(&mut self, viewport_id: ViewportId) {
+        for g in &mut self.graphs {
+            g.persistent_texs.retain(|(vid, _), _| *vid != viewport_id);
+        }
+    }
+
     pub fn set_param_floats(
         &mut self,
         queue: &wgpu::Queue,
@@ -513,6 +520,7 @@ impl CustomRenderGraphRuntime {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        viewport_id: ViewportId,
         view_proj: Mat4,
         prev_view_proj: Mat4,
         time: f32,
@@ -535,7 +543,8 @@ impl CustomRenderGraphRuntime {
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
 
-        // Resize any persistent ping-pong textures whose resolved dimensions changed, then advance flip bit.
+        // Resize any persistent ping-pong textures for THIS viewport whose resolved dimensions changed,
+        // then advance its flip bit without disturbing any other viewport's persistent pairs.
         for g in &mut self.graphs {
             if !g.spec.enabled {
                 continue;
@@ -545,15 +554,16 @@ impl CustomRenderGraphRuntime {
                     continue;
                 }
                 let (rw, rh) = resolve_tex_dims(*size, vw, vh, ow, oh);
-                let recreate = match g.persistent_texs.get(name) {
+                let key = (viewport_id, name.clone());
+                let recreate = match g.persistent_texs.get(&key) {
                     Some(p) => p.width != rw || p.height != rh || p.format != *fmt,
                     None => true,
                 };
                 if recreate {
                     let pair = PersistentTexPair::create(device, name, rw, rh, *fmt);
                     pair.clear_both(device, queue);
-                    g.persistent_texs.insert(name.clone(), pair);
-                } else if let Some(p) = g.persistent_texs.get_mut(name) {
+                    g.persistent_texs.insert(key, pair);
+                } else if let Some(p) = g.persistent_texs.get_mut(&key) {
                     p.flip = !p.flip;
                 }
             }
@@ -899,6 +909,7 @@ impl CustomRenderGraphRuntime {
     pub fn inject_hook_passes<'a>(
         &'a self,
         graph: &mut RenderGraphBuilder<'a>,
+        viewport_id: ViewportId,
         hook: CustomRenderHook,
         slots: &mut HookTexSlots,
         cam_buf: &'a wgpu::Buffer,
@@ -924,7 +935,7 @@ impl CustomRenderGraphRuntime {
                 let (rw, rh) = resolve_tex_dims(*sz, vw, vh, ow, oh);
                 local_dims.insert(name.clone(), (rw, rh));
                 if *is_pers {
-                    if let Some(pair) = cg.persistent_texs.get(name) {
+                    if let Some(pair) = cg.persistent_texs.get(&(viewport_id, name.clone())) {
                         let (wv, wid, wgen) = pair.current_write();
                         let (rv, rid, rgen) = pair.prev_read();
                         transient_locals.insert(

@@ -439,11 +439,14 @@ impl EngineSchedule {
             );
         }
         if dirty.flags.contains(DirtyFlags::VIRTUAL_SIZE) {
-            let (vw, vh) = host.last_viewport_size();
-            host.renderer.ensure_virtual_size(
+            // Only resize Primary using Primary's own physical render dimensions (never Runtime's
+            // gameplay dimensions!) so unequal-size dual-viewport Play frames never clear Scene history.
+            let (pw, ph) = host.primary_render_size();
+            host.renderer.ensure_virtual_size_for(
                 device,
-                vw,
-                vh,
+                engine_render::ViewportId::Primary,
+                pw,
+                ph,
                 host.state.settings.effective_pixel_scale(),
             );
         }
@@ -455,16 +458,14 @@ impl EngineSchedule {
         Ok(hook_status)
     }
 
-    /// Execute Play-mode runtime stages (`ScriptAndGas -> Animation -> Physics -> Render`) into the frame's shared `CommandEncoder`.
-    pub fn run_gpu_frame_stages(
+    /// Reconcile dirty state and execute Stage 2 (`ScriptAndGasStage`) before world animation/physics
+    /// and before checking which RTT cameras exist (since scripts can trigger `ctx.scene.load`).
+    pub(crate) fn run_pre_render_script_stage(
         &mut self,
         host: &mut EngineHost,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        output_view: &wgpu::TextureView,
     ) {
-        // Ensure any pending dirty edits or runtime hooks are reconciled before stepping
         if !host.state.dirty.is_empty()
             || !host.state.pending_runtime_hooks.is_empty()
             || host.pending_mpm_rest_instance_restore
@@ -478,7 +479,16 @@ impl EngineSchedule {
         if script_ran {
             self.metrics.script_gas_runs = self.metrics.script_gas_runs.saturating_add(1);
         }
+    }
 
+    /// Execute world-level GPU producer stages (`Animation -> Cinematics/VFX -> Physics`) into `encoder`.
+    pub(crate) fn run_pre_render_world_stages(
+        &mut self,
+        host: &mut EngineHost,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
         // Stage 3: AnimationStage — evaluate skeletal clips, state machines, IK/Springs, bound/socketed
         // child transforms, MPM kinematic colliders, AnimNotifies, and GPU continuous splat skinning!
         let anim_ran = host.run_animation_stage(device, queue, encoder);
@@ -495,9 +505,43 @@ impl EngineSchedule {
         if stepped {
             self.metrics.physics_runs = self.metrics.physics_runs.saturating_add(1);
         }
+    }
 
-        // Stage 8: RenderStage — 4-pass WebGPU Pixel Gaussian Splat pipeline
-        host.encode_render_stage(device, queue, encoder, output_view);
+    /// Execute Play-mode runtime stages (`ScriptAndGas -> Animation -> Physics -> Render`) into the frame's shared `CommandEncoder`.
+    ///
+    /// When RTT `CameraComp`s exist in the active world, world producers (skinning, physics, terrain,
+    /// water, BVH, 1x fluid sim) and each RTT sub-camera are submitted in strict producer-before-consumer
+    /// order BEFORE encoding the Primary viewport into the caller-owned `encoder`.
+    pub fn run_gpu_frame_stages(
+        &mut self,
+        host: &mut EngineHost,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        output_view: &wgpu::TextureView,
+    ) {
+        self.run_pre_render_script_stage(host, device, queue);
+
+        // Determine RTT presence AFTER script-driven scene loads and BEFORE animation encoding
+        // so moving geometry and world producers always submit before RTT sub-cameras read them.
+        let has_rtt_cameras = host.active_world_has_rtt_cameras();
+        if has_rtt_cameras {
+            let mut pre_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("single_view_world_producers_encoder"),
+            });
+            self.run_pre_render_world_stages(host, device, queue, &mut pre_enc);
+            host.encode_single_view_with_rtt_stage(
+                device,
+                queue,
+                pre_enc,
+                encoder,
+                output_view,
+            );
+        } else {
+            self.run_pre_render_world_stages(host, device, queue, encoder);
+            // Stage 8: RenderStage — single-submission WebGPU Pixel Gaussian Splat pipeline
+            host.encode_render_stage(device, queue, encoder, output_view);
+        }
         self.metrics.render_runs = self.metrics.render_runs.saturating_add(1);
     }
 }

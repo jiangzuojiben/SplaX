@@ -376,6 +376,23 @@ impl EngineHost {
             .sync_water_frame(queue, draws, cam_pos, sun_dir, sun_col);
     }
 
+    /// Update only the per-viewport camera underwater meniscus uniform before rendering a viewport,
+    /// without re-dispatching world-level Ocean FFT or Water Splat compute passes.
+    pub(crate) fn sync_water_view_camera(
+        &mut self,
+        queue: &wgpu::Queue,
+        cam: &OrbitCamera,
+        eff_settings: &RenderSettings,
+    ) {
+        let az = eff_settings.sun_azimuth_deg.to_radians();
+        let el = eff_settings.sun_elevation_deg.to_radians();
+        let sun_dir =
+            Vec3::new(el.cos() * az.sin(), el.sin(), el.cos() * az.cos()).normalize_or_zero();
+        let sun_col = Vec3::from(eff_settings.sun_color_srgb) * eff_settings.sun_intensity;
+        self.renderer
+            .sync_water_view_camera(queue, cam.eye_position(), sun_dir, sun_col);
+    }
+
     /// Play-mode fixed-timestep Living World water physics & ecology coupling:
     /// - Multi-probe Archimedes Buoyancy (`BuoyancyComp`) + MPM wake impulses
     /// - KCC Wading drag, ripples & deep-water swimming buoyancy (`CharacterControllerComp`)

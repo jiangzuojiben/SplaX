@@ -500,19 +500,31 @@ pub fn step_play_audio_tick(
         }
         listener_tr = mat4_to_audio_transform(global, vel);
     } else {
-        let mut primary_cam: Option<(EntityId, Mat4)> = None;
-        for (_, (&id, &eff, &gt, cc)) in world
+        // When an active Cinemachine VirtualCameraComp is driving the Play camera, preserve
+        // `eff_cam`'s virtual pose instead of letting a legacy primary `CameraComp` override it.
+        let has_active_vcam = world
             .ecs
-            .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &CameraComp)>()
+            .query::<(&EffectiveActive, &engine_cinematics::VirtualCameraComp)>()
             .iter()
-        {
-            if eff.0 && cc.is_primary && primary_cam.map(|(bid, _)| id.0 < bid.0).unwrap_or(true) {
-                primary_cam = Some((id, gt.0));
+            .any(|(_, (&eff, _))| eff.0);
+        if !has_active_vcam {
+            let mut primary_cam: Option<(EntityId, Mat4)> = None;
+            for (_, (&id, &eff, &gt, cc)) in world
+                .ecs
+                .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &CameraComp)>()
+                .iter()
+            {
+                if eff.0
+                    && cc.is_primary
+                    && primary_cam.map(|(bid, _)| id.0 < bid.0).unwrap_or(true)
+                {
+                    primary_cam = Some((id, gt.0));
+                }
             }
-        }
-        if let Some((cam_id, global)) = primary_cam {
-            listener_id = cam_id.0;
-            listener_tr = mat4_to_audio_transform(global, [0.0; 3]);
+            if let Some((cam_id, global)) = primary_cam {
+                listener_id = cam_id.0;
+                listener_tr = mat4_to_audio_transform(global, [0.0; 3]);
+            }
         }
     }
 

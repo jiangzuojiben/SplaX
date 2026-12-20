@@ -34,6 +34,7 @@ fn run_studio_mode(
     shell: &mut EditorShell,
     ctx: &egui::Context,
     viewport: &EditorViewport,
+    runtime_viewport: &EditorViewport,
     frames: usize,
     play_mode: bool,
 ) -> (f32, f32, f32, f32) {
@@ -52,7 +53,7 @@ fn run_studio_mode(
     // 8 warmup frames
     for _ in 0..8 {
         let _ = ctx.run(raw_input.clone(), |c| {
-            let _ = shell.draw(c, host, viewport);
+            let _ = shell.draw(c, host, viewport, runtime_viewport);
         });
         host.tick_frame(&gpu.device, &gpu.queue, dt, viewport.width, viewport.height);
         let mut enc = gpu
@@ -95,7 +96,7 @@ fn run_studio_mode(
 
         let t_ui = Instant::now();
         let _full = ctx.run(raw_input.clone(), |c| {
-            let _ = shell.draw(c, host, viewport);
+            let _ = shell.draw(c, host, viewport, runtime_viewport);
         });
         let d_ui = t_ui.elapsed().as_secs_f32() * 1000.0;
 
@@ -155,6 +156,7 @@ fn main() {
     let mut egui_renderer =
         egui_wgpu::Renderer::new(&gpu.device, EditorViewport::FORMAT, None, 1, false);
     let viewport = EditorViewport::new(&gpu.device, &mut egui_renderer, 1280, 720);
+    let runtime_viewport = EditorViewport::new(&gpu.device, &mut egui_renderer, 1280, 720);
     let ctx = egui::Context::default();
 
     let project = ProjectContext::open_dir(Path::new(".")).expect("open project");
@@ -233,6 +235,7 @@ fn main() {
         &mut shell,
         &ctx,
         &viewport,
+        &runtime_viewport,
         60,
         false,
     );
@@ -243,6 +246,7 @@ fn main() {
         &mut shell,
         &ctx,
         &viewport,
+        &runtime_viewport,
         60,
         true,
     );

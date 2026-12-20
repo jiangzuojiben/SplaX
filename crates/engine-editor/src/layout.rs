@@ -5,11 +5,14 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const STUDIO_LAYOUT_REL_PATH: &str = ".splax/studio_layout.ron";
+const STUDIO_LAYOUT_SCHEMA_VERSION: u32 = 2;
 
 /// Dockable Studio tabs (serializable for `.splax/studio_layout.ron` persistence).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EditorTab {
     Viewport,
+    #[serde(alias = "Game")]
+    Runtime,
     #[serde(alias = "Outliner")]
     Hierarchy,
     #[serde(alias = "Details")]
@@ -37,6 +40,7 @@ pub enum EditorTab {
 impl EditorTab {
     pub const ALL: &'static [EditorTab] = &[
         EditorTab::Viewport,
+        EditorTab::Runtime,
         EditorTab::AssetViewer,
         EditorTab::Hierarchy,
         EditorTab::Inspector,
@@ -68,6 +72,7 @@ impl EditorTab {
     pub fn title(self) -> &'static str {
         match self {
             EditorTab::Viewport => "Viewport",
+            EditorTab::Runtime => "RunTime",
             EditorTab::AssetViewer => "Asset Viewer",
             EditorTab::Hierarchy => "Outliner",
             EditorTab::Inspector => "Details",
@@ -96,6 +101,7 @@ impl EditorTab {
     pub fn menu_group(self) -> &'static str {
         match self {
             EditorTab::Viewport
+            | EditorTab::Runtime
             | EditorTab::AssetViewer
             | EditorTab::Hierarchy
             | EditorTab::Inspector
@@ -171,7 +177,7 @@ impl WorkspacePreset {
 
 /// Construct a clean `DockState<EditorTab>` for the requested `WorkspacePreset`.
 pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
-    let mut dock = DockState::new(vec![EditorTab::Viewport]);
+    let mut dock = DockState::new(vec![EditorTab::Viewport, EditorTab::Runtime]);
     let s = dock.main_surface_mut();
     match preset {
         WorkspacePreset::DefaultUe5 => {
@@ -326,7 +332,7 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
             EditorTab::AudioMixer,
             EditorTab::InputDebugger,
         ],
-        EditorTab::AssetViewer => &[EditorTab::Viewport],
+        EditorTab::AssetViewer | EditorTab::Runtime => &[EditorTab::Viewport],
         EditorTab::Viewport => &[],
     };
 
@@ -403,7 +409,7 @@ pub fn save_layout_ron(dock: &DockState<EditorTab>, path: &Path) -> Result<(), S
         }
     }
     let payload = PersistedLayout {
-        schema_version: 1,
+        schema_version: STUDIO_LAYOUT_SCHEMA_VERSION,
         dock_state: dock.clone(),
     };
     let text = ron::ser::to_string_pretty(&payload, ron::ser::PrettyConfig::default())
@@ -422,6 +428,17 @@ pub fn load_layout_ron(path: &Path) -> Option<DockState<EditorTab>> {
     if parsed.dock_state.find_tab(&EditorTab::Viewport).is_none() {
         return None;
     }
+    // One-time schema v1 -> v2 migration: inject `RunTime` beside `Viewport` without hijacking focus.
+    // Layouts saved at schema_version >= 2 respect an intentionally closed `RunTime` tab!
+    if parsed.schema_version < STUDIO_LAYOUT_SCHEMA_VERSION
+        && parsed.dock_state.find_tab(&EditorTab::Runtime).is_none()
+    {
+        if let Some((surf, node, vp_tab_idx)) = parsed.dock_state.find_tab(&EditorTab::Viewport) {
+            parsed.dock_state.set_focused_node_and_surface((surf, node));
+            parsed.dock_state.push_to_focused_leaf(EditorTab::Runtime);
+            parsed.dock_state.set_active_tab((surf, node, vp_tab_idx));
+        }
+    }
     Some(parsed.dock_state)
 }
 
@@ -438,6 +455,15 @@ mod tests {
                 is_tab_open(&dock, EditorTab::Viewport),
                 "Preset {preset:?} must include Viewport"
             );
+            assert!(
+                is_tab_open(&dock, EditorTab::Runtime),
+                "Preset {preset:?} must include RunTime"
+            );
+            // Toggle Runtime closed & re-open cleanly
+            toggle_tab(&mut dock, EditorTab::Runtime);
+            assert!(!is_tab_open(&dock, EditorTab::Runtime));
+            toggle_tab(&mut dock, EditorTab::Runtime);
+            assert!(is_tab_open(&dock, EditorTab::Runtime));
             // Toggle Sequencer open & closed cleanly
             let was_open = is_tab_open(&dock, EditorTab::Sequencer);
             toggle_tab(&mut dock, EditorTab::Sequencer);
@@ -447,6 +473,7 @@ mod tests {
         }
 
         let default_dock = build_preset_dock(WorkspacePreset::DefaultUe5);
+        assert!(is_tab_open(&default_dock, EditorTab::Runtime));
         assert!(is_tab_open(&default_dock, EditorTab::Hierarchy));
         assert!(is_tab_open(&default_dock, EditorTab::Inspector));
         assert!(is_tab_open(&default_dock, EditorTab::WorldSettings));
@@ -458,6 +485,7 @@ mod tests {
         save_layout_ron(&default_dock, &tmp).expect("save_layout_ron");
         let loaded = load_layout_ron(&tmp).expect("load_layout_ron");
         assert!(is_tab_open(&loaded, EditorTab::Viewport));
+        assert!(is_tab_open(&loaded, EditorTab::Runtime));
         assert!(is_tab_open(&loaded, EditorTab::Hierarchy));
         assert!(is_tab_open(&loaded, EditorTab::EnvironmentLighting));
         assert!(is_tab_open(&loaded, EditorTab::PostProcess));
@@ -472,6 +500,31 @@ mod tests {
         let stripped = load_layout_ron(&tmp).expect("load legacy stripped");
         assert!(is_tab_open(&stripped, EditorTab::Viewport));
         assert!(!is_tab_open(&stripped, EditorTab::AgentPipeline));
+
+        // Schema v2 layout with RunTime intentionally closed must keep it closed on reload!
+        let mut closed_rt_dock = build_preset_dock(WorkspacePreset::DefaultUe5);
+        toggle_tab(&mut closed_rt_dock, EditorTab::Runtime);
+        assert!(!is_tab_open(&closed_rt_dock, EditorTab::Runtime));
+        save_layout_ron(&closed_rt_dock, &tmp).expect("save v2 closed runtime");
+        let reloaded_v2 = load_layout_ron(&tmp).expect("load v2 closed runtime");
+        assert!(
+            !is_tab_open(&reloaded_v2, EditorTab::Runtime),
+            "v2 layout must respect intentionally closed RunTime tab"
+        );
+
+        // Legacy schema v1 layout missing RunTime must auto-inject RunTime once!
+        let legacy_v1 = PersistedLayout {
+            schema_version: 1,
+            dock_state: closed_rt_dock,
+        };
+        let legacy_v1_ron =
+            ron::ser::to_string_pretty(&legacy_v1, ron::ser::PrettyConfig::default()).unwrap();
+        std::fs::write(&tmp, legacy_v1_ron).unwrap();
+        let migrated = load_layout_ron(&tmp).expect("load legacy v1 layout");
+        assert!(
+            is_tab_open(&migrated, EditorTab::Runtime),
+            "Legacy v1 layout migration must auto-inject RunTime tab"
+        );
         let _ = std::fs::remove_file(&tmp);
     }
 }

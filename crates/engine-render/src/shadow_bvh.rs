@@ -675,7 +675,121 @@ pub fn select_dir_shadow_spp(
     }
 }
 
-/// Persistent GPU resources & compute pipelines for 8-Splat Cluster-BVH + Half-Res RT Directional Soft Shadows.
+/// Per-viewport half-resolution RT directional shadow & spatiotemporal denoiser target set.
+pub struct ShadowViewTargets {
+    pub half_w: u32,
+    pub half_h: u32,
+    pub target_gen: u64,
+    pub raw_tex: wgpu::Texture,
+    pub raw_view: wgpu::TextureView,
+    pub hist_tex: [wgpu::Texture; 2],
+    pub hist_view: [wgpu::TextureView; 2],
+    pub atrous_tmp_tex: wgpu::Texture,
+    pub atrous_tmp_view: wgpu::TextureView,
+    pub geom_tex: [wgpu::Texture; 2],
+    pub geom_view: [wgpu::TextureView; 2],
+    pub output_pid: PhysicalId,
+    pub last_quad_offset: [u32; 2],
+    pub last_max_trace_dist: f32,
+    pub last_params_sig: u64,
+    pub last_sun_dir: Vec3,
+    pub history_valid: bool,
+    pub ping: usize,
+    pub frame_counter: u32,
+}
+
+impl ShadowViewTargets {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let (raw_tex, raw_view) = create_half_rgba16f(device, "rt_shadow_raw", 64, 64);
+        let (h0, h0v) = create_half_rgba16f(device, "rt_shadow_hist_0", 64, 64);
+        let (h1, h1v) = create_half_rgba16f(device, "rt_shadow_hist_1", 64, 64);
+        let (at_tex, at_view) = create_half_rgba16f(device, "rt_shadow_atrous_tmp", 64, 64);
+        let (g0, g0v) = create_half_rgba16f(device, "rt_shadow_geom_0", 64, 64);
+        let (g1, g1v) = create_half_rgba16f(device, "rt_shadow_geom_1", 64, 64);
+        Self {
+            half_w: 64,
+            half_h: 64,
+            target_gen: 1,
+            raw_tex,
+            raw_view,
+            hist_tex: [h0, h1],
+            hist_view: [h0v, h1v],
+            atrous_tmp_tex: at_tex,
+            atrous_tmp_view: at_view,
+            geom_tex: [g0, g1],
+            geom_view: [g0v, g1v],
+            output_pid: PhysicalId::next(),
+            last_quad_offset: [0, 0],
+            last_max_trace_dist: 64.0,
+            last_params_sig: 0,
+            last_sun_dir: Vec3::ZERO,
+            history_valid: false,
+            ping: 0,
+            frame_counter: 0,
+        }
+    }
+
+    pub fn invalidate_history(&mut self) {
+        self.history_valid = false;
+    }
+
+    pub fn ensure_trace_res(
+        &mut self,
+        device: &wgpu::Device,
+        full_w: u32,
+        full_h: u32,
+        force_full_res: bool,
+    ) {
+        let pixels = (full_w.max(1) as u64) * (full_h.max(1) as u64);
+        let use_full = force_full_res || pixels <= FULL_RES_SHADOW_PIXEL_THRESHOLD;
+        let hw = if use_full {
+            full_w.max(1)
+        } else {
+            full_w.div_ceil(2).max(1)
+        };
+        let hh = if use_full {
+            full_h.max(1)
+        } else {
+            full_h.div_ceil(2).max(1)
+        };
+        if hw == self.half_w && hh == self.half_h {
+            return;
+        }
+        let (raw_tex, raw_view) = create_half_rgba16f(device, "rt_shadow_raw", hw, hh);
+        let (h0, h0v) = create_half_rgba16f(device, "rt_shadow_hist_0", hw, hh);
+        let (h1, h1v) = create_half_rgba16f(device, "rt_shadow_hist_1", hw, hh);
+        let (at_tex, at_view) = create_half_rgba16f(device, "rt_shadow_atrous_tmp", hw, hh);
+        let (g0, g0v) = create_half_rgba16f(device, "rt_shadow_geom_0", hw, hh);
+        let (g1, g1v) = create_half_rgba16f(device, "rt_shadow_geom_1", hw, hh);
+        self.raw_tex = raw_tex;
+        self.raw_view = raw_view;
+        self.hist_tex = [h0, h1];
+        self.hist_view = [h0v, h1v];
+        self.atrous_tmp_tex = at_tex;
+        self.atrous_tmp_view = at_view;
+        self.geom_tex = [g0, g1];
+        self.geom_view = [g0v, g1v];
+        self.half_w = hw;
+        self.half_h = hh;
+        self.output_pid = PhysicalId::next();
+        self.target_gen = self.target_gen.wrapping_add(1).max(1);
+        self.history_valid = false;
+    }
+
+    pub fn last_quad_phase(&self) -> u32 {
+        self.frame_counter.wrapping_sub(1) & 3
+    }
+
+    pub fn active_dir_shadow_view(&self) -> &wgpu::TextureView {
+        &self.atrous_tmp_view
+    }
+
+    pub fn active_dir_shadow_pid(&self) -> PhysicalId {
+        self.output_pid
+    }
+}
+
+/// Persistent world-shared GPU resources & compute pipelines for 8-Splat Cluster-BVH + Half-Res RT Directional Soft Shadows.
 pub struct ShadowBvhSystem {
     pub subcluster_bgl: wgpu::BindGroupLayout,
     pub subcluster_pipeline: wgpu::ComputePipeline,
@@ -714,36 +828,16 @@ pub struct ShadowBvhSystem {
     cluster_to_leaf: Vec<u32>,
     last_static_topo_sig: u64,
 
-    // Half-resolution RT shadow & denoiser ping-pong textures
-    pub half_w: u32,
-    pub half_h: u32,
-    pub target_gen: u64,
-    pub raw_tex: wgpu::Texture,
-    pub raw_view: wgpu::TextureView,
-    pub hist_tex: [wgpu::Texture; 2],
-    pub hist_view: [wgpu::TextureView; 2],
-    pub atrous_tmp_tex: wgpu::Texture,
-    pub atrous_tmp_view: wgpu::TextureView,
-    pub geom_tex: [wgpu::Texture; 2],
-    pub geom_view: [wgpu::TextureView; 2],
-    pub output_pid: PhysicalId,
     pub sub_buckets_pid: PhysicalId,
     pub sub_perm_pid: PhysicalId,
     pub sub_surfel_cards_pid: PhysicalId,
     pub subcluster_layout_key: crate::graph::LayoutKey,
     pub trace_layout_key: crate::graph::LayoutKey,
     pub denoise_layout_key: crate::graph::LayoutKey,
-    pub last_quad_offset: [u32; 2],
-    pub last_max_trace_dist: f32,
 
-    // Cache & temporal state
+    // World BVH cache signatures
     pub last_tlas_sig: u64,
     pub last_subcluster_sig: u64,
-    pub last_params_sig: u64,
-    pub last_sun_dir: Vec3,
-    pub history_valid: bool,
-    pub ping: usize,
-    pub frame_counter: u32,
 }
 
 impl ShadowBvhSystem {
@@ -923,13 +1017,6 @@ impl ShadowBvhSystem {
             mapped_at_creation: false,
         });
 
-        let (raw_tex, raw_view) = create_half_rgba16f(device, "rt_shadow_raw", 64, 64);
-        let (h0, h0v) = create_half_rgba16f(device, "rt_shadow_hist_0", 64, 64);
-        let (h1, h1v) = create_half_rgba16f(device, "rt_shadow_hist_1", 64, 64);
-        let (at_tex, at_view) = create_half_rgba16f(device, "rt_shadow_atrous_tmp", 64, 64);
-        let (g0, g0v) = create_half_rgba16f(device, "rt_shadow_geom_0", 64, 64);
-        let (g1, g1v) = create_half_rgba16f(device, "rt_shadow_geom_1", 64, 64);
-
         Self {
             subcluster_bgl,
             subcluster_pipeline,
@@ -960,80 +1047,15 @@ impl ShadowBvhSystem {
             tlas_parents: Vec::new(),
             cluster_to_leaf: Vec::new(),
             last_static_topo_sig: 0,
-            half_w: 64,
-            half_h: 64,
-            target_gen: 1,
-            raw_tex,
-            raw_view,
-            hist_tex: [h0, h1],
-            hist_view: [h0v, h1v],
-            atrous_tmp_tex: at_tex,
-            atrous_tmp_view: at_view,
-            geom_tex: [g0, g1],
-            geom_view: [g0v, g1v],
-            output_pid: PhysicalId::next(),
             sub_buckets_pid: PhysicalId::next(),
             sub_perm_pid: PhysicalId::next(),
             sub_surfel_cards_pid: PhysicalId::next(),
             subcluster_layout_key: crate::graph::LayoutKey::next(),
             trace_layout_key: crate::graph::LayoutKey::next(),
             denoise_layout_key: crate::graph::LayoutKey::next(),
-            last_quad_offset: [0, 0],
-            last_max_trace_dist: 64.0,
             last_tlas_sig: 0,
             last_subcluster_sig: 0,
-            last_params_sig: 0,
-            last_sun_dir: Vec3::ZERO,
-            history_valid: false,
-            ping: 0,
-            frame_counter: 0,
         }
-    }
-
-    pub fn invalidate_history(&mut self) {
-        self.history_valid = false;
-    }
-
-    pub fn ensure_trace_res(
-        &mut self,
-        device: &wgpu::Device,
-        full_w: u32,
-        full_h: u32,
-        force_full_res: bool,
-    ) {
-        let pixels = (full_w.max(1) as u64) * (full_h.max(1) as u64);
-        let use_full = force_full_res || pixels <= FULL_RES_SHADOW_PIXEL_THRESHOLD;
-        let hw = if use_full {
-            full_w.max(1)
-        } else {
-            full_w.div_ceil(2).max(1)
-        };
-        let hh = if use_full {
-            full_h.max(1)
-        } else {
-            full_h.div_ceil(2).max(1)
-        };
-        if hw == self.half_w && hh == self.half_h {
-            return;
-        }
-        let (raw_tex, raw_view) = create_half_rgba16f(device, "rt_shadow_raw", hw, hh);
-        let (h0, h0v) = create_half_rgba16f(device, "rt_shadow_hist_0", hw, hh);
-        let (h1, h1v) = create_half_rgba16f(device, "rt_shadow_hist_1", hw, hh);
-        let (at_tex, at_view) = create_half_rgba16f(device, "rt_shadow_atrous_tmp", hw, hh);
-        let (g0, g0v) = create_half_rgba16f(device, "rt_shadow_geom_0", hw, hh);
-        let (g1, g1v) = create_half_rgba16f(device, "rt_shadow_geom_1", hw, hh);
-        self.raw_tex = raw_tex;
-        self.raw_view = raw_view;
-        self.hist_tex = [h0, h1];
-        self.hist_view = [h0v, h1v];
-        self.atrous_tmp_tex = at_tex;
-        self.atrous_tmp_view = at_view;
-        self.geom_tex = [g0, g1];
-        self.geom_view = [g0v, g1v];
-        self.half_w = hw;
-        self.half_h = hh;
-        self.target_gen = self.target_gen.wrapping_add(1).max(1);
-        self.history_valid = false;
     }
 
     pub fn ensure_subcluster_capacity(&mut self, device: &wgpu::Device, cluster_count: u32) {
@@ -1241,11 +1263,12 @@ impl ShadowBvhSystem {
         need_subcluster_build
     }
 
-    /// Prepare `RtShadowUniform` for the current frame and advance ping-pong / temporal state.
-    /// Returns `(cur_slot, prev_slot, is_deterministic_hard)` where `atrous_tmp_view` will hold the final output.
+    /// Prepare `RtShadowUniform` for the current viewport and advance that viewport's ping-pong / temporal state.
+    /// Returns `(cur_slot, prev_slot, is_deterministic_hard)` where `view.atrous_tmp_view` will hold the final output.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_dir_shadow_frame(
-        &mut self,
+        &self,
+        view: &mut ShadowViewTargets,
         queue: &wgpu::Queue,
         full_w: u32,
         full_h: u32,
@@ -1282,22 +1305,22 @@ impl ShadowBvhSystem {
         };
         let hard_mode = is_deterministic_hard || eff_tan_half <= 1e-5;
 
-        let sun_dot = self.last_sun_dir.dot(sun_n);
+        let sun_dot = view.last_sun_dir.dot(sun_n);
         // Smooth slow sun rotations (< ~1.5 deg/frame, e.g. time-of-day or slider drag) keep temporal
         // history alive but activate anti-ghosting clamping via `eff_shadows_dynamic`.
-        let sun_moved = self.history_valid && sun_dot < 0.9999995;
+        let sun_moved = view.history_valid && sun_dot < 0.9999995;
 
         // Reset temporal history on sun angle jump (> ~1.5 deg), shadow param change, or disabled temporal history
         if !allow_temporal_history
             || sun_dot < 0.9996
-            || self.last_params_sig != params_sig
+            || view.last_params_sig != params_sig
         {
-            self.history_valid = false;
+            view.history_valid = false;
         }
-        self.last_sun_dir = sun_n;
-        self.last_params_sig = params_sig;
+        view.last_sun_dir = sun_n;
+        view.last_params_sig = params_sig;
 
-        let hist_valid = self.history_valid && allow_temporal_history;
+        let hist_valid = view.history_valid && allow_temporal_history;
         let eff_shadows_dynamic = shadows_dynamic || (sun_moved && hist_valid);
         let spp = select_dir_shadow_spp(hard_mode, hist_valid, is_offline_single_frame);
 
@@ -1326,8 +1349,8 @@ impl ShadowBvhSystem {
         }
 
         let max_d = max_trace_dist.max(12.0);
-        self.last_quad_offset = [0, 0];
-        self.last_max_trace_dist = max_d;
+        view.last_quad_offset = [0, 0];
+        view.last_max_trace_dist = max_d;
 
         let s_mult = splat_scale.max(0.2);
         let eff_normal_bias = shadow_normal_bias.clamp(0.0, 10.0);
@@ -1338,8 +1361,8 @@ impl ShadowBvhSystem {
         let base_u = RtShadowUniform {
             sun_dir_tan: [sun_n.x, sun_n.y, sun_n.z, eff_tan_half],
             dims: [
-                self.half_w as f32,
-                self.half_h as f32,
+                view.half_w as f32,
+                view.half_h as f32,
                 full_w.max(1) as f32,
                 full_h.max(1) as f32,
             ],
@@ -1349,7 +1372,7 @@ impl ShadowBvhSystem {
                 eff_normal_bias,
                 max_d,
             ],
-            counts_flags: [spp, self.frame_counter, self.bvh_node_count, flags],
+            counts_flags: [spp, view.frame_counter, self.bvh_node_count, flags],
             denoise_params: [1.0, temporal_blend_min, 0.04, 32.0],
             jitter_params: [
                 jitter_delta_px[0],
@@ -1369,24 +1392,12 @@ impl ShadowBvhSystem {
             queue.write_buffer(&self.atrous_u_bufs[i], 0, bytemuck::bytes_of(&au));
         }
 
-        let prev_slot = self.ping;
-        let cur_slot = 1 - self.ping;
-        self.ping = cur_slot;
-        self.history_valid = allow_temporal_history;
-        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let prev_slot = view.ping;
+        let cur_slot = 1 - view.ping;
+        view.ping = cur_slot;
+        view.history_valid = allow_temporal_history;
+        view.frame_counter = view.frame_counter.wrapping_add(1);
         (cur_slot, prev_slot, hard_mode)
-    }
-
-    pub fn last_quad_phase(&self) -> u32 {
-        self.frame_counter.wrapping_sub(1) & 3
-    }
-
-    pub fn active_dir_shadow_view(&self) -> &wgpu::TextureView {
-        &self.atrous_tmp_view
-    }
-
-    pub fn active_dir_shadow_pid(&self) -> PhysicalId {
-        self.output_pid
     }
 
     /// Compute exact sweep-and-prune overlap & leaf-extent statistics over all live TLAS leaves.

@@ -139,21 +139,8 @@ fn create_half_rgba16f(
     (tex, view)
 }
 
-/// Persistent GPU compute pipelines & half-res ping-pong targets for 1-spp Glossy Ray-Gaussian Reflections.
-pub struct RtGlossySystem {
-    pub trace_bgl: wgpu::BindGroupLayout,
-    pub trace_layout_key: LayoutKey,
-    pub trace_pipeline: wgpu::ComputePipeline,
-
-    pub denoise_bgl: wgpu::BindGroupLayout,
-    pub denoise_layout_key: LayoutKey,
-    pub temporal_pipeline: wgpu::ComputePipeline,
-    pub atrous_pipeline: wgpu::ComputePipeline,
-
-    pub glossy_u_buf: wgpu::Buffer,
-    pub atrous_u_bufs: [wgpu::Buffer; 2],
-    pub u_pid: PhysicalId,
-
+/// Per-viewport half-res ping-pong targets for 1-spp Glossy Ray-Gaussian Reflections.
+pub struct RtGlossyViewTargets {
     pub half_w: u32,
     pub half_h: u32,
     pub target_gen: u64,
@@ -174,10 +161,116 @@ pub struct RtGlossySystem {
     pub frame_counter: u32,
 }
 
+impl RtGlossyViewTargets {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let (raw_tex, raw_view) = create_half_rgba16f(device, "rt_glossy_raw", 64, 64);
+        let (h0, h0v) = create_half_rgba16f(device, "rt_glossy_hist_0", 64, 64);
+        let (h1, h1v) = create_half_rgba16f(device, "rt_glossy_hist_1", 64, 64);
+        let (at_tex, at_view) = create_half_rgba16f(device, "rt_glossy_atrous_tmp", 64, 64);
+        let (out_tex, out_view) = create_half_rgba16f(device, "rt_glossy_out", 64, 64);
+        let (g0, g0v) = create_half_rgba16f(device, "rt_glossy_geom_0", 64, 64);
+        let (g1, g1v) = create_half_rgba16f(device, "rt_glossy_geom_1", 64, 64);
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rt_glossy_init_clear"),
+        });
+        {
+            let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rt_glossy_out_clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+        queue.submit(Some(enc.finish()));
+
+        Self {
+            half_w: 64,
+            half_h: 64,
+            target_gen: 1,
+            raw_tex,
+            raw_view,
+            hist_tex: [h0, h1],
+            hist_view: [h0v, h1v],
+            atrous_tmp_tex: at_tex,
+            atrous_tmp_view: at_view,
+            out_tex,
+            out_view,
+            geom_tex: [g0, g1],
+            geom_view: [g0v, g1v],
+            output_pid: PhysicalId::next(),
+            history_valid: false,
+            ping: 0,
+            frame_counter: 0,
+        }
+    }
+
+    pub fn invalidate_history(&mut self) {
+        self.history_valid = false;
+    }
+
+    pub fn ensure_trace_res(&mut self, device: &wgpu::Device, full_w: u32, full_h: u32) {
+        let hw = full_w.div_ceil(2).max(1);
+        let hh = full_h.div_ceil(2).max(1);
+        if hw == self.half_w && hh == self.half_h {
+            return;
+        }
+        let (raw_tex, raw_view) = create_half_rgba16f(device, "rt_glossy_raw", hw, hh);
+        let (h0, h0v) = create_half_rgba16f(device, "rt_glossy_hist_0", hw, hh);
+        let (h1, h1v) = create_half_rgba16f(device, "rt_glossy_hist_1", hw, hh);
+        let (at_tex, at_view) = create_half_rgba16f(device, "rt_glossy_atrous_tmp", hw, hh);
+        let (out_tex, out_view) = create_half_rgba16f(device, "rt_glossy_out", hw, hh);
+        let (g0, g0v) = create_half_rgba16f(device, "rt_glossy_geom_0", hw, hh);
+        let (g1, g1v) = create_half_rgba16f(device, "rt_glossy_geom_1", hw, hh);
+        self.raw_tex = raw_tex;
+        self.raw_view = raw_view;
+        self.hist_tex = [h0, h1];
+        self.hist_view = [h0v, h1v];
+        self.atrous_tmp_tex = at_tex;
+        self.atrous_tmp_view = at_view;
+        self.out_tex = out_tex;
+        self.out_view = out_view;
+        self.geom_tex = [g0, g1];
+        self.geom_view = [g0v, g1v];
+        self.half_w = hw;
+        self.half_h = hh;
+        self.output_pid = PhysicalId::next();
+        self.target_gen = self.target_gen.wrapping_add(1).max(1);
+        self.history_valid = false;
+    }
+
+    pub fn active_view(&self) -> &wgpu::TextureView {
+        &self.out_view
+    }
+}
+
+/// Device-shared GPU compute pipelines & uniform buffers for 1-spp Glossy Ray-Gaussian Reflections.
+pub struct RtGlossySystem {
+    pub trace_bgl: wgpu::BindGroupLayout,
+    pub trace_layout_key: LayoutKey,
+    pub trace_pipeline: wgpu::ComputePipeline,
+
+    pub denoise_bgl: wgpu::BindGroupLayout,
+    pub denoise_layout_key: LayoutKey,
+    pub temporal_pipeline: wgpu::ComputePipeline,
+    pub atrous_pipeline: wgpu::ComputePipeline,
+
+    pub glossy_u_buf: wgpu::Buffer,
+    pub atrous_u_bufs: [wgpu::Buffer; 2],
+    pub u_pid: PhysicalId,
+}
+
 impl RtGlossySystem {
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         trace_wgsl: &str,
         denoise_wgsl: &str,
     ) -> Self {
@@ -283,35 +376,6 @@ impl RtGlossySystem {
             })
         });
 
-        let (raw_tex, raw_view) = create_half_rgba16f(device, "rt_glossy_raw", 64, 64);
-        let (h0, h0v) = create_half_rgba16f(device, "rt_glossy_hist_0", 64, 64);
-        let (h1, h1v) = create_half_rgba16f(device, "rt_glossy_hist_1", 64, 64);
-        let (at_tex, at_view) = create_half_rgba16f(device, "rt_glossy_atrous_tmp", 64, 64);
-        let (out_tex, out_view) = create_half_rgba16f(device, "rt_glossy_out", 64, 64);
-        let (g0, g0v) = create_half_rgba16f(device, "rt_glossy_geom_0", 64, 64);
-        let (g1, g1v) = create_half_rgba16f(device, "rt_glossy_geom_1", 64, 64);
-
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("rt_glossy_init_clear"),
-        });
-        {
-            let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rt_glossy_out_clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &out_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-        }
-        queue.submit(Some(enc.finish()));
-
         Self {
             trace_bgl,
             trace_layout_key: LayoutKey::next(),
@@ -323,62 +387,13 @@ impl RtGlossySystem {
             glossy_u_buf,
             atrous_u_bufs,
             u_pid: PhysicalId::next(),
-            half_w: 64,
-            half_h: 64,
-            target_gen: 1,
-            raw_tex,
-            raw_view,
-            hist_tex: [h0, h1],
-            hist_view: [h0v, h1v],
-            atrous_tmp_tex: at_tex,
-            atrous_tmp_view: at_view,
-            out_tex,
-            out_view,
-            geom_tex: [g0, g1],
-            geom_view: [g0v, g1v],
-            output_pid: PhysicalId::next(),
-            history_valid: false,
-            ping: 0,
-            frame_counter: 0,
         }
-    }
-
-    pub fn invalidate_history(&mut self) {
-        self.history_valid = false;
-    }
-
-    pub fn ensure_trace_res(&mut self, device: &wgpu::Device, full_w: u32, full_h: u32) {
-        let hw = full_w.div_ceil(2).max(1);
-        let hh = full_h.div_ceil(2).max(1);
-        if hw == self.half_w && hh == self.half_h {
-            return;
-        }
-        let (raw_tex, raw_view) = create_half_rgba16f(device, "rt_glossy_raw", hw, hh);
-        let (h0, h0v) = create_half_rgba16f(device, "rt_glossy_hist_0", hw, hh);
-        let (h1, h1v) = create_half_rgba16f(device, "rt_glossy_hist_1", hw, hh);
-        let (at_tex, at_view) = create_half_rgba16f(device, "rt_glossy_atrous_tmp", hw, hh);
-        let (out_tex, out_view) = create_half_rgba16f(device, "rt_glossy_out", hw, hh);
-        let (g0, g0v) = create_half_rgba16f(device, "rt_glossy_geom_0", hw, hh);
-        let (g1, g1v) = create_half_rgba16f(device, "rt_glossy_geom_1", hw, hh);
-        self.raw_tex = raw_tex;
-        self.raw_view = raw_view;
-        self.hist_tex = [h0, h1];
-        self.hist_view = [h0v, h1v];
-        self.atrous_tmp_tex = at_tex;
-        self.atrous_tmp_view = at_view;
-        self.out_tex = out_tex;
-        self.out_view = out_view;
-        self.geom_tex = [g0, g1];
-        self.geom_view = [g0v, g1v];
-        self.half_w = hw;
-        self.half_h = hh;
-        self.target_gen = self.target_gen.wrapping_add(1).max(1);
-        self.history_valid = false;
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_frame(
-        &mut self,
+        &self,
+        view: &mut RtGlossyViewTargets,
         queue: &wgpu::Queue,
         full_w: u32,
         full_h: u32,
@@ -394,7 +409,7 @@ impl RtGlossySystem {
         allow_temporal_history: bool,
         anim_on: bool,
     ) -> (usize, usize) {
-        let hist_valid = self.history_valid && allow_temporal_history && active;
+        let hist_valid = view.history_valid && allow_temporal_history && active;
         let mut flags = 0u32;
         if active {
             flags |= 1 << 0;
@@ -414,8 +429,8 @@ impl RtGlossySystem {
         };
         let base_u = RtGlossyUniform {
             dims: [
-                self.half_w as f32,
-                self.half_h as f32,
+                view.half_w as f32,
+                view.half_h as f32,
                 full_w.max(1) as f32,
                 full_h.max(1) as f32,
             ],
@@ -425,7 +440,7 @@ impl RtGlossySystem {
                 max_rough.clamp(0.05, 0.75),
                 max_trace_dist.clamp(8.0, 128.0),
             ],
-            counts_flags: [self.frame_counter, bvh_node_count, flags, total_splats],
+            counts_flags: [view.frame_counter, bvh_node_count, flags, total_splats],
             sun_dir_int: [sun_n.x, sun_n.y, sun_n.z, sun_intensity.max(0.0)],
             sun_col_step: [sun_color[0], sun_color[1], sun_color[2], 1.0],
         };
@@ -437,20 +452,16 @@ impl RtGlossySystem {
             queue.write_buffer(&self.atrous_u_bufs[i], 0, bytemuck::bytes_of(&au));
         }
 
-        let prev_slot = self.ping;
-        let cur_slot = 1 - self.ping;
+        let prev_slot = view.ping;
+        let cur_slot = 1 - view.ping;
         if active {
-            self.ping = cur_slot;
-            self.history_valid = allow_temporal_history;
-            self.frame_counter = self.frame_counter.wrapping_add(1);
+            view.ping = cur_slot;
+            view.history_valid = allow_temporal_history;
+            view.frame_counter = view.frame_counter.wrapping_add(1);
         } else {
-            self.history_valid = false;
+            view.history_valid = false;
         }
         (cur_slot, prev_slot)
-    }
-
-    pub fn active_view(&self) -> &wgpu::TextureView {
-        &self.out_view
     }
 }
 

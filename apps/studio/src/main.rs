@@ -4,7 +4,9 @@ use engine_command::command::{CommandSource, EngineCommand};
 use engine_editor::shell::EditorShell;
 use engine_editor::viewport::EditorViewport;
 use engine_gpu::context::GpuContext;
-use engine_runtime::host::EngineHost;
+use engine_runtime::host::{
+    AnchorViewportPolicy, EngineHost, ExtractPolicy, ViewportId, ViewportRenderRequest,
+};
 use engine_runtime::ipc::IpcServer;
 use splash::{
     SplashRenderer, SplashStage, centered_window_position, create_splash_window,
@@ -108,7 +110,8 @@ struct StudioState {
 
     last_ipc_scene_name: String,
     editor: EditorShell,
-    viewport: EditorViewport,
+    scene_viewport: EditorViewport,
+    runtime_viewport: EditorViewport,
 
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
@@ -163,7 +166,13 @@ impl StudioState {
         );
         let mut egui_renderer =
             egui_wgpu::Renderer::new(&gpu.device, surface_config.format, None, 1, false);
-        let viewport = EditorViewport::new(
+        let scene_viewport = EditorViewport::new(
+            &gpu.device,
+            &mut egui_renderer,
+            size.width / 2,
+            size.height / 2,
+        );
+        let runtime_viewport = EditorViewport::new(
             &gpu.device,
             &mut egui_renderer,
             (size.width / 2).max(1),
@@ -183,7 +192,8 @@ impl StudioState {
             gpu,
             last_ipc_scene_name,
             editor,
-            viewport,
+            scene_viewport,
+            runtime_viewport,
             egui_ctx,
             egui_state,
             modifiers: ModifiersState::empty(),
@@ -280,12 +290,43 @@ impl StudioState {
                 .drain_rpc(&self.gpu.device, &self.gpu.queue, &ipc.rx, 16);
         }
 
+        // 1. Run egui_dock IDE layout FIRST so exact viewport visibility & desired sizes are known
+        //    BEFORE rendering (zero black frames on resize or first RunTime open!).
+        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let mut editor_out = Default::default();
+        let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            editor_out = self.editor.draw(
+                ctx,
+                &mut self.host,
+                &self.scene_viewport,
+                &self.runtime_viewport,
+            );
+        });
+        self.egui_state
+            .handle_platform_output(&self.window, full_output.platform_output);
+
+        // Resize offscreen viewport textures BEFORE rendering (egui_renderer updates the same TextureId in place!)
+        if let Some((w, h)) = editor_out.desired_viewport_size {
+            self.scene_viewport
+                .ensure_size(&self.gpu.device, &mut self.egui_renderer, w, h);
+        }
+        if let Some((w, h)) = editor_out.desired_runtime_size {
+            self.runtime_viewport
+                .ensure_size(&self.gpu.device, &mut self.egui_renderer, w, h);
+        }
+
+        // Gameplay / HUD dimensions follow RunTime when visible, else Scene
+        let (gameplay_w, gameplay_h) = if editor_out.runtime_visible {
+            (self.runtime_viewport.width, self.runtime_viewport.height)
+        } else {
+            (self.scene_viewport.width, self.scene_viewport.height)
+        };
         let _ticks = self.host.tick_frame(
             &self.gpu.device,
             &self.gpu.queue,
             dt,
-            self.viewport.width,
-            self.viewport.height,
+            gameplay_w,
+            gameplay_h,
         );
 
         let output = match self.surface.get_current_texture() {
@@ -300,29 +341,148 @@ impl StudioState {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut encoder = self
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("studio_frame_encoder"),
-            });
+        // Select recording source from scheduled visible viewports BEFORE extraction so recording
+        // never captures an unrendered view or mismatches camera clipping planes!
+        let scene_vis = editor_out.scene_visible;
+        let runtime_vis = editor_out.runtime_visible;
+        let capture_target: Option<ViewportId> = if self.host.mode.is_playing() && runtime_vis {
+            Some(ViewportId::Runtime)
+        } else if runtime_vis && !scene_vis {
+            Some(ViewportId::Runtime)
+        } else if scene_vis {
+            Some(ViewportId::Primary)
+        } else {
+            None
+        };
 
-        // 1. Render 3D Pixel-GS scene into offscreen EditorViewport texture (Nearest-sampled by egui)
-        self.host.encode_render_to_view(
-            &self.gpu.device,
-            &self.gpu.queue,
-            &mut encoder,
-            &self.viewport.view,
+        // 2. Render visible 3D viewports via the 3-tier multi-viewport pipeline (anchor first!)
+        if scene_vis || runtime_vis {
+            let runtime_is_anchor =
+                (self.host.mode.is_playing() && runtime_vis) || (runtime_vis && !scene_vis);
+            let anchor_policy = if runtime_is_anchor {
+                AnchorViewportPolicy::Runtime
+            } else {
+                AnchorViewportPolicy::Primary
+            };
+            let mut world_frame = self.host.begin_render_frame(
+                &self.gpu.device,
+                &self.gpu.queue,
+                anchor_policy,
+            );
+
+            let scene_cam = self.host.editor_camera();
+            let runtime_cam = self.host.play_camera();
+            let scene_render_ui = !runtime_vis && self.host.mode.is_playing();
+            let runtime_extract = if capture_target == Some(ViewportId::Runtime) {
+                ExtractPolicy::FullDebugAndCapture
+            } else {
+                ExtractPolicy::None
+            };
+
+            let render_scene = |host: &mut EngineHost,
+                                frame: &mut engine_runtime::host::WorldRenderFrame,
+                                is_anchor: bool| {
+                let mut enc = self.gpu.device.create_command_encoder(
+                    &wgpu::CommandEncoderDescriptor {
+                        label: Some("studio_scene_viewport_encoder"),
+                    },
+                );
+                let req = ViewportRenderRequest {
+                    id: ViewportId::Primary,
+                    output_view: &self.scene_viewport.view,
+                    output_w: self.scene_viewport.width,
+                    output_h: self.scene_viewport.height,
+                    output_format: EditorViewport::FORMAT,
+                    target_generation: self.scene_viewport.generation,
+                    camera: scene_cam.clone(),
+                    is_gi_anchor: is_anchor,
+                    allow_cluster_cull: is_anchor,
+                    allow_custom_hooks: true,
+                    extract_policy: ExtractPolicy::FullDebugAndCapture,
+                    render_ui_overlay: scene_render_ui,
+                    use_export_pipeline: false,
+                    profile_gpu: is_anchor,
+                };
+                host.encode_viewport_render(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    &mut enc,
+                    frame,
+                    &req,
+                );
+                self.gpu.queue.submit(Some(enc.finish()));
+            };
+
+            let render_runtime = |host: &mut EngineHost,
+                                  frame: &mut engine_runtime::host::WorldRenderFrame,
+                                  is_anchor: bool| {
+                let mut enc = self.gpu.device.create_command_encoder(
+                    &wgpu::CommandEncoderDescriptor {
+                        label: Some("studio_runtime_viewport_encoder"),
+                    },
+                );
+                let req = ViewportRenderRequest {
+                    id: ViewportId::Runtime,
+                    output_view: &self.runtime_viewport.view,
+                    output_w: self.runtime_viewport.width,
+                    output_h: self.runtime_viewport.height,
+                    output_format: EditorViewport::FORMAT,
+                    target_generation: self.runtime_viewport.generation,
+                    camera: runtime_cam.clone(),
+                    is_gi_anchor: is_anchor,
+                    allow_cluster_cull: is_anchor,
+                    allow_custom_hooks: true,
+                    extract_policy: runtime_extract,
+                    render_ui_overlay: true,
+                    use_export_pipeline: false,
+                    profile_gpu: is_anchor,
+                };
+                host.encode_viewport_render(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    &mut enc,
+                    frame,
+                    &req,
+                );
+                self.gpu.queue.submit(Some(enc.finish()));
+            };
+
+            // Always encode Anchor FIRST so post-flip Option 2B WRC GI is published to the follower view
+            if runtime_is_anchor {
+                if runtime_vis {
+                    render_runtime(&mut self.host, &mut world_frame, true);
+                }
+                if scene_vis {
+                    render_scene(&mut self.host, &mut world_frame, false);
+                }
+            } else {
+                if scene_vis {
+                    render_scene(&mut self.host, &mut world_frame, true);
+                }
+                if runtime_vis {
+                    render_runtime(&mut self.host, &mut world_frame, false);
+                }
+            }
+
+            let mut end_enc = self.gpu.device.create_command_encoder(
+                &wgpu::CommandEncoderDescriptor {
+                    label: Some("studio_end_world_frame_encoder"),
+                },
+            );
+            self.host.end_render_frame(&mut end_enc, world_frame);
+            self.gpu.queue.submit(Some(end_enc.finish()));
+        } else {
+            // Zero-visible-viewport path: drain ticks & simulation cleanly without drawing
+            self.host
+                .step_frame_without_viewports(&self.gpu.device, &self.gpu.queue);
+        }
+
+        // 3. Composite egui_dock IDE onto swapchain
+        let mut egui_encoder = self.gpu.device.create_command_encoder(
+            &wgpu::CommandEncoderDescriptor {
+                label: Some("studio_egui_composite_encoder"),
+            },
         );
-
-        // 2. Run egui_dock IDE layout & composite onto swapchain
-        let raw_input = self.egui_state.take_egui_input(&self.window);
-        let mut editor_out = Default::default();
-        let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            editor_out = self.editor.draw(ctx, &mut self.host, &self.viewport);
-        });
-        self.egui_state
-            .handle_platform_output(&self.window, full_output.platform_output);
         let tris = self
             .egui_ctx
             .tessellate(full_output.shapes, full_output.pixels_per_point);
@@ -337,12 +497,12 @@ impl StudioState {
         self.egui_renderer.update_buffers(
             &self.gpu.device,
             &self.gpu.queue,
-            &mut encoder,
+            &mut egui_encoder,
             &tris,
             &screen_desc,
         );
         {
-            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let rpass = egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("egui_dock_composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &swap_view,
@@ -363,16 +523,12 @@ impl StudioState {
             self.egui_renderer.free_texture(id);
         }
 
-        self.gpu.queue.submit(Some(encoder.finish()));
+        self.gpu.queue.submit(Some(egui_encoder.finish()));
         self.host
-            .post_render_capture(&self.gpu.device, &self.gpu.queue);
+            .post_render_capture_for(&self.gpu.device, &self.gpu.queue, capture_target);
         output.present();
 
-        // 3. Apply docked viewport resize & CommandBus actions cleanly after present
-        if let Some((w, h)) = editor_out.desired_viewport_size {
-            self.viewport
-                .ensure_size(&self.gpu.device, &mut self.egui_renderer, w, h);
-        }
+        // 4. Apply CommandBus actions & RT5 Scene picking cleanly after present
         let launch_harness = editor_out.launch_external_harness;
         self.editor
             .apply_output(&self.gpu.device, &self.gpu.queue, &mut self.host, editor_out);

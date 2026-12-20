@@ -260,8 +260,22 @@ impl EngineHost {
     }
 
     /// Hook called by Studio & Player right after `queue.submit(Some(encoder.finish()))`.
-    /// Captures the already-rendered virtual frame (plus UI overlay) at the target recording FPS.
+    /// Captures the already-rendered `ViewportId::Primary` virtual frame (plus UI overlay) at the target recording FPS.
     pub fn post_render_capture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.post_render_capture_for(device, queue, Some(engine_render::ViewportId::Primary));
+    }
+
+    /// Multi-viewport recording hook: captures `target_viewport` if `Some`, or skips capture when `None`
+    /// (e.g. neither Scene nor RunTime rendered this frame).
+    pub fn post_render_capture_for(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_viewport: Option<engine_render::ViewportId>,
+    ) {
+        let Some(vid) = target_viewport else {
+            return;
+        };
         let should_capture = match self.screen_recorder.active.as_ref() {
             None => return,
             Some(rec) => match rec.last_capture_at {
@@ -270,18 +284,29 @@ impl EngineHost {
             },
         };
         if should_capture {
-            self.capture_live_recording_frame_now(device, queue);
+            self.capture_live_recording_frame_now_for(device, queue, vid);
         }
     }
 
-    /// Unconditionally sample one frame into the active live recording (used by `post_render_capture` and deterministic tests).
+    /// Unconditionally sample one `ViewportId::Primary` frame into the active live recording.
     pub fn capture_live_recording_frame_now(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.capture_live_recording_frame_now_for(device, queue, engine_render::ViewportId::Primary);
+    }
+
+    /// Unconditionally sample one frame from a specific viewport into the active live recording,
+    /// restoring that viewport's saved camera/style/lighting/composite uniforms and UI overlay.
+    pub fn capture_live_recording_frame_now_for(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        viewport_id: engine_render::ViewportId,
+    ) {
         let Some(scale) = self.screen_recorder.active.as_ref().map(|r| r.scale) else {
             return;
         };
         let (w, h, rgba) = self
             .renderer
-            .render_resolved_rgba8_with_ui(device, queue, scale);
+            .render_resolved_rgba8_with_ui_for(viewport_id, device, queue, scale);
         let now = engine_core::time::Instant::now();
         let mut hit_limit = false;
         if let Some(ref mut rec) = self.screen_recorder.active {

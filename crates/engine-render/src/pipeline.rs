@@ -9,10 +9,9 @@ use crate::dynamic_textures::DynamicTexturePool;
 use crate::env_ibl::EnvIblCache;
 use crate::gpu_profiler::{GpuPassTiming, GpuTimestampProfiler};
 use crate::graph::{
-    BindGroupCache, BindGroupCacheStats, ExternalTexture, ExtractedTargets, ExtractionSlot,
-    FrameResolutionConfig, GraphStats, LayoutKey, PhysicalBindingKey, PhysicalId,
-    RenderGraphBuilder, RgBufferDesc, RgBufferId, RgPassFlags, RgTextureDesc, RgTextureId,
-    TransientPoolStats, TransientResourcePool,
+    BindGroupCacheStats, ExternalTexture, ExtractedTargets, ExtractionSlot, FrameResolutionConfig,
+    GraphStats, LayoutKey, PhysicalBindingKey, PhysicalId, RenderGraphBuilder, RgBufferDesc,
+    RgBufferId, RgPassFlags, RgTextureDesc, RgTextureId, TransientPoolStats,
 };
 use engine_render_config::render_ext::{CustomRenderGraphSpec, CustomRenderHook, DynamicTextureFormat};
 use crate::lighting::{
@@ -25,8 +24,8 @@ use crate::lighting::{
 };
 use crate::light_tex_array::{LightTexSlotTracker, LightTextureArray};
 use crate::ltc_lut::create_ltc_lut_texture;
-use crate::megalights::MegaLightsSystem;
-use crate::rt_glossy::RtGlossySystem;
+use crate::megalights::{MegaLightsSystem, MegaLightsViewTargets};
+use crate::rt_glossy::{RtGlossySystem, RtGlossyViewTargets};
 use crate::postfx::{
     BloomRoi, COLOR_LUT_DIM, CombineLutUniform, ConvolutionBloomUniform, DofUniform,
     ExposureUniform, FinalCompositeUniform, GlyphAsciiUniform, HISTOGRAM_BINS, PainterlyUniform,
@@ -36,8 +35,13 @@ use crate::radix_sort::{
     GpuRadixSorter, RADIX_BLOCK_SIZE, cpu_counting_sort_back_to_front,
 };
 use crate::settings::{DebugCompareMode, DebugView, GiTier, RenderSettings, SortMode, StyleUniform};
-use crate::shadow_bvh::ShadowBvhSystem;
+use crate::shadow_bvh::{ShadowBvhSystem, ShadowViewTargets};
 use crate::targets::VirtualTargets;
+use crate::viewport_state::{
+    ExtractPolicy, PainterlyHistoryGpuRefs, PainterlyHistoryPair, PendingUiBatch,
+    TemporalHistoryGpuRefs, TemporalHistoryPair, VIEWPORT_IDLE_EVICT_FRAMES, ViewportDiagnostics,
+    ViewportId, ViewportRenderDesc, ViewportRenderState, WorldFrameSnapshot,
+};
 use crate::volume::{
     GpuVolumePool, MAX_VOL_SHADOW_SLOTS, SceneVolumeInput, TileSegmentGpu,
     VOL_PASS_FLAG_VOL_SPLAT_SHADOWS, VOL_SHADOW_ATLAS_H, VOL_SHADOW_ATLAS_W,
@@ -557,7 +561,6 @@ struct StaticPhysicalIds {
     ltc_lut_tex: PhysicalId,
     lut_buf: PhysicalId,
     exposure_buf: PhysicalId,
-    exposure_state_buf: PhysicalId,
     bloom_buf: PhysicalId,
     bloom_kernel_src_buf: PhysicalId,
     bloom_kernel_freq_buf: PhysicalId,
@@ -588,6 +591,7 @@ struct StaticPhysicalIds {
     white_dummy_tex: PhysicalId,
     vol_pass_buf: PhysicalId,
     vol_dummy_rgba16f: PhysicalId,
+    zero_rgba16f_tex: PhysicalId,
     vol_dummy_3d: PhysicalId,
     vol_volumes_buf: PhysicalId,
     vol_sparse_buf: PhysicalId,
@@ -606,7 +610,6 @@ struct StaticPhysicalIds {
     vol_sim_mpm_accum_buf: PhysicalId,
     vol_splat_buf: PhysicalId,
     vol_splat_shadow_buf: PhysicalId,
-    output_view: PhysicalId,
     pool_active_splats: PhysicalId,
     pool_projected: PhysicalId,
     pool_sort_keys: PhysicalId,
@@ -648,7 +651,6 @@ impl StaticPhysicalIds {
             ltc_lut_tex: PhysicalId::next(),
             lut_buf: PhysicalId::next(),
             exposure_buf: PhysicalId::next(),
-            exposure_state_buf: PhysicalId::next(),
             bloom_buf: PhysicalId::next(),
             bloom_kernel_src_buf: PhysicalId::next(),
             bloom_kernel_freq_buf: PhysicalId::next(),
@@ -679,6 +681,7 @@ impl StaticPhysicalIds {
             white_dummy_tex: PhysicalId::next(),
             vol_pass_buf: PhysicalId::next(),
             vol_dummy_rgba16f: PhysicalId::next(),
+            zero_rgba16f_tex: PhysicalId::next(),
             vol_dummy_3d: PhysicalId::next(),
             vol_volumes_buf: PhysicalId::next(),
             vol_sparse_buf: PhysicalId::next(),
@@ -697,7 +700,6 @@ impl StaticPhysicalIds {
             vol_sim_mpm_accum_buf: PhysicalId::next(),
             vol_splat_buf: PhysicalId::next(),
             vol_splat_shadow_buf: PhysicalId::next(),
-            output_view: PhysicalId::next(),
             pool_active_splats: PhysicalId::next(),
             pool_projected: PhysicalId::next(),
             pool_sort_keys: PhysicalId::next(),
@@ -1189,8 +1191,11 @@ struct PbrEvalUniform {
 #[derive(Copy, Clone)]
 struct ShadowMapBundle<'a> {
     shadow_bvh: &'a ShadowBvhSystem,
+    shadow_view: &'a ShadowViewTargets,
     megalights: &'a MegaLightsSystem,
+    megalights_view: Option<&'a MegaLightsViewTargets>,
     rt_glossy: &'a RtGlossySystem,
+    rt_glossy_view: Option<&'a RtGlossyViewTargets>,
 }
 
 #[repr(C)]
@@ -1586,6 +1591,8 @@ struct FramePrep {
     sim_in_ping: bool,
     sim_after_fluid_ping: bool,
     sim_final_ping: bool,
+    sim_output_available: bool,
+    sim_read_ping: bool,
     vol_splats_active: bool,
     vol_splat_blend: VolSplatBlendMode,
     vol_splat_ranges: Vec<std::ops::Range<u32>>,
@@ -1614,108 +1621,6 @@ struct FramePrep {
     output_h: u32,
 }
 
-#[derive(Copy, Clone)]
-struct TemporalHistoryGpuRefs<'a> {
-    prev_view: &'a wgpu::TextureView,
-    prev_id: PhysicalId,
-    next_view: &'a wgpu::TextureView,
-    next_id: PhysicalId,
-    prev_state_view: &'a wgpu::TextureView,
-    prev_state_id: PhysicalId,
-    next_state_view: &'a wgpu::TextureView,
-    next_state_id: PhysicalId,
-    width: u32,
-    height: u32,
-    tex_gen: u64,
-}
-
-struct TemporalHistoryPair {
-    width: u32,
-    height: u32,
-    _tex: [wgpu::Texture; 2],
-    view: [wgpu::TextureView; 2],
-    id: [PhysicalId; 2],
-    _state_tex: [wgpu::Texture; 2],
-    state_view: [wgpu::TextureView; 2],
-    state_id: [PhysicalId; 2],
-    ping: usize,
-    valid: bool,
-    tex_gen: u64,
-}
-
-impl TemporalHistoryPair {
-    const STATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
-
-    fn create(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        let make = |label: &str, format: wgpu::TextureFormat| {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: width.max(1),
-                    height: height.max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            (tex, view, PhysicalId::next())
-        };
-        let (t0, v0, i0) = make("temporal_history_a", VirtualTargets::SCENE_HDR_FORMAT);
-        let (t1, v1, i1) = make("temporal_history_b", VirtualTargets::SCENE_HDR_FORMAT);
-        let (st0, sv0, si0) = make("temporal_state_a", Self::STATE_FORMAT);
-        let (st1, sv1, si1) = make("temporal_state_b", Self::STATE_FORMAT);
-        Self {
-            width: width.max(1),
-            height: height.max(1),
-            _tex: [t0, t1],
-            view: [v0, v1],
-            id: [i0, i1],
-            _state_tex: [st0, st1],
-            state_view: [sv0, sv1],
-            state_id: [si0, si1],
-            ping: 0,
-            valid: false,
-            tex_gen: 1,
-        }
-    }
-
-    fn gpu_refs(&self) -> TemporalHistoryGpuRefs<'_> {
-        let prev = self.ping & 1;
-        let next = prev ^ 1;
-        TemporalHistoryGpuRefs {
-            prev_view: &self.view[prev],
-            prev_id: self.id[prev],
-            next_view: &self.view[next],
-            next_id: self.id[next],
-            prev_state_view: &self.state_view[prev],
-            prev_state_id: self.state_id[prev],
-            next_state_view: &self.state_view[next],
-            next_state_id: self.state_id[next],
-            width: self.width,
-            height: self.height,
-            tex_gen: self.tex_gen,
-        }
-    }
-
-    fn advance(&mut self) {
-        self.ping ^= 1;
-        self.valid = true;
-    }
-
-    fn reset(&mut self) {
-        self.ping = 0;
-        self.valid = false;
-        self.tex_gen = self.tex_gen.wrapping_add(1).max(1);
-    }
-}
-
 /// Borrowed persistent FFT Convolution Bloom kernel GPU buffers passed into `build_resolve_pass`.
 #[derive(Copy, Clone)]
 struct BloomKernelGpuRefs<'a> {
@@ -1724,106 +1629,6 @@ struct BloomKernelGpuRefs<'a> {
     freq_buf: &'a wgpu::Buffer,
     freq_gen: u64,
     energy_buf: &'a wgpu::Buffer,
-}
-
-#[derive(Copy, Clone)]
-struct PainterlyHistoryGpuRefs<'a> {
-    prev_color_view: &'a wgpu::TextureView,
-    prev_color_id: PhysicalId,
-    prev_height_view: &'a wgpu::TextureView,
-    prev_height_id: PhysicalId,
-    next_color_view: &'a wgpu::TextureView,
-    next_color_id: PhysicalId,
-    next_height_view: &'a wgpu::TextureView,
-    next_height_id: PhysicalId,
-    width: u32,
-    height: u32,
-    tex_gen: u64,
-}
-
-struct PainterlyHistoryPair {
-    width: u32,
-    height: u32,
-    _color_tex: [wgpu::Texture; 2],
-    color_view: [wgpu::TextureView; 2],
-    color_id: [PhysicalId; 2],
-    _height_tex: [wgpu::Texture; 2],
-    height_view: [wgpu::TextureView; 2],
-    height_id: [PhysicalId; 2],
-    ping: usize,
-    valid: bool,
-    tex_gen: u64,
-}
-
-impl PainterlyHistoryPair {
-    fn create(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        let make = |label: &str| {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: width.max(1),
-                    height: height.max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: VirtualTargets::SCENE_HDR_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            (tex, view, PhysicalId::next())
-        };
-        let (c0, cv0, ci0) = make("painterly_hist_color_a");
-        let (c1, cv1, ci1) = make("painterly_hist_color_b");
-        let (h0, hv0, hi0) = make("painterly_hist_height_a");
-        let (h1, hv1, hi1) = make("painterly_hist_height_b");
-        Self {
-            width: width.max(1),
-            height: height.max(1),
-            _color_tex: [c0, c1],
-            color_view: [cv0, cv1],
-            color_id: [ci0, ci1],
-            _height_tex: [h0, h1],
-            height_view: [hv0, hv1],
-            height_id: [hi0, hi1],
-            ping: 0,
-            valid: false,
-            tex_gen: 1,
-        }
-    }
-
-    fn gpu_refs(&self) -> PainterlyHistoryGpuRefs<'_> {
-        let prev = self.ping & 1;
-        let next = prev ^ 1;
-        PainterlyHistoryGpuRefs {
-            prev_color_view: &self.color_view[prev],
-            prev_color_id: self.color_id[prev],
-            prev_height_view: &self.height_view[prev],
-            prev_height_id: self.height_id[prev],
-            next_color_view: &self.color_view[next],
-            next_color_id: self.color_id[next],
-            next_height_view: &self.height_view[next],
-            next_height_id: self.height_id[next],
-            width: self.width,
-            height: self.height,
-            tex_gen: self.tex_gen,
-        }
-    }
-
-    fn advance(&mut self) {
-        self.ping ^= 1;
-        self.valid = true;
-    }
-
-    fn reset(&mut self) {
-        self.ping = 0;
-        self.valid = false;
-        self.tex_gen = self.tex_gen.wrapping_add(1).max(1);
-    }
 }
 
 /// Size-specialized (`256`, `512`, or `1024`) compute pipelines for FFT Convolution Bloom.
@@ -2034,7 +1839,6 @@ struct StaticPipelines {
     env_ibl: EnvIblCache,
     lut_buf: wgpu::Buffer,
     exposure_buf: wgpu::Buffer,
-    exposure_state_buf: wgpu::Buffer,
     bloom_buf: wgpu::Buffer,
     composite_buf: wgpu::Buffer,
     export_composite_buf: wgpu::Buffer,
@@ -2075,6 +1879,8 @@ struct StaticPipelines {
     white_dummy_view: wgpu::TextureView,
     _vol_dummy_rgba16f_tex: wgpu::Texture,
     vol_dummy_rgba16f_view: wgpu::TextureView,
+    _zero_rgba16f_tex: wgpu::Texture,
+    zero_rgba16f_view: wgpu::TextureView,
     _vol_dummy_3d_tex: wgpu::Texture,
     vol_dummy_3d_view: wgpu::TextureView,
     _vol_shadow_m0_tex: wgpu::Texture,
@@ -2347,18 +2153,21 @@ pub struct PendingRttUi {
 
 /// Pure WebGPU Pixel Gaussian Splat + UE 5.9 PBR Deferred Renderer powered by RenderGraph.
 /// Consumes `&GpuSplatPool` zero-copy (shared seamlessly with `engine-physics-mpm`).
+///
+/// Uses a strict 3-tier ownership model (`Device -> World -> Viewport`):
+/// - `res` (`StaticPipelines`): Device-shared pipelines, layouts, samplers, static LUTs.
+/// - World fields on `SplatRenderer`: BVH acceleration, Option 2B World RC Clipmap, 3D Fluid Sim,
+///   DynamicTexturePool, ColorLUT, BloomKernel, CustomRenderGraphRuntime.
+/// - `views` (`HashMap<ViewportId, ViewportRenderState>`): Per-viewport transient pool, bind-group
+///   cache, TAA/FSR2 & Painterly histories, RT Shadow/MegaLights/Glossy targets, Auto-Exposure,
+///   RT5 picking extractions, and debug-resolve uniforms.
 pub struct SplatRenderer {
     res: StaticPipelines,
-    virtual_w: u32,
-    virtual_h: u32,
+    views: std::collections::HashMap<ViewportId, ViewportRenderState>,
+    world_frame_seq: u64,
+    last_cluster_cull_viewport: Option<ViewportId>,
 
-    rg_pool: TransientResourcePool,
-    bind_cache: BindGroupCache,
-    extracted: ExtractedTargets,
-    last_graph_stats: GraphStats,
-    last_pool_stats: TransientPoolStats,
-
-    // Phase 3 live scene lighting, 8-Splat Cluster-BVH RT shadows, UE5 MegaLights & Surfel GI volume
+    // Phase 3 live scene lighting, 8-Splat Cluster-BVH RT shadows, UE5 MegaLights & Option 2B World RC GI
     scene_lighting: SceneLightingInput,
     shadow_bvh: ShadowBvhSystem,
     megalights: MegaLightsSystem,
@@ -2383,7 +2192,7 @@ pub struct SplatRenderer {
     last_gi_pool_gen: u64,
     frame_counter: u64,
 
-    // Phase 4 dirty-cached 32^3 Color LUT, external .cube 3D LUT, exposure history, & FFT Convolution Bloom kernel state
+    // Phase 4 dirty-cached 32^3 Color LUT, external .cube 3D LUT, & FFT Convolution Bloom kernel state
     lut_never_baked: bool,
     last_lut_signature: u64,
     last_lut_pass_ran: bool,
@@ -2419,14 +2228,12 @@ pub struct SplatRenderer {
     vol_sim_ping: bool,
     vol_sim_needs_clear: bool,
     vol_sim_step: u32,
+    vol_sim_has_output: bool,
     pending_fluid_impulses: Vec<FluidForceGpu>,
 
     bound_pool_generation: u64,
     bound_padded_count: u32,
     last_splat_counts: (u32, u32),
-    last_debug_view: DebugView,
-    last_compare_mode: DebugCompareMode,
-    last_lighting_uniform: Option<LightingUniform>,
     /// Snapshot of `pool.instances_cpu[i].entity_id()` for O(1) exact 64-bit GPU picking from RT5 (`R32Uint`).
     last_instance_entity_ids: Vec<u64>,
     last_instance_ids_ver: u64,
@@ -2441,23 +2248,10 @@ pub struct SplatRenderer {
     cpu_sorted_indices: Vec<u32>,
     ui_overlay_live: crate::ui_overlay::UiOverlayRenderer,
     ui_overlay_export: crate::ui_overlay::UiOverlayRenderer,
-    pending_ui_verts: Vec<engine_ui::UiQuadVertex>,
-    pending_ui_indices: Vec<u32>,
     dynamic_textures: DynamicTexturePool,
     pending_rtt_ui: Vec<PendingRttUi>,
     custom_graphs: CustomRenderGraphRuntime,
     custom_graphs_persistent_dirty: bool,
-    painterly_history: Option<PainterlyHistoryPair>,
-    temporal_history: Option<TemporalHistoryPair>,
-    temporal_frame_idx: u32,
-    prev_upscaler_mode: UpscalerMode,
-    prev_render_dims: (u32, u32),
-    prev_cam_eye: glam::Vec3,
-    prev_cam_forward: glam::Vec3,
-    prev_jitter_px: [f32; 2],
-    has_prev_frame: bool,
-    prev_view_proj: glam::Mat4,
-    prev_frame_time: f32,
     resolved_dir_cookie_slot: Option<String>,
     light_tex_tracker: LightTexSlotTracker,
     light_tex_uri_map: std::collections::HashMap<String, String>,
@@ -2583,15 +2377,6 @@ impl SplatRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let exposure_init: [f32; 4] = [1.0, 1.0, 0.18, 0.0];
-        let exposure_state_buf = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("exposure_state_storage"),
-                contents: bytemuck::cast_slice(&exposure_init),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            },
-        );
         let bloom_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bloom_fft_uniform"),
             size: std::mem::size_of::<ConvolutionBloomUniform>() as u64,
@@ -2702,6 +2487,44 @@ impl SplatRenderer {
         );
         let vol_dummy_rgba16f_view =
             vol_dummy_rgba16f_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let zero_rgba16f_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zero_rgba16f_sampled_fallback"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        // Strictly all-zero (0, 0, 0, 0) in f16 so lazy MegaLights / RT Glossy fallbacks have alpha = 0!
+        let f16_zero_pixel: [u16; 4] = [0, 0, 0, 0];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &zero_rgba16f_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&f16_zero_pixel),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let zero_rgba16f_view =
+            zero_rgba16f_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let vol_dummy_3d_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("vol_dummy_3d_rgba16f"),
@@ -2973,7 +2796,6 @@ impl SplatRenderer {
         );
         let megalights = MegaLightsSystem::new(
             device,
-            queue,
             &compose_megalights_sample_wgsl(include_str!("../shaders/megalights_sample.wgsl")),
             &compose_megalights_sample_wgsl(include_str!("../shaders/megalights_restir_reuse.wgsl")),
             &compose_megalights_trace_wgsl(include_str!("../shaders/megalights_trace.wgsl")),
@@ -2982,7 +2804,6 @@ impl SplatRenderer {
         );
         let rt_glossy = RtGlossySystem::new(
             device,
-            queue,
             &compose_rt_glossy_trace_wgsl(include_str!("../shaders/rt_glossy_trace.wgsl")),
             &compose_rt_shadow_denoise_wgsl(include_str!("../shaders/rt_glossy_denoise.wgsl")),
         );
@@ -6011,7 +5832,6 @@ impl SplatRenderer {
                 env_ibl,
                 lut_buf,
                 exposure_buf,
-                exposure_state_buf,
                 bloom_buf,
                 composite_buf,
                 export_composite_buf,
@@ -6051,6 +5871,8 @@ impl SplatRenderer {
                 white_dummy_view,
                 _vol_dummy_rgba16f_tex: vol_dummy_rgba16f_tex,
                 vol_dummy_rgba16f_view,
+                _zero_rgba16f_tex: zero_rgba16f_tex,
+                zero_rgba16f_view,
                 _vol_dummy_3d_tex: vol_dummy_3d_tex,
                 vol_dummy_3d_view,
                 _vol_shadow_m0_tex: vol_shadow_m0_tex,
@@ -6250,13 +6072,16 @@ impl SplatRenderer {
                 vol_splat_shadow_layout_key: LayoutKey::next(),
                 vol_splat_shadow_pipeline,
             },
-            virtual_w,
-            virtual_h,
-            rg_pool: TransientResourcePool::new(),
-            bind_cache: BindGroupCache::new(),
-            extracted: ExtractedTargets::default(),
-            last_graph_stats: GraphStats::default(),
-            last_pool_stats: TransientPoolStats::default(),
+            views: {
+                let mut m = std::collections::HashMap::new();
+                m.insert(
+                    ViewportId::Primary,
+                    ViewportRenderState::new(device, virtual_w, virtual_h, 0),
+                );
+                m
+            },
+            world_frame_seq: 0,
+            last_cluster_cull_viewport: None,
             scene_lighting: SceneLightingInput::default(),
             shadow_bvh,
             megalights,
@@ -6313,13 +6138,11 @@ impl SplatRenderer {
             vol_sim_ping: false,
             vol_sim_needs_clear: true,
             vol_sim_step: 0,
+            vol_sim_has_output: false,
             pending_fluid_impulses: Vec::new(),
             bound_pool_generation: 0,
             bound_padded_count: 0,
             last_splat_counts: (0, 0),
-            last_debug_view: DebugView::Final,
-            last_compare_mode: DebugCompareMode::Single,
-            last_lighting_uniform: None,
             last_instance_entity_ids: Vec::new(),
             last_instance_ids_ver: u64::MAX,
             retained_materials_buf,
@@ -6334,23 +6157,10 @@ impl SplatRenderer {
                 device,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
             ),
-            pending_ui_verts: Vec::new(),
-            pending_ui_indices: Vec::new(),
             dynamic_textures: DynamicTexturePool::new(),
             pending_rtt_ui: Vec::new(),
             custom_graphs: CustomRenderGraphRuntime::new(device),
             custom_graphs_persistent_dirty: false,
-            painterly_history: None,
-            temporal_history: None,
-            temporal_frame_idx: 0,
-            prev_upscaler_mode: UpscalerMode::Off,
-            prev_render_dims: (virtual_w, virtual_h),
-            prev_cam_eye: glam::Vec3::ZERO,
-            prev_cam_forward: glam::Vec3::Z,
-            prev_jitter_px: [0.0, 0.0],
-            has_prev_frame: false,
-            prev_view_proj: glam::Mat4::IDENTITY,
-            prev_frame_time: 0.0,
             resolved_dir_cookie_slot: None,
             light_tex_tracker: LightTexSlotTracker::new(),
             light_tex_uri_map: std::collections::HashMap::new(),
@@ -6358,14 +6168,60 @@ impl SplatRenderer {
         }
     }
 
-    /// Set the 2D pixel-art retained UI quad batch composited on top of both live frames and PNG shots.
+    #[inline]
+    fn primary_view(&self) -> &ViewportRenderState {
+        self.views
+            .get(&ViewportId::Primary)
+            .expect("ViewportId::Primary must always exist")
+    }
+
+    #[inline]
+    fn ensure_viewport_state(
+        &mut self,
+        device: &wgpu::Device,
+        id: ViewportId,
+        vw: u32,
+        vh: u32,
+    ) -> &mut ViewportRenderState {
+        let seq = self.world_frame_seq;
+        self.views
+            .entry(id)
+            .or_insert_with(|| ViewportRenderState::new(device, vw, vh, seq))
+    }
+
+    /// Set the 2D pixel-art retained UI quad batch for `ViewportId::Primary` (single-view compatibility).
     pub fn set_ui_overlay_batch(
         &mut self,
         vertices: Vec<engine_ui::UiQuadVertex>,
         indices: Vec<u32>,
     ) {
-        self.pending_ui_verts = vertices;
-        self.pending_ui_indices = indices;
+        self.set_ui_overlay_batch_for(ViewportId::Primary, vertices, indices);
+    }
+
+    /// Set the 2D retained UI quad batch for a specific viewport without clobbering other viewports.
+    pub fn set_ui_overlay_batch_for(
+        &mut self,
+        id: ViewportId,
+        vertices: Vec<engine_ui::UiQuadVertex>,
+        indices: Vec<u32>,
+    ) {
+        if let Some(view) = self.views.get_mut(&id) {
+            view.pending_ui = PendingUiBatch { vertices, indices };
+        }
+    }
+
+    /// Set the 2D retained UI quad batch for a specific viewport, lazily creating its state if needed.
+    pub fn set_ui_overlay_batch_for_device(
+        &mut self,
+        device: &wgpu::Device,
+        id: ViewportId,
+        w: u32,
+        h: u32,
+        vertices: Vec<engine_ui::UiQuadVertex>,
+        indices: Vec<u32>,
+    ) {
+        let view = self.ensure_viewport_state(device, id, w.max(32), h.max(32));
+        view.pending_ui = PendingUiBatch { vertices, indices };
     }
 
     pub fn dynamic_textures(&self) -> &DynamicTexturePool {
@@ -6427,22 +6283,71 @@ impl SplatRenderer {
     }
 
     pub fn reset_painterly_history(&mut self) {
-        if let Some(ref mut pair) = self.painterly_history {
-            pair.reset();
+        for view in self.views.values_mut() {
+            view.reset_painterly_history();
         }
     }
 
-    /// Invalidate persistent temporal history (TAA / FSR 2) and motion vectors for one frame
+    /// Invalidate persistent temporal history (TAA / FSR 2) and motion vectors across all live viewports
     /// (called on scene load, Play/Stop transitions, resize, or camera cuts).
     pub fn reset_temporal_history(&mut self) {
-        if let Some(ref mut pair) = self.temporal_history {
-            pair.reset();
+        for view in self.views.values_mut() {
+            view.reset_temporal_history();
+            view.temporal_frame_idx = 0;
         }
-        self.has_prev_frame = false;
-        self.temporal_frame_idx = 0;
-        self.prev_jitter_px = [0.0, 0.0];
-        self.shadow_bvh.invalidate_history();
-        self.megalights.invalidate_history();
+        self.res.cluster_culler.invalidate_history();
+    }
+
+    /// Full scene-replacement history reset across all viewports (including per-view exposure & stale RT5 extractions).
+    pub fn reset_all_viewport_histories(&mut self) {
+        for view in self.views.values_mut() {
+            view.reset_all_histories();
+            view.temporal_frame_idx = 0;
+            view.extracted.clear();
+        }
+        self.res.cluster_culler.invalidate_history();
+    }
+
+    /// Explicitly release a non-primary viewport's GPU targets, transient pool, bind-group cache,
+    /// and custom-graph persistent pairs immediately (e.g. when closing Studio's `RunTime` tab).
+    pub fn release_viewport(&mut self, id: ViewportId) {
+        if id == ViewportId::Primary {
+            return;
+        }
+        self.views.remove(&id);
+        self.custom_graphs.release_viewport(id);
+        if self.last_cluster_cull_viewport == Some(id) {
+            self.last_cluster_cull_viewport = None;
+            self.res.cluster_culler.invalidate_history();
+        }
+    }
+
+    pub fn has_viewport(&self, id: ViewportId) -> bool {
+        self.views.contains_key(&id)
+    }
+
+    pub fn viewport_diagnostics(&self, id: ViewportId) -> Option<ViewportDiagnostics> {
+        self.views.get(&id).map(|v| v.diagnostics())
+    }
+
+    pub fn pending_fluid_impulse_count(&self) -> usize {
+        self.pending_fluid_impulses.len()
+    }
+
+    pub fn vol_sim_step_count(&self) -> u32 {
+        self.vol_sim_step
+    }
+
+    pub fn sync_water_view_camera(
+        &mut self,
+        queue: &wgpu::Queue,
+        camera_pos: glam::Vec3,
+        sun_dir: glam::Vec3,
+        sun_color: glam::Vec3,
+    ) {
+        self.res
+            .water
+            .sync_view_camera(queue, camera_pos, sun_dir, sun_color);
     }
 
     pub fn mark_custom_graphs_persistent_dirty(&mut self) {
@@ -6728,6 +6633,11 @@ impl SplatRenderer {
 
     /// Queue a one-shot world-space velocity impulse into any overlapping GPU 3D FluidSim volume.
     pub fn push_fluid_impulse(&mut self, position: [f32; 3], direction: [f32; 3], radius: f32, strength: f32) {
+        // Cap queued impulses to prevent unbounded growth across rapid ticks before simulation drains.
+        const MAX_PENDING_IMPULSES: usize = crate::volume_sim::MAX_SIM_FORCES * 2;
+        if self.pending_fluid_impulses.len() >= MAX_PENDING_IMPULSES {
+            self.pending_fluid_impulses.remove(0);
+        }
         self.pending_fluid_impulses.push(FluidForceGpu {
             pos_radius: [position[0], position[1], position[2], radius.max(0.2)],
             dir_strength: [direction[0], direction[1], direction[2], strength],
@@ -6735,16 +6645,32 @@ impl SplatRenderer {
         });
     }
 
+    /// Explicitly discard transient fluid impulses (used on paused/inactive hidden frames).
+    pub fn discard_pending_fluid_impulses(&mut self) {
+        self.pending_fluid_impulses.clear();
+    }
+
     /// Reset all 4 GPU 3D FluidSim / MpmInject volume slots to empty on Edit/Play rollback.
     pub fn reset_volume_sim(&mut self) {
         self.vol_sim_needs_clear = true;
         self.vol_sim_step = 0;
         self.vol_sim_ping = false;
+        self.vol_sim_has_output = false;
         self.pending_fluid_impulses.clear();
     }
 
     pub fn virtual_size(&self) -> (u32, u32) {
-        (self.virtual_w, self.virtual_h)
+        self.virtual_size_for(ViewportId::Primary)
+    }
+
+    pub fn virtual_size_for(&self, id: ViewportId) -> (u32, u32) {
+        self.views
+            .get(&id)
+            .map(|v| (v.virtual_w, v.virtual_h))
+            .unwrap_or_else(|| {
+                let p = self.primary_view();
+                (p.virtual_w, p.virtual_h)
+            })
     }
 
     pub fn output_format(&self) -> wgpu::TextureFormat {
@@ -6752,7 +6678,11 @@ impl SplatRenderer {
     }
 
     pub fn last_graph_stats(&self) -> &GraphStats {
-        &self.last_graph_stats
+        &self.primary_view().last_graph_stats
+    }
+
+    pub fn last_graph_stats_for(&self, id: ViewportId) -> Option<&GraphStats> {
+        self.views.get(&id).map(|v| &v.last_graph_stats)
     }
 
     pub fn gpu_timestamps_enabled(&self) -> bool {
@@ -6768,32 +6698,43 @@ impl SplatRenderer {
     }
 
     pub fn last_pool_stats(&self) -> TransientPoolStats {
-        self.last_pool_stats
+        self.primary_view().last_pool_stats
     }
 
     pub fn bind_cache_stats(&self) -> BindGroupCacheStats {
-        self.bind_cache.stats()
+        self.primary_view().bind_cache.stats()
     }
 
     pub fn extracted_targets(&self) -> &ExtractedTargets {
-        &self.extracted
+        &self.primary_view().extracted
+    }
+
+    pub fn extracted_targets_for(&self, id: ViewportId) -> Option<&ExtractedTargets> {
+        self.views.get(&id).map(|v| &v.extracted)
     }
 
     pub fn ensure_virtual_size(
         &mut self,
-        _device: &wgpu::Device,
+        device: &wgpu::Device,
+        win_w: u32,
+        win_h: u32,
+        pixel_scale: u32,
+    ) {
+        self.ensure_virtual_size_for(device, ViewportId::Primary, win_w, win_h, pixel_scale);
+    }
+
+    pub fn ensure_virtual_size_for(
+        &mut self,
+        device: &wgpu::Device,
+        id: ViewportId,
         win_w: u32,
         win_h: u32,
         pixel_scale: u32,
     ) {
         let vw = (win_w / pixel_scale.max(1)).max(32);
         let vh = (win_h / pixel_scale.max(1)).max(32);
-        if (self.virtual_w, self.virtual_h) != (vw, vh) {
-            self.reset_painterly_history();
-            self.reset_temporal_history();
-        }
-        self.virtual_w = vw;
-        self.virtual_h = vh;
+        let view = self.ensure_viewport_state(device, id, vw, vh);
+        view.ensure_virtual_size(win_w, win_h, pixel_scale);
     }
 
     /// Upload a new linear HDR convolution bloom kernel texture (e.g. Fab `.exr`/`.hdr` asset).
@@ -6943,9 +6884,409 @@ impl SplatRenderer {
         self.retained_materials_write_ver = ver;
     }
 
+    /// Execute ONCE per world frame in Phase A (`begin_render_frame` or hidden/zero-viewport ticks)
+    /// BEFORE any RTT sub-camera or visible viewport renders:
+    /// - Flushes dirty clusters, syncs radix sorter / retained materials / entity ID lookup
+    /// - Freezes `WorldFrameSnapshot` (`frame_idx`, `dt`, `elapsed_time`, `dyn_changed`) before mutating counters
+    /// - Updates `ShadowBvhSystem` TLAS and encodes 1x `cs_subcluster_build` directly into `encoder`
+    /// - Syncs `GpuVolumePool` and encodes 1x `DynamicVolumePool` 3D fluid/MPM sim step (draining
+    ///   `pending_fluid_impulses`, or discarding them when paused/inactive so forces never accumulate)
+    /// - Encodes pending RTT UI and dirty `LightTextureArray` mip updates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_world_producers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        pool: &GpuSplatPool,
+        settings: &RenderSettings,
+        elapsed_time: f32,
+        advance_fluid_sim: bool,
+    ) -> WorldFrameSnapshot {
+        pool.flush_dirty_clusters(queue);
+        self.sync_radix_sorter(device, queue, pool);
+        self.sync_retained_materials(device, queue, pool);
+        self.dynamic_textures.ensure_fallbacks(device, queue);
+        self.res.env_ibl.sync_uri_and_yaw(
+            device,
+            queue,
+            &settings.lighting.env_hdri_uri,
+            settings.lighting.env_hdri_rotation_deg.to_radians(),
+        );
+        if self.custom_graphs_persistent_dirty {
+            self.custom_graphs.reset_persistent(device, queue);
+            self.custom_graphs_persistent_dirty = false;
+        }
+
+        // Snapshot exact 64-bit EntityIds for O(1) picking from RT5
+        let inst_ver =
+            pool.instance_write_count() ^ pool.generation.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        if self.last_instance_ids_ver != inst_ver
+            || self.last_instance_entity_ids.len() != pool.instances_cpu.len()
+        {
+            self.last_instance_entity_ids.clear();
+            self.last_instance_entity_ids
+                .extend(pool.instances_cpu.iter().map(|i| i.entity_id()));
+            self.last_instance_ids_ver = inst_ver;
+        }
+
+        // Freeze frame_idx, dt, and dynamic-shadow transition flags BEFORE mutating shared counters
+        let frame_idx = self.frame_counter;
+        let dt = (elapsed_time - self.last_elapsed_time).clamp(1.0 / 120.0, 0.1);
+        let (_shadow_static_ranges, shadow_dynamic_ranges) = pool.shadow_partition();
+        let has_dynamic_shadows = !shadow_dynamic_ranges.is_empty();
+        let static_shadow_ver = (pool.generation, pool.static_shadow_ver());
+        let dynamic_shadow_ver = pool.dynamic_shadow_ver();
+        let shader_anim_shadow_tick = settings.animate
+            && pool.has_shader_anim_splats()
+            && has_dynamic_shadows
+            && (elapsed_time.to_bits() != self.last_elapsed_time.to_bits());
+        let dyn_changed = shader_anim_shadow_tick
+            || (has_dynamic_shadows && self.last_dynamic_shadow_ver != dynamic_shadow_ver)
+            || (self.last_had_dynamic_shadows && !has_dynamic_shadows);
+        let has_anim_shadows =
+            settings.animate && pool.has_shader_anim_splats() && has_dynamic_shadows;
+
+        self.last_static_shadow_ver = static_shadow_ver;
+        self.last_dynamic_shadow_ver = dynamic_shadow_ver;
+        self.last_had_dynamic_shadows = has_dynamic_shadows;
+        self.last_elapsed_time = elapsed_time;
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+
+        // 1. World-level ShadowBVH TLAS + 1x GPU SubCluster micro-BVH build against fresh geometry
+        let fp_override = match settings.footprint_override {
+            None => 0u32,
+            Some(fp) => (fp as u32) + 1,
+        };
+        let bvh_dyn_ver = if has_anim_shadows {
+            dynamic_shadow_ver ^ (elapsed_time.to_bits() as u64).wrapping_mul(0x9E37_79B9)
+        } else {
+            dynamic_shadow_ver
+        };
+        let need_subcluster_build = if pool.cluster_count > 0 {
+            self.shadow_bvh.prepare_bvh(
+                device,
+                queue,
+                &pool.clusters_cpu,
+                &pool.instances_cpu,
+                pool.generation,
+                pool.static_shadow_ver(),
+                bvh_dyn_ver,
+                settings.splat_scale,
+                settings.lighting.shadow_alpha_cutoff,
+                fp_override,
+                pool.splat_count,
+                has_anim_shadows,
+                elapsed_time,
+            )
+        } else {
+            false
+        };
+        self.last_shadow_pass_ran = need_subcluster_build;
+        if need_subcluster_build && pool.cluster_count > 0 {
+            let sbvh = &self.shadow_bvh;
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("world_shadow_subcluster_build_bg"),
+                layout: &sbvh.subcluster_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: sbvh.subcluster_u_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: pool.active_splats_buf().as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: pool.clusters_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: pool.instances_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: pool.materials_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: sbvh.sub_buckets_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: sbvh.sub_perm_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: sbvh.dirty_clusters_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: sbvh.sub_surfel_cards_buf.as_entire_binding() },
+                ],
+            });
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("world_shadow_subcluster_build_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&sbvh.subcluster_pipeline);
+            cpass.set_bind_group(0, &bg, &[]);
+            let dispatch_wgs = sbvh.subcluster_dispatch_count.max(1).min(pool.cluster_count);
+            let wg_x = dispatch_wgs.min(65_535);
+            let wg_y = dispatch_wgs.div_ceil(65_535).max(1);
+            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        // 2. World-level 3D Fluid/Smoke Simulation (strictly ONCE per advancing frame; bounded impulse drain)
+        let _vol_changed = self.vol_pool.sync_volumes(device, queue, &self.scene_volumes);
+        let has_dynamic_sim_vol = settings.volume.enabled
+            && self.vol_pool.volume_count > 0
+            && self
+                .scene_volumes
+                .volumes
+                .iter()
+                .any(|v| v.source_kind == VOL_SOURCE_DYNAMIC_SIM);
+
+        if has_dynamic_sim_vol && advance_fluid_sim {
+            let mut sim_slots = [FluidSimSlotGpu::default(); MAX_SIM_SLOTS];
+            let mut sim_fluid_active = false;
+            let mut sim_mpm_active = false;
+            let sim_in_ping = self.vol_sim_ping;
+            let mut sim_after_fluid_ping = sim_in_ping;
+            let mut sim_forces: Vec<FluidForceGpu> = self
+                .scene_volumes
+                .forces
+                .iter()
+                .copied()
+                .map(FluidForceGpu::from)
+                .collect();
+            sim_forces.extend(self.pending_fluid_impulses.drain(..));
+            let force_count = sim_forces.len().min(crate::volume_sim::MAX_SIM_FORCES) as u32;
+
+            for v in &self.scene_volumes.volumes {
+                if v.source_kind != VOL_SOURCE_DYNAMIC_SIM {
+                    continue;
+                }
+                let slot = (v.shape_or_sim_slot as usize).min(MAX_SIM_SLOTS - 1);
+                let det = v.model.determinant();
+                let inv = if det.abs() > 1e-8 {
+                    v.model.inverse()
+                } else {
+                    glam::Mat4::IDENTITY
+                };
+                let mode = if v.is_mpm_inject {
+                    sim_mpm_active = true;
+                    SIM_SLOT_MPM_INJECT
+                } else {
+                    sim_fluid_active = true;
+                    SIM_SLOT_FLUID
+                };
+                let meta_z = if v.is_mpm_inject {
+                    pool.splat_count
+                } else {
+                    force_count
+                };
+                sim_slots[slot] = FluidSimSlotGpu {
+                    local_to_world: v.model.to_cols_array_2d(),
+                    world_to_local: inv.to_cols_array_2d(),
+                    params_a: [
+                        dt.clamp(1.0 / 120.0, 1.0 / 24.0),
+                        v.sim_buoyancy,
+                        v.sim_vorticity,
+                        v.sim_dissipation,
+                    ],
+                    params_b: [
+                        v.sim_fuel_rate,
+                        v.sim_emitter_radius,
+                        v.mpm_splat_radius,
+                        v.mpm_inject_density,
+                    ],
+                    meta: [slot as u32, mode, meta_z, self.vol_sim_step],
+                };
+            }
+
+            if sim_fluid_active || sim_mpm_active {
+                self.res.vol_sim.upload_state(queue, &sim_slots, &sim_forces);
+                let needs_clear = self.vol_sim_needs_clear;
+                self.vol_sim_needs_clear = false;
+                self.vol_sim_step = self.vol_sim_step.wrapping_add(1);
+                if sim_fluid_active {
+                    sim_after_fluid_ping = !sim_in_ping;
+                }
+                let sim_final_ping = if sim_mpm_active && pool.splat_count > 0 {
+                    !sim_after_fluid_ping
+                } else {
+                    sim_after_fluid_ping
+                };
+                self.vol_sim_ping = sim_final_ping;
+                self.vol_sim_has_output = true;
+
+                let res = &self.res;
+                let (vel_in, vel_out, sc_in, sc_out) = if sim_in_ping {
+                    (
+                        &res.vol_sim.vel_b_view,
+                        &res.vol_sim.vel_a_view,
+                        &res.vol_sim.scalar_b_view,
+                        &res.vol_sim.scalar_a_view,
+                    )
+                } else {
+                    (
+                        &res.vol_sim.vel_a_view,
+                        &res.vol_sim.vel_b_view,
+                        &res.vol_sim.scalar_a_view,
+                        &res.vol_sim.scalar_b_view,
+                    )
+                };
+                if sim_fluid_active {
+                    let make_bg = |vin: &wgpu::TextureView,
+                                   sin: &wgpu::TextureView,
+                                   vout: &wgpu::TextureView,
+                                   sout: &wgpu::TextureView| {
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("world_vol_fluid_bg"),
+                            layout: &res.vol_fluid_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: res.vol_sim.slots_buf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: res.vol_sim.forces_buf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(vin) },
+                                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(sin) },
+                                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&res.linear_sampler) },
+                                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(vout) },
+                                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(sout) },
+                            ],
+                        })
+                    };
+                    let bg_fwd = make_bg(vel_in, sc_in, vel_out, sc_out);
+                    let bg_rev = make_bg(vel_out, sc_out, vel_in, sc_in);
+                    let bg_jac_to_out = make_bg(vel_in, sc_in, vel_out, sc_out);
+                    let bg_jac_to_in = make_bg(vel_in, sc_out, vel_out, sc_in);
+                    let wg_x = SIM_GRID_DIM / 4;
+                    let wg_y = SIM_GRID_DIM / 4;
+                    let wg_z = SIM_ATLAS_DEPTH / 4;
+                    if needs_clear {
+                        let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("world_vol_fluid_clear_in"),
+                            timestamp_writes: None,
+                        });
+                        cp.set_pipeline(&res.vol_fluid_clear_pipeline);
+                        cp.set_bind_group(0, &bg_rev, &[]);
+                        cp.dispatch_workgroups(wg_x, wg_y, wg_z);
+                    }
+                    {
+                        let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("world_vol_fluid_emit_forces"),
+                            timestamp_writes: None,
+                        });
+                        cp.set_pipeline(&res.vol_fluid_emit_pipeline);
+                        cp.set_bind_group(0, &bg_fwd, &[]);
+                        cp.dispatch_workgroups(wg_x, wg_y, wg_z);
+                    }
+                    {
+                        let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("world_vol_fluid_divergence"),
+                            timestamp_writes: None,
+                        });
+                        cp.set_pipeline(&res.vol_fluid_div_pipeline);
+                        cp.set_bind_group(0, &bg_rev, &[]);
+                        cp.dispatch_workgroups(wg_x, wg_y, wg_z);
+                    }
+                    for _ in 0..2 {
+                        {
+                            let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("world_vol_fluid_jacobi_a"),
+                                timestamp_writes: None,
+                            });
+                            cp.set_pipeline(&res.vol_fluid_jacobi_pipeline);
+                            cp.set_bind_group(0, &bg_jac_to_out, &[]);
+                            cp.dispatch_workgroups(wg_x, wg_y, wg_z);
+                        }
+                        {
+                            let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("world_vol_fluid_jacobi_b"),
+                                timestamp_writes: None,
+                            });
+                            cp.set_pipeline(&res.vol_fluid_jacobi_pipeline);
+                            cp.set_bind_group(0, &bg_jac_to_in, &[]);
+                            cp.dispatch_workgroups(wg_x, wg_y, wg_z);
+                        }
+                    }
+                    {
+                        let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("world_vol_fluid_project_advect"),
+                            timestamp_writes: None,
+                        });
+                        cp.set_pipeline(&res.vol_fluid_advect_pipeline);
+                        cp.set_bind_group(0, &bg_fwd, &[]);
+                        cp.dispatch_workgroups(wg_x, wg_y, wg_z);
+                    }
+                }
+                if sim_mpm_active && pool.splat_count > 0 {
+                    let (mpm_in, mpm_out) = if sim_after_fluid_ping {
+                        (&res.vol_sim.scalar_b_view, &res.vol_sim.scalar_a_view)
+                    } else {
+                        (&res.vol_sim.scalar_a_view, &res.vol_sim.scalar_b_view)
+                    };
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("world_vol_mpm_bg"),
+                        layout: &res.vol_mpm_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: res.vol_sim.slots_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: pool.active_splats_buf().as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: res.vol_sim.mpm_accum_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(mpm_in) },
+                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(mpm_out) },
+                        ],
+                    });
+                    {
+                        let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("world_vol_mpm_clear"),
+                            timestamp_writes: None,
+                        });
+                        cp.set_pipeline(&res.vol_mpm_clear_pipeline);
+                        cp.set_bind_group(0, &bg, &[]);
+                        cp.dispatch_workgroups((SIM_GRID_DIM * SIM_GRID_DIM * SIM_ATLAS_DEPTH).div_ceil(64), 1, 1);
+                    }
+                    {
+                        let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("world_vol_mpm_splat"),
+                            timestamp_writes: None,
+                        });
+                        cp.set_pipeline(&res.vol_mpm_splat_pipeline);
+                        cp.set_bind_group(0, &bg, &[]);
+                        cp.dispatch_workgroups(pool.splat_count.div_ceil(256), 1, 1);
+                    }
+                    {
+                        let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("world_vol_mpm_resolve"),
+                            timestamp_writes: None,
+                        });
+                        cp.set_pipeline(&res.vol_mpm_resolve_pipeline);
+                        cp.set_bind_group(0, &bg, &[]);
+                        cp.dispatch_workgroups(SIM_GRID_DIM / 4, SIM_GRID_DIM / 4, SIM_ATLAS_DEPTH / 4);
+                    }
+                }
+            }
+        } else {
+            // Paused, hidden-frozen, or no dynamic sim volumes: discard transient impulses so the queue stays bounded.
+            self.pending_fluid_impulses.clear();
+            if !has_dynamic_sim_vol {
+                self.vol_sim_has_output = false;
+            }
+        }
+
+        // 3. Flush RTT UI & dirty LightTextureArray slots before RTT/view consumers run
+        self.encode_pending_rtt_ui(device, queue, encoder);
+        self.encode_dirty_light_textures(device, encoder);
+
+        WorldFrameSnapshot {
+            world_frame_seq: self.world_frame_seq,
+            frame_idx,
+            dt,
+            elapsed_time,
+            dyn_changed,
+            has_anim_shadows,
+            bvh_rebuilt: need_subcluster_build,
+            sim_output_available: self.vol_sim_has_output && has_dynamic_sim_vol,
+            sim_read_ping: self.vol_sim_ping,
+            wrc_published: false,
+            wrc_published_ping: self.wrc_ping,
+            wrc_published_bounds: self.prev_wrc_clip_bounds,
+            wrc_published_origin: self.prev_wrc_clip_origin,
+            wrc_published_ready: self.wrc_ready,
+        }
+    }
+
+    /// Re-encode any dirty `LightTextureArray` mipchains after RTT sub-cameras finish rendering
+    /// so main/secondary viewports immediately see this frame's updated RTT textures & area lights.
+    pub fn refresh_dirty_light_textures(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        self.encode_dirty_light_textures(device, encoder);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_frame_inputs(
         &mut self,
+        viewport_id: ViewportId,
+        view: &mut ViewportRenderState,
+        mut world_snap: Option<&mut WorldFrameSnapshot>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pool: &GpuSplatPool,
@@ -6954,23 +7295,41 @@ impl SplatRenderer {
         settings: &RenderSettings,
         elapsed_time: f32,
         upscale: u32,
+        is_gi_anchor: bool,
+        allow_cluster_cull: bool,
+        allow_custom_hooks: bool,
         is_sub_camera: bool,
         is_offline_single_frame: bool,
     ) -> FramePrep {
-        pool.flush_dirty_clusters(queue);
-        self.sync_radix_sorter(device, queue, pool);
-        self.sync_retained_materials(device, queue, pool);
+        let world_pre_stepped = world_snap.is_some();
+        if !world_pre_stepped {
+            pool.flush_dirty_clusters(queue);
+            self.sync_radix_sorter(device, queue, pool);
+            self.sync_retained_materials(device, queue, pool);
 
-        // Snapshot exact 64-bit EntityIds for O(1) picking from RT5 (R32Uint instance_idx + 1)
-        let inst_ver = pool.instance_write_count() ^ pool.generation.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        if self.last_instance_ids_ver != inst_ver || self.last_instance_entity_ids.len() != pool.instances_cpu.len() {
-            self.last_instance_entity_ids.clear();
-            self.last_instance_entity_ids
-                .extend(pool.instances_cpu.iter().map(|i| i.entity_id()));
-            self.last_instance_ids_ver = inst_ver;
+            let inst_ver =
+                pool.instance_write_count() ^ pool.generation.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            if self.last_instance_ids_ver != inst_ver
+                || self.last_instance_entity_ids.len() != pool.instances_cpu.len()
+            {
+                self.last_instance_entity_ids.clear();
+                self.last_instance_entity_ids
+                    .extend(pool.instances_cpu.iter().map(|i| i.entity_id()));
+                self.last_instance_ids_ver = inst_ver;
+            }
         }
 
-        let (vw, vh) = self.virtual_size();
+        let cur_world_seq = world_snap
+            .as_ref()
+            .map(|s| s.world_frame_seq)
+            .unwrap_or(self.world_frame_seq);
+        let skipped_frame_gap = view.has_prev_frame
+            && cur_world_seq > view.last_used_world_frame.saturating_add(1);
+        if skipped_frame_gap {
+            view.reset_all_histories();
+        }
+
+        let (vw, vh) = (view.virtual_w, view.virtual_h);
         let requested_upscaler = settings.post.upscaler_mode;
         let is_stylized = settings.pipeline_mode != StylizationPipelineMode::None;
         let eff_scale = settings.post.effective_render_scale();
@@ -6982,12 +7341,6 @@ impl SplatRenderer {
         } else {
             (vw, vh)
         };
-        // Dual-track anti-aliasing & upscaling:
-        // - Stylized modes (Pixel / Painterly / Glyph): zero camera jitter, native 1.0x G-Buffer
-        //   (crisp 1px outlines, palette quantization, EdgeVote2x2/EdgeCoverage2x2, painterly history),
-        //   plus low-res AO/PBR/GI/SSR upsampled back to 1.0x via depth+normal+albedo Joint Bilateral Upsampling.
-        // - Realistic PBR (`None`): full jitter-consistent TAA / FSR 2 (dynamic Halton cycle + persistent state)
-        //   or fixed FSR 1.0 spatial EASU + noise-attenuated RCAS.
         let upscaler_mode = if is_stylized || is_sub_camera {
             UpscalerMode::Off
         } else {
@@ -7009,14 +7362,15 @@ impl SplatRenderer {
             } else {
                 16
             };
-            halton_jitter_23_cycle(self.temporal_frame_idx, phase_count)
+            halton_jitter_23_cycle(view.temporal_frame_idx, phase_count)
         } else {
             [0.0, 0.0]
         };
         let cam_u = camera.build_uniform_jittered(render_w, render_h, elapsed_time, jitter_px);
         let cam_unjittered_u = camera.build_uniform(render_w, render_h, elapsed_time);
         let opaque_earlyz_active = settings.sort_mode == SortMode::GpuRadix;
-        let cluster_cull_active = !is_sub_camera && opaque_earlyz_active && pool.cluster_count > 0;
+        let cluster_cull_active =
+            allow_cluster_cull && !is_sub_camera && opaque_earlyz_active && pool.cluster_count > 0;
         let mut style_u = settings.to_uniform(pool.splat_count, pool.sort_slot_count());
         if opaque_earlyz_active {
             style_u.counts_debug[3] |= 2;
@@ -7025,13 +7379,15 @@ impl SplatRenderer {
         style_final_u.counts_debug[2] = DebugView::Final as u32;
         queue.write_buffer(&self.res.cam_buf, 0, bytemuck::bytes_of(&cam_u));
         if cluster_cull_active {
+            if self.last_cluster_cull_viewport != Some(viewport_id) {
+                self.res.cluster_culler.invalidate_history();
+                self.last_cluster_cull_viewport = Some(viewport_id);
+            }
             self.res.occlusion_hiz.ensure_size(device, queue, render_w, render_h);
             self.res.cluster_culler.prepare(
                 device,
                 queue,
                 &self.res.cam_buf,
-                // Pass unjittered VP so static-camera visibility locking (`static_frames >= 2`)
-                // converges cleanly under TAA / FSR 2 Halton jitter instead of oscillating every frame!
                 cam_unjittered_u.view_proj,
                 &pool.clusters_buf,
                 &pool.instances_buf,
@@ -7064,28 +7420,35 @@ impl SplatRenderer {
         let cur_vp = glam::Mat4::from_cols_array_2d(&cam_unjittered_u.view_proj);
         let cur_eye = camera.eye_position();
         let (cur_fwd, _, _) = camera.basis();
-        let cam_cut = !self.has_prev_frame
-            || (cur_eye - self.prev_cam_eye).length_squared() > 6.25
-            || cur_fwd.dot(self.prev_cam_forward) < 0.85;
+        let cam_cut = !view.has_prev_frame
+            || skipped_frame_gap
+            || (cur_eye - view.prev_cam_eye).length_squared() > 6.25
+            || cur_fwd.dot(view.prev_cam_forward) < 0.85;
         let static_cam = !is_sub_camera
-            && self.has_prev_frame
-            && cur_vp == self.prev_view_proj;
+            && view.has_prev_frame
+            && !skipped_frame_gap
+            && cur_vp == view.prev_view_proj;
         let temporal_invalidate = !is_sub_camera
             && (cam_cut
-                || self.prev_upscaler_mode != upscaler_mode
-                || self.prev_render_dims != (render_w, render_h)
-                || self
+                || view.prev_upscaler_mode != upscaler_mode
+                || view.prev_render_dims != (render_w, render_h)
+                || view
                     .temporal_history
                     .as_ref()
                     .is_some_and(|h| h.width != vw || h.height != vh));
         if temporal_invalidate {
-            if let Some(ref mut h) = self.temporal_history {
+            if let Some(ref mut h) = view.temporal_history {
                 h.reset();
             }
-            self.shadow_bvh.invalidate_history();
-            self.megalights.invalidate_history();
+            view.shadow_view.invalidate_history();
+            if let Some(ref mut ml) = view.megalights_view {
+                ml.invalidate_history();
+            }
+            if let Some(ref mut rtg) = view.rt_glossy_view {
+                rtg.invalidate_history();
+            }
         }
-        let history_valid_frame = !is_sub_camera && self.has_prev_frame && !cam_cut;
+        let history_valid_frame = !is_sub_camera && view.has_prev_frame && !cam_cut;
         let has_any_scene_local_or_area = !self.scene_lighting.local_lights.is_empty()
             || !self.scene_lighting.area_lights.is_empty();
         let needs_velocity = matches!(
@@ -7095,21 +7458,21 @@ impl SplatRenderer {
             && settings.painterly.history_enabled)
             || settings.lighting.shadows_enabled
             || has_any_scene_local_or_area
-            || self.custom_graphs.has_any_enabled();
+            || (allow_custom_hooks && self.custom_graphs.has_any_enabled());
         let temporal_u = TemporalUniform {
-            prev_unjittered_vp: self.prev_view_proj.to_cols_array_2d(),
+            prev_unjittered_vp: view.prev_view_proj.to_cols_array_2d(),
             cur_unjittered_vp: cam_unjittered_u.view_proj,
             jitter_params: [
                 jitter_px[0],
                 jitter_px[1],
-                self.prev_jitter_px[0],
-                self.prev_jitter_px[1],
+                view.prev_jitter_px[0],
+                view.prev_jitter_px[1],
             ],
             flags: [
                 if history_valid_frame && needs_velocity { 1 } else { 0 },
                 upscaler_mode as u32,
-                self.temporal_frame_idx,
-                self.prev_frame_time.to_bits(),
+                view.temporal_frame_idx,
+                view.prev_frame_time.to_bits(),
             ],
         };
         queue.write_buffer(&self.res.temporal_buf, 0, bytemuck::bytes_of(&temporal_u));
@@ -7120,20 +7483,20 @@ impl SplatRenderer {
             upscaler_mode,
             UpscalerMode::Taa | UpscalerMode::Fsr2Temporal
         ) {
-            let needs_new = self
+            let needs_new = view
                 .temporal_history
                 .as_ref()
                 .is_none_or(|h| h.width != vw || h.height != vh);
             if needs_new {
-                self.temporal_history = Some(TemporalHistoryPair::create(device, vw, vh));
+                view.temporal_history = Some(TemporalHistoryPair::create(device, vw, vh));
             }
-            !temporal_invalidate && self.temporal_history.as_ref().is_some_and(|h| h.valid)
+            !temporal_invalidate && view.temporal_history.as_ref().is_some_and(|h| h.valid)
         } else {
-            self.temporal_history = None;
+            view.temporal_history = None;
             false
         };
         let sky_reproj = if temp_hist_valid && cur_vp.determinant().abs() > 1e-8 {
-            (self.prev_view_proj * cur_vp.inverse()).to_cols_array_2d()
+            (view.prev_view_proj * cur_vp.inverse()).to_cols_array_2d()
         } else {
             glam::Mat4::IDENTITY.to_cols_array_2d()
         };
@@ -7150,9 +7513,9 @@ impl SplatRenderer {
             vw,
             vh,
             jitter_px,
-            self.prev_jitter_px,
+            view.prev_jitter_px,
             temp_hist_valid,
-            self.temporal_frame_idx,
+            view.temporal_frame_idx,
             sky_reproj,
             upscaler_cam_params,
         );
@@ -7174,23 +7537,28 @@ impl SplatRenderer {
             self.custom_graphs.reset_persistent(device, queue);
             self.custom_graphs_persistent_dirty = false;
         }
-        if !self.custom_graphs.is_empty() {
-            let dt = (elapsed_time - self.prev_frame_time).clamp(0.0, 0.25);
+        let frame_idx = world_snap
+            .as_ref()
+            .map(|s| s.frame_idx)
+            .unwrap_or(self.frame_counter);
+        if allow_custom_hooks && !self.custom_graphs.is_empty() {
+            let custom_dt = (elapsed_time - view.prev_frame_time).clamp(0.0, 0.25);
             let ow = vw * upscale.max(1);
             let oh = vh * upscale.max(1);
             self.custom_graphs.write_frame_uniform(
                 device,
                 queue,
+                viewport_id,
                 cur_vp,
-                self.prev_view_proj,
+                view.prev_view_proj,
                 elapsed_time,
-                dt,
+                custom_dt,
                 vw,
                 vh,
                 ow,
                 oh,
                 upscale.max(1),
-                self.frame_counter as u32,
+                frame_idx as u32,
             );
             for hook in [
                 CustomRenderHook::AfterGeometry,
@@ -7217,21 +7585,24 @@ impl SplatRenderer {
             );
         }
         let shadow_jitter_delta = [
-            jitter_px[0] - self.prev_jitter_px[0],
-            jitter_px[1] - self.prev_jitter_px[1],
+            jitter_px[0] - view.prev_jitter_px[0],
+            jitter_px[1] - view.prev_jitter_px[1],
         ];
         let shadow_jitter_active = jitter_px[0] != 0.0
             || jitter_px[1] != 0.0
-            || self.prev_jitter_px[0] != 0.0
-            || self.prev_jitter_px[1] != 0.0;
-        self.prev_view_proj = cur_vp;
-        self.prev_cam_eye = cur_eye;
-        self.prev_cam_forward = cur_fwd;
-        self.prev_jitter_px = jitter_px;
-        self.prev_upscaler_mode = upscaler_mode;
-        self.prev_render_dims = (render_w, render_h);
-        self.has_prev_frame = true;
-        self.prev_frame_time = elapsed_time;
+            || view.prev_jitter_px[0] != 0.0
+            || view.prev_jitter_px[1] != 0.0;
+        view.prev_view_proj = cur_vp;
+        view.prev_cam_eye = cur_eye;
+        view.prev_cam_forward = cur_fwd;
+        view.prev_jitter_px = jitter_px;
+        view.prev_upscaler_mode = upscaler_mode;
+        view.prev_render_dims = (render_w, render_h);
+        view.has_prev_frame = true;
+        view.prev_frame_time = elapsed_time;
+        view.last_camera_uniform = Some(cam_u);
+        view.last_style_uniform = Some(style_u);
+        view.last_style_final_uniform = Some(style_final_u);
         queue.write_buffer(&self.res.style_buf, 0, bytemuck::bytes_of(&style_u));
         queue.write_buffer(
             &self.res.style_final_buf,
@@ -7240,7 +7611,7 @@ impl SplatRenderer {
         );
         pool.reset_draw_indirect(queue);
         self.last_splat_counts = (pool.splat_count, pool.padded_count);
-        self.last_debug_view = settings.debug_view;
+        view.last_debug_view = settings.debug_view;
         let effective_compare = if settings.debug_config.compare_mode == DebugCompareMode::SplitScreen
             && settings.debug_view == DebugView::Final
         {
@@ -7248,13 +7619,10 @@ impl SplatRenderer {
         } else {
             settings.debug_config.compare_mode
         };
-        self.last_compare_mode = effective_compare;
+        view.last_compare_mode = effective_compare;
         let compare_active = effective_compare != DebugCompareMode::Single;
 
-        // Prepare Phase 3 lighting, Texel-Snapped CSM cascades, Dynamic Buddy Shadow Atlas & LTC Area Lights
-        let frame_idx = self.frame_counter;
-        // Pre-ensure any pending RTT UI target slots exist so textured Area Lights referencing them
-        // resolve cleanly on frame 0 as well as subsequent frames.
+        // Pre-ensure any pending RTT UI target slots exist so textured Area Lights resolve cleanly on frame 0
         for batch in &self.pending_rtt_ui {
             let _ = self.dynamic_textures.ensure_slot(
                 device,
@@ -7313,13 +7681,14 @@ impl SplatRenderer {
                 }
             }
         }
-        // P0: Sync HDRI Octahedral PMREM IBL cache (GPU pre-convolves only on URI change; yaw updates SH in ~15us)
-        self.res.env_ibl.sync_uri_and_yaw(
-            device,
-            queue,
-            &settings.lighting.env_hdri_uri,
-            settings.lighting.env_hdri_rotation_deg.to_radians(),
-        );
+        if !world_pre_stepped {
+            self.res.env_ibl.sync_uri_and_yaw(
+                device,
+                queue,
+                &settings.lighting.env_hdri_uri,
+                settings.lighting.env_hdri_rotation_deg.to_radians(),
+            );
+        }
         let mut prepared = prepare_frame_lighting_full(
             &self.scene_lighting,
             camera,
@@ -7374,56 +7743,75 @@ impl SplatRenderer {
         let dynamic_shadow_ver = pool.dynamic_shadow_ver();
         let needs_shadows = compare_active
             || (!settings.debug_view.is_gbuffer_only() && !settings.debug_view.is_ao_only());
-        let shader_anim_shadow_tick = settings.animate
-            && pool.has_shader_anim_splats()
-            && has_dynamic_shadows
-            && (elapsed_time.to_bits() != self.last_elapsed_time.to_bits());
-        let dyn_changed = shader_anim_shadow_tick
-            || (has_dynamic_shadows && self.last_dynamic_shadow_ver != dynamic_shadow_ver)
-            || (self.last_had_dynamic_shadows && !has_dynamic_shadows);
+        let (dyn_changed, shader_anim_shadow_tick, has_anim_shadows, need_subcluster_build, bvh_rebuilt_this_frame) =
+            if let Some(ref snap) = world_snap {
+                (
+                    snap.dyn_changed,
+                    false,
+                    snap.has_anim_shadows,
+                    false,
+                    snap.bvh_rebuilt,
+                )
+            } else {
+                let sat = settings.animate
+                    && pool.has_shader_anim_splats()
+                    && has_dynamic_shadows
+                    && (elapsed_time.to_bits() != self.last_elapsed_time.to_bits());
+                let dc = sat
+                    || (has_dynamic_shadows && self.last_dynamic_shadow_ver != dynamic_shadow_ver)
+                    || (self.last_had_dynamic_shadows && !has_dynamic_shadows);
+                let has_anim =
+                    settings.animate && pool.has_shader_anim_splats() && has_dynamic_shadows;
+                let fp_override = match settings.footprint_override {
+                    None => 0u32,
+                    Some(fp) => (fp as u32) + 1,
+                };
+                let bvh_dyn_ver = if has_anim {
+                    dynamic_shadow_ver ^ (elapsed_time.to_bits() as u64).wrapping_mul(0x9E37_79B9)
+                } else {
+                    dynamic_shadow_ver
+                };
+                let needs_gi_bvh = settings.lighting.gi_tier != GiTier::SkyShOnly
+                    && !settings.debug_view.is_gbuffer_only()
+                    && !settings.debug_view.is_direct_only()
+                    && !settings.debug_view.is_ao_only()
+                    && !settings.debug_view.is_volume_debug();
+                let nsb = if (needs_shadows || settings.lighting.rt_glossy_reflections || needs_gi_bvh)
+                    && pool.cluster_count > 0
+                {
+                    self.shadow_bvh.prepare_bvh(
+                        device,
+                        queue,
+                        &pool.clusters_cpu,
+                        &pool.instances_cpu,
+                        pool.generation,
+                        pool.static_shadow_ver(),
+                        bvh_dyn_ver,
+                        settings.splat_scale,
+                        settings.lighting.shadow_alpha_cutoff,
+                        fp_override,
+                        pool.splat_count,
+                        has_anim,
+                        elapsed_time,
+                    )
+                } else {
+                    false
+                };
+                self.last_static_shadow_ver = static_shadow_ver;
+                self.last_dynamic_shadow_ver = dynamic_shadow_ver;
+                self.last_had_dynamic_shadows = has_dynamic_shadows;
+                self.last_shadow_pass_ran = nsb;
+                (dc, sat, has_anim, nsb, nsb)
+            };
 
-        // Compute 8-Splat Sub-Cluster BVH + Half-Res RT Directional Soft Shadow + UE5 MegaLights preparation:
         let fp_override = match settings.footprint_override {
             None => 0u32,
             Some(fp) => (fp as u32) + 1,
         };
-        let has_anim_shadows = settings.animate && pool.has_shader_anim_splats() && has_dynamic_shadows;
-        let bvh_dyn_ver = if has_anim_shadows {
-            dynamic_shadow_ver ^ (elapsed_time.to_bits() as u64).wrapping_mul(0x9E37_79B9)
-        } else {
-            dynamic_shadow_ver
-        };
         let is_crisp_shadow = settings.lighting.shadow_filter
             == engine_render_config::render_settings::ShadowFilterMode::CrispPixelSnapped;
-        self.shadow_bvh
+        view.shadow_view
             .ensure_trace_res(device, render_w, render_h, is_crisp_shadow);
-        let needs_gi_bvh = settings.lighting.gi_tier != GiTier::SkyShOnly
-            && !settings.debug_view.is_gbuffer_only()
-            && !settings.debug_view.is_direct_only()
-            && !settings.debug_view.is_ao_only()
-            && !settings.debug_view.is_volume_debug();
-        let need_subcluster_build =
-            if (needs_shadows || settings.lighting.rt_glossy_reflections || needs_gi_bvh)
-                && pool.cluster_count > 0
-            {
-                self.shadow_bvh.prepare_bvh(
-                    device,
-                    queue,
-                    &pool.clusters_cpu,
-                    &pool.instances_cpu,
-                    pool.generation,
-                    pool.static_shadow_ver(),
-                    bvh_dyn_ver,
-                    settings.splat_scale,
-                    settings.lighting.shadow_alpha_cutoff,
-                    fp_override,
-                    pool.splat_count,
-                    has_anim_shadows,
-                    elapsed_time,
-                )
-            } else {
-                false
-            };
 
         let sun_dir_w = settings.sun_direction();
         let eff_shadow_bias = prepared.uniform.shadow_params[0].clamp(0.0, 5.0);
@@ -7458,12 +7846,12 @@ impl SplatRenderer {
             settings.splat_scale.to_bits().hash(&mut h);
             h.finish()
         };
-        let sun_same = self.shadow_bvh.last_sun_dir.dot(sun_dir_w.normalize_or_zero()) >= 0.9999;
-        let params_same = self.shadow_bvh.last_params_sig == dir_shadow_params_sig;
+        let sun_same = view.shadow_view.last_sun_dir.dot(sun_dir_w.normalize_or_zero()) >= 0.9999;
+        let params_same = view.shadow_view.last_params_sig == dir_shadow_params_sig;
         let offline_static_reuse = is_offline_single_frame
             && static_cam
-            && self.shadow_bvh.history_valid
-            && !need_subcluster_build
+            && view.shadow_view.history_valid
+            && !bvh_rebuilt_this_frame
             && !dyn_changed
             && !cam_cut
             && sun_same
@@ -7473,14 +7861,15 @@ impl SplatRenderer {
             && pool.cluster_count > 0
             && !offline_static_reuse;
         if cam_cut && !is_sub_camera {
-            self.shadow_bvh.invalidate_history();
-            self.megalights.invalidate_history();
+            view.shadow_view.invalidate_history();
+            if let Some(ref mut ml) = view.megalights_view {
+                ml.invalidate_history();
+            }
         }
-        // `dyn_changed` already tracks active animation ticks (`elapsed_time` advanced) and dynamic
-        // transform/topology changes, while allowing paused animated scenes to converge statically.
         let shadows_dynamic = dyn_changed;
         let (rt_dir_cur_slot, rt_dir_prev_slot, rt_dir_is_crisp) = if run_rt_dir_shadow {
             self.shadow_bvh.prepare_dir_shadow_frame(
+                &mut view.shadow_view,
                 queue,
                 render_w,
                 render_h,
@@ -7504,7 +7893,11 @@ impl SplatRenderer {
                 shadow_jitter_active,
             )
         } else {
-            (self.shadow_bvh.ping, 1 - self.shadow_bvh.ping, is_deterministic_hard)
+            (
+                view.shadow_view.ping,
+                1 - view.shadow_view.ping,
+                is_deterministic_hard,
+            )
         };
 
         let has_active_cluster_lights =
@@ -7514,21 +7907,32 @@ impl SplatRenderer {
             ^ light_tex_content_sig
             ^ ((settings.lighting.shadows_enabled as u64) << 62)
             ^ ((is_crisp_shadow as u64) << 61);
-        let ml_light_same = self.megalights.last_light_sig == ml_sig;
+        let ml_light_same = view
+            .megalights_view
+            .as_ref()
+            .is_some_and(|ml| ml.last_light_sig == ml_sig);
+        let ml_hist_valid = view
+            .megalights_view
+            .as_ref()
+            .is_some_and(|ml| ml.history_valid);
         let ml_offline_static_reuse = is_offline_single_frame
             && static_cam
-            && self.megalights.history_valid
-            && !need_subcluster_build
+            && ml_hist_valid
+            && !bvh_rebuilt_this_frame
             && !dyn_changed
             && !cam_cut
             && ml_light_same;
         if !ml_light_same && is_offline_single_frame && !is_sub_camera {
-            self.megalights.invalidate_history();
+            if let Some(ref mut ml) = view.megalights_view {
+                ml.invalidate_history();
+            }
         }
         let run_megalights =
             needs_shadows && has_active_cluster_lights && show_local_flag && !ml_offline_static_reuse;
         let (ml_cur_slot, ml_prev_slot, ml_is_crisp) = if run_megalights {
+            let ml_view = view.ensure_megalights_targets(device, queue);
             self.megalights.prepare_frame(
+                ml_view,
                 device,
                 queue,
                 render_w,
@@ -7548,64 +7952,77 @@ impl SplatRenderer {
                 shadow_jitter_active,
             )
         } else {
-            if !has_active_cluster_lights || !show_local_flag {
-                self.megalights.ensure_cleared_when_idle(device, queue);
+            if let Some(ref mut ml_view) = view.megalights_view {
+                if !has_active_cluster_lights || !show_local_flag {
+                    ml_view.ensure_cleared_when_idle(device, queue);
+                }
+                (ml_view.ping, 1 - ml_view.ping, is_crisp_shadow)
+            } else {
+                (0, 1, is_crisp_shadow)
             }
-            (self.megalights.ping, 1 - self.megalights.ping, is_crisp_shadow)
         };
 
         let run_rt_glossy = settings.lighting.rt_glossy_reflections
             && pool.cluster_count > 0
             && self.shadow_bvh.bvh_node_count > 0
             && settings.debug_config.show_flags.ssr;
-        if run_rt_glossy {
-            self.rt_glossy.ensure_trace_res(device, render_w, render_h);
-        }
-        let (rt_glossy_cur_slot, rt_glossy_prev_slot) = self.rt_glossy.prepare_frame(
-            queue,
-            render_w,
-            render_h,
-            settings.splat_scale,
-            settings.lighting.rt_glossy_max_roughness,
-            scene_span,
-            self.shadow_bvh.bvh_node_count,
-            pool.splat_count,
-            sun_dir_w,
-            settings.sun_color_srgb,
-            settings.sun_intensity,
-            run_rt_glossy,
-            !is_sub_camera && !cam_cut,
-            has_anim_shadows,
-        );
+        let (rt_glossy_cur_slot, rt_glossy_prev_slot) = if run_rt_glossy {
+            let rtg_view = view.ensure_rt_glossy_targets(device, queue);
+            rtg_view.ensure_trace_res(device, render_w, render_h);
+            self.rt_glossy.prepare_frame(
+                rtg_view,
+                queue,
+                render_w,
+                render_h,
+                settings.splat_scale,
+                settings.lighting.rt_glossy_max_roughness,
+                scene_span,
+                self.shadow_bvh.bvh_node_count,
+                pool.splat_count,
+                sun_dir_w,
+                settings.sun_color_srgb,
+                settings.sun_intensity,
+                true,
+                !is_sub_camera && !cam_cut,
+                has_anim_shadows,
+            )
+        } else {
+            // Gate glossy blending off in LightingUniform whenever RT Glossy is not active/allocated
+            prepared.uniform.gi_flags[3] &= !2;
+            if let Some(ref mut rtg_view) = view.rt_glossy_view {
+                rtg_view.history_valid = false;
+                (rtg_view.ping, 1 - rtg_view.ping)
+            } else {
+                (0, 1)
+            }
+        };
 
         // Pass BVH node count, active interleaved quadrant offsets, and max trace distance to consumers
         prepared.uniform.dir_shadow_splits = [
             self.shadow_bvh.bvh_node_count as f32,
-            self.shadow_bvh.last_quad_offset[0] as f32,
-            self.shadow_bvh.last_quad_offset[1] as f32,
-            self.shadow_bvh.last_max_trace_dist,
+            view.shadow_view.last_quad_offset[0] as f32,
+            view.shadow_view.last_quad_offset[1] as f32,
+            view.shadow_view.last_max_trace_dist,
         ];
         let (wet_water_y, wet_band_h) =
             crate::water::WaterRenderer::primary_wet_shoreline(self.res.water.active_draws());
+        let ml_quad = view
+            .megalights_view
+            .as_ref()
+            .map(|m| m.last_quad_offset)
+            .unwrap_or([0, 0]);
         prepared.uniform.dir_shadow_depth_scale = [
-            self.megalights.last_quad_offset[0] as f32,
-            self.megalights.last_quad_offset[1] as f32,
+            ml_quad[0] as f32,
+            ml_quad[1] as f32,
             wet_water_y,
             wet_band_h,
         ];
-
-        self.last_static_shadow_ver = static_shadow_ver;
-        self.last_dynamic_shadow_ver = dynamic_shadow_ver;
-        self.last_had_dynamic_shadows = has_dynamic_shadows;
-        self.last_shadow_pass_ran = need_subcluster_build;
 
         let needs_wrc = compare_active
             || (!settings.debug_view.is_gbuffer_only()
                 && !settings.debug_view.is_direct_only()
                 && !settings.debug_view.is_ao_only()
                 && !settings.debug_view.is_volume_debug());
-        // Legacy `GiTier::SurfelVct` (1) maps cleanly onto Option 2B World RC when `show_flags.surfel_vct` is true
-        // (preserving existing scenes & thin-wall anti-leak parity), while `surfel_vct = false` still isolates Tier 0 SSILVB!
         let tier_uses_wrc = settings.lighting.gi_tier == GiTier::WorldRcVctSsr
             || (settings.lighting.gi_tier == GiTier::SurfelVct
                 && settings.debug_config.show_flags.surfel_vct);
@@ -7614,256 +8031,290 @@ impl SplatRenderer {
             && settings.debug_config.show_flags.world_rc
             && pool.splat_count > 0;
 
-        // Resolve C3 & legacy Far RC bounds (kept updated for `surfel_cascades[3]` & legacy snap diagnostics).
         let far_bounds = self.cached_far_bounds;
         let (c3_bounds, far_rc_bounds) = far_bounds.resolved_c3_and_far_rc(camera);
         prepared.uniform.surfel_cascades[3] = c3_bounds;
         prepared.uniform.surfel_prev_cascades[3] = c3_bounds;
 
-        // Option 2B Phase 3: 4-Level Camera-Centered Sparse Rolling Clipmap (`C0..C3`, integer-cell snapped)
-        let wrc_clip = compute_wrc_clipmap_levels(camera, &far_bounds);
+        // Option 2B Phase 3: 4-Level Camera-Centered Sparse Rolling Clipmap (`C0..C3`)
+        // STRICTLY ONLY `is_gi_anchor` updates GI signatures, burst counters, far bounds, and WRC state!
+        let (wrc_update_active, wrc_ping) = if is_gi_anchor && !is_sub_camera {
+            let wrc_clip = compute_wrc_clipmap_levels(camera, &far_bounds);
+            let gi_light_sig = {
+                use std::collections::hash_map::DefaultHasher;
+                use std::hash::{Hash, Hasher};
+                let mut h = DefaultHasher::new();
+                bytemuck::bytes_of(&prepared.uniform.sky_sh).hash(&mut h);
+                bytemuck::bytes_of(&prepared.uniform.sky_zenith).hash(&mut h);
+                bytemuck::bytes_of(&prepared.uniform.sky_horizon).hash(&mut h);
+                bytemuck::bytes_of(&prepared.uniform.gi_weights).hash(&mut h);
+                bytemuck::bytes_of(&prepared.uniform.gi_flags).hash(&mut h);
+                bytemuck::bytes_of(&prepared.uniform.ao_gi_params).hash(&mut h);
+                bytemuck::bytes_of(&prepared.uniform.rc_gi_params).hash(&mut h);
+                bytemuck::bytes_of(&prepared.uniform.debug_flags).hash(&mut h);
+                bytemuck::bytes_of(&style_u.sun_relight).hash(&mut h);
+                bytemuck::bytes_of(&style_u.sun_color).hash(&mut h);
+                prepared.local_light_sig.hash(&mut h);
+                prepared.dir_shadows_on.hash(&mut h);
+                let max_lights_gi = prepared.gpu_lights.len().min(MAX_LOCAL_LIGHTS + 1);
+                for l in prepared.gpu_lights.iter().take(max_lights_gi) {
+                    bytemuck::bytes_of(l).hash(&mut h);
+                }
+                for al in prepared.gpu_area_lights.iter().take(max_area) {
+                    bytemuck::bytes_of(al).hash(&mut h);
+                }
+                h.finish()
+            };
+            let gi_scene_sig = {
+                use std::collections::hash_map::DefaultHasher;
+                use std::hash::{Hash, Hasher};
+                let mut h = DefaultHasher::new();
+                gi_light_sig.hash(&mut h);
+                static_shadow_ver.hash(&mut h);
+                dynamic_shadow_ver.hash(&mut h);
+                pool.generation.hash(&mut h);
+                h.finish()
+            };
 
-        // Separate pure lighting-parameter signature from dynamic-geometry version so moving
-        // animated bodies do NOT force 131k-ray burst budget or bypass temporal EMA every frame!
-        let gi_light_sig = {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut h = DefaultHasher::new();
-            bytemuck::bytes_of(&prepared.uniform.sky_sh).hash(&mut h);
-            bytemuck::bytes_of(&prepared.uniform.sky_zenith).hash(&mut h);
-            bytemuck::bytes_of(&prepared.uniform.sky_horizon).hash(&mut h);
-            bytemuck::bytes_of(&prepared.uniform.gi_weights).hash(&mut h);
-            bytemuck::bytes_of(&prepared.uniform.gi_flags).hash(&mut h);
-            bytemuck::bytes_of(&prepared.uniform.ao_gi_params).hash(&mut h);
-            bytemuck::bytes_of(&prepared.uniform.rc_gi_params).hash(&mut h);
-            bytemuck::bytes_of(&prepared.uniform.debug_flags).hash(&mut h);
-            bytemuck::bytes_of(&style_u.sun_relight).hash(&mut h);
-            bytemuck::bytes_of(&style_u.sun_color).hash(&mut h);
-            prepared.local_light_sig.hash(&mut h);
-            prepared.dir_shadows_on.hash(&mut h);
-            let max_lights_gi = prepared.gpu_lights.len().min(MAX_LOCAL_LIGHTS + 1);
-            for l in prepared.gpu_lights.iter().take(max_lights_gi) {
-                bytemuck::bytes_of(l).hash(&mut h);
+            let pool_gen_changed = self.last_gi_pool_gen != pool.generation;
+            let gi_sig_changed = self.last_gi_scene_sig != gi_scene_sig;
+            let gi_light_changed = self.last_gi_light_sig != gi_light_sig;
+            let wrc_size_changed = self.wrc_ready
+                && (0..4)
+                    .any(|c| (wrc_clip.clip_bounds[c][3] - self.prev_wrc_clip_bounds[c][3]).abs() > 1e-4);
+            let wrc_shifted = !self.wrc_ready
+                || wrc_clip.clip_origin != self.prev_wrc_clip_origin
+                || wrc_size_changed;
+            let any_dynamic_gi = dyn_changed
+                || shader_anim_shadow_tick
+                || bvh_rebuilt_this_frame
+                || gi_sig_changed
+                || wrc_shifted;
+
+            if pool_gen_changed || wrc_size_changed {
+                self.wrc_force_reset = true;
+                self.wrc_ready = false;
             }
-            for al in prepared.gpu_area_lights.iter().take(max_area) {
-                bytemuck::bytes_of(al).hash(&mut h);
+            if pool_gen_changed || !self.wrc_ready {
+                self.gi_burst_frames = self.gi_burst_frames.max(2);
+                self.gi_static_frames = 0;
+            } else if any_dynamic_gi {
+                self.gi_static_frames = 0;
+            } else if run_world_rc {
+                self.gi_static_frames = self.gi_static_frames.saturating_add(1);
             }
-            h.finish()
+            self.last_gi_scene_sig = gi_scene_sig;
+            self.last_gi_light_sig = gi_light_sig;
+            self.last_gi_pool_gen = pool.generation;
+
+            let is_burst = self.gi_burst_frames > 0;
+            let is_static_frozen = !is_burst && self.gi_static_frames >= 8 && !any_dynamic_gi;
+            if is_burst && run_world_rc {
+                self.gi_burst_frames = self.gi_burst_frames.saturating_sub(1);
+            }
+
+            let wrc_update = run_world_rc
+                && (is_burst || !self.wrc_ready || !is_static_frozen || !static_cam || self.wrc_force_reset);
+            let force_reset_now = self.wrc_force_reset && wrc_update;
+            let prev_atlas_valid = self.wrc_ready && !force_reset_now;
+            let prev_clip_bounds = if prev_atlas_valid {
+                self.prev_wrc_clip_bounds
+            } else {
+                wrc_clip.clip_bounds
+            };
+            let max_probes_per_frame = if is_burst || !self.wrc_ready {
+                WRC_MAX_TRACE_PROBES
+            } else {
+                2_048
+            };
+            let wrc_flags = (if run_world_rc { 1u32 } else { 0u32 })
+                | (if prev_atlas_valid { 2u32 } else { 0u32 })
+                | 4u32
+                | (if force_reset_now { 8u32 } else { 0u32 })
+                | (if !wrc_update { 16u32 } else { 0u32 })
+                | (if gi_light_changed { 32u32 } else { 0u32 });
+
+            let wrc_u = WorldRcUniform {
+                clip_bounds: wrc_clip.clip_bounds,
+                clip_origin: wrc_clip.clip_origin,
+                prev_clip_bounds,
+                ray_t_min: wrc_clip.ray_t_min,
+                ray_t_max: wrc_clip.ray_t_max,
+                screen_meta: [render_w, render_h, max_probes_per_frame, wrc_flags],
+                trace_meta: [
+                    self.wrc_frame_tick,
+                    self.shadow_bvh.bvh_node_count,
+                    WRC_MAX_PROBES,
+                    WRC_RAYS_PER_PROBE,
+                ],
+                trace_params: [
+                    settings.splat_scale.max(0.2),
+                    settings.lighting.surfel_gi_intensity,
+                    0.85,
+                    wrc_clip.far_field_t_max,
+                ],
+            };
+            queue.write_buffer(&self.res.world_rc.u_buf, 0, bytemuck::bytes_of(&wrc_u));
+
+            // Upload top 16 importance-sorted Punctual + top 16 Area lights for WRC probe tracing
+            let mut wrc_lights_u = WrcDirectLightsUniform::default();
+            let c0_b = wrc_clip.clip_bounds[0];
+            let c0_center = glam::Vec3::new(
+                c0_b[0] + 0.5 * c0_b[3],
+                c0_b[1] + 0.5 * c0_b[3],
+                c0_b[2] + 0.5 * c0_b[3],
+            );
+            let total_local = (prepared.uniform.gi_flags[2] as usize).min(prepared.gpu_lights.len());
+            let local_cnt = total_local.min(WRC_MAX_DIRECT_LOCAL_LIGHTS);
+            if total_local <= WRC_MAX_DIRECT_LOCAL_LIGHTS {
+                for (i, l) in prepared.gpu_lights.iter().take(local_cnt).enumerate() {
+                    wrc_lights_u.local_lights[i] = *l;
+                }
+            } else {
+                let mut scored: Vec<(usize, f32)> = prepared
+                    .gpu_lights
+                    .iter()
+                    .take(total_local)
+                    .enumerate()
+                    .map(|(idx, l)| {
+                        let pos = glam::Vec3::new(l.pos_inv_radius[0], l.pos_inv_radius[1], l.pos_inv_radius[2]);
+                        let inv_r = l.pos_inv_radius[3].max(0.0);
+                        let lum = 0.2126 * l.color_intensity[0]
+                            + 0.7152 * l.color_intensity[1]
+                            + 0.0722 * l.color_intensity[2];
+                        let power = (lum * l.color_intensity[3]).max(0.0);
+                        let dist_sq = pos.distance_squared(c0_center);
+                        let range_w = if inv_r > 0.0 {
+                            1.0 / (1.0 + dist_sq * inv_r * inv_r * 4.0)
+                        } else {
+                            0.0
+                        };
+                        (idx, power * range_w)
+                    })
+                    .collect();
+                scored.select_nth_unstable_by(local_cnt - 1, |a, b| b.1.total_cmp(&a.1));
+                scored.truncate(local_cnt);
+                scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                for (i, (idx, _)) in scored.into_iter().enumerate() {
+                    wrc_lights_u.local_lights[i] = prepared.gpu_lights[idx];
+                }
+            }
+            let total_area = (prepared.uniform.shadow_flags[3] as usize).min(prepared.gpu_area_lights.len());
+            let area_cnt = total_area.min(WRC_MAX_DIRECT_AREA_LIGHTS);
+            if total_area <= WRC_MAX_DIRECT_AREA_LIGHTS {
+                for (i, al) in prepared.gpu_area_lights.iter().take(area_cnt).enumerate() {
+                    wrc_lights_u.area_lights[i] = *al;
+                }
+            } else {
+                let mut scored: Vec<(usize, f32)> = prepared
+                    .gpu_area_lights
+                    .iter()
+                    .take(total_area)
+                    .enumerate()
+                    .map(|(idx, al)| {
+                        let pos = glam::Vec3::new(al.pos_inv_radius[0], al.pos_inv_radius[1], al.pos_inv_radius[2]);
+                        let inv_r = al.pos_inv_radius[3].max(0.0);
+                        let lum = 0.2126 * al.color_intensity[0]
+                            + 0.7152 * al.color_intensity[1]
+                            + 0.0722 * al.color_intensity[2];
+                        let eff_area = (4.0 * al.right_half_w[3] * al.up_half_h[3]).max(0.05);
+                        let power = (lum * al.color_intensity[3] * eff_area).max(0.0);
+                        let dist_sq = pos.distance_squared(c0_center);
+                        let range_w = if inv_r > 0.0 {
+                            1.0 / (1.0 + dist_sq * inv_r * inv_r * 4.0)
+                        } else {
+                            0.0
+                        };
+                        (idx, power * range_w)
+                    })
+                    .collect();
+                scored.select_nth_unstable_by(area_cnt - 1, |a, b| b.1.total_cmp(&a.1));
+                scored.truncate(area_cnt);
+                scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                for (i, (idx, _)) in scored.into_iter().enumerate() {
+                    wrc_lights_u.area_lights[i] = prepared.gpu_area_lights[idx];
+                }
+            }
+            wrc_lights_u.counts = [local_cnt as u32, area_cnt as u32, 0, 0];
+            queue.write_buffer(&self.res.world_rc.lights_u_buf, 0, bytemuck::bytes_of(&wrc_lights_u));
+
+            let pre_flip_ping = self.wrc_ping;
+            if run_world_rc {
+                self.prev_far_rc_bounds = far_rc_bounds;
+                if wrc_update {
+                    self.wrc_ping = !self.wrc_ping;
+                    self.prev_wrc_clip_bounds = wrc_clip.clip_bounds;
+                    self.prev_wrc_clip_origin = wrc_clip.clip_origin;
+                    self.wrc_ready = true;
+                    self.wrc_force_reset = false;
+                    self.wrc_frame_tick = self.wrc_frame_tick.wrapping_add(1).max(1);
+                }
+            }
+            // Publish post-flip ping & matching bounds so later views in this frame sample the newly written slot!
+            if let Some(ref mut snap) = world_snap {
+                snap.wrc_published = true;
+                snap.wrc_published_ping = self.wrc_ping;
+                snap.wrc_published_bounds = self.prev_wrc_clip_bounds;
+                snap.wrc_published_origin = self.prev_wrc_clip_origin;
+                snap.wrc_published_ready = self.wrc_ready;
+            }
+            (wrc_update, pre_flip_ping)
+        } else {
+            // Non-anchor view (secondary viewport or RTT sub-camera): strictly read-only against the
+            // published anchor clipmap (or previous valid WRC before anchor runs, with clean cold fallback).
+            let (pub_ping, pub_bounds, pub_origin, pub_ready) = if let Some(ref snap) = world_snap {
+                (
+                    snap.wrc_published_ping,
+                    snap.wrc_published_bounds,
+                    snap.wrc_published_origin,
+                    snap.wrc_published_ready,
+                )
+            } else {
+                (
+                    self.wrc_ping,
+                    self.prev_wrc_clip_bounds,
+                    self.prev_wrc_clip_origin,
+                    self.wrc_ready,
+                )
+            };
+            let wrc_clip = compute_wrc_clipmap_levels(camera, &far_bounds);
+            let wrc_active_flag = run_world_rc && pub_ready;
+            let eff_bounds = if pub_ready { pub_bounds } else { wrc_clip.clip_bounds };
+            let eff_origin = if pub_ready { pub_origin } else { wrc_clip.clip_origin };
+            let wrc_flags = (if wrc_active_flag { 1u32 } else { 0u32 })
+                | (if pub_ready { 2u32 } else { 0u32 })
+                | 4u32
+                | 16u32; // bit4 = read-only frozen/skip write
+            let wrc_u = WorldRcUniform {
+                clip_bounds: eff_bounds,
+                clip_origin: eff_origin,
+                prev_clip_bounds: eff_bounds,
+                ray_t_min: wrc_clip.ray_t_min,
+                ray_t_max: wrc_clip.ray_t_max,
+                screen_meta: [render_w, render_h, 0, wrc_flags],
+                trace_meta: [
+                    self.wrc_frame_tick,
+                    self.shadow_bvh.bvh_node_count,
+                    WRC_MAX_PROBES,
+                    WRC_RAYS_PER_PROBE,
+                ],
+                trace_params: [
+                    settings.splat_scale.max(0.2),
+                    settings.lighting.surfel_gi_intensity,
+                    0.85,
+                    wrc_clip.far_field_t_max,
+                ],
+            };
+            queue.write_buffer(&self.res.world_rc.u_buf, 0, bytemuck::bytes_of(&wrc_u));
+            (false, pub_ping)
         };
-        let gi_scene_sig = {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut h = DefaultHasher::new();
-            gi_light_sig.hash(&mut h);
-            static_shadow_ver.hash(&mut h);
-            dynamic_shadow_ver.hash(&mut h);
-            pool.generation.hash(&mut h);
-            h.finish()
-        };
-
-        let pool_gen_changed = self.last_gi_pool_gen != pool.generation;
-        let gi_sig_changed = self.last_gi_scene_sig != gi_scene_sig;
-        let gi_light_changed = self.last_gi_light_sig != gi_light_sig;
-        let wrc_size_changed = self.wrc_ready
-            && (0..4).any(|c| (wrc_clip.clip_bounds[c][3] - self.prev_wrc_clip_bounds[c][3]).abs() > 1e-4);
-        let wrc_shifted = !self.wrc_ready
-            || wrc_clip.clip_origin != self.prev_wrc_clip_origin
-            || wrc_size_changed;
-        let any_dynamic_gi = dyn_changed
-            || shader_anim_shadow_tick
-            || need_subcluster_build
-            || gi_sig_changed
-            || wrc_shifted;
-
-        if pool_gen_changed || wrc_size_changed {
-            self.wrc_force_reset = true;
-            self.wrc_ready = false;
-        }
-        if pool_gen_changed || !self.wrc_ready {
-            self.gi_burst_frames = self.gi_burst_frames.max(2);
-            self.gi_static_frames = 0;
-        } else if any_dynamic_gi {
-            self.gi_static_frames = 0;
-        } else if run_world_rc {
-            self.gi_static_frames = self.gi_static_frames.saturating_add(1);
-        }
-        self.last_gi_scene_sig = gi_scene_sig;
-        self.last_gi_light_sig = gi_light_sig;
-        self.last_gi_pool_gen = pool.generation;
-
-        // Multi-rate World RC scheduler:
-        // - Warmup/Scene-change burst (2 frames): full 4,096-probe (131k ray) WRC budget
-        // - Static converged (>= 8 static frames): freeze WRC (0.00 ms, bit-exact zero shimmer)
-        // - Active / moving camera / dynamic lights: rolling toroidal eviction + 2,048-probe (65.5k ray) WRC budget
-        let is_burst = self.gi_burst_frames > 0;
-        let is_static_frozen = !is_burst && self.gi_static_frames >= 8 && !any_dynamic_gi;
-
-        if is_burst && run_world_rc {
-            self.gi_burst_frames = self.gi_burst_frames.saturating_sub(1);
-        }
 
         prepared.uniform.surfel_meta[2] = 0;
         prepared.uniform.surfel_meta[3] = (frame_idx as u32) & 7;
-        self.last_lighting_uniform = Some(prepared.uniform);
+        view.last_lighting_uniform = Some(prepared.uniform);
         queue.write_buffer(&self.res.lighting_buf, 0, bytemuck::bytes_of(&prepared.uniform));
 
-        // Option 2B Phase 3 World RC update gating:
-        // - Freezes at 0.00 ms once static converged (`gi_static_frames >= 8 && static_cam && self.wrc_ready`).
-        // - Rolling scroll NEVER resets the probe pool (`force_reset` is ONLY true on initial boot / scene change).
-        // - Sub-cameras MUST NOT overwrite `wrc_u` with their own clipmap origin because they skip `world_rc_pass`
-        //   and read the main camera's live toroidal pool & atlas (`self.prev_wrc_clip_bounds` / `origin`).
-        let wrc_update_active = !is_sub_camera
-            && run_world_rc
-            && (is_burst || !self.wrc_ready || !is_static_frozen || !static_cam || self.wrc_force_reset);
-        let force_reset_now = self.wrc_force_reset && wrc_update_active;
-        let prev_atlas_valid = self.wrc_ready && !force_reset_now;
-        let effective_clip_bounds = if is_sub_camera && self.wrc_ready {
-            self.prev_wrc_clip_bounds
-        } else {
-            wrc_clip.clip_bounds
-        };
-        let effective_clip_origin = if is_sub_camera && self.wrc_ready {
-            self.prev_wrc_clip_origin
-        } else {
-            wrc_clip.clip_origin
-        };
-        let prev_clip_bounds = if prev_atlas_valid {
-            self.prev_wrc_clip_bounds
-        } else {
-            effective_clip_bounds
-        };
-        let max_probes_per_frame = if is_burst || !self.wrc_ready {
-            WRC_MAX_TRACE_PROBES // 4,096 probes x 32 rays = 131,072 rays/frame on initial warmup / scene change
-        } else {
-            2_048 // 2,048 probes x 32 rays = 65,536 rays/frame steady-state (even with animated play-mode lights!)
-        };
-        let wrc_active_flag = run_world_rc && (!is_sub_camera || self.wrc_ready);
-        let wrc_flags = (if wrc_active_flag { 1u32 } else { 0u32 })
-            | (if prev_atlas_valid { 2u32 } else { 0u32 })
-            | 4u32 // bit2 = 2x2 half-res G-buffer probe marking stride
-            | (if force_reset_now { 8u32 } else { 0u32 })
-            | (if !wrc_update_active { 16u32 } else { 0u32 })
-            | (if gi_light_changed { 32u32 } else { 0u32 }); // bit5 = instant response on dynamic lighting change
-
-        let wrc_u = WorldRcUniform {
-            clip_bounds: effective_clip_bounds,
-            clip_origin: effective_clip_origin,
-            prev_clip_bounds,
-            ray_t_min: wrc_clip.ray_t_min,
-            ray_t_max: wrc_clip.ray_t_max,
-            screen_meta: [render_w, render_h, max_probes_per_frame, wrc_flags],
-            trace_meta: [
-                self.wrc_frame_tick,
-                self.shadow_bvh.bvh_node_count,
-                WRC_MAX_PROBES,
-                WRC_RAYS_PER_PROBE,
-            ],
-            trace_params: [
-                settings.splat_scale.max(0.2),
-                settings.lighting.surfel_gi_intensity,
-                0.85, // Calibrated C0 Cauchy fill scale (avoids short-range grazing over-occlusion)
-                wrc_clip.far_field_t_max,
-            ],
-        };
-        queue.write_buffer(&self.res.world_rc.u_buf, 0, bytemuck::bytes_of(&wrc_u));
-
-        // Upload top 16 importance-sorted Punctual + top 16 importance-sorted Area lights into
-        // `wrc_direct_lights_u` (4/12 Uniform, 0 extra SB!) so scenes with >16 lights never drop nearby bright lights.
-        let mut wrc_lights_u = WrcDirectLightsUniform::default();
-        let c0_b = effective_clip_bounds[0];
-        let c0_center = glam::Vec3::new(
-            c0_b[0] + 0.5 * c0_b[3],
-            c0_b[1] + 0.5 * c0_b[3],
-            c0_b[2] + 0.5 * c0_b[3],
-        );
-        let total_local = (prepared.uniform.gi_flags[2] as usize).min(prepared.gpu_lights.len());
-        let local_cnt = total_local.min(WRC_MAX_DIRECT_LOCAL_LIGHTS);
-        if total_local <= WRC_MAX_DIRECT_LOCAL_LIGHTS {
-            for (i, l) in prepared.gpu_lights.iter().take(local_cnt).enumerate() {
-                wrc_lights_u.local_lights[i] = *l;
-            }
-        } else {
-            let mut scored: Vec<(usize, f32)> = prepared
-                .gpu_lights
-                .iter()
-                .take(total_local)
-                .enumerate()
-                .map(|(idx, l)| {
-                    let pos = glam::Vec3::new(l.pos_inv_radius[0], l.pos_inv_radius[1], l.pos_inv_radius[2]);
-                    let inv_r = l.pos_inv_radius[3].max(0.0);
-                    let lum = 0.2126 * l.color_intensity[0]
-                        + 0.7152 * l.color_intensity[1]
-                        + 0.0722 * l.color_intensity[2];
-                    let power = (lum * l.color_intensity[3]).max(0.0);
-                    let dist_sq = pos.distance_squared(c0_center);
-                    let range_w = if inv_r > 0.0 {
-                        1.0 / (1.0 + dist_sq * inv_r * inv_r * 4.0)
-                    } else {
-                        0.0
-                    };
-                    (idx, power * range_w)
-                })
-                .collect();
-            scored.select_nth_unstable_by(local_cnt - 1, |a, b| b.1.total_cmp(&a.1));
-            scored.truncate(local_cnt);
-            scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-            for (i, (idx, _)) in scored.into_iter().enumerate() {
-                wrc_lights_u.local_lights[i] = prepared.gpu_lights[idx];
-            }
-        }
-        let total_area = (prepared.uniform.shadow_flags[3] as usize).min(prepared.gpu_area_lights.len());
-        let area_cnt = total_area.min(WRC_MAX_DIRECT_AREA_LIGHTS);
-        if total_area <= WRC_MAX_DIRECT_AREA_LIGHTS {
-            for (i, al) in prepared.gpu_area_lights.iter().take(area_cnt).enumerate() {
-                wrc_lights_u.area_lights[i] = *al;
-            }
-        } else {
-            let mut scored: Vec<(usize, f32)> = prepared
-                .gpu_area_lights
-                .iter()
-                .take(total_area)
-                .enumerate()
-                .map(|(idx, al)| {
-                    let pos = glam::Vec3::new(al.pos_inv_radius[0], al.pos_inv_radius[1], al.pos_inv_radius[2]);
-                    let inv_r = al.pos_inv_radius[3].max(0.0);
-                    let lum = 0.2126 * al.color_intensity[0]
-                        + 0.7152 * al.color_intensity[1]
-                        + 0.0722 * al.color_intensity[2];
-                    let eff_area = (4.0 * al.right_half_w[3] * al.up_half_h[3]).max(0.05);
-                    let power = (lum * al.color_intensity[3] * eff_area).max(0.0);
-                    let dist_sq = pos.distance_squared(c0_center);
-                    let range_w = if inv_r > 0.0 {
-                        1.0 / (1.0 + dist_sq * inv_r * inv_r * 4.0)
-                    } else {
-                        0.0
-                    };
-                    (idx, power * range_w)
-                })
-                .collect();
-            scored.select_nth_unstable_by(area_cnt - 1, |a, b| b.1.total_cmp(&a.1));
-            scored.truncate(area_cnt);
-            scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-            for (i, (idx, _)) in scored.into_iter().enumerate() {
-                wrc_lights_u.area_lights[i] = prepared.gpu_area_lights[idx];
-            }
-        }
-        wrc_lights_u.counts = [local_cnt as u32, area_cnt as u32, 0, 0];
-        queue.write_buffer(&self.res.world_rc.lights_u_buf, 0, bytemuck::bytes_of(&wrc_lights_u));
-
-        let wrc_ping = self.wrc_ping;
-        if run_world_rc {
-            self.prev_far_rc_bounds = far_rc_bounds;
-            if wrc_update_active {
-                self.wrc_ping = !self.wrc_ping;
-                self.prev_wrc_clip_bounds = wrc_clip.clip_bounds;
-                self.prev_wrc_clip_origin = wrc_clip.clip_origin;
-                self.wrc_ready = true;
-                self.wrc_force_reset = false;
-                self.wrc_frame_tick = self.wrc_frame_tick.wrapping_add(1).max(1);
-            }
-        }
-
-        // Phase 4: Dirty-cached 32^3 Color LUT, Exposure, Bloom & FinalComposite uniforms
+        // Phase 4: Dirty-cached 32^3 Color LUT, Per-View Exposure, Bloom & FinalComposite uniforms
         let lut_u = CombineLutUniform::from_settings_with_ext(&settings.color, self.ext_lut_active);
         let lut_sig = lut_u.signature() ^ self.ext_lut_rev.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let lut_dirty = (compare_active
@@ -7876,9 +8327,15 @@ impl SplatRenderer {
         }
         self.last_lut_pass_ran = lut_dirty;
 
-        let dt = (elapsed_time - self.last_elapsed_time).clamp(1.0 / 120.0, 0.1);
-        let reset_exp = frame_idx == 0;
-        self.last_elapsed_time = elapsed_time;
+        let dt = world_snap
+            .as_ref()
+            .map(|s| s.dt)
+            .unwrap_or_else(|| (elapsed_time - self.last_elapsed_time).clamp(1.0 / 120.0, 0.1));
+        if !world_pre_stepped {
+            self.last_elapsed_time = elapsed_time;
+        }
+        let reset_exp = view.exposure_needs_reset || frame_idx == 0;
+        view.exposure_needs_reset = false;
         let exp_u = ExposureUniform::from_settings(&settings.post, dt, reset_exp);
         queue.write_buffer(&self.res.exposure_buf, 0, bytemuck::bytes_of(&exp_u));
 
@@ -7887,6 +8344,7 @@ impl SplatRenderer {
             && settings.post.bloom_intensity > 1e-4)
             || settings.debug_view == DebugView::Bloom;
         self.last_bloom_active = bloom_active;
+        view.last_bloom_active = bloom_active;
         self.last_bloom_space = settings.post.bloom_space;
 
         let fft_n = settings.post.bloom_fft_size.dim();
@@ -7927,7 +8385,11 @@ impl SplatRenderer {
         self.last_bloom_kernel_pass_ran = bloom_kernel_dirty;
 
         // Smolder Volume Pool sync, Phase 3 4-Moment MBOIT Shadow Slot Allocation, Phase 4 VolFog & Track B VolSplats
-        let vol_changed = self.vol_pool.sync_volumes(device, queue, &self.scene_volumes);
+        let vol_changed = if world_pre_stepped {
+            false
+        } else {
+            self.vol_pool.sync_volumes(device, queue, &self.scene_volumes)
+        };
         let vol_show_on =
             settings.debug_config.show_flags.volumetrics || settings.debug_view.is_volume_debug();
         let fog_active = settings.volumetric_fog.enabled && vol_show_on;
@@ -7974,7 +8436,6 @@ impl SplatRenderer {
         } else {
             (Vec::new(), 0, 0)
         };
-        // Back-patch O(1) `vol_shadow_slot` index into each local `GpuLight` BEFORE uploading `lights_buf`!
         for (slot_idx, sl) in vol_shadow_slots.iter().enumerate() {
             let light_idx = sl.meta[0] as usize;
             if sl.meta[2] != 0 && light_idx < (prepared.uniform.gi_flags[2] as usize) && slot_idx < 15 {
@@ -8000,90 +8461,99 @@ impl SplatRenderer {
                 [px, py, pw, ph]
             })
             .collect();
-        // If user views VolumeShadows and Volumetric Gaussian shadows are active, run volume_raymarch debug resolve!
         let volumes_active = volumes_active
             || (settings.debug_view == DebugView::VolumeShadows && !vol_shadow_slots.is_empty());
 
-        // Phase 5: Real-Time GPU 3D Fluid/Smoke Simulation & MLS-MPM Particle Volume Injection
-        let mut sim_slots = [FluidSimSlotGpu::default(); MAX_SIM_SLOTS];
+        // Phase 5: 3D Fluid/Smoke Simulation dispatch (only inline on legacy single-view path;
+        // multi-view path already executed 1x in `prepare_world_producers` and shares `sim_output_available`!)
         let mut sim_fluid_active = false;
         let mut sim_mpm_active = false;
         let sim_in_ping = self.vol_sim_ping;
         let mut sim_after_fluid_ping = sim_in_ping;
         let mut sim_final_ping = sim_in_ping;
         let mut sim_needs_clear = false;
-
-        if settings.volume.enabled && self.vol_pool.volume_count > 0 {
-            let mut sim_forces: Vec<FluidForceGpu> = self
-                .scene_volumes
-                .forces
-                .iter()
-                .copied()
-                .map(FluidForceGpu::from)
-                .collect();
-            sim_forces.extend(self.pending_fluid_impulses.drain(..));
-            let force_count = sim_forces.len().min(crate::volume_sim::MAX_SIM_FORCES) as u32;
-
-            for v in &self.scene_volumes.volumes {
-                if v.source_kind != VOL_SOURCE_DYNAMIC_SIM {
-                    continue;
-                }
-                let slot = (v.shape_or_sim_slot as usize).min(MAX_SIM_SLOTS - 1);
-                let det = v.model.determinant();
-                let inv = if det.abs() > 1e-8 {
-                    v.model.inverse()
-                } else {
-                    glam::Mat4::IDENTITY
-                };
-                let mode = if v.is_mpm_inject {
-                    sim_mpm_active = true;
-                    SIM_SLOT_MPM_INJECT
-                } else {
-                    sim_fluid_active = true;
-                    SIM_SLOT_FLUID
-                };
-                let meta_z = if v.is_mpm_inject {
-                    pool.splat_count
-                } else {
-                    force_count
-                };
-                sim_slots[slot] = FluidSimSlotGpu {
-                    local_to_world: v.model.to_cols_array_2d(),
-                    world_to_local: inv.to_cols_array_2d(),
-                    params_a: [
-                        dt.clamp(1.0 / 120.0, 1.0 / 24.0),
-                        v.sim_buoyancy,
-                        v.sim_vorticity,
-                        v.sim_dissipation,
-                    ],
-                    params_b: [
-                        v.sim_fuel_rate,
-                        v.sim_emitter_radius,
-                        v.mpm_splat_radius,
-                        v.mpm_inject_density,
-                    ],
-                    meta: [slot as u32, mode, meta_z, self.vol_sim_step],
-                };
-            }
-
-            if sim_fluid_active || sim_mpm_active {
-                self.res.vol_sim.upload_state(queue, &sim_slots, &sim_forces);
-                sim_needs_clear = self.vol_sim_needs_clear;
-                self.vol_sim_needs_clear = false;
-                self.vol_sim_step = self.vol_sim_step.wrapping_add(1);
-                if sim_fluid_active {
-                    sim_after_fluid_ping = !sim_in_ping;
-                }
-                sim_final_ping = if sim_mpm_active && pool.splat_count > 0 {
-                    !sim_after_fluid_ping
-                } else {
-                    sim_after_fluid_ping
-                };
-                self.vol_sim_ping = sim_final_ping;
-            }
+        let (sim_output_available, sim_read_ping) = if let Some(ref snap) = world_snap {
+            (snap.sim_output_available, snap.sim_read_ping)
         } else {
-            self.pending_fluid_impulses.clear();
-        }
+            let mut sim_slots = [FluidSimSlotGpu::default(); MAX_SIM_SLOTS];
+            if settings.volume.enabled && self.vol_pool.volume_count > 0 {
+                let mut sim_forces: Vec<FluidForceGpu> = self
+                    .scene_volumes
+                    .forces
+                    .iter()
+                    .copied()
+                    .map(FluidForceGpu::from)
+                    .collect();
+                sim_forces.extend(self.pending_fluid_impulses.drain(..));
+                let force_count = sim_forces.len().min(crate::volume_sim::MAX_SIM_FORCES) as u32;
+
+                for v in &self.scene_volumes.volumes {
+                    if v.source_kind != VOL_SOURCE_DYNAMIC_SIM {
+                        continue;
+                    }
+                    let slot = (v.shape_or_sim_slot as usize).min(MAX_SIM_SLOTS - 1);
+                    let det = v.model.determinant();
+                    let inv = if det.abs() > 1e-8 {
+                        v.model.inverse()
+                    } else {
+                        glam::Mat4::IDENTITY
+                    };
+                    let mode = if v.is_mpm_inject {
+                        sim_mpm_active = true;
+                        SIM_SLOT_MPM_INJECT
+                    } else {
+                        sim_fluid_active = true;
+                        SIM_SLOT_FLUID
+                    };
+                    let meta_z = if v.is_mpm_inject {
+                        pool.splat_count
+                    } else {
+                        force_count
+                    };
+                    sim_slots[slot] = FluidSimSlotGpu {
+                        local_to_world: v.model.to_cols_array_2d(),
+                        world_to_local: inv.to_cols_array_2d(),
+                        params_a: [
+                            dt.clamp(1.0 / 120.0, 1.0 / 24.0),
+                            v.sim_buoyancy,
+                            v.sim_vorticity,
+                            v.sim_dissipation,
+                        ],
+                        params_b: [
+                            v.sim_fuel_rate,
+                            v.sim_emitter_radius,
+                            v.mpm_splat_radius,
+                            v.mpm_inject_density,
+                        ],
+                        meta: [slot as u32, mode, meta_z, self.vol_sim_step],
+                    };
+                }
+
+                if sim_fluid_active || sim_mpm_active {
+                    self.res.vol_sim.upload_state(queue, &sim_slots, &sim_forces);
+                    sim_needs_clear = self.vol_sim_needs_clear;
+                    self.vol_sim_needs_clear = false;
+                    self.vol_sim_step = self.vol_sim_step.wrapping_add(1);
+                    if sim_fluid_active {
+                        sim_after_fluid_ping = !sim_in_ping;
+                    }
+                    sim_final_ping = if sim_mpm_active && pool.splat_count > 0 {
+                        !sim_after_fluid_ping
+                    } else {
+                        sim_after_fluid_ping
+                    };
+                    self.vol_sim_ping = sim_final_ping;
+                    self.vol_sim_has_output = true;
+                }
+            } else {
+                self.pending_fluid_impulses.clear();
+                self.vol_sim_has_output = false;
+            }
+            (
+                sim_fluid_active || sim_mpm_active || (self.vol_sim_has_output && settings.volume.enabled && self.vol_pool.volume_count > 0),
+                self.vol_sim_ping,
+            )
+        };
         let _ = SIM_SLOT_INACTIVE;
 
         let vol_shadow_slot_count = vol_shadow_slots.len() as u32;
@@ -8157,25 +8627,25 @@ impl SplatRenderer {
             queue.write_buffer(&self.res.volfog_buf, 0, bytemuck::bytes_of(&fog_u));
         }
 
-        let painterly_hist_valid = if settings.pipeline_mode
-            == StylizationPipelineMode::PainterlyImpasto
-        {
+        let painterly_hist_valid = if is_sub_camera {
+            false
+        } else if settings.pipeline_mode == StylizationPipelineMode::PainterlyImpasto {
             if settings.painterly.history_enabled {
-                let needs_new = self
+                let needs_new = view
                     .painterly_history
                     .as_ref()
                     .is_none_or(|p| p.width != vw || p.height != vh);
                 if needs_new {
-                    self.painterly_history = Some(PainterlyHistoryPair::create(device, vw, vh));
+                    view.painterly_history = Some(PainterlyHistoryPair::create(device, vw, vh));
                 }
-                self.painterly_history.as_ref().is_some_and(|p| p.valid)
+                view.painterly_history.as_ref().is_some_and(|p| p.valid)
             } else {
-                self.painterly_history = None;
+                view.painterly_history = None;
                 false
             }
         } else {
             if !settings.painterly.history_enabled {
-                self.painterly_history = None;
+                view.painterly_history = None;
             }
             false
         };
@@ -8242,17 +8712,23 @@ impl SplatRenderer {
             bloom_active,
             frame_idx,
         );
+        view.last_composite_uniform = Some(export_comp_u);
         queue.write_buffer(
             &self.res.export_composite_buf,
             0,
             bytemuck::bytes_of(&export_comp_u),
         );
 
-        self.frame_counter = self.frame_counter.wrapping_add(1);
+        if !world_pre_stepped {
+            self.frame_counter = self.frame_counter.wrapping_add(1);
+        }
 
         let cpu_draw_count = match settings.sort_mode {
             SortMode::GpuRadix => {
-                self.last_visible_estimate = pool.splat_count;
+                view.last_visible_estimate = pool.splat_count;
+                if viewport_id == ViewportId::Primary {
+                    self.last_visible_estimate = pool.splat_count;
+                }
                 None
             }
             SortMode::CpuCounting => {
@@ -8287,7 +8763,10 @@ impl SplatRenderer {
                         bytemuck::cast_slice(slice),
                     );
                 }
-                self.last_visible_estimate = visible;
+                view.last_visible_estimate = visible;
+                if viewport_id == ViewportId::Primary {
+                    self.last_visible_estimate = visible;
+                }
                 Some((op_vis, vol_vis))
             }
         };
@@ -8327,6 +8806,8 @@ impl SplatRenderer {
         } else {
             0
         };
+
+        view.last_used_world_frame = cur_world_seq;
 
         FramePrep {
             cpu_draw_count,
@@ -8368,6 +8849,8 @@ impl SplatRenderer {
             sim_in_ping,
             sim_after_fluid_ping,
             sim_final_ping,
+            sim_output_available,
+            sim_read_ping,
             vol_splats_active,
             vol_splat_blend,
             vol_splat_ranges,
@@ -8422,7 +8905,8 @@ impl SplatRenderer {
         compact_32b_active: bool,
         opaque_earlyz_active: bool,
         cluster_cull_active: bool,
-        custom_ctx: Option<(&'a CustomRenderGraphRuntime, &'a DynamicTexturePool)>,
+        extract_gbuffer: bool,
+        custom_ctx: Option<(&'a CustomRenderGraphRuntime, &'a DynamicTexturePool, ViewportId)>,
     ) -> (SceneGBuffer, ImportedSplatPoolBuffers) {
         let pool_gen = pool.generation;
         let ids = &res.ids;
@@ -8587,13 +9071,15 @@ impl SplatRenderer {
         };
         graph.blackboard_mut().insert(gbuf);
 
-        // Extract G-Buffer planes needed for post-frame 1x1 GPU picking, export_png, & multi-view diagnostics
-        graph.extract_texture(gbuf.albedo, ExtractionSlot::GBufAlbedo);
-        graph.extract_texture(gbuf.normal, ExtractionSlot::GBufNormal);
-        graph.extract_texture(gbuf.depth, ExtractionSlot::GBufDepth);
-        graph.extract_texture(gbuf.pbr, ExtractionSlot::GBufPbr);
-        graph.extract_texture(gbuf.mat_kind, ExtractionSlot::GBufMatKind);
-        graph.extract_texture(gbuf.instance_id, ExtractionSlot::GBufInstance);
+        // Extract G-Buffer planes ONLY when requested by this viewport's `ExtractPolicy`
+        if extract_gbuffer {
+            graph.extract_texture(gbuf.albedo, ExtractionSlot::GBufAlbedo);
+            graph.extract_texture(gbuf.normal, ExtractionSlot::GBufNormal);
+            graph.extract_texture(gbuf.depth, ExtractionSlot::GBufDepth);
+            graph.extract_texture(gbuf.pbr, ExtractionSlot::GBufPbr);
+            graph.extract_texture(gbuf.mat_kind, ExtractionSlot::GBufMatKind);
+            graph.extract_texture(gbuf.instance_id, ExtractionSlot::GBufInstance);
+        }
 
         let splat_count = pool.splat_count;
         let padded_count = pool.sort_slot_count();
@@ -8620,7 +9106,7 @@ impl SplatRenderer {
             None
         };
 
-        if let Some((cg, dyn_tex)) = custom_ctx {
+        if let Some((cg, dyn_tex, viewport_id)) = custom_ctx {
             if cg.has_enabled_hook(CustomRenderHook::PreSplatCompute) {
                 let mut slots = HookTexSlots {
                     active_splats: Some(imported.active_splats),
@@ -8629,6 +9115,7 @@ impl SplatRenderer {
                 };
                 cg.inject_hook_passes(
                     graph,
+                    viewport_id,
                     CustomRenderHook::PreSplatCompute,
                     &mut slots,
                     &res.cam_buf,
@@ -10064,6 +10551,7 @@ impl SplatRenderer {
                 )
             };
         let sbvh = shadows.shadow_bvh;
+        let sbvh_view = shadows.shadow_view;
         let bvh_nodes_rg = graph.import_buffer(
             "shadow_bvh_nodes",
             &sbvh.bvh_nodes_buf,
@@ -10091,37 +10579,54 @@ impl SplatRenderer {
         let rt_dir_shadow_rg = graph.import_texture(
             "rt_dir_shadow_map",
             ExternalTexture::view_only(
-                sbvh.active_dir_shadow_view(),
-                sbvh.active_dir_shadow_pid(),
-                sbvh.half_w,
-                sbvh.half_h,
+                sbvh_view.active_dir_shadow_view(),
+                sbvh_view.active_dir_shadow_pid(),
+                sbvh_view.half_w,
+                sbvh_view.half_h,
                 wgpu::TextureFormat::Rgba16Float,
             )
-            .with_generation(sbvh.target_gen),
+            .with_generation(sbvh_view.target_gen),
         );
         let ml = shadows.megalights;
-        let ml_diff_rg = graph.import_texture(
-            "megalights_diff_out",
-            ExternalTexture::view_only(
-                &ml.diff_out_view,
-                ml.diff_out_pid,
-                ml.half_w,
-                ml.half_h,
-                wgpu::TextureFormat::Rgba16Float,
+        let ml_view_opt = shadows.megalights_view;
+        let (ml_diff_rg, ml_spec_rg) = if let Some(ml_v) = ml_view_opt {
+            (
+                graph.import_texture(
+                    "megalights_diff_out",
+                    ExternalTexture::view_only(
+                        &ml_v.diff_out_view,
+                        ml_v.diff_out_pid,
+                        ml_v.half_w,
+                        ml_v.half_h,
+                        wgpu::TextureFormat::Rgba16Float,
+                    )
+                    .with_generation(ml_v.target_gen),
+                ),
+                graph.import_texture(
+                    "megalights_spec_out",
+                    ExternalTexture::view_only(
+                        &ml_v.spec_out_view,
+                        ml_v.spec_out_pid,
+                        ml_v.half_w,
+                        ml_v.half_h,
+                        wgpu::TextureFormat::Rgba16Float,
+                    )
+                    .with_generation(ml_v.target_gen),
+                ),
             )
-            .with_generation(ml.target_gen),
-        );
-        let ml_spec_rg = graph.import_texture(
-            "megalights_spec_out",
-            ExternalTexture::view_only(
-                &ml.spec_out_view,
-                ml.spec_out_pid,
-                ml.half_w,
-                ml.half_h,
-                wgpu::TextureFormat::Rgba16Float,
-            )
-            .with_generation(ml.target_gen),
-        );
+        } else {
+            let z = graph.import_texture(
+                "megalights_zero_fallback",
+                ExternalTexture::view_only(
+                    &res.zero_rgba16f_view,
+                    res.ids.zero_rgba16f_tex,
+                    1,
+                    1,
+                    wgpu::TextureFormat::Rgba16Float,
+                ),
+            );
+            (z, z)
+        };
 
         let (
             wrc_clipmap_sh_prev_view,
@@ -10752,6 +11257,23 @@ impl SplatRenderer {
             }
 
             Some(if prep.sim_final_ping { scalar_b_rg } else { scalar_a_rg })
+        } else if prep.sim_output_available {
+            // World producer already stepped DynamicVolumePool once this frame: import the latest scalar output read-only!
+            let (read_view, read_pid) = if prep.sim_read_ping {
+                (&res.vol_sim.scalar_b_view, res.ids.vol_sim_scalar_b)
+            } else {
+                (&res.vol_sim.scalar_a_view, res.ids.vol_sim_scalar_a)
+            };
+            Some(graph.import_texture(
+                "smolder_sim_scalar_readonly",
+                ExternalTexture::view_only(
+                    read_view,
+                    read_pid,
+                    SIM_GRID_DIM,
+                    SIM_GRID_DIM,
+                    wgpu::TextureFormat::Rgba16Float,
+                ),
+            ))
         } else {
             None
         };
@@ -11069,9 +11591,9 @@ impl SplatRenderer {
                 let cur_slot = prep.rt_dir_cur_slot;
                 let prev_slot = prep.rt_dir_prev_slot;
                 let is_crisp = prep.rt_dir_is_crisp;
-                let half_w = sbvh.half_w;
-                let half_h = sbvh.half_h;
-                let tgen = sbvh.target_gen;
+                let half_w = sbvh_view.half_w;
+                let half_h = sbvh_view.half_h;
+                let tgen = sbvh_view.target_gen;
                 graph.add_pass(
                     "rt_dir_shadow_pass",
                     RgPassFlags::NONE,
@@ -11093,7 +11615,7 @@ impl SplatRenderer {
                         let wg_x = half_w.div_ceil(8).max(1);
                         let wg_y = half_h.div_ceil(8).max(1);
 
-                        // 1. Half-resolution 8-Splat Cluster-BVH Ray-Gaussian trace -> `sbvh.raw_view`
+                        // 1. Half-resolution 8-Splat Cluster-BVH Ray-Gaussian trace -> `sbvh_view.raw_view`
                         let trace_keys = [
                             PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                             PhysicalBindingKey::buffer(sbvh.bvh_nodes_pid, 2001),
@@ -11108,7 +11630,7 @@ impl SplatRenderer {
                             ctx.resources.tex_binding_key(gbuf.albedo),
                             ctx.resources.tex_binding_key(gbuf.depth),
                             PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
-                            PhysicalBindingKey::texture(sbvh.output_pid, tgen.wrapping_mul(16) + 1),
+                            PhysicalBindingKey::texture(sbvh_view.output_pid, tgen.wrapping_mul(16) + 1),
                         ];
                         let trace_bg = ctx.bind_cache.get_or_create(
                             sbvh.trace_layout_key,
@@ -11131,7 +11653,7 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.albedo)) },
                                         wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                         wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&res.blue_noise_view) },
-                                        wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&sbvh.raw_view) },
+                                        wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&sbvh_view.raw_view) },
                                     ],
                                 })
                             },
@@ -11157,21 +11679,21 @@ impl SplatRenderer {
                                 entries: &[
                                     wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
                                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src_view) },
-                                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&sbvh.hist_view[prev_slot]) },
-                                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&sbvh.geom_view[prev_slot]) },
+                                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&sbvh_view.hist_view[prev_slot]) },
+                                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&sbvh_view.geom_view[prev_slot]) },
                                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
                                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
                                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.instance_id)) },
                                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(dst_view) },
-                                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&sbvh.geom_view[cur_slot]) },
+                                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&sbvh_view.geom_view[cur_slot]) },
                                 ],
                             })
                         };
 
                         let base_tag = tgen.wrapping_mul(32) + (cur_slot as u64) * 8;
                         let temp_keys = [
-                            PhysicalBindingKey::texture(sbvh.output_pid, base_tag + 0),
+                            PhysicalBindingKey::texture(sbvh_view.output_pid, base_tag + 0),
                             ctx.resources.tex_binding_key(gbuf.depth),
                             ctx.resources.tex_binding_key(gbuf.normal),
                             ctx.resources.tex_binding_key(gbuf.velocity),
@@ -11184,8 +11706,8 @@ impl SplatRenderer {
                                 make_denoise_bg(
                                     "rt_dir_shadow_temporal_bg",
                                     &sbvh.rt_u_buf,
-                                    &sbvh.raw_view,
-                                    &sbvh.hist_view[cur_slot],
+                                    &sbvh_view.raw_view,
+                                    &sbvh_view.hist_view[cur_slot],
                                 )
                             },
                         );
@@ -11202,14 +11724,14 @@ impl SplatRenderer {
                         // 3. Penumbra-aware À-Trous spatial wavelet filter (1 passthrough in crisp, 3 passes in soft).
                         // Pure temporal history stays untouched in `hist[cur_slot]`; final output always lands in `atrous_tmp_view`.
                         let atrous_specs: [(&wgpu::Buffer, &wgpu::TextureView, &wgpu::TextureView, u64); 3] = [
-                            (&sbvh.atrous_u_bufs[0], &sbvh.hist_view[cur_slot], &sbvh.atrous_tmp_view, 1),
-                            (&sbvh.atrous_u_bufs[1], &sbvh.atrous_tmp_view, &sbvh.raw_view, 2),
-                            (&sbvh.atrous_u_bufs[2], &sbvh.raw_view, &sbvh.atrous_tmp_view, 3),
+                            (&sbvh.atrous_u_bufs[0], &sbvh_view.hist_view[cur_slot], &sbvh_view.atrous_tmp_view, 1),
+                            (&sbvh.atrous_u_bufs[1], &sbvh_view.atrous_tmp_view, &sbvh_view.raw_view, 2),
+                            (&sbvh.atrous_u_bufs[2], &sbvh_view.raw_view, &sbvh_view.atrous_tmp_view, 3),
                         ];
                         let num_atrous = if is_crisp { 1usize } else { 3usize };
                         for &(u_buf, src_v, dst_v, sub_tag) in &atrous_specs[..num_atrous] {
                             let a_keys = [
-                                PhysicalBindingKey::texture(sbvh.output_pid, base_tag + sub_tag),
+                                PhysicalBindingKey::texture(sbvh_view.output_pid, base_tag + sub_tag),
                                 ctx.resources.tex_binding_key(gbuf.depth),
                                 ctx.resources.tex_binding_key(gbuf.normal),
                                 ctx.resources.tex_binding_key(gbuf.velocity),
@@ -11235,14 +11757,14 @@ impl SplatRenderer {
 
         // ─── Pass 3G: UE5 MegaLights Unified Punctual (Point/Spot) + Area (Rect/Disk/Tube) Compute Pipeline ─
         if prep.run_megalights {
-            if let Some(imp) = imported {
+            if let (Some(imp), Some(ml_v)) = (imported, ml_view_opt) {
                 let cur_slot = prep.ml_cur_slot;
                 let prev_slot = prep.ml_prev_slot;
                 let is_crisp = prep.ml_is_crisp;
-                let half_w = ml.half_w;
-                let half_h = ml.half_h;
-                let tgen = ml.target_gen;
-                let sgen = ml.light_samples_gen;
+                let half_w = ml_v.half_w;
+                let half_h = ml_v.half_h;
+                let tgen = ml_v.target_gen;
+                let sgen = ml_v.light_samples_gen;
                 graph.add_pass(
                     "megalights_pass",
                     RgPassFlags::NONE,
@@ -11275,7 +11797,7 @@ impl SplatRenderer {
                         let slot_tag = tgen.wrapping_mul(32) + (cur_slot as u64) * 8;
 
                         // 1. `cs_megalights_sample`: Froxel RIS + GuideByHistory -> `light_samples_buf` + `reservoirs_buf[cur_slot]`
-                        let rgen = ml.reservoirs_gen;
+                        let rgen = ml_v.reservoirs_gen;
                         let sample_keys = [
                             PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                             PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
@@ -11284,15 +11806,15 @@ impl SplatRenderer {
                             PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
                             ctx.resources.buf_binding_key(cluster_counts),
                             ctx.resources.buf_binding_key(cluster_indices),
-                            PhysicalBindingKey::buffer(ml.light_samples_pid, sgen),
+                            PhysicalBindingKey::buffer(ml_v.light_samples_pid, sgen),
                             ctx.resources.tex_binding_key(gbuf.depth),
                             ctx.resources.tex_binding_key(gbuf.normal),
                             ctx.resources.tex_binding_key(gbuf.albedo),
                             ctx.resources.tex_binding_key(gbuf.pbr),
-                            PhysicalBindingKey::texture(ml.diff_out_pid, slot_tag + 1),
+                            PhysicalBindingKey::texture(ml_v.diff_out_pid, slot_tag + 1),
                             PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
                             ctx.resources.tex_binding_key(gbuf.velocity),
-                            PhysicalBindingKey::buffer(ml.reservoirs_pid, rgen * 4 + cur_slot as u64),
+                            PhysicalBindingKey::buffer(ml_v.reservoirs_pid, rgen * 4 + cur_slot as u64),
                         ];
                         let sample_bg = ctx.bind_cache.get_or_create(
                             ml.sample_layout_key,
@@ -11309,15 +11831,15 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 4, resource: res.area_lights_buf.as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 5, resource: ctx.resources.buffer(cluster_counts).as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 6, resource: ctx.resources.buffer(cluster_indices).as_entire_binding() },
-                                        wgpu::BindGroupEntry { binding: 7, resource: ml.light_samples_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 7, resource: ml_v.light_samples_buf.as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                         wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
                                         wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.albedo)) },
                                         wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
-                                        wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&ml.guide_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&ml_v.guide_view[prev_slot]) },
                                         wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&res.blue_noise_view) },
                                         wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
-                                        wgpu::BindGroupEntry { binding: 15, resource: ml.reservoirs_buf[cur_slot].as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 15, resource: ml_v.reservoirs_buf[cur_slot].as_entire_binding() },
                                     ],
                                 })
                             },
@@ -11333,20 +11855,20 @@ impl SplatRenderer {
                         }
 
                         // 1B. P2 ReSTIR DI Temporal + 1-Pass Spatial Reservoir Reuse (upgrades slot 0 for multi-light pixels)
-                        if ml.restir_enabled {
+                        if ml_v.restir_enabled {
                             let restir_t_keys = [
                                 PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                                 PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
                                 PhysicalBindingKey::buffer(ml.u_pid, 0),
                                 PhysicalBindingKey::buffer(res.ids.lights_buf, 0),
                                 PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
-                                PhysicalBindingKey::buffer(ml.reservoirs_pid, rgen * 16 + (cur_slot as u64) * 2),
-                                PhysicalBindingKey::buffer(ml.light_samples_pid, sgen),
+                                PhysicalBindingKey::buffer(ml_v.reservoirs_pid, rgen * 16 + (cur_slot as u64) * 2),
+                                PhysicalBindingKey::buffer(ml_v.light_samples_pid, sgen),
                                 ctx.resources.tex_binding_key(gbuf.depth),
                                 ctx.resources.tex_binding_key(gbuf.normal),
                                 ctx.resources.tex_binding_key(gbuf.pbr),
                                 ctx.resources.tex_binding_key(gbuf.velocity),
-                                PhysicalBindingKey::texture(ml.diff_out_pid, slot_tag + 2),
+                                PhysicalBindingKey::texture(ml_v.diff_out_pid, slot_tag + 2),
                                 PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
                             ];
                             let restir_t_bg = ctx.bind_cache.get_or_create(
@@ -11362,15 +11884,15 @@ impl SplatRenderer {
                                             wgpu::BindGroupEntry { binding: 2, resource: ml.ml_u_buf.as_entire_binding() },
                                             wgpu::BindGroupEntry { binding: 3, resource: res.lights_buf.as_entire_binding() },
                                             wgpu::BindGroupEntry { binding: 4, resource: res.area_lights_buf.as_entire_binding() },
-                                            wgpu::BindGroupEntry { binding: 5, resource: ml.reservoirs_buf[cur_slot].as_entire_binding() },
-                                            wgpu::BindGroupEntry { binding: 6, resource: ml.reservoirs_buf[prev_slot].as_entire_binding() },
-                                            wgpu::BindGroupEntry { binding: 7, resource: ml.reservoirs_tmp_buf.as_entire_binding() },
-                                            wgpu::BindGroupEntry { binding: 8, resource: ml.light_samples_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 5, resource: ml_v.reservoirs_buf[cur_slot].as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 6, resource: ml_v.reservoirs_buf[prev_slot].as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 7, resource: ml_v.reservoirs_tmp_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 8, resource: ml_v.light_samples_buf.as_entire_binding() },
                                             wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                             wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
                                             wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
                                             wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
-                                            wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&ml.geom_view[prev_slot]) },
+                                            wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&ml_v.geom_view[prev_slot]) },
                                             wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&res.blue_noise_view) },
                                         ],
                                     })
@@ -11382,13 +11904,13 @@ impl SplatRenderer {
                                 PhysicalBindingKey::buffer(ml.u_pid, 0),
                                 PhysicalBindingKey::buffer(res.ids.lights_buf, 0),
                                 PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
-                                PhysicalBindingKey::buffer(ml.reservoirs_pid, rgen * 16 + (cur_slot as u64) * 2 + 1),
-                                PhysicalBindingKey::buffer(ml.light_samples_pid, sgen),
+                                PhysicalBindingKey::buffer(ml_v.reservoirs_pid, rgen * 16 + (cur_slot as u64) * 2 + 1),
+                                PhysicalBindingKey::buffer(ml_v.light_samples_pid, sgen),
                                 ctx.resources.tex_binding_key(gbuf.depth),
                                 ctx.resources.tex_binding_key(gbuf.normal),
                                 ctx.resources.tex_binding_key(gbuf.pbr),
                                 ctx.resources.tex_binding_key(gbuf.velocity),
-                                PhysicalBindingKey::texture(ml.diff_out_pid, slot_tag + 2),
+                                PhysicalBindingKey::texture(ml_v.diff_out_pid, slot_tag + 2),
                                 PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
                             ];
                             let restir_s_bg = ctx.bind_cache.get_or_create(
@@ -11404,15 +11926,15 @@ impl SplatRenderer {
                                             wgpu::BindGroupEntry { binding: 2, resource: ml.ml_u_buf.as_entire_binding() },
                                             wgpu::BindGroupEntry { binding: 3, resource: res.lights_buf.as_entire_binding() },
                                             wgpu::BindGroupEntry { binding: 4, resource: res.area_lights_buf.as_entire_binding() },
-                                            wgpu::BindGroupEntry { binding: 5, resource: ml.reservoirs_tmp_buf.as_entire_binding() },
-                                            wgpu::BindGroupEntry { binding: 6, resource: ml.reservoirs_buf[prev_slot].as_entire_binding() },
-                                            wgpu::BindGroupEntry { binding: 7, resource: ml.reservoirs_buf[cur_slot].as_entire_binding() },
-                                            wgpu::BindGroupEntry { binding: 8, resource: ml.light_samples_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 5, resource: ml_v.reservoirs_tmp_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 6, resource: ml_v.reservoirs_buf[prev_slot].as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 7, resource: ml_v.reservoirs_buf[cur_slot].as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 8, resource: ml_v.light_samples_buf.as_entire_binding() },
                                             wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                             wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
                                             wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
                                             wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
-                                            wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&ml.geom_view[prev_slot]) },
+                                            wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&ml_v.geom_view[prev_slot]) },
                                             wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&res.blue_noise_view) },
                                         ],
                                     })
@@ -11448,7 +11970,7 @@ impl SplatRenderer {
                             ctx.resources.buf_binding_key(sub_perm_rg),
                             ctx.resources.buf_binding_key(imp.active_splats),
                             ctx.resources.buf_binding_key(imp.instances),
-                            PhysicalBindingKey::buffer(ml.light_samples_pid, sgen),
+                            PhysicalBindingKey::buffer(ml_v.light_samples_pid, sgen),
                             ctx.resources.tex_binding_key(gbuf.depth),
                             ctx.resources.tex_binding_key(gbuf.normal),
                         ];
@@ -11468,7 +11990,7 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 5, resource: ctx.resources.buffer(sub_perm_rg).as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 6, resource: ctx.resources.buffer(imp.active_splats).as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 7, resource: ctx.resources.buffer(imp.instances).as_entire_binding() },
-                                        wgpu::BindGroupEntry { binding: 8, resource: ml.light_samples_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 8, resource: ml_v.light_samples_buf.as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                         wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
                                     ],
@@ -11495,7 +12017,7 @@ impl SplatRenderer {
                             ctx.resources.buf_binding_key(materials_buf),
                             PhysicalBindingKey::buffer(res.ids.lights_buf, 0),
                             PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
-                            PhysicalBindingKey::buffer(ml.light_samples_pid, sgen),
+                            PhysicalBindingKey::buffer(ml_v.light_samples_pid, sgen),
                             ctx.resources.buf_binding_key(vol_shadow_slots_rg),
                         ];
                         let shade_bg0 = ctx.bind_cache.get_or_create(
@@ -11514,7 +12036,7 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 5, resource: ctx.resources.buffer(materials_buf).as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 6, resource: res.lights_buf.as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 7, resource: res.area_lights_buf.as_entire_binding() },
-                                        wgpu::BindGroupEntry { binding: 8, resource: ml.light_samples_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 8, resource: ml_v.light_samples_buf.as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 9, resource: ctx.resources.buffer(vol_shadow_slots_rg).as_entire_binding() },
                                     ],
                                 })
@@ -11530,7 +12052,7 @@ impl SplatRenderer {
                             PhysicalBindingKey::texture(res.light_tex_array.array_view_id(), 0),
                             ctx.resources.tex_binding_key(vol_shadow_m0_rg),
                             ctx.resources.tex_binding_key(vol_shadow_m14_rg),
-                            PhysicalBindingKey::texture(ml.diff_out_pid, slot_tag + 2),
+                            PhysicalBindingKey::texture(ml_v.diff_out_pid, slot_tag + 2),
                             PhysicalBindingKey::sampler(res.ids.linear_sampler),
                             ctx.resources.tex_binding_key(gbuf.velocity),
                         ];
@@ -11551,11 +12073,11 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(res.light_tex_array.array_view()) },
                                         wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(vol_shadow_m0_rg)) },
                                         wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(vol_shadow_m14_rg)) },
-                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&ml.guide_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&ml_v.guide_view[prev_slot]) },
                                         wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&res.linear_sampler) },
-                                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&ml.diff_raw_view) },
-                                        wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&ml.spec_raw_view) },
-                                        wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&ml.guide_view[cur_slot]) },
+                                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&ml_v.diff_raw_view) },
+                                        wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&ml_v.spec_raw_view) },
+                                        wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&ml_v.guide_view[cur_slot]) },
                                         wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
                                     ],
                                 })
@@ -11586,22 +12108,22 @@ impl SplatRenderer {
                                     wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
                                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src_d) },
                                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(src_s) },
-                                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&ml.diff_hist_view[prev_slot]) },
-                                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&ml.spec_hist_view[prev_slot]) },
-                                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&ml.geom_view[prev_slot]) },
+                                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&ml_v.diff_hist_view[prev_slot]) },
+                                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&ml_v.spec_hist_view[prev_slot]) },
+                                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&ml_v.geom_view[prev_slot]) },
                                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
                                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
                                     wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.instance_id)) },
                                     wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(dst_d) },
                                     wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(dst_s) },
-                                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&ml.geom_view[cur_slot]) },
+                                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&ml_v.geom_view[cur_slot]) },
                                 ],
                             })
                         };
 
                         let temp_keys = [
-                            PhysicalBindingKey::texture(ml.diff_out_pid, slot_tag + 3),
+                            PhysicalBindingKey::texture(ml_v.diff_out_pid, slot_tag + 3),
                             ctx.resources.tex_binding_key(gbuf.depth),
                             ctx.resources.tex_binding_key(gbuf.normal),
                             ctx.resources.tex_binding_key(gbuf.velocity),
@@ -11614,10 +12136,10 @@ impl SplatRenderer {
                                 make_ml_denoise_bg(
                                     "megalights_temporal_bg",
                                     &ml.ml_u_buf,
-                                    &ml.diff_raw_view,
-                                    &ml.spec_raw_view,
-                                    &ml.diff_hist_view[cur_slot],
-                                    &ml.spec_hist_view[cur_slot],
+                                    &ml_v.diff_raw_view,
+                                    &ml_v.spec_raw_view,
+                                    &ml_v.diff_hist_view[cur_slot],
+                                    &ml_v.spec_hist_view[cur_slot],
                                 )
                             },
                         );
@@ -11634,14 +12156,14 @@ impl SplatRenderer {
                         // 5. À-Trous spatial wavelet filter (1 passthrough in crisp, 3 passes in soft);
                         // pure temporal history remains untouched in `hist[cur_slot]`; output always in `diff_out_view`/`spec_out_view`.
                         let atrous_specs: [(&wgpu::Buffer, &wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, u64); 3] = [
-                            (&ml.atrous_u_bufs[0], &ml.diff_hist_view[cur_slot], &ml.spec_hist_view[cur_slot], &ml.diff_out_view, &ml.spec_out_view, 4),
-                            (&ml.atrous_u_bufs[1], &ml.diff_out_view, &ml.spec_out_view, &ml.diff_raw_view, &ml.spec_raw_view, 5),
-                            (&ml.atrous_u_bufs[2], &ml.diff_raw_view, &ml.spec_raw_view, &ml.diff_out_view, &ml.spec_out_view, 6),
+                            (&ml.atrous_u_bufs[0], &ml_v.diff_hist_view[cur_slot], &ml_v.spec_hist_view[cur_slot], &ml_v.diff_out_view, &ml_v.spec_out_view, 4),
+                            (&ml.atrous_u_bufs[1], &ml_v.diff_out_view, &ml_v.spec_out_view, &ml_v.diff_raw_view, &ml_v.spec_raw_view, 5),
+                            (&ml.atrous_u_bufs[2], &ml_v.diff_raw_view, &ml_v.spec_raw_view, &ml_v.diff_out_view, &ml_v.spec_out_view, 6),
                         ];
                         let num_atrous = if is_crisp { 1usize } else { 3usize };
                         for &(u_buf, sd, ss, dd, ds, sub_tag) in &atrous_specs[..num_atrous] {
                             let a_keys = [
-                                PhysicalBindingKey::texture(ml.diff_out_pid, slot_tag + sub_tag),
+                                PhysicalBindingKey::texture(ml_v.diff_out_pid, slot_tag + sub_tag),
                                 ctx.resources.tex_binding_key(gbuf.depth),
                                 ctx.resources.tex_binding_key(gbuf.normal),
                                 ctx.resources.tex_binding_key(gbuf.velocity),
@@ -11846,12 +12368,13 @@ impl SplatRenderer {
         }
 
         // ─── Pass 4B-WRC: Option 2B Phase 3 — 4-Level Sparse Rolling Clipmap + Zero-`raw_splats` `BucketSurfel8B` Probe Trace ─
+        // Only register the writer pass when `wrc_update_active == true` (no no-op storage writer on read-only/frozen views!).
         if prep.run_world_rc
+            && prep.wrc_update_active
             && let Some(imp) = imported
         {
                 let rw = prep.render_w;
                 let rh = prep.render_h;
-                let wrc_update_active = prep.wrc_update_active;
                 graph.add_pass(
                     "world_rc_pass",
                     RgPassFlags::NONE,
@@ -11866,9 +12389,6 @@ impl SplatRenderer {
                             .storage_tex_write(wrc_clipmap_sh_active_rg);
                     },
                     move |ctx| {
-                        if !wrc_update_active {
-                            return;
-                        }
 
                         // 1. Toroidal out-of-bounds scroll eviction (+ force reset / high-water LRU)
                         {
@@ -12051,24 +12571,38 @@ impl SplatRenderer {
 
         // ─── Pass 4B-RT: P2 Cluster-BVH 1-spp Glossy Ray-Gaussian Reflections + Spatiotemporal Denoiser ─
         let rt_glossy_sys = shadows.rt_glossy;
-        let rt_glossy_out_rg = graph.import_texture(
-            "rt_glossy_out",
-            ExternalTexture::view_only(
-                rt_glossy_sys.active_view(),
-                rt_glossy_sys.output_pid,
-                rt_glossy_sys.half_w,
-                rt_glossy_sys.half_h,
-                wgpu::TextureFormat::Rgba16Float,
+        let rt_glossy_view_opt = shadows.rt_glossy_view;
+        let rt_glossy_out_rg = if let Some(rtg_v) = rt_glossy_view_opt {
+            graph.import_texture(
+                "rt_glossy_out",
+                ExternalTexture::view_only(
+                    rtg_v.active_view(),
+                    rtg_v.output_pid,
+                    rtg_v.half_w,
+                    rtg_v.half_h,
+                    wgpu::TextureFormat::Rgba16Float,
+                )
+                .with_generation(rtg_v.target_gen),
             )
-            .with_generation(rt_glossy_sys.target_gen),
-        );
+        } else {
+            graph.import_texture(
+                "rt_glossy_zero_fallback",
+                ExternalTexture::view_only(
+                    &res.zero_rgba16f_view,
+                    res.ids.zero_rgba16f_tex,
+                    1,
+                    1,
+                    wgpu::TextureFormat::Rgba16Float,
+                ),
+            )
+        };
         if prep.run_rt_glossy {
-            if let Some(imp) = imported {
+            if let (Some(imp), Some(rtg_v)) = (imported, rt_glossy_view_opt) {
                 let sbvh = shadows.shadow_bvh;
                 let cur_slot = prep.rt_glossy_cur_slot;
                 let prev_slot = prep.rt_glossy_prev_slot;
-                let rt_hw = rt_glossy_sys.half_w;
-                let rt_hh = rt_glossy_sys.half_h;
+                let rt_hw = rtg_v.half_w;
+                let rt_hh = rtg_v.half_h;
                 graph.add_pass(
                     "rt_glossy_reflections_pass",
                     RgPassFlags::NONE,
@@ -12111,7 +12645,7 @@ impl SplatRenderer {
                             ctx.resources.tex_binding_key(wrc_clipmap_sh_active_rg),
                             PhysicalBindingKey::texture(res.ids.env_pmrem_tex, res.env_ibl.generation()),
                             PhysicalBindingKey::sampler(res.ids.linear_sampler),
-                            PhysicalBindingKey::texture(rt_glossy_sys.output_pid, rt_glossy_sys.target_gen + 1000),
+                            PhysicalBindingKey::texture(rtg_v.output_pid, rtg_v.target_gen + 1000),
                             PhysicalBindingKey::buffer(res.world_rc.u_pid, 0),
                             ctx.resources.buf_binding_key(sub_surfel_cards_rg),
                             PhysicalBindingKey::buffer(res.world_rc.lights_u_pid, 0),
@@ -12141,7 +12675,7 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(wrc_clipmap_sh_active_rg)) },
                                         wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(res.env_ibl.view()) },
                                         wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::Sampler(&res.linear_sampler) },
-                                        wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.raw_view) },
+                                        wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&rtg_v.raw_view) },
                                         wgpu::BindGroupEntry { binding: 18, resource: res.world_rc.u_buf.as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 19, resource: ctx.resources.buffer(sub_surfel_cards_rg).as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 20, resource: res.world_rc.lights_u_buf.as_entire_binding() },
@@ -12164,7 +12698,7 @@ impl SplatRenderer {
                             PhysicalBindingKey::buffer(rt_glossy_sys.u_pid, 0),
                             PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                             PhysicalBindingKey::buffer(res.ids.temporal_buf, 0),
-                            PhysicalBindingKey::texture(rt_glossy_sys.output_pid, rt_glossy_sys.target_gen * 16 + (cur_slot as u64) * 2 + 1),
+                            PhysicalBindingKey::texture(rtg_v.output_pid, rtg_v.target_gen * 16 + (cur_slot as u64) * 2 + 1),
                             ctx.resources.tex_binding_key(gbuf.depth),
                             ctx.resources.tex_binding_key(gbuf.normal),
                             ctx.resources.tex_binding_key(gbuf.pbr),
@@ -12181,15 +12715,15 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 0, resource: rt_glossy_sys.glossy_u_buf.as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 1, resource: res.cam_buf.as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 2, resource: res.temporal_buf.as_entire_binding() },
-                                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.raw_view) },
-                                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.hist_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&rtg_v.raw_view) },
+                                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&rtg_v.hist_view[prev_slot]) },
                                         wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                         wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
                                         wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
                                         wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
-                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.geom_view[prev_slot]) },
-                                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.hist_view[cur_slot]) },
-                                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.geom_view[cur_slot]) },
+                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&rtg_v.geom_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&rtg_v.hist_view[cur_slot]) },
+                                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&rtg_v.geom_view[cur_slot]) },
                                     ],
                                 })
                             },
@@ -12209,7 +12743,7 @@ impl SplatRenderer {
                             PhysicalBindingKey::buffer(rt_glossy_sys.u_pid, 1),
                             PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                             PhysicalBindingKey::buffer(res.ids.temporal_buf, 0),
-                            PhysicalBindingKey::texture(rt_glossy_sys.output_pid, rt_glossy_sys.target_gen * 16 + (cur_slot as u64) * 2 + 5),
+                            PhysicalBindingKey::texture(rtg_v.output_pid, rtg_v.target_gen * 16 + (cur_slot as u64) * 2 + 5),
                             ctx.resources.tex_binding_key(gbuf.depth),
                             ctx.resources.tex_binding_key(gbuf.normal),
                             ctx.resources.tex_binding_key(gbuf.pbr),
@@ -12226,15 +12760,15 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 0, resource: rt_glossy_sys.atrous_u_bufs[0].as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 1, resource: res.cam_buf.as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 2, resource: res.temporal_buf.as_entire_binding() },
-                                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.hist_view[cur_slot]) },
-                                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.hist_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&rtg_v.hist_view[cur_slot]) },
+                                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&rtg_v.hist_view[prev_slot]) },
                                         wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                         wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
                                         wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
                                         wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
-                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.geom_view[prev_slot]) },
-                                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.atrous_tmp_view) },
-                                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.raw_view) },
+                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&rtg_v.geom_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&rtg_v.atrous_tmp_view) },
+                                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&rtg_v.raw_view) },
                                     ],
                                 })
                             },
@@ -12243,7 +12777,7 @@ impl SplatRenderer {
                             PhysicalBindingKey::buffer(rt_glossy_sys.u_pid, 2),
                             PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                             PhysicalBindingKey::buffer(res.ids.temporal_buf, 0),
-                            PhysicalBindingKey::texture(rt_glossy_sys.output_pid, rt_glossy_sys.target_gen * 16 + (cur_slot as u64) * 2 + 9),
+                            PhysicalBindingKey::texture(rtg_v.output_pid, rtg_v.target_gen * 16 + (cur_slot as u64) * 2 + 9),
                             ctx.resources.tex_binding_key(gbuf.depth),
                             ctx.resources.tex_binding_key(gbuf.normal),
                             ctx.resources.tex_binding_key(gbuf.pbr),
@@ -12260,15 +12794,15 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 0, resource: rt_glossy_sys.atrous_u_bufs[1].as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 1, resource: res.cam_buf.as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 2, resource: res.temporal_buf.as_entire_binding() },
-                                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.atrous_tmp_view) },
-                                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.hist_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&rtg_v.atrous_tmp_view) },
+                                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&rtg_v.hist_view[prev_slot]) },
                                         wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                         wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
                                         wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
                                         wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
-                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.geom_view[prev_slot]) },
-                                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.out_view) },
-                                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&rt_glossy_sys.raw_view) },
+                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&rtg_v.geom_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&rtg_v.out_view) },
+                                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&rtg_v.raw_view) },
                                     ],
                                 })
                             },
@@ -13962,6 +14496,8 @@ impl SplatRenderer {
         bloom_kernel: BloomKernelGpuRefs<'a>,
         painterly_history: Option<PainterlyHistoryGpuRefs<'a>>,
         temporal_history: Option<TemporalHistoryGpuRefs<'a>>,
+        exposure_state_buf: &'a wgpu::Buffer,
+        exposure_state_pid: PhysicalId,
         graph: &mut RenderGraphBuilder<'a>,
         gbuf: SceneGBuffer,
         lighting: Phase3LightingOutputs,
@@ -13974,7 +14510,7 @@ impl SplatRenderer {
         debug_view: DebugView,
         use_export_pipeline: bool,
         allow_extract: bool,
-        custom_ctx: Option<(&'a CustomRenderGraphRuntime, &'a DynamicTexturePool)>,
+        custom_ctx: Option<(&'a CustomRenderGraphRuntime, &'a DynamicTexturePool, ViewportId)>,
     ) {
         let compare_active = prep.compare_mode != DebugCompareMode::Single;
         let run_final_chain = compare_active
@@ -14364,7 +14900,7 @@ impl SplatRenderer {
                     virtual_h,
                 );
             }
-            if let Some((cg, dyn_tex)) = custom_ctx {
+            if let Some((cg, dyn_tex, viewport_id)) = custom_ctx {
                 if cg.has_enabled_hook(CustomRenderHook::BeforeBloom) {
                     let mut slots = HookTexSlots {
                         scene_hdr: Some(scene_hdr),
@@ -14379,6 +14915,7 @@ impl SplatRenderer {
                     };
                     cg.inject_hook_passes(
                         graph,
+                        viewport_id,
                         CustomRenderHook::BeforeBloom,
                         &mut slots,
                         &res.cam_buf,
@@ -14406,8 +14943,8 @@ impl SplatRenderer {
             );
             let exposure_state_rg = graph.import_buffer(
                 "exposure_state_storage",
-                &res.exposure_state_buf,
-                res.ids.exposure_state_buf,
+                exposure_state_buf,
+                exposure_state_pid,
                 0,
             );
 
@@ -15750,7 +16287,7 @@ impl SplatRenderer {
                         },
                         move |ctx| {
                             let (atlas_view, atlas_id, atlas_gen) = custom_ctx
-                                .and_then(|(_, d)| {
+                                .and_then(|(_, d, _)| {
                                     if atlas_slot.is_empty() {
                                         d.white_fallback()
                                     } else {
@@ -16388,7 +16925,7 @@ impl SplatRenderer {
                 let mut bloom_pyramid = bloom_pyramid_pre
                     .unwrap_or_else(|| add_fft_bloom(graph, stylized_virtual));
 
-                if let Some((cg, dyn_tex)) = custom_ctx {
+                if let Some((cg, dyn_tex, viewport_id)) = custom_ctx {
                     for hook in [CustomRenderHook::AfterStylize, CustomRenderHook::AfterBloom] {
                         if cg.has_enabled_hook(hook) {
                             let mut slots = HookTexSlots {
@@ -16406,6 +16943,7 @@ impl SplatRenderer {
                             };
                             cg.inject_hook_passes(
                                 graph,
+                                viewport_id,
                                 hook,
                                 &mut slots,
                                 &res.cam_buf,
@@ -16440,7 +16978,7 @@ impl SplatRenderer {
                 let bloom_active = prep.bloom_active;
                 let after_final_active = !compare_active
                     && custom_ctx
-                        .is_some_and(|(cg, _)| cg.has_enabled_hook(CustomRenderHook::AfterFinalComposite));
+                        .is_some_and(|(cg, _, _)| cg.has_enabled_hook(CustomRenderHook::AfterFinalComposite));
                 let final_out_fmt = if use_export_pipeline {
                     wgpu::TextureFormat::Rgba8UnormSrgb
                 } else {
@@ -16843,21 +17381,46 @@ impl SplatRenderer {
             }
     }
 
-    /// Encode full RenderGraph frame (Project -> Sort -> 7-RT G-Buffer -> Phase 3 Shadows/Froxel/Hi-Z/SurfelGI/AO/DirectPBR/GI+SSR -> Resolve).
+    /// Encode a single viewport frame into `desc.output_view` using its isolated `ViewportRenderState`.
+    ///
+    /// When `world_snap` is `Some`, shared world producers (BVH build + 1x 3D fluid/MPM sim) are
+    /// assumed to have already run via `prepare_world_producers`. When `None` (single-view legacy
+    /// callers such as `encode_frame`), those passes run inline inside this viewport's RenderGraph.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_frame(
+    pub fn encode_viewport_frame(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        output_view: &wgpu::TextureView,
+        desc: &ViewportRenderDesc<'_>,
+        mut world_snap: Option<&mut WorldFrameSnapshot>,
         pool: &GpuSplatPool,
         cpu_splats_for_cpu_sort: &[SplatGpu],
         camera: &OrbitCamera,
         settings: &RenderSettings,
         elapsed_time: f32,
     ) {
+        let is_sub_camera = matches!(desc.id, ViewportId::SubCamera(_));
+        let upscale = if is_sub_camera {
+            1
+        } else {
+            settings.effective_pixel_scale()
+        };
+        let mut view = self.views.remove(&desc.id).unwrap_or_else(|| {
+            ViewportRenderState::new(
+                device,
+                (desc.output_w / upscale).max(32),
+                (desc.output_h / upscale).max(32),
+                self.world_frame_seq,
+            )
+        });
+        view.ensure_virtual_size(desc.output_w, desc.output_h, upscale);
+        view.extracted.clear();
+
         let prep = self.prepare_frame_inputs(
+            desc.id,
+            &mut view,
+            world_snap.as_deref_mut(),
             device,
             queue,
             pool,
@@ -16865,15 +17428,24 @@ impl SplatRenderer {
             camera,
             settings,
             elapsed_time,
-            settings.pixel_scale,
-            false,
+            upscale,
+            desc.is_gi_anchor,
+            desc.allow_cluster_cull,
+            desc.allow_custom_hooks,
+            is_sub_camera,
             false,
         );
-        self.encode_pending_rtt_ui(device, queue, encoder);
-        self.encode_dirty_light_textures(device, encoder);
+        if world_snap.is_none() {
+            if !is_sub_camera {
+                self.encode_pending_rtt_ui(device, queue, encoder);
+            }
+            self.encode_dirty_light_textures(device, encoder);
+        }
 
-        let vw = self.virtual_w;
-        let vh = self.virtual_h;
+        let vw = view.virtual_w;
+        let vh = view.virtual_h;
+        let out_w_live = desc.output_w.max(1);
+        let out_h_live = desc.output_h.max(1);
         let res = &self.res;
         let dyn_tex = &self.dynamic_textures;
         let custom_graphs = &self.custom_graphs;
@@ -16881,22 +17453,26 @@ impl SplatRenderer {
         let cpu_gen = self.cpu_sort_staging_gen;
         let shadows = ShadowMapBundle {
             shadow_bvh: &self.shadow_bvh,
+            shadow_view: &view.shadow_view,
             megalights: &self.megalights,
+            megalights_view: view.megalights_view.as_ref(),
             rt_glossy: &self.rt_glossy,
+            rt_glossy_view: view.rt_glossy_view.as_ref(),
         };
         let wrc_targets = &self.wrc_targets;
         let vol_pool = &self.vol_pool;
+        let custom_ctx = desc
+            .allow_custom_hooks
+            .then_some((custom_graphs, dyn_tex, desc.id));
 
         let mut graph = RenderGraphBuilder::new();
-        let out_w_live = vw * settings.pixel_scale.max(1);
-        let out_h_live = vh * settings.pixel_scale.max(1);
         graph.blackboard_mut().insert(FrameResolutionConfig {
-            shadow_res: shadows.shadow_bvh.half_w,
+            shadow_res: shadows.shadow_view.half_w,
             virtual_w: vw,
             virtual_h: vh,
             output_w: out_w_live,
             output_h: out_h_live,
-            pixel_scale: settings.pixel_scale.max(1),
+            pixel_scale: upscale,
         });
 
         let (mut gbuf, imported) = Self::build_geometry_passes(
@@ -16913,9 +17489,11 @@ impl SplatRenderer {
             prep.compact_32b_active,
             prep.opaque_earlyz_active,
             prep.cluster_cull_active,
-            Some((custom_graphs, dyn_tex)),
+            desc.extract_policy.extract_gbuffer(),
+            custom_ctx,
         );
-        if custom_graphs.has_enabled_hook(CustomRenderHook::AfterGeometry) {
+        if desc.allow_custom_hooks && custom_graphs.has_enabled_hook(CustomRenderHook::AfterGeometry)
+        {
             let mut gbuf_slots = HookTexSlots {
                 gbuf_albedo: Some(gbuf.albedo),
                 gbuf_normal: Some(gbuf.normal),
@@ -16928,6 +17506,7 @@ impl SplatRenderer {
             };
             custom_graphs.inject_hook_passes(
                 &mut graph,
+                desc.id,
                 CustomRenderHook::AfterGeometry,
                 &mut gbuf_slots,
                 &res.cam_buf,
@@ -16961,10 +17540,11 @@ impl SplatRenderer {
             prep.render_w,
             prep.render_h,
             settings.debug_view,
-            true,
+            desc.extract_policy.extract_debug_sheets(),
             Some(dyn_tex),
         );
-        if custom_graphs.has_enabled_hook(CustomRenderHook::AfterLighting) {
+        if desc.allow_custom_hooks && custom_graphs.has_enabled_hook(CustomRenderHook::AfterLighting)
+        {
             let mut light_slots = HookTexSlots {
                 scene_hdr: Some(lighting.scene_hdr),
                 gbuf_albedo: Some(gbuf.albedo),
@@ -16978,6 +17558,7 @@ impl SplatRenderer {
             };
             custom_graphs.inject_hook_passes(
                 &mut graph,
+                desc.id,
                 CustomRenderHook::AfterLighting,
                 &mut light_slots,
                 &res.cam_buf,
@@ -16996,12 +17577,13 @@ impl SplatRenderer {
         let output_tex = graph.import_texture(
             "frame_output_view",
             ExternalTexture::view_only(
-                output_view,
-                res.ids.output_view,
-                vw * settings.pixel_scale.max(1),
-                vh * settings.pixel_scale.max(1),
-                res.output_format,
-            ),
+                desc.output_view,
+                view.output_pid,
+                out_w_live,
+                out_h_live,
+                desc.output_format,
+            )
+            .with_generation(desc.target_generation),
         );
         let bloom_kernel_refs = BloomKernelGpuRefs {
             src_buf: &self.bloom_kernel_src_buf,
@@ -17010,31 +17592,39 @@ impl SplatRenderer {
             freq_gen: self.bloom_kernel_freq_gen,
             energy_buf: &self.bloom_kernel_energy_buf,
         };
-        let painterly_hist_refs = self
-            .painterly_history
-            .as_ref()
-            .filter(|_| {
-                settings.pipeline_mode == StylizationPipelineMode::PainterlyImpasto
-                    && settings.painterly.history_enabled
-                    && settings.debug_view == DebugView::Final
+        let painterly_hist_refs = (!is_sub_camera)
+            .then(|| {
+                view.painterly_history
+                    .as_ref()
+                    .filter(|_| {
+                        settings.pipeline_mode == StylizationPipelineMode::PainterlyImpasto
+                            && settings.painterly.history_enabled
+                            && settings.debug_view == DebugView::Final
+                    })
+                    .map(|p| p.gpu_refs())
             })
-            .map(|p| p.gpu_refs());
-        let temporal_hist_refs = self
-            .temporal_history
-            .as_ref()
-            .filter(|_| {
-                matches!(
-                    prep.upscaler_mode,
-                    UpscalerMode::Taa | UpscalerMode::Fsr2Temporal
-                ) && settings.debug_view == DebugView::Final
-                    && prep.compare_mode == DebugCompareMode::Single
+            .flatten();
+        let temporal_hist_refs = (!is_sub_camera)
+            .then(|| {
+                view.temporal_history
+                    .as_ref()
+                    .filter(|_| {
+                        matches!(
+                            prep.upscaler_mode,
+                            UpscalerMode::Taa | UpscalerMode::Fsr2Temporal
+                        ) && settings.debug_view == DebugView::Final
+                            && prep.compare_mode == DebugCompareMode::Single
+                    })
+                    .map(|h| h.gpu_refs())
             })
-            .map(|h| h.gpu_refs());
+            .flatten();
         Self::build_resolve_pass(
             res,
             bloom_kernel_refs,
             painterly_hist_refs,
             temporal_hist_refs,
+            &view.exposure_state_buf,
+            view.exposure_state_pid,
             &mut graph,
             gbuf,
             lighting,
@@ -17045,61 +17635,167 @@ impl SplatRenderer {
             vw,
             vh,
             settings.debug_view,
-            false,
-            true,
-            Some((custom_graphs, dyn_tex)),
+            desc.use_export_pipeline,
+            desc.extract_policy.extract_debug_sheets(),
+            custom_ctx,
         );
 
-        self.res.gpu_profiler.mark_submitted();
-        self.res.gpu_profiler.begin_frame(device, queue);
+        if desc.profile_gpu {
+            self.res.gpu_profiler.mark_submitted();
+            self.res.gpu_profiler.begin_frame(device, queue);
+        }
         let exec = graph.execute(
             device,
             queue,
             encoder,
-            &mut self.rg_pool,
-            &mut self.bind_cache,
-            &mut self.extracted,
+            &mut view.rg_pool,
+            &mut view.bind_cache,
+            &mut view.extracted,
         );
-        self.res.gpu_profiler.end_frame(encoder);
+        if desc.profile_gpu {
+            self.res.gpu_profiler.end_frame(encoder);
+        }
         if prep.cluster_cull_active {
             self.res.cluster_culler.finish_frame();
         }
-        self.last_graph_stats = exec.graph_stats;
-        self.last_pool_stats = exec.pool_stats;
-        if settings.pipeline_mode == StylizationPipelineMode::PainterlyImpasto
-            && settings.painterly.history_enabled
-            && settings.debug_view == DebugView::Final
-        {
-            if let Some(ref mut p) = self.painterly_history {
-                p.advance();
-            }
+        view.last_graph_stats = exec.graph_stats;
+        view.last_pool_stats = exec.pool_stats;
+        if desc.extract_policy.extract_gbuffer() {
+            view.extracted_scene_epoch = desc.scene_epoch;
+            view.extracted_entity_ids = self.last_instance_entity_ids.clone();
         }
-        if matches!(
-            prep.upscaler_mode,
-            UpscalerMode::Taa | UpscalerMode::Fsr2Temporal
-        ) && settings.debug_view == DebugView::Final
-            && prep.compare_mode == DebugCompareMode::Single
-        {
-            if let Some(ref mut th) = self.temporal_history {
-                th.advance();
+        if !is_sub_camera {
+            if settings.pipeline_mode == StylizationPipelineMode::PainterlyImpasto
+                && settings.painterly.history_enabled
+                && settings.debug_view == DebugView::Final
+            {
+                if let Some(ref mut p) = view.painterly_history {
+                    p.advance();
+                }
             }
+            if matches!(
+                prep.upscaler_mode,
+                UpscalerMode::Taa | UpscalerMode::Fsr2Temporal
+            ) && settings.debug_view == DebugView::Final
+                && prep.compare_mode == DebugCompareMode::Single
+            {
+                if let Some(ref mut th) = view.temporal_history {
+                    th.advance();
+                }
+            }
+            view.temporal_frame_idx = view.temporal_frame_idx.wrapping_add(1);
         }
-        self.temporal_frame_idx = self.temporal_frame_idx.wrapping_add(1);
-        pool.encode_snapshot_prev_instances(encoder);
 
-        if !self.pending_ui_verts.is_empty() && !self.pending_ui_indices.is_empty() {
-            self.ui_overlay_live.render(
-                device,
-                queue,
-                encoder,
-                output_view,
-                &self.pending_ui_verts,
-                &self.pending_ui_indices,
-            );
+        if desc.render_ui_overlay
+            && !view.pending_ui.vertices.is_empty()
+            && !view.pending_ui.indices.is_empty()
+        {
+            if desc.use_export_pipeline {
+                self.ui_overlay_export.render(
+                    device,
+                    queue,
+                    encoder,
+                    desc.output_view,
+                    &view.pending_ui.vertices,
+                    &view.pending_ui.indices,
+                );
+            } else {
+                self.ui_overlay_live.render(
+                    device,
+                    queue,
+                    encoder,
+                    desc.output_view,
+                    &view.pending_ui.vertices,
+                    &view.pending_ui.indices,
+                );
+            }
         }
+
+        self.views.insert(desc.id, view);
+    }
+
+    /// Finalize a world frame after all viewports have been encoded.
+    ///
+    /// Snapshots `prev_instances_buf` once per world frame, evicts any non-primary viewport
+    /// that has been idle for strictly more than `VIEWPORT_IDLE_EVICT_FRAMES` (120) world frames,
+    /// and advances `world_frame_seq`.
+    pub fn end_world_frame(&mut self, encoder: &mut wgpu::CommandEncoder, pool: &GpuSplatPool) {
+        pool.encode_snapshot_prev_instances(encoder);
+        let cur_seq = self.world_frame_seq;
+        let mut evicted = Vec::new();
+        self.views.retain(|id, v| {
+            if *id == ViewportId::Primary {
+                return true;
+            }
+            let idle_frames = cur_seq.saturating_sub(v.last_used_world_frame);
+            if idle_frames > VIEWPORT_IDLE_EVICT_FRAMES {
+                evicted.push(*id);
+                false
+            } else {
+                true
+            }
+        });
+        for id in evicted {
+            self.custom_graphs.release_viewport(id);
+            if self.last_cluster_cull_viewport == Some(id) {
+                self.last_cluster_cull_viewport = None;
+            }
+        }
+        self.world_frame_seq = self.world_frame_seq.wrapping_add(1);
+    }
+
+    /// Encode full RenderGraph frame (Project -> Sort -> 7-RT G-Buffer -> Phase 3 Shadows/Froxel/Hi-Z/SurfelGI/AO/DirectPBR/GI+SSR -> Resolve)
+    /// into `ViewportId::Primary`. Preserves single-view caller-owned encoder semantics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        output_view: &wgpu::TextureView,
+        pool: &GpuSplatPool,
+        cpu_splats_for_cpu_sort: &[SplatGpu],
+        camera: &OrbitCamera,
+        settings: &RenderSettings,
+        elapsed_time: f32,
+    ) {
+        let (vw, vh) = self.virtual_size();
+        let scale = settings.effective_pixel_scale();
+        let desc = ViewportRenderDesc {
+            id: ViewportId::Primary,
+            output_view,
+            output_w: vw * scale,
+            output_h: vh * scale,
+            output_format: self.res.output_format,
+            target_generation: 0,
+            is_gi_anchor: true,
+            allow_cluster_cull: true,
+            allow_custom_hooks: true,
+            extract_policy: ExtractPolicy::FullDebugAndCapture,
+            render_ui_overlay: true,
+            use_export_pipeline: false,
+            profile_gpu: true,
+            scene_epoch: 0,
+        };
+        self.encode_viewport_frame(
+            device,
+            queue,
+            encoder,
+            &desc,
+            None,
+            pool,
+            cpu_splats_for_cpu_sort,
+            camera,
+            settings,
+            elapsed_time,
+        );
+        self.end_world_frame(encoder, pool);
     }
 
     /// Render a secondary scene camera directly into a named `DynamicTexturePool` slot (`Rgba8UnormSrgb`).
+    ///
+    /// Uses an isolated `ViewportId::sub_camera(slot)` state so the primary viewport's temporal
+    /// histories, transient pool, and RT5 picking extractions are never polluted.
     #[allow(clippy::too_many_arguments)]
     pub fn render_sub_camera_to_slot(
         &mut self,
@@ -17113,8 +17809,64 @@ impl SplatRenderer {
         settings: &RenderSettings,
         elapsed_time: f32,
     ) {
-        let vw = self.virtual_w;
-        let vh = self.virtual_h;
+        self.render_sub_camera_to_slot_inner(
+            device,
+            queue,
+            encoder,
+            slot,
+            None,
+            pool,
+            cpu_splats_for_cpu_sort,
+            camera,
+            settings,
+            elapsed_time,
+        );
+    }
+
+    /// Multi-viewport variant of `render_sub_camera_to_slot` sharing a pre-stepped `WorldFrameSnapshot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_sub_camera_to_slot_with_world(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: &str,
+        world_snap: &mut WorldFrameSnapshot,
+        pool: &GpuSplatPool,
+        cpu_splats_for_cpu_sort: &[SplatGpu],
+        camera: &OrbitCamera,
+        settings: &RenderSettings,
+        elapsed_time: f32,
+    ) {
+        self.render_sub_camera_to_slot_inner(
+            device,
+            queue,
+            encoder,
+            slot,
+            Some(world_snap),
+            pool,
+            cpu_splats_for_cpu_sort,
+            camera,
+            settings,
+            elapsed_time,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_sub_camera_to_slot_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: &str,
+        world_snap: Option<&mut WorldFrameSnapshot>,
+        pool: &GpuSplatPool,
+        cpu_splats_for_cpu_sort: &[SplatGpu],
+        camera: &OrbitCamera,
+        settings: &RenderSettings,
+        elapsed_time: f32,
+    ) {
+        let (vw, vh) = self.virtual_size();
         if self
             .dynamic_textures
             .ensure_slot(device, slot, vw, vh, DynamicTextureFormat::Rgba8UnormSrgb)
@@ -17122,192 +17874,40 @@ impl SplatRenderer {
         {
             return;
         }
-        let saved_vp = self.prev_view_proj;
-        let saved_eye = self.prev_cam_eye;
-        let saved_fwd = self.prev_cam_forward;
-        let saved_jitter = self.prev_jitter_px;
-        let saved_mode = self.prev_upscaler_mode;
-        let saved_rdims = self.prev_render_dims;
-        let saved_has_prev = self.has_prev_frame;
-        let saved_frame_time = self.prev_frame_time;
-        let saved_wrc_ping = self.wrc_ping;
-        let saved_wrc_ready = self.wrc_ready;
-        let saved_wrc_force_reset = self.wrc_force_reset;
-        let saved_wrc_tick = self.wrc_frame_tick;
-        let saved_prev_wrc_bounds = self.prev_wrc_clip_bounds;
-        let saved_prev_wrc_origin = self.prev_wrc_clip_origin;
-        let saved_prev_far_rc_bounds = self.prev_far_rc_bounds;
-        let saved_gi_static = self.gi_static_frames;
-        let saved_gi_burst = self.gi_burst_frames;
-        let saved_gi_sig = self.last_gi_scene_sig;
-        let saved_gi_light_sig = self.last_gi_light_sig;
-        let saved_gi_pool = self.last_gi_pool_gen;
-        let saved_sbvh_hist = self.shadow_bvh.history_valid;
-        let saved_sbvh_ping = self.shadow_bvh.ping;
-        let saved_sbvh_fc = self.shadow_bvh.frame_counter;
-        let saved_sbvh_sun = self.shadow_bvh.last_sun_dir;
-        let saved_sbvh_params_sig = self.shadow_bvh.last_params_sig;
-        let saved_ml_hist = self.megalights.history_valid;
-        let saved_ml_ping = self.megalights.ping;
-        let saved_ml_fc = self.megalights.frame_counter;
-        let saved_ml_sig = self.megalights.last_light_sig;
-        let saved_rtg_hist = self.rt_glossy.history_valid;
-        let saved_rtg_ping = self.rt_glossy.ping;
-        let saved_rtg_fc = self.rt_glossy.frame_counter;
-        let mut prep = self.prepare_frame_inputs(
+        let (target_view, target_gen) = {
+            let Some(slot_entry) = self.dynamic_textures.get(slot) else {
+                return;
+            };
+            (slot_entry.view.clone(), slot_entry.generation)
+        };
+        let desc = ViewportRenderDesc {
+            id: ViewportId::sub_camera(slot),
+            output_view: &target_view,
+            output_w: vw,
+            output_h: vh,
+            output_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            target_generation: target_gen,
+            is_gi_anchor: false,
+            allow_cluster_cull: false,
+            allow_custom_hooks: false,
+            extract_policy: ExtractPolicy::None,
+            render_ui_overlay: false,
+            use_export_pipeline: true,
+            profile_gpu: false,
+            scene_epoch: 0,
+        };
+        self.encode_viewport_frame(
             device,
             queue,
+            encoder,
+            &desc,
+            world_snap,
             pool,
             cpu_splats_for_cpu_sort,
             camera,
             settings,
             elapsed_time,
-            1,
-            true,
-            false,
         );
-        self.prev_view_proj = saved_vp;
-        self.prev_cam_eye = saved_eye;
-        self.prev_cam_forward = saved_fwd;
-        self.prev_jitter_px = saved_jitter;
-        self.prev_upscaler_mode = saved_mode;
-        self.prev_render_dims = saved_rdims;
-        self.has_prev_frame = saved_has_prev;
-        self.prev_frame_time = saved_frame_time;
-        self.wrc_ping = saved_wrc_ping;
-        self.wrc_ready = saved_wrc_ready;
-        self.wrc_force_reset = saved_wrc_force_reset;
-        self.wrc_frame_tick = saved_wrc_tick;
-        self.prev_wrc_clip_bounds = saved_prev_wrc_bounds;
-        self.prev_wrc_clip_origin = saved_prev_wrc_origin;
-        self.prev_far_rc_bounds = saved_prev_far_rc_bounds;
-        self.gi_static_frames = saved_gi_static;
-        self.gi_burst_frames = saved_gi_burst;
-        self.last_gi_scene_sig = saved_gi_sig;
-        self.last_gi_light_sig = saved_gi_light_sig;
-        self.last_gi_pool_gen = saved_gi_pool;
-        self.shadow_bvh.history_valid = saved_sbvh_hist;
-        self.shadow_bvh.ping = saved_sbvh_ping;
-        self.shadow_bvh.frame_counter = saved_sbvh_fc;
-        self.shadow_bvh.last_sun_dir = saved_sbvh_sun;
-        self.shadow_bvh.last_params_sig = saved_sbvh_params_sig;
-        self.megalights.history_valid = saved_ml_hist;
-        self.megalights.ping = saved_ml_ping;
-        self.megalights.frame_counter = saved_ml_fc;
-        self.megalights.last_light_sig = saved_ml_sig;
-        self.rt_glossy.history_valid = saved_rtg_hist;
-        self.rt_glossy.ping = saved_rtg_ping;
-        self.rt_glossy.frame_counter = saved_rtg_fc;
-        prep.run_world_rc = false;
-        prep.wrc_update_active = false;
-        prep.wrc_ping = saved_wrc_ping;
-        self.encode_dirty_light_textures(device, encoder);
-
-        let res = &self.res;
-        let dyn_tex = &self.dynamic_textures;
-        let Some(slot_entry) = dyn_tex.get(slot) else {
-            return;
-        };
-        let cpu_buf = &self.cpu_sort_staging_buf;
-        let cpu_gen = self.cpu_sort_staging_gen;
-        let shadows = ShadowMapBundle {
-            shadow_bvh: &self.shadow_bvh,
-            megalights: &self.megalights,
-            rt_glossy: &self.rt_glossy,
-        };
-        let wrc_targets = &self.wrc_targets;
-        let vol_pool = &self.vol_pool;
-
-        let mut graph = RenderGraphBuilder::new();
-        graph.blackboard_mut().insert(FrameResolutionConfig {
-            shadow_res: shadows.shadow_bvh.half_w,
-            virtual_w: vw,
-            virtual_h: vh,
-            output_w: vw,
-            output_h: vh,
-            pixel_scale: 1,
-        });
-
-        let (gbuf, imported) = Self::build_geometry_passes(
-            res,
-            cpu_buf,
-            cpu_gen,
-            &mut graph,
-            pool,
-            vw,
-            vh,
-            prep.cpu_draw_count,
-            prep.sh_eval_active,
-            prep.split_shading_normal,
-            prep.compact_32b_active,
-            prep.opaque_earlyz_active,
-            prep.cluster_cull_active,
-            None,
-        );
-        let lighting = Self::build_phase3_lighting_and_gi_passes(
-            res,
-            shadows,
-            wrc_targets,
-            vol_pool,
-            &mut graph,
-            gbuf,
-            Some(imported),
-            imported.materials,
-            &prep,
-            vw,
-            vh,
-            settings.debug_view,
-            false,
-            Some(dyn_tex),
-        );
-        let target_tex = graph.import_texture(
-            "sub_cam_dyn_target",
-            ExternalTexture::view_only(
-                &slot_entry.view,
-                slot_entry.physical_id,
-                vw,
-                vh,
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-            )
-            .with_generation(slot_entry.generation),
-        );
-        let bloom_kernel_refs = BloomKernelGpuRefs {
-            src_buf: &self.bloom_kernel_src_buf,
-            src_gen: self.bloom_kernel_src_gen,
-            freq_buf: &self.bloom_kernel_freq_buf,
-            freq_gen: self.bloom_kernel_freq_gen,
-            energy_buf: &self.bloom_kernel_energy_buf,
-        };
-        Self::build_resolve_pass(
-            res,
-            bloom_kernel_refs,
-            None,
-            None,
-            &mut graph,
-            gbuf,
-            lighting,
-            Some(imported),
-            imported.materials,
-            target_tex,
-            &prep,
-            vw,
-            vh,
-            settings.debug_view,
-            true,
-            false,
-            None,
-        );
-        let _ = graph.execute(
-            device,
-            queue,
-            encoder,
-            &mut self.rg_pool,
-            &mut self.bind_cache,
-            &mut self.extracted,
-        );
-        if prep.cluster_cull_active {
-            self.res.cluster_culler.finish_frame();
-        }
         self.dynamic_textures.mark_content_dirty(slot);
     }
 
@@ -17324,7 +17924,15 @@ impl SplatRenderer {
         elapsed_time: f32,
         upscale: u32,
     ) -> (u32, u32, Vec<u8>) {
+        let mut view = self.views.remove(&ViewportId::Primary).unwrap_or_else(|| {
+            ViewportRenderState::new(device, 320, 180, self.world_frame_seq)
+        });
+        view.extracted.clear();
+
         let prep = self.prepare_frame_inputs(
+            ViewportId::Primary,
+            &mut view,
+            None,
             device,
             queue,
             pool,
@@ -17333,12 +17941,15 @@ impl SplatRenderer {
             settings,
             elapsed_time,
             upscale,
+            true,
+            true,
+            true,
             false,
             true,
         );
 
-        let vw = self.virtual_w;
-        let vh = self.virtual_h;
+        let vw = view.virtual_w;
+        let vh = view.virtual_h;
         let out_w = vw * upscale.max(1);
         let out_h = vh * upscale.max(1);
 
@@ -17354,17 +17965,17 @@ impl SplatRenderer {
         });
         let rb_id = PhysicalId::next();
 
-        let ui_idx_count = if !self.pending_ui_verts.is_empty() && !self.pending_ui_indices.is_empty()
-        {
-            self.ui_overlay_export.upload(
-                device,
-                queue,
-                &self.pending_ui_verts,
-                &self.pending_ui_indices,
-            )
-        } else {
-            0
-        };
+        let ui_idx_count =
+            if !view.pending_ui.vertices.is_empty() && !view.pending_ui.indices.is_empty() {
+                self.ui_overlay_export.upload(
+                    device,
+                    queue,
+                    &view.pending_ui.vertices,
+                    &view.pending_ui.indices,
+                )
+            } else {
+                0
+            };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("rg_frame_to_rgba8_encoder"),
         });
@@ -17379,15 +17990,18 @@ impl SplatRenderer {
         let cpu_gen = self.cpu_sort_staging_gen;
         let shadows = ShadowMapBundle {
             shadow_bvh: &self.shadow_bvh,
+            shadow_view: &view.shadow_view,
             megalights: &self.megalights,
+            megalights_view: view.megalights_view.as_ref(),
             rt_glossy: &self.rt_glossy,
+            rt_glossy_view: view.rt_glossy_view.as_ref(),
         };
         let wrc_targets = &self.wrc_targets;
         let vol_pool = &self.vol_pool;
 
         let mut graph = RenderGraphBuilder::new();
         graph.blackboard_mut().insert(FrameResolutionConfig {
-            shadow_res: shadows.shadow_bvh.half_w,
+            shadow_res: shadows.shadow_view.half_w,
             virtual_w: vw,
             virtual_h: vh,
             output_w: out_w,
@@ -17409,7 +18023,8 @@ impl SplatRenderer {
             prep.compact_32b_active,
             prep.opaque_earlyz_active,
             prep.cluster_cull_active,
-            Some((custom_graphs, dyn_tex)),
+            true,
+            Some((custom_graphs, dyn_tex, ViewportId::Primary)),
         );
         if custom_graphs.has_enabled_hook(CustomRenderHook::AfterGeometry) {
             let mut gbuf_slots = HookTexSlots {
@@ -17424,6 +18039,7 @@ impl SplatRenderer {
             };
             custom_graphs.inject_hook_passes(
                 &mut graph,
+                ViewportId::Primary,
                 CustomRenderHook::AfterGeometry,
                 &mut gbuf_slots,
                 &res.cam_buf,
@@ -17474,6 +18090,7 @@ impl SplatRenderer {
             };
             custom_graphs.inject_hook_passes(
                 &mut graph,
+                ViewportId::Primary,
                 CustomRenderHook::AfterLighting,
                 &mut light_slots,
                 &res.cam_buf,
@@ -17502,7 +18119,7 @@ impl SplatRenderer {
             freq_gen: self.bloom_kernel_freq_gen,
             energy_buf: &self.bloom_kernel_energy_buf,
         };
-        let painterly_hist_refs = self
+        let painterly_hist_refs = view
             .painterly_history
             .as_ref()
             .filter(|_| {
@@ -17511,7 +18128,7 @@ impl SplatRenderer {
                     && settings.debug_view == DebugView::Final
             })
             .map(|p| p.gpu_refs());
-        let temporal_hist_refs = self
+        let temporal_hist_refs = view
             .temporal_history
             .as_ref()
             .filter(|_| {
@@ -17527,6 +18144,8 @@ impl SplatRenderer {
             bloom_kernel_refs,
             painterly_hist_refs,
             temporal_hist_refs,
+            &view.exposure_state_buf,
+            view.exposure_state_pid,
             &mut graph,
             gbuf,
             lighting,
@@ -17539,7 +18158,7 @@ impl SplatRenderer {
             settings.debug_view,
             true,
             true,
-            Some((custom_graphs, dyn_tex)),
+            Some((custom_graphs, dyn_tex, ViewportId::Primary)),
         );
 
         if ui_idx_count > 0 && settings.debug_view == DebugView::Final {
@@ -17596,20 +18215,21 @@ impl SplatRenderer {
             device,
             queue,
             &mut encoder,
-            &mut self.rg_pool,
-            &mut self.bind_cache,
-            &mut self.extracted,
+            &mut view.rg_pool,
+            &mut view.bind_cache,
+            &mut view.extracted,
         );
         if prep.cluster_cull_active {
             self.res.cluster_culler.finish_frame();
         }
-        self.last_graph_stats = exec.graph_stats;
-        self.last_pool_stats = exec.pool_stats;
+        view.last_graph_stats = exec.graph_stats;
+        view.last_pool_stats = exec.pool_stats;
+        view.extracted_entity_ids = self.last_instance_entity_ids.clone();
         if settings.pipeline_mode == StylizationPipelineMode::PainterlyImpasto
             && settings.painterly.history_enabled
             && settings.debug_view == DebugView::Final
         {
-            if let Some(ref mut p) = self.painterly_history {
+            if let Some(ref mut p) = view.painterly_history {
                 p.advance();
             }
         }
@@ -17619,12 +18239,13 @@ impl SplatRenderer {
         ) && settings.debug_view == DebugView::Final
             && prep.compare_mode == DebugCompareMode::Single
         {
-            if let Some(ref mut th) = self.temporal_history {
+            if let Some(ref mut th) = view.temporal_history {
                 th.advance();
             }
         }
-        self.temporal_frame_idx = self.temporal_frame_idx.wrapping_add(1);
-        pool.encode_snapshot_prev_instances(&mut encoder);
+        view.temporal_frame_idx = view.temporal_frame_idx.wrapping_add(1);
+        self.views.insert(ViewportId::Primary, view);
+        self.end_world_frame(&mut encoder, pool);
 
         queue.submit(Some(encoder.finish()));
         self.res.gpu_profiler.mark_submitted();
@@ -17642,6 +18263,36 @@ impl SplatRenderer {
         debug_view: DebugView,
         upscale: u32,
     ) -> (u32, u32, Vec<u8>) {
+        self.render_retained_debug_rgba8_for(
+            ViewportId::Primary,
+            device,
+            queue,
+            base_settings,
+            debug_view,
+            upscale,
+        )
+    }
+
+    /// Re-resolve Pass 5 against a specific viewport's extracted G-Buffer with a different `DebugView`.
+    pub fn render_retained_debug_rgba8_for(
+        &mut self,
+        viewport_id: ViewportId,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        base_settings: &RenderSettings,
+        debug_view: DebugView,
+        upscale: u32,
+    ) -> (u32, u32, Vec<u8>) {
+        let Some(mut view) = self.views.remove(&viewport_id) else {
+            let (vw, vh) = self.virtual_size();
+            let out_w = vw * upscale.max(1);
+            let out_h = vh * upscale.max(1);
+            return (out_w, out_h, vec![0u8; (out_w * out_h * 4) as usize]);
+        };
+
+        if let Some(cam_u) = view.last_camera_uniform {
+            queue.write_buffer(&self.res.cam_buf, 0, bytemuck::bytes_of(&cam_u));
+        }
         let mut s = base_settings.clone();
         s.debug_view = debug_view;
         let (total, padded) = self.last_splat_counts;
@@ -17654,7 +18305,7 @@ impl SplatRenderer {
             0,
             bytemuck::bytes_of(&style_final_u),
         );
-        if let Some(mut light_u) = self.last_lighting_uniform {
+        if let Some(mut light_u) = view.last_lighting_uniform {
             let ssil_uses_direct = !debug_view.is_ao_only()
                 && !debug_view.is_gbuffer_only()
                 && !debug_view.is_direct_only();
@@ -17663,19 +18314,20 @@ impl SplatRenderer {
             } else {
                 light_u.gi_flags[3] &= !8;
             }
-            self.last_lighting_uniform = Some(light_u);
+            view.last_lighting_uniform = Some(light_u);
             queue.write_buffer(&self.res.lighting_buf, 0, bytemuck::bytes_of(&light_u));
         }
 
         let (Some(rt_alb), Some(rt_n), Some(rt_d), Some(rt_pbr), Some(rt_mk)) = (
-            self.extracted.get(ExtractionSlot::GBufAlbedo).cloned(),
-            self.extracted.get(ExtractionSlot::GBufNormal).cloned(),
-            self.extracted.get(ExtractionSlot::GBufDepth).cloned(),
-            self.extracted.get(ExtractionSlot::GBufPbr).cloned(),
-            self.extracted.get(ExtractionSlot::GBufMatKind).cloned(),
+            view.extracted.get(ExtractionSlot::GBufAlbedo).cloned(),
+            view.extracted.get(ExtractionSlot::GBufNormal).cloned(),
+            view.extracted.get(ExtractionSlot::GBufDepth).cloned(),
+            view.extracted.get(ExtractionSlot::GBufPbr).cloned(),
+            view.extracted.get(ExtractionSlot::GBufMatKind).cloned(),
         ) else {
-            let out_w = self.virtual_w * upscale.max(1);
-            let out_h = self.virtual_h * upscale.max(1);
+            let out_w = view.virtual_w * upscale.max(1);
+            let out_h = view.virtual_h * upscale.max(1);
+            self.views.insert(viewport_id, view);
             return (out_w, out_h, vec![0u8; (out_w * out_h * 4) as usize]);
         };
 
@@ -17693,35 +18345,40 @@ impl SplatRenderer {
         });
         let rb_id = PhysicalId::next();
 
-        let rt_hdr = self.extracted.get(ExtractionSlot::SceneHdr).cloned();
-        let rt_vol_debug = self.extracted.get(EXTRACTION_VOL_DEBUG).cloned();
-        let rt_direct = self.extracted.get(EXTRACTION_DIRECT_HDR).cloned();
-        let rt_ao = self.extracted.get(EXTRACTION_AO_BENT).cloned();
+        let rt_hdr = view.extracted.get(ExtractionSlot::SceneHdr).cloned();
+        let rt_vol_debug = view.extracted.get(EXTRACTION_VOL_DEBUG).cloned();
+        let rt_direct = view.extracted.get(EXTRACTION_DIRECT_HDR).cloned();
+        let rt_ao = view.extracted.get(EXTRACTION_AO_BENT).cloned();
 
         let res = &self.res;
         let mat_buf = &self.retained_materials_buf;
         let mat_ver = self.retained_materials_write_ver;
         let shadows = ShadowMapBundle {
             shadow_bvh: &self.shadow_bvh,
+            shadow_view: &view.shadow_view,
             megalights: &self.megalights,
+            megalights_view: view.megalights_view.as_ref(),
             rt_glossy: &self.rt_glossy,
+            rt_glossy_view: view.rt_glossy_view.as_ref(),
         };
         let wrc_targets = &self.wrc_targets;
         let vol_pool = &self.vol_pool;
+        let ml_ping = view.megalights_view.as_ref().map_or(0, |m| m.ping);
+        let rtg_ping = view.rt_glossy_view.as_ref().map_or(0, |r| r.ping);
         let retained_prep = FramePrep {
             cpu_draw_count: None,
             need_subcluster_build: false,
             run_rt_dir_shadow: false,
-            rt_dir_cur_slot: self.shadow_bvh.ping,
-            rt_dir_prev_slot: 1 - self.shadow_bvh.ping,
+            rt_dir_cur_slot: view.shadow_view.ping,
+            rt_dir_prev_slot: 1 - view.shadow_view.ping,
             rt_dir_is_crisp: false,
             run_megalights: false,
-            ml_cur_slot: self.megalights.ping,
-            ml_prev_slot: 1 - self.megalights.ping,
+            ml_cur_slot: ml_ping,
+            ml_prev_slot: 1 - ml_ping,
             ml_is_crisp: false,
             run_rt_glossy: false,
-            rt_glossy_cur_slot: self.rt_glossy.ping,
-            rt_glossy_prev_slot: 1 - self.rt_glossy.ping,
+            rt_glossy_cur_slot: rtg_ping,
+            rt_glossy_prev_slot: 1 - rtg_ping,
             has_active_cluster_lights: !self.scene_lighting.local_lights.is_empty()
                 || !self.scene_lighting.area_lights.is_empty(),
             has_visible_area_lights: false,
@@ -17733,9 +18390,9 @@ impl SplatRenderer {
             cluster_count: 0,
             lut_dirty: self.lut_never_baked,
             exposure_manual: false,
-            bloom_active: self.last_bloom_active || debug_view == DebugView::Bloom,
+            bloom_active: view.last_bloom_active || debug_view == DebugView::Bloom,
             bloom_kernel_dirty: self.bloom_kernel_never_baked
-                && (self.last_bloom_active || debug_view == DebugView::Bloom),
+                && (view.last_bloom_active || debug_view == DebugView::Bloom),
             bloom_roi: self.last_bloom_roi,
             bloom_space: self.last_bloom_space,
             volumes_active: self.last_volumes_active,
@@ -17747,6 +18404,8 @@ impl SplatRenderer {
             sim_fluid_active: false,
             sim_mpm_active: false,
             sim_needs_clear: false,
+            sim_output_available: self.vol_sim_has_output,
+            sim_read_ping: self.vol_sim_ping,
             sim_in_ping: self.vol_sim_ping,
             sim_after_fluid_ping: self.vol_sim_ping,
             sim_final_ping: self.vol_sim_ping,
@@ -17779,7 +18438,8 @@ impl SplatRenderer {
         };
 
         let mut graph = RenderGraphBuilder::new();
-        let retained_normal = graph.import_texture("retained_normal", ExternalTexture::retained(&rt_n));
+        let retained_normal =
+            graph.import_texture("retained_normal", ExternalTexture::retained(&rt_n));
         let gbuf = SceneGBuffer {
             albedo: graph.import_texture("retained_albedo", ExternalTexture::retained(&rt_alb)),
             normal: retained_normal,
@@ -17805,17 +18465,21 @@ impl SplatRenderer {
                 vol_debug: None,
                 debug_branch_src: None,
             }
-        } else if debug_view == DebugView::Final && self.last_debug_view == DebugView::Final {
+        } else if debug_view == DebugView::Final && view.last_debug_view == DebugView::Final {
             if let Some(ref hdr) = rt_hdr {
                 let scene_hdr =
                     graph.import_texture("retained_scene_hdr", ExternalTexture::retained(hdr));
                 let direct_hdr = rt_direct
                     .as_ref()
-                    .map(|dh| graph.import_texture("retained_direct_hdr", ExternalTexture::retained(dh)))
+                    .map(|dh| {
+                        graph.import_texture("retained_direct_hdr", ExternalTexture::retained(dh))
+                    })
                     .unwrap_or(RgTextureId(u32::MAX));
                 let ao_bent = rt_ao
                     .as_ref()
-                    .map(|ao| graph.import_texture("retained_ao_bent", ExternalTexture::retained(ao)))
+                    .map(|ao| {
+                        graph.import_texture("retained_ao_bent", ExternalTexture::retained(ao))
+                    })
                     .unwrap_or(RgTextureId(u32::MAX));
                 Phase3LightingOutputs {
                     direct_hdr,
@@ -17966,6 +18630,8 @@ impl SplatRenderer {
             bloom_kernel_refs,
             None,
             None,
+            &view.exposure_state_buf,
+            view.exposure_state_pid,
             &mut graph,
             gbuf,
             lighting,
@@ -18024,12 +18690,13 @@ impl SplatRenderer {
             device,
             queue,
             &mut encoder,
-            &mut self.rg_pool,
-            &mut self.bind_cache,
-            &mut self.extracted,
+            &mut view.rg_pool,
+            &mut view.bind_cache,
+            &mut view.extracted,
         );
-        self.last_graph_stats = exec.graph_stats;
-        self.last_pool_stats = exec.pool_stats;
+        view.last_graph_stats = exec.graph_stats;
+        view.last_pool_stats = exec.pool_stats;
+        self.views.insert(viewport_id, view);
 
         queue.submit(Some(encoder.finish()));
         self.res.gpu_profiler.mark_submitted();
@@ -18037,56 +18704,117 @@ impl SplatRenderer {
         (out_w, out_h, pixels)
     }
 
-    /// Render the most recently extracted frame into an RGBA8 byte buffer (immutable `&self` API).
+    /// Render the most recently extracted `Primary` frame into an RGBA8 byte buffer (immutable `&self` API).
     pub fn render_resolved_rgba8(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         upscale: u32,
     ) -> (u32, u32, Vec<u8>) {
-        self.render_resolved_rgba8_inner(device, queue, upscale, 0)
+        self.render_resolved_rgba8_inner_for(ViewportId::Primary, device, queue, upscale, 0)
     }
 
-    /// Render the most recently extracted frame plus any active retained UI overlay into an RGBA8 buffer.
-    /// Used by real-time live screen recording (`post_render_capture`) to capture rendered frames without re-rasterizing geometry.
+    /// Render a specific viewport's most recently extracted frame into an RGBA8 byte buffer,
+    /// restoring its saved camera/style/lighting/composite uniforms before resolving.
+    pub fn render_resolved_rgba8_for(
+        &self,
+        viewport_id: ViewportId,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        upscale: u32,
+    ) -> (u32, u32, Vec<u8>) {
+        self.render_resolved_rgba8_inner_for(viewport_id, device, queue, upscale, 0)
+    }
+
+    /// Render the most recently extracted `Primary` frame plus its active retained UI overlay into an RGBA8 buffer.
     pub fn render_resolved_rgba8_with_ui(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         upscale: u32,
     ) -> (u32, u32, Vec<u8>) {
-        let ui_idx_count =
-            if !self.pending_ui_verts.is_empty() && !self.pending_ui_indices.is_empty() {
+        self.render_resolved_rgba8_with_ui_for(ViewportId::Primary, device, queue, upscale)
+    }
+
+    /// Render a specific viewport's most recently extracted frame plus its own retained UI overlay into RGBA8.
+    /// Used by live screen recording (`post_render_capture`) so split-view recording captures the
+    /// exact selected viewport with its own camera clipping planes, style/lighting uniforms, and HUD.
+    pub fn render_resolved_rgba8_with_ui_for(
+        &mut self,
+        viewport_id: ViewportId,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        upscale: u32,
+    ) -> (u32, u32, Vec<u8>) {
+        let ui_idx_count = if let Some(view) = self.views.get(&viewport_id) {
+            if !view.pending_ui.vertices.is_empty() && !view.pending_ui.indices.is_empty() {
                 self.ui_overlay_export.upload(
                     device,
                     queue,
-                    &self.pending_ui_verts,
-                    &self.pending_ui_indices,
+                    &view.pending_ui.vertices,
+                    &view.pending_ui.indices,
                 )
             } else {
                 0
-            };
-        self.render_resolved_rgba8_inner(device, queue, upscale, ui_idx_count)
+            }
+        } else {
+            0
+        };
+        self.render_resolved_rgba8_inner_for(viewport_id, device, queue, upscale, ui_idx_count)
     }
 
-    fn render_resolved_rgba8_inner(
+    fn render_resolved_rgba8_inner_for(
         &self,
+        viewport_id: ViewportId,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         upscale: u32,
         ui_idx_count: u32,
     ) -> (u32, u32, Vec<u8>) {
-        let (Some(rt_alb), Some(rt_n), Some(rt_d), Some(rt_pbr), Some(rt_mk)) = (
-            self.extracted.get(ExtractionSlot::GBufAlbedo),
-            self.extracted.get(ExtractionSlot::GBufNormal),
-            self.extracted.get(ExtractionSlot::GBufDepth),
-            self.extracted.get(ExtractionSlot::GBufPbr),
-            self.extracted.get(ExtractionSlot::GBufMatKind),
-        ) else {
-            let out_w = self.virtual_w * upscale.max(1);
-            let out_h = self.virtual_h * upscale.max(1);
+        let Some(view_state) = self.views.get(&viewport_id) else {
+            let (vw, vh) = self.virtual_size();
+            let out_w = vw * upscale.max(1);
+            let out_h = vh * upscale.max(1);
             return (out_w, out_h, vec![0u8; (out_w * out_h * 4) as usize]);
         };
+
+        let (Some(rt_alb), Some(rt_n), Some(rt_d), Some(rt_pbr), Some(rt_mk)) = (
+            view_state.extracted.get(ExtractionSlot::GBufAlbedo),
+            view_state.extracted.get(ExtractionSlot::GBufNormal),
+            view_state.extracted.get(ExtractionSlot::GBufDepth),
+            view_state.extracted.get(ExtractionSlot::GBufPbr),
+            view_state.extracted.get(ExtractionSlot::GBufMatKind),
+        ) else {
+            let out_w = view_state.virtual_w * upscale.max(1);
+            let out_h = view_state.virtual_h * upscale.max(1);
+            return (out_w, out_h, vec![0u8; (out_w * out_h * 4) as usize]);
+        };
+
+        // Restore this viewport's exact camera/style/lighting/composite uniforms before resolving
+        // so another viewport rendered later in the same frame cannot pollute Depth clip planes or styling.
+        if let Some(cam_u) = view_state.last_camera_uniform {
+            queue.write_buffer(&self.res.cam_buf, 0, bytemuck::bytes_of(&cam_u));
+        }
+        if let Some(style_u) = view_state.last_style_uniform {
+            queue.write_buffer(&self.res.style_buf, 0, bytemuck::bytes_of(&style_u));
+        }
+        if let Some(style_final_u) = view_state.last_style_final_uniform {
+            queue.write_buffer(
+                &self.res.style_final_buf,
+                0,
+                bytemuck::bytes_of(&style_final_u),
+            );
+        }
+        if let Some(light_u) = view_state.last_lighting_uniform {
+            queue.write_buffer(&self.res.lighting_buf, 0, bytemuck::bytes_of(&light_u));
+        }
+        if let Some(comp_u) = view_state.last_composite_uniform {
+            queue.write_buffer(
+                &self.res.export_composite_buf,
+                0,
+                bytemuck::bytes_of(&comp_u),
+            );
+        }
 
         let out_w = rt_alb.width * upscale.max(1);
         let out_h = rt_alb.height * upscale.max(1);
@@ -18122,12 +18850,13 @@ impl SplatRenderer {
             label: Some("png_export_encoder"),
         });
 
-        if self.last_compare_mode == DebugCompareMode::Single
-            && matches!(self.last_debug_view, DebugView::Final | DebugView::Clay)
+        if view_state.last_compare_mode == DebugCompareMode::Single
+            && matches!(view_state.last_debug_view, DebugView::Final | DebugView::Clay)
         {
-            if let Some(rt_styl) = self.extracted.get(EXTRACTION_STYLIZED_VIRTUAL) {
-                let bloom_view = if self.last_bloom_active {
-                    self.extracted
+            if let Some(rt_styl) = view_state.extracted.get(EXTRACTION_STYLIZED_VIRTUAL) {
+                let bloom_view = if view_state.last_bloom_active {
+                    view_state
+                        .extracted
                         .get(EXTRACTION_BLOOM)
                         .map(|b| b.view.as_ref())
                         .unwrap_or(&self.res.black_dummy_view)
@@ -18163,8 +18892,8 @@ impl SplatRenderer {
                 rpass.set_bind_group(0, &comp_bg, &[]);
                 rpass.draw(0..3, 0..1);
             }
-        } else if self.last_compare_mode == DebugCompareMode::Single
-            && self.last_debug_view.is_gbuffer_only()
+        } else if view_state.last_compare_mode == DebugCompareMode::Single
+            && view_state.last_debug_view.is_gbuffer_only()
         {
             let chem_view = {
                 let g = self.res.chem_heatmap.read().expect("chem_heatmap read");
@@ -18201,33 +18930,33 @@ impl SplatRenderer {
             rpass.set_bind_group(0, &debug_bg, &[]);
             rpass.draw(0..3, 0..1);
         } else {
-            let slot = if self.last_debug_view == DebugView::Bloom {
+            let slot = if view_state.last_debug_view == DebugView::Bloom {
                 EXTRACTION_BLOOM
-            } else if self.last_debug_view.is_direct_only() {
+            } else if view_state.last_debug_view.is_direct_only() {
                 EXTRACTION_DIRECT_HDR
-            } else if self.last_debug_view.is_ao_only() {
+            } else if view_state.last_debug_view.is_ao_only() {
                 EXTRACTION_AO_BENT
-            } else if self.last_debug_view.is_volume_debug() {
+            } else if view_state.last_debug_view.is_volume_debug() {
                 EXTRACTION_VOL_DEBUG
             } else {
                 ExtractionSlot::SceneHdr
             };
-            let src_view = self
+            let src_view = view_state
                 .extracted
                 .get(slot)
                 .map(|r| r.view.as_ref())
                 .unwrap_or(&self.res.black_dummy_view);
-            let final_view = self
+            let final_view = view_state
                 .extracted
                 .get(EXTRACTION_STYLIZED_VIRTUAL)
                 .map(|r| r.view.as_ref())
                 .unwrap_or(&self.res.black_dummy_view);
-            let aux_direct_view = self
+            let aux_direct_view = view_state
                 .extracted
                 .get(EXTRACTION_DIRECT_HDR)
                 .map(|r| r.view.as_ref())
                 .unwrap_or(&self.res.black_dummy_view);
-            let aux_ao_view = self
+            let aux_ao_view = view_state
                 .extracted
                 .get(EXTRACTION_AO_BENT)
                 .map(|r| r.view.as_ref())
@@ -18264,7 +18993,7 @@ impl SplatRenderer {
             rpass.draw(0..3, 0..1);
         }
 
-        if ui_idx_count > 0 && self.last_debug_view == DebugView::Final {
+        if ui_idx_count > 0 && view_state.last_debug_view == DebugView::Final {
             self.ui_overlay_export
                 .encode_pass(&mut encoder, &view, ui_idx_count);
         }
@@ -18336,9 +19065,8 @@ impl SplatRenderer {
         Ok((out_w, out_h))
     }
 
-    /// 1x1 GPU pixel pick reading Octahedral WorldNormal from RT1 (`Rg16Float`), linear depth
-    /// from RT2 (`R32Float`), ramp_id from RT3 (`Rgba8Uint`), outline_group_id from RT4 (`Rg16Uint`),
-    /// and `instance_idx + 1` from RT5 (`R32Uint` -> O(1) lookup to exact 64-bit `EntityId`).
+    /// 1x1 GPU pixel pick on `ViewportId::Primary` reading Octahedral WorldNormal, linear depth,
+    /// ramp_id, outline_group_id, and exact 64-bit `EntityId`.
     pub fn pick_virtual_pixel(
         &self,
         device: &wgpu::Device,
@@ -18346,15 +19074,24 @@ impl SplatRenderer {
         vx: u32,
         vy: u32,
     ) -> PixelPickResult {
-        let (Some(rt_n), Some(rt_d), Some(rt_pbr), Some(rt_mk), Some(rt_inst)) = (
-            self.extracted.get(ExtractionSlot::GBufNormal),
-            self.extracted.get(ExtractionSlot::GBufDepth),
-            self.extracted.get(ExtractionSlot::GBufPbr),
-            self.extracted.get(ExtractionSlot::GBufMatKind),
-            self.extracted.get(ExtractionSlot::GBufInstance),
-        ) else {
+        self.pick_virtual_pixel_for(ViewportId::Primary, device, queue, vx, vy, None)
+    }
+
+    /// Normalized `(u, v) in [0, 1]` GPU pixel pick on a specific viewport, mapping directly to
+    /// the rendered RT5 extent (immune to FSR2 render-scale vs virtual-size differences) and
+    /// verifying `expected_scene_epoch` when supplied.
+    pub fn pick_virtual_uv_for(
+        &self,
+        viewport_id: ViewportId,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        u: f32,
+        v: f32,
+        expected_scene_epoch: Option<u64>,
+    ) -> PixelPickResult {
+        let Some(view_state) = self.views.get(&viewport_id) else {
             return PixelPickResult {
-                pixel: [vx, vy],
+                pixel: [0, 0],
                 hit: false,
                 entity_id: 0,
                 kind_id: 0,
@@ -18362,6 +19099,59 @@ impl SplatRenderer {
                 linear_depth: 0.0,
                 world_normal: [0.0, 1.0, 0.0],
             };
+        };
+        let Some(rt_inst) = view_state.extracted.get(ExtractionSlot::GBufInstance) else {
+            return PixelPickResult {
+                pixel: [0, 0],
+                hit: false,
+                entity_id: 0,
+                kind_id: 0,
+                ramp_id: 0,
+                linear_depth: 0.0,
+                world_normal: [0.0, 1.0, 0.0],
+            };
+        };
+        let vx = ((u.clamp(0.0, 1.0) * rt_inst.width as f32).floor() as u32)
+            .min(rt_inst.width.saturating_sub(1));
+        let vy = ((v.clamp(0.0, 1.0) * rt_inst.height as f32).floor() as u32)
+            .min(rt_inst.height.saturating_sub(1));
+        self.pick_virtual_pixel_for(viewport_id, device, queue, vx, vy, expected_scene_epoch)
+    }
+
+    /// 1x1 GPU pixel pick on a specific viewport using its isolated RT5 extraction, snapshotted
+    /// `extracted_entity_ids` table, and optional `expected_scene_epoch` guard.
+    pub fn pick_virtual_pixel_for(
+        &self,
+        viewport_id: ViewportId,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vx: u32,
+        vy: u32,
+        expected_scene_epoch: Option<u64>,
+    ) -> PixelPickResult {
+        let miss = PixelPickResult {
+            pixel: [vx, vy],
+            hit: false,
+            entity_id: 0,
+            kind_id: 0,
+            ramp_id: 0,
+            linear_depth: 0.0,
+            world_normal: [0.0, 1.0, 0.0],
+        };
+        let Some(view_state) = self.views.get(&viewport_id) else {
+            return miss;
+        };
+        if expected_scene_epoch.is_some_and(|e| e != view_state.extracted_scene_epoch) {
+            return miss;
+        }
+        let (Some(rt_n), Some(rt_d), Some(rt_pbr), Some(rt_mk), Some(rt_inst)) = (
+            view_state.extracted.get(ExtractionSlot::GBufNormal),
+            view_state.extracted.get(ExtractionSlot::GBufDepth),
+            view_state.extracted.get(ExtractionSlot::GBufPbr),
+            view_state.extracted.get(ExtractionSlot::GBufMatKind),
+            view_state.extracted.get(ExtractionSlot::GBufInstance),
+        ) else {
+            return miss;
         };
 
         let x = vx.min(rt_n.width.saturating_sub(1));
@@ -18442,7 +19232,8 @@ impl SplatRenderer {
         let kind_id = u16::from_le_bytes([m_bytes[2], m_bytes[3]]);
         let inst_idx_plus_1 = u32::from_le_bytes(i_bytes[0..4].try_into().unwrap()) & 0x3FFF_FFFF;
         let entity_id = if inst_idx_plus_1 > 0 {
-            self.last_instance_entity_ids
+            view_state
+                .extracted_entity_ids
                 .get((inst_idx_plus_1 - 1) as usize)
                 .copied()
                 .unwrap_or(0)
@@ -24950,7 +25741,9 @@ mod tests {
             );
         }
         assert!(
-            renderer.temporal_history.as_ref().is_some_and(|h| h.valid),
+            renderer
+                .viewport_diagnostics(ViewportId::Primary)
+                .is_some_and(|d| d.temporal_history_valid),
             "main temporal_history must be valid after 3 frames"
         );
 
@@ -24973,7 +25766,9 @@ mod tests {
         gpu.queue.submit(Some(enc.finish()));
 
         assert!(
-            renderer.temporal_history.as_ref().is_some_and(|h| h.valid),
+            renderer
+                .viewport_diagnostics(ViewportId::Primary)
+                .is_some_and(|d| d.temporal_history_valid),
             "render_sub_camera_to_slot must not reset main camera temporal_history!"
         );
     }
@@ -25485,7 +26280,11 @@ mod tests {
             "Camera pan must NOT rebuild 8-Splat Sub-Cluster BVH!"
         );
         assert!(
-            renderer.megalights.history_valid,
+            renderer
+                .views
+                .get(&ViewportId::Primary)
+                .and_then(|v| v.megalights_view.as_ref())
+                .is_some_and(|ml| ml.history_valid),
             "Smooth camera pan must preserve MegaLights temporal history!"
         );
     }
@@ -27514,7 +28313,12 @@ mod tests {
             s_rot.sun_azimuth_deg = 70.0 + step as f32 * 1.0;
             rot_final = render_rt(&mut renderer, &sun_cam, &s_rot, (25 + step) as f32 * 0.016);
         }
-        renderer.shadow_bvh.invalidate_history();
+        renderer
+            .views
+            .get_mut(&ViewportId::Primary)
+            .unwrap()
+            .shadow_view
+            .invalidate_history();
         let mut gt_final = Vec::new();
         for f in 0..20 {
             gt_final = render_rt(&mut renderer, &sun_cam, &s_rot, (50 + f) as f32 * 0.016);
@@ -27531,7 +28335,12 @@ mod tests {
         let mut s_notaa = s_rot.clone();
         s_notaa.post.upscaler_mode = UpscalerMode::Off;
         s_notaa.sun_azimuth_deg = 85.0;
-        renderer.shadow_bvh.invalidate_history();
+        renderer
+            .views
+            .get_mut(&ViewportId::Primary)
+            .unwrap()
+            .shadow_view
+            .invalidate_history();
         let mut notaa_38 = Vec::new();
         let mut notaa_39 = Vec::new();
         for f in 0..40 {
@@ -27553,7 +28362,12 @@ mod tests {
         let mut s_taa = s_rot.clone();
         s_taa.post.upscaler_mode = UpscalerMode::Taa;
         s_taa.sun_azimuth_deg = 85.0;
-        renderer.shadow_bvh.invalidate_history();
+        renderer
+            .views
+            .get_mut(&ViewportId::Primary)
+            .unwrap()
+            .shadow_view
+            .invalidate_history();
         let mut taa_23 = Vec::new();
         let mut taa_39 = Vec::new();
         for f in 0..40 {
@@ -27572,7 +28386,12 @@ mod tests {
 
         let mut s_taa_final = s_taa.clone();
         s_taa_final.debug_view = DebugView::Final;
-        renderer.shadow_bvh.invalidate_history();
+        renderer
+            .views
+            .get_mut(&ViewportId::Primary)
+            .unwrap()
+            .shadow_view
+            .invalidate_history();
         let mut fin_38 = Vec::new();
         let mut fin_39 = Vec::new();
         for f in 0..40 {
@@ -30847,5 +31666,405 @@ mod tests {
                 "MAT_OVERRIDE without TINT_OVERRIDE must preserve green reflected albedo (got {rgb:?})"
             );
         }
+    }
+
+    #[test]
+    fn viewport_sub_camera_canonical_id_normalization() {
+        let a = ViewportId::sub_camera("cam_mirror");
+        let b = ViewportId::sub_camera("dyn://cam_mirror");
+        let c = ViewportId::sub_camera("  dyn://cam_mirror  ");
+        let d = ViewportId::sub_camera("cam_other");
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert_ne!(a, d);
+    }
+
+    #[test]
+    fn viewport_private_history_isolation_lazy_targets_and_eviction_gpu() {
+        use engine_core::palette::builtin_palettes;
+        use engine_gpu::context::GpuContext;
+        use engine_gpu::splat_pool::GpuSplatPool;
+        use engine_render_config::render_settings::{AnimMode, FootprintShape};
+
+        let gpu = GpuContext::new_headless()
+            .expect("REQ-05 L2 GPU unit tests require a real GPU adapter");
+        let palettes = builtin_palettes();
+        let pal = &palettes[0];
+
+        let mut splats_gpu = Vec::new();
+        let r2 = 0.22 * 0.22;
+        let cov = [r2, 0.0, 0.0, r2, 0.0, r2];
+        for ix in -2..=2 {
+            for iy in -2..=2 {
+                splats_gpu.push(SplatGpu::new(
+                    glam::Vec3::new(ix as f32 * 0.35, iy as f32 * 0.35, 0.0),
+                    0.99,
+                    cov,
+                    [220, 120, 80],
+                    0,
+                    0,
+                    FootprintShape::HardDisc,
+                    0,
+                    glam::Vec3::Z,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+            }
+        }
+        let mut pool = GpuSplatPool::new(&gpu.device, splats_gpu.len());
+        pool.upload_rest(&gpu.device, &gpu.queue, &splats_gpu);
+
+        let mut settings = RenderSettings::default();
+        settings.pipeline_mode = StylizationPipelineMode::None;
+        settings.pixel_scale = 1;
+        settings.post.upscaler_mode = UpscalerMode::Taa;
+        settings.lighting.shadows_enabled = true;
+        settings.lighting.rt_glossy_reflections = false;
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            180,
+            1,
+            pal,
+            &settings,
+        );
+
+        let make_target = |w: u32, h: u32, label: &str| {
+            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+
+        let (_t_pri, v_pri) = make_target(320, 180, "pri_320x180");
+        let (mut _t_run, mut v_run) = make_target(192, 192, "run_192x192");
+
+        let mut cam_pri = OrbitCamera::new_isometric();
+        cam_pri.target = glam::Vec3::ZERO;
+        cam_pri.distance = 4.0;
+        let mut cam_run = OrbitCamera::new_isometric();
+        cam_run.target = glam::Vec3::new(0.2, 0.1, 0.0);
+        cam_run.distance = 5.0;
+        cam_run.yaw = 0.6;
+
+        // Warm up Primary for 2 frames alone
+        for f in 0..2u32 {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.encode_frame(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &v_pri,
+                &pool,
+                &splats_gpu,
+                &cam_pri,
+                &settings,
+                f as f32 * 0.016,
+            );
+            gpu.queue.submit(Some(enc.finish()));
+        }
+        let diag_before = renderer
+            .viewport_diagnostics(ViewportId::Primary)
+            .expect("Primary diagnostics must exist");
+        assert!(diag_before.temporal_history_valid);
+        assert_eq!(diag_before.temporal_history_dims, Some((320, 180)));
+        assert!(
+            !diag_before.megalights_allocated && !diag_before.rt_glossy_allocated,
+            "MegaLights and RT Glossy targets must stay lazily unallocated when disabled"
+        );
+
+        // Render Primary + unequal-size Runtime for 3 frames
+        for f in 2..5u32 {
+            let t = f as f32 * 0.016;
+            let mut world_enc = gpu.device.create_command_encoder(&Default::default());
+            let mut snap = renderer.prepare_world_producers(
+                &gpu.device,
+                &gpu.queue,
+                &mut world_enc,
+                &pool,
+                &settings,
+                t,
+                true,
+            );
+            gpu.queue.submit(Some(world_enc.finish()));
+
+            let mut enc_p = gpu.device.create_command_encoder(&Default::default());
+            let desc_p = ViewportRenderDesc {
+                id: ViewportId::Primary,
+                output_view: &v_pri,
+                output_w: 320,
+                output_h: 180,
+                output_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                target_generation: 1,
+                is_gi_anchor: true,
+                allow_cluster_cull: true,
+                allow_custom_hooks: true,
+                extract_policy: ExtractPolicy::FullDebugAndCapture,
+                render_ui_overlay: false,
+                use_export_pipeline: true,
+                profile_gpu: true,
+                scene_epoch: 1,
+            };
+            renderer.encode_viewport_frame(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc_p,
+                &desc_p,
+                Some(&mut snap),
+                &pool,
+                &splats_gpu,
+                &cam_pri,
+                &settings,
+                t,
+            );
+            gpu.queue.submit(Some(enc_p.finish()));
+
+            let mut enc_r = gpu.device.create_command_encoder(&Default::default());
+            let desc_r = ViewportRenderDesc {
+                id: ViewportId::Runtime,
+                output_view: &v_run,
+                output_w: 192,
+                output_h: 192,
+                output_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                target_generation: 1,
+                is_gi_anchor: false,
+                allow_cluster_cull: false,
+                allow_custom_hooks: true,
+                extract_policy: ExtractPolicy::FullDebugAndCapture,
+                render_ui_overlay: false,
+                use_export_pipeline: true,
+                profile_gpu: false,
+                scene_epoch: 1,
+            };
+            renderer.encode_viewport_frame(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc_r,
+                &desc_r,
+                Some(&mut snap),
+                &pool,
+                &splats_gpu,
+                &cam_run,
+                &settings,
+                t,
+            );
+            gpu.queue.submit(Some(enc_r.finish()));
+
+            let mut end_enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.end_world_frame(&mut end_enc, &pool);
+            gpu.queue.submit(Some(end_enc.finish()));
+        }
+
+        let diag_pri = renderer.viewport_diagnostics(ViewportId::Primary).unwrap();
+        let diag_run = renderer.viewport_diagnostics(ViewportId::Runtime).unwrap();
+        assert_eq!(
+            diag_pri.temporal_history_gen, diag_before.temporal_history_gen,
+            "Primary TAA history must NOT reset when unequal-size Runtime renders"
+        );
+        assert_eq!(
+            diag_pri.shadow_target_gen, diag_before.shadow_target_gen,
+            "Primary shadow_view targets must NOT reallocate when unequal-size Runtime renders"
+        );
+        assert_eq!(diag_pri.temporal_history_dims, Some((320, 180)));
+        assert_eq!(diag_run.temporal_history_dims, Some((192, 192)));
+        assert!(diag_run.temporal_history_valid);
+        assert_ne!(diag_pri.shadow_half_dims, diag_run.shadow_half_dims);
+
+        // Same-size output texture recreation before cache expiry (bump target_generation -> 2)
+        let (t_run_new, v_run_new) = make_target(192, 192, "run_192x192_gen2");
+        _t_run = t_run_new;
+        v_run = v_run_new;
+        {
+            let mut world_enc = gpu.device.create_command_encoder(&Default::default());
+            let mut snap = renderer.prepare_world_producers(
+                &gpu.device,
+                &gpu.queue,
+                &mut world_enc,
+                &pool,
+                &settings,
+                0.10,
+                true,
+            );
+            gpu.queue.submit(Some(world_enc.finish()));
+            let mut enc_r = gpu.device.create_command_encoder(&Default::default());
+            let desc_r = ViewportRenderDesc {
+                id: ViewportId::Runtime,
+                output_view: &v_run,
+                output_w: 192,
+                output_h: 192,
+                output_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                target_generation: 2,
+                is_gi_anchor: true,
+                allow_cluster_cull: true,
+                allow_custom_hooks: true,
+                extract_policy: ExtractPolicy::None,
+                render_ui_overlay: false,
+                use_export_pipeline: true,
+                profile_gpu: false,
+                scene_epoch: 1,
+            };
+            renderer.encode_viewport_frame(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc_r,
+                &desc_r,
+                Some(&mut snap),
+                &pool,
+                &splats_gpu,
+                &cam_run,
+                &settings,
+                0.10,
+            );
+            gpu.queue.submit(Some(enc_r.finish()));
+            let mut end_enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.end_world_frame(&mut end_enc, &pool);
+            gpu.queue.submit(Some(end_enc.finish()));
+        }
+
+        // Toggle RT Glossy on, verify lazy allocation on Runtime only, then off
+        settings.lighting.rt_glossy_reflections = true;
+        {
+            let mut world_enc = gpu.device.create_command_encoder(&Default::default());
+            let mut snap = renderer.prepare_world_producers(
+                &gpu.device,
+                &gpu.queue,
+                &mut world_enc,
+                &pool,
+                &settings,
+                0.12,
+                true,
+            );
+            gpu.queue.submit(Some(world_enc.finish()));
+            let mut enc_r = gpu.device.create_command_encoder(&Default::default());
+            let desc_r = ViewportRenderDesc {
+                id: ViewportId::Runtime,
+                output_view: &v_run,
+                output_w: 192,
+                output_h: 192,
+                output_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                target_generation: 2,
+                is_gi_anchor: true,
+                allow_cluster_cull: true,
+                allow_custom_hooks: true,
+                extract_policy: ExtractPolicy::None,
+                render_ui_overlay: false,
+                use_export_pipeline: true,
+                profile_gpu: false,
+                scene_epoch: 1,
+            };
+            renderer.encode_viewport_frame(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc_r,
+                &desc_r,
+                Some(&mut snap),
+                &pool,
+                &splats_gpu,
+                &cam_run,
+                &settings,
+                0.12,
+            );
+            gpu.queue.submit(Some(enc_r.finish()));
+            let mut end_enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.end_world_frame(&mut end_enc, &pool);
+            gpu.queue.submit(Some(end_enc.finish()));
+        }
+        assert!(
+            renderer
+                .viewport_diagnostics(ViewportId::Runtime)
+                .unwrap()
+                .rt_glossy_allocated,
+            "Runtime must lazily allocate RT Glossy targets when enabled"
+        );
+        assert!(
+            !renderer
+                .viewport_diagnostics(ViewportId::Primary)
+                .unwrap()
+                .rt_glossy_allocated,
+            "Primary must remain unallocated until Primary renders with RT Glossy enabled"
+        );
+        settings.lighting.rt_glossy_reflections = false;
+
+        // Idle eviction boundary check: frames 1..=119 alive, 120 alive, 121 evicted!
+        for idle in 1..=121u64 {
+            let mut end_enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.end_world_frame(&mut end_enc, &pool);
+            gpu.queue.submit(Some(end_enc.finish()));
+            if idle == 119 || idle == 120 {
+                assert!(
+                    renderer.has_viewport(ViewportId::Runtime),
+                    "Runtime viewport must still be alive at idle frame {idle}"
+                );
+            } else if idle == 121 {
+                assert!(
+                    !renderer.has_viewport(ViewportId::Runtime),
+                    "Runtime viewport must be evicted at idle frame 121"
+                );
+            }
+        }
+        assert!(
+            renderer.has_viewport(ViewportId::Primary),
+            "Primary viewport must NEVER be evicted"
+        );
+
+        // Explicit release_viewport check
+        let custom_id = ViewportId::Custom(42);
+        {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            let desc = ViewportRenderDesc {
+                id: custom_id,
+                output_view: &v_run,
+                output_w: 192,
+                output_h: 192,
+                output_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                target_generation: 2,
+                is_gi_anchor: false,
+                allow_cluster_cull: false,
+                allow_custom_hooks: false,
+                extract_policy: ExtractPolicy::None,
+                render_ui_overlay: false,
+                use_export_pipeline: true,
+                profile_gpu: false,
+                scene_epoch: 1,
+            };
+            renderer.encode_viewport_frame(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &desc,
+                None,
+                &pool,
+                &splats_gpu,
+                &cam_run,
+                &settings,
+                0.20,
+            );
+            gpu.queue.submit(Some(enc.finish()));
+        }
+        assert!(renderer.has_viewport(custom_id));
+        renderer.release_viewport(custom_id);
+        assert!(!renderer.has_viewport(custom_id));
+        // Primary release is a no-op
+        renderer.release_viewport(ViewportId::Primary);
+        assert!(renderer.has_viewport(ViewportId::Primary));
     }
 }
