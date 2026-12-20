@@ -57,6 +57,7 @@ if /i "%ACTION%"=="test" goto :cmd_test
 if /i "%ACTION%"=="studio" goto :cmd_studio
 if /i "%ACTION%"=="player" goto :cmd_player
 if /i "%ACTION%"=="cli" goto :cmd_cli
+if /i "%ACTION%"=="shortcut" goto :cmd_shortcut
 
 echo [Error] Unknown command: "%ACTION%"
 echo.
@@ -73,10 +74,11 @@ echo   [3] Launch Player + Living World Showcase (Play Mode)
 echo   [4] Build Desktop Apps (Release: studio / player / cli)
 echo   [5] Build Desktop Apps (Debug: studio / player / cli)
 echo   [6] Run Workspace Tests (single-threaded GPU safe)
+echo   [7] Create Desktop Shortcut (SplaX Studio)
 echo   [0] Exit
 echo ============================================================
 set "CHOICE="
-set /p "CHOICE=Select an option [1-6, 0]: "
+set /p "CHOICE=Select an option [1-7, 0]: "
 
 if "%CHOICE%"=="1" (
     set "SCENE_ARG="
@@ -105,6 +107,14 @@ if "%CHOICE%"=="5" (
 if "%CHOICE%"=="6" (
     echo [Test] Running full workspace test suite...
     "%CARGO_BIN%" test --workspace %OFFLINE_FLAG% -- --test-threads=1
+    pause
+    exit /b %ERRORLEVEL%
+)
+if "%CHOICE%"=="7" (
+    set "SHORTCUT_PROJECT="
+    set "SHORTCUT_NAME=SplaX Studio"
+    set "SHORTCUT_NO_SPLASH=0"
+    call :create_desktop_shortcut
     pause
     exit /b %ERRORLEVEL%
 )
@@ -173,6 +183,7 @@ exit /b %ERRORLEVEL%
 
 :cmd_studio
 set "SCENE_ARG="
+set "STUDIO_EXTRA_ARGS="
 :parse_studio_args
 if "%~1"=="" goto :launch_studio
 if /i "%~1"=="--debug" (
@@ -183,6 +194,8 @@ if /i "%~1"=="--debug" (
     set "FORCE_BUILD=1"
 ) else if /i "%~1"=="--online" (
     set "OFFLINE_FLAG="
+) else if /i "%~1"=="--no-splash" (
+    set "STUDIO_EXTRA_ARGS=%STUDIO_EXTRA_ARGS% --no-splash"
 ) else (
     set "SCENE_ARG=%~1"
 )
@@ -201,10 +214,10 @@ if "%FORCE_BUILD%"=="1" (
 )
 echo [Launch] Studio (%PROFILE%) from "%ROOT_DIR%"
 if "%SCENE_ARG%"=="" (
-    start "" /D "%ROOT_DIR%" "%EXE_PATH%"
+    start "" /D "%ROOT_DIR%" "%EXE_PATH%" %STUDIO_EXTRA_ARGS%
 ) else (
     echo [Scene]  %SCENE_ARG%
-    start "" /D "%ROOT_DIR%" "%EXE_PATH%" "%SCENE_ARG%"
+    start "" /D "%ROOT_DIR%" "%EXE_PATH%" %STUDIO_EXTRA_ARGS% "%SCENE_ARG%"
 )
 exit /b 0
 
@@ -264,6 +277,77 @@ goto :collect_cli_args
 
 :run_cli
 "%EXE_PATH%" %CLI_ARGS%
+exit /b %ERRORLEVEL%
+
+:cmd_shortcut
+set "SHORTCUT_PROJECT="
+set "SHORTCUT_NAME=SplaX Studio"
+set "SHORTCUT_NO_SPLASH=0"
+:parse_shortcut_args
+if "%~1"=="" goto :run_cmd_shortcut
+if /i "%~1"=="--debug" (
+    set "PROFILE=debug"
+) else if /i "%~1"=="--release" (
+    set "PROFILE=release"
+) else if /i "%~1"=="--build" (
+    set "FORCE_BUILD=1"
+) else if /i "%~1"=="--online" (
+    set "OFFLINE_FLAG="
+) else if /i "%~1"=="--no-splash" (
+    set "SHORTCUT_NO_SPLASH=1"
+) else if /i "%~1"=="--project" (
+    if "%~2"=="" (
+        echo [Error] --project requires a directory path.
+        exit /b 1
+    )
+    set "SHORTCUT_PROJECT=%~2"
+    shift
+) else if /i "%~1"=="--name" (
+    if "%~2"=="" (
+        echo [Error] --name requires a shortcut label.
+        exit /b 1
+    )
+    set "SHORTCUT_NAME=%~2"
+    shift
+) else if "%SHORTCUT_PROJECT%"=="" (
+    set "SHORTCUT_PROJECT=%~1"
+)
+shift
+goto :parse_shortcut_args
+
+:run_cmd_shortcut
+call :create_desktop_shortcut
+exit /b %ERRORLEVEL%
+
+:create_desktop_shortcut
+set "PROJ_ARG="
+set "WORK_DIR=%ROOT_DIR%"
+if not "%SHORTCUT_PROJECT%"=="" (
+    for %%I in ("%SHORTCUT_PROJECT%") do set "PROJ_ARG=%%~fI"
+    if not exist "!PROJ_ARG!\" (
+        echo [Error] Project directory not found: "!PROJ_ARG!"
+        exit /b 1
+    )
+    set "WORK_DIR=!PROJ_ARG!"
+)
+set "EXE_PATH=%ROOT_DIR%\target\%PROFILE%\splax-studio.exe"
+set "ICON_PATH=%ROOT_DIR%\apps\studio\assets\splax_studio.ico"
+if "%FORCE_BUILD%"=="1" (
+    call :do_build_single splax-studio
+    if errorlevel 1 exit /b %ERRORLEVEL%
+) else if not exist "%EXE_PATH%" (
+    echo [Info] "%EXE_PATH%" not found; building splax-studio ^(%PROFILE%^)...
+    call :do_build_single splax-studio
+    if errorlevel 1 exit /b %ERRORLEVEL%
+)
+set "SPLAX_SC_EXE=%EXE_PATH%"
+set "SPLAX_SC_WORK_DIR=%WORK_DIR%"
+set "SPLAX_SC_PROJ=%PROJ_ARG%"
+set "SPLAX_SC_NO_SPLASH=%SHORTCUT_NO_SPLASH%"
+set "SPLAX_SC_ICON=%ICON_PATH%"
+set "SPLAX_SC_NAME=%SHORTCUT_NAME%"
+echo [Shortcut] Creating Desktop shortcut for %SHORTCUT_NAME% ^(%PROFILE%^)...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $desktop = [Environment]::GetFolderPath('Desktop'); $name = if ([string]::IsNullOrWhiteSpace($env:SPLAX_SC_NAME)) { 'SplaX Studio' } else { $env:SPLAX_SC_NAME }; $lnk = Join-Path $desktop ($name + '.lnk'); $sc = $ws.CreateShortcut($lnk); $sc.TargetPath = $env:SPLAX_SC_EXE; $q = [char]34; $parts = New-Object System.Collections.Generic.List[string]; if (-not [string]::IsNullOrWhiteSpace($env:SPLAX_SC_PROJ)) { $parts.Add('--project ' + $q + $env:SPLAX_SC_PROJ + $q) }; if ($env:SPLAX_SC_NO_SPLASH -eq '1') { $parts.Add('--no-splash') }; $sc.Arguments = [string]::Join(' ', $parts); $sc.WorkingDirectory = $env:SPLAX_SC_WORK_DIR; if (Test-Path -LiteralPath $env:SPLAX_SC_ICON) { $sc.IconLocation = $env:SPLAX_SC_ICON + ',0' }; $sc.Description = $name; $sc.Save(); Write-Host ('[OK] Desktop shortcut created: ' + $lnk); Write-Host ('     Target   : ' + $sc.TargetPath); Write-Host ('     Arguments: ' + $sc.Arguments); Write-Host ('     WorkDir  : ' + $sc.WorkingDirectory)"
 exit /b %ERRORLEVEL%
 
 :print_linker_info
@@ -327,11 +411,14 @@ echo   player [scene.ron] [opts]   Launch splax-player.exe (default: scenes\livi
 echo   cli ^<args...^>               Run splax.exe with workspace root as CWD
 echo   build [release^|debug] [all^|pkg...]  Build desktop apps (default), all workspace crates, or specific crate(s)
 echo   test [args...]              Run workspace tests (default: -- --test-threads=1)
+echo   shortcut [proj_dir] [opts]  Create Desktop shortcut for SplaX Studio (Release by default)
 echo   help                        Show this help message
 echo.
-echo Options for studio / player:
-echo   --build                     Force rebuild before launching
+echo Options for studio / player / shortcut:
+echo   --build                     Force rebuild before launching or creating shortcut
 echo   --debug                     Use debug profile instead of release
+echo   --no-splash                 Skip startup splash screen (studio / shortcut)
+echo   --name ^<label^>              Custom Desktop shortcut filename (shortcut only)
 echo   --online                    Allow cargo network access (default is --offline)
 echo.
 echo Examples:
@@ -339,6 +426,8 @@ echo   splax.bat studio
 echo   splax.bat studio scenes\living_world.ron --build
 echo   splax.bat player scenes\living_world.ron
 echo   splax.bat cli pcg biomes
+echo   splax.bat shortcut
+echo   splax.bat shortcut D:\MyGame --name "MyGame Studio"
 echo   splax.bat build release
 echo   splax.bat build release splax-studio
 echo   splax.bat build release all

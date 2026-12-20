@@ -1,10 +1,16 @@
+#![cfg_attr(
+    all(target_os = "windows", not(test), not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 use engine_gpu::context::GpuContext;
 use engine_runtime::host::EngineHost;
 use engine_runtime::ipc::IpcServer;
 use engine_vfs::ProjectContext;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -17,21 +23,41 @@ enum PlayerEvent {
     RpcWakeup,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PlayerLaunchArgs {
     explicit_project_or_pak: Option<PathBuf>,
     explicit_scene: Option<PathBuf>,
     dev_ipc: bool,
     free_orbit_override: bool,
+    attach_console: bool,
+    show_help: bool,
+    show_version: bool,
 }
 
 impl PlayerLaunchArgs {
     fn parse() -> Self {
-        let mut out = Self::default();
-        let args: Vec<String> = std::env::args().skip(1).collect();
+        let env_console = std::env::var("SPLAX_CONSOLE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Self::parse_from(std::env::args().skip(1), env_console)
+    }
+
+    fn parse_from<I, S>(args: I, env_console: bool) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut out = Self {
+            attach_console: env_console,
+            ..Self::default()
+        };
+        let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
+                "--help" | "-h" => out.show_help = true,
+                "--version" | "-V" => out.show_version = true,
+                "--console" => out.attach_console = true,
                 "--project" | "--pak" => {
                     if let Some(v) = args.get(i + 1) {
                         out.explicit_project_or_pak = Some(PathBuf::from(v));
@@ -67,17 +93,87 @@ impl PlayerLaunchArgs {
     }
 }
 
+fn print_player_usage() {
+    println!(
+        "SplaX Player v{}\n\
+         Usage: splax-player [OPTIONS] [PROJECT_OR_PAK_OR_SCENE]\n\n\
+         Options:\n\
+         \x20     --project <DIR>   Open the specified project directory\n\
+         \x20     --pak <FILE>      Boot from a packed .splaxpak archive\n\
+         \x20     --scene <PATH>    Override the startup scene\n\
+         \x20     --dev-ipc         Enable localhost JSON-RPC IPC server\n\
+         \x20     --free-orbit      Enable free-orbit camera override\n\
+         \x20     --console         Attach to parent console on Windows release builds\n\
+         \x20 -h, --help            Show this help message and exit\n\
+         \x20 -V, --version         Show version and exit",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[cfg(all(target_os = "windows", not(test), not(debug_assertions)))]
+fn attach_parent_console_if_needed() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const INVALID_HANDLE: isize = -1;
+
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+    }
+
+    // Preserve redirected pipe/file handles (e.g. CI or `splax-player --help > out.txt`).
+    // SAFETY: GetStdHandle and AttachConsole are standard process-level Win32 kernel32 APIs.
+    unsafe {
+        let out_h = GetStdHandle(STD_OUTPUT_HANDLE);
+        let err_h = GetStdHandle(STD_ERROR_HANDLE);
+        let has_out = out_h != 0 && out_h != INVALID_HANDLE;
+        let has_err = err_h != 0 && err_h != INVALID_HANDLE;
+        if !has_out && !has_err {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "windows", not(test), not(debug_assertions))))]
+fn attach_parent_console_if_needed() {}
+
+fn install_player_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let msg = format!("[{ts}] splax-player panic: {info}\n");
+        log::error!("splax-player panic: {info}");
+        let log_dir = ProjectContext::default_user_data_dir("SplaXPlayer").join("logs");
+        if std::fs::create_dir_all(&log_dir).is_ok() {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_dir.join("player-panic.log"))
+            {
+                let _ = f.write_all(msg.as_bytes());
+                let _ = f.flush();
+            }
+        }
+        prev(info);
+    }));
+}
+
 /// Standalone closed-source shipping runtime binary (`splax-player`).
 /// Zero `egui`, zero `engine-samples`, zero WAAPI HTTP client (`ureq`).
 /// Discovers `game.splaxpak` / `splax.project.ron`, respects `WindowConfig` and `ShippingConfig`,
 /// defaults to game `CameraComp`, and enters Play mode immediately.
 struct PlayerState {
-    window: Arc<Window>,
-    gpu: GpuContext,
+    // Drop dependents before `window` and `gpu`.
+    ipc: Option<IpcServer>,
+    host: EngineHost,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
-    host: EngineHost,
-    ipc: Option<IpcServer>,
+    window: Arc<Window>,
+    gpu: GpuContext,
     last_ipc_scene_name: String,
     free_orbit_camera: bool,
     cursor_locked: bool,
@@ -139,12 +235,12 @@ impl PlayerState {
 
         let last_ipc_scene_name = host.state.world.meta.name.clone();
         Self {
-            window,
-            gpu,
+            ipc,
+            host,
             surface,
             surface_config,
-            host,
-            ipc,
+            window,
+            gpu,
             last_ipc_scene_name,
             free_orbit_camera,
             cursor_locked: false,
@@ -399,15 +495,33 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
             st.window.request_redraw();
         }
     }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.state = None;
+    }
 }
 
 fn main() {
+    let args = PlayerLaunchArgs::parse();
+    if args.show_help || args.show_version || args.attach_console {
+        attach_parent_console_if_needed();
+    }
+    if args.show_help {
+        print_player_usage();
+        return;
+    }
+    if args.show_version {
+        println!("splax-player {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     let _ = engine_debug::init_global_logger(
         engine_debug::LogLevel::Info,
         true,
         engine_debug::LogLevel::Info,
     );
-    let args = PlayerLaunchArgs::parse();
+    install_player_panic_hook();
+
     let project = ProjectContext::discover(
         args.explicit_project_or_pak
             .as_deref()
@@ -524,4 +638,30 @@ fn physical_key_name(pk: PhysicalKey) -> Option<&'static str> {
         KeyCode::Numpad9 => "num9",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_launch_args_parse_flags_and_help() {
+        let a = PlayerLaunchArgs::parse_from(
+            ["--pak", "game.splaxpak", "--dev-ipc", "--free-orbit", "--console"],
+            false,
+        );
+        assert_eq!(a.explicit_project_or_pak, Some(PathBuf::from("game.splaxpak")));
+        assert!(a.dev_ipc);
+        assert!(a.free_orbit_override);
+        assert!(a.attach_console);
+        assert!(!a.show_help);
+
+        let b = PlayerLaunchArgs::parse_from(["--scene", "scenes/test.ron", "-h"], true);
+        assert_eq!(b.explicit_scene, Some(PathBuf::from("scenes/test.ron")));
+        assert!(b.attach_console);
+        assert!(b.show_help);
+
+        let c = PlayerLaunchArgs::parse_from(["--version"], false);
+        assert!(c.show_version);
+    }
 }

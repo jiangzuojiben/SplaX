@@ -50,33 +50,48 @@ enum TopTab {
     TemplatesAndMemory,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CliArgs {
     attach: String,
     project: Option<PathBuf>,
     initial_workflow: Option<String>,
+    show_help: bool,
+    show_version: bool,
 }
 
 impl CliArgs {
     fn parse() -> Self {
+        Self::parse_from(std::env::args().skip(1))
+    }
+
+    fn parse_from<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
         let mut attach = "auto".to_string();
         let mut project = None;
         let mut initial_workflow = None;
-        let mut args = std::env::args().skip(1);
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
+        let mut show_help = false;
+        let mut show_version = false;
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_ref() {
+                "--help" | "-h" => show_help = true,
+                "--version" | "-V" => show_version = true,
                 "--attach" | "-a" => {
-                    if let Some(v) = args.next() {
-                        attach = v;
+                    if let Some(v) = iter.next() {
+                        attach = v.as_ref().to_string();
                     }
                 }
                 "--project" | "-p" => {
-                    if let Some(v) = args.next() {
-                        project = Some(PathBuf::from(v));
+                    if let Some(v) = iter.next() {
+                        project = Some(PathBuf::from(v.as_ref()));
                     }
                 }
                 "--workflow" | "-w" => {
-                    if let Some(v) = args.next() {
-                        initial_workflow = Some(v);
+                    if let Some(v) = iter.next() {
+                        initial_workflow = Some(v.as_ref().to_string());
                     }
                 }
                 _ => {}
@@ -86,8 +101,24 @@ impl CliArgs {
             attach,
             project,
             initial_workflow,
+            show_help,
+            show_version,
         }
     }
+}
+
+fn print_harness_usage() {
+    println!(
+        "SplaX Agent Harness v{}\n\
+         Usage: splax-harness [OPTIONS]\n\n\
+         Options:\n\
+         \x20 -a, --attach <PID|URL|auto>  Attach to a running Studio/Player instance (default: auto)\n\
+         \x20 -p, --project <DIR>          Project root for offline/live workflow files\n\
+         \x20 -w, --workflow <TEMPLATE>    Open the new workflow modal with the given template\n\
+         \x20 -h, --help                   Show this help message and exit\n\
+         \x20 -V, --version                Show version and exit",
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 struct HarnessAppState {
@@ -1734,12 +1765,43 @@ impl ApplicationHandler for HarnessApp {
 }
 
 fn main() {
+    let cli = CliArgs::parse();
+    if cli.show_help {
+        print_harness_usage();
+        return;
+    }
+    if cli.show_version {
+        println!("splax-harness {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let event_loop = EventLoop::new().expect("EventLoop");
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = HarnessApp {
-        cli: Some(CliArgs::parse()),
+        cli: Some(cli),
         state: None,
     };
     event_loop.run_app(&mut app).expect("run_app");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_cli_args_parse_flags_and_help() {
+        let a = CliArgs::parse_from(["-a", "1234", "-p", "proj", "-w", "lighting_cinematic"]);
+        assert_eq!(a.attach, "1234");
+        assert_eq!(a.project, Some(PathBuf::from("proj")));
+        assert_eq!(a.initial_workflow.as_deref(), Some("lighting_cinematic"));
+        assert!(!a.show_help);
+        assert!(!a.show_version);
+
+        let b = CliArgs::parse_from(["--help"]);
+        assert!(b.show_help);
+
+        let c = CliArgs::parse_from(["-V"]);
+        assert!(c.show_version);
+    }
 }

@@ -1,39 +1,117 @@
+mod splash;
+
 use engine_command::command::{CommandSource, EngineCommand};
 use engine_editor::shell::EditorShell;
 use engine_editor::viewport::EditorViewport;
 use engine_gpu::context::GpuContext;
 use engine_runtime::host::EngineHost;
 use engine_runtime::ipc::IpcServer;
+use splash::{
+    SplashRenderer, SplashStage, centered_window_position, create_splash_window,
+    load_studio_window_icon,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
+
+const STUDIO_WINDOW_TITLE: &str = "SplaX Studio — Agent-Native Pixel Gaussian Splat Engine";
+const STUDIO_DEFAULT_LOGICAL_WIDTH: f64 = 1440.0;
+const STUDIO_DEFAULT_LOGICAL_HEIGHT: f64 = 860.0;
+const SPLASH_MIN_DISPLAY_SECS: f32 = 0.25;
 
 #[derive(Debug)]
 enum AppEvent {
     RpcWakeup,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StudioLaunchArgs {
+    project_dir: Option<PathBuf>,
+    initial_scene: Option<PathBuf>,
+    no_splash: bool,
+    show_help: bool,
+    show_version: bool,
+}
+
+impl StudioLaunchArgs {
+    fn parse() -> Self {
+        let env_no_splash = std::env::var("SPLAX_NO_SPLASH")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Self::parse_from(std::env::args().skip(1), env_no_splash)
+    }
+
+    fn parse_from<I, S>(args: I, env_no_splash: bool) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut out = Self {
+            no_splash: env_no_splash,
+            ..Self::default()
+        };
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_ref() {
+                "--help" | "-h" => out.show_help = true,
+                "--version" | "-V" => out.show_version = true,
+                "--no-splash" => out.no_splash = true,
+                "--project" | "-p" => {
+                    if let Some(p) = iter.next() {
+                        out.project_dir = Some(PathBuf::from(p.as_ref()));
+                    }
+                }
+                "--scene" => {
+                    if let Some(s) = iter.next() {
+                        out.initial_scene = Some(PathBuf::from(s.as_ref()));
+                    }
+                }
+                other if !other.starts_with('-') && out.initial_scene.is_none() => {
+                    out.initial_scene = Some(PathBuf::from(other));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+fn print_studio_usage() {
+    println!(
+        "SplaX Studio v{}\n\
+         Usage: splax-studio [OPTIONS] [SCENE]\n\n\
+         Options:\n\
+         \x20 -p, --project <DIR>   Open the specified SplaX project directory\n\
+         \x20     --scene <PATH>    Load the specified scene file on startup\n\
+         \x20     --no-splash       Skip the startup splash screen (or set SPLAX_NO_SPLASH=1)\n\
+         \x20 -h, --help            Show this help message and exit\n\
+         \x20 -V, --version         Show version and exit",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 struct StudioState {
-    window: Arc<Window>,
-    gpu: GpuContext,
+    // Drop dependents before `window` and `gpu`.
+    ipc: Option<IpcServer>,
+    host: EngineHost,
+    egui_renderer: egui_wgpu::Renderer,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
+    window: Arc<Window>,
+    gpu: GpuContext,
 
-    host: EngineHost,
-    ipc: Option<IpcServer>,
     last_ipc_scene_name: String,
     editor: EditorShell,
     viewport: EditorViewport,
 
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
-    egui_renderer: egui_wgpu::Renderer,
 
     modifiers: ModifiersState,
     last_frame: Instant,
@@ -46,68 +124,26 @@ impl StudioState {
         initial_scene: Option<PathBuf>,
         proxy: EventLoopProxy<AppEvent>,
     ) -> Self {
-        let size = window.inner_size();
+        let size = sanitized_window_size(window.inner_size());
         let (gpu, surface, surface_config) =
             GpuContext::new_windowed(window.clone(), size.width, size.height)
                 .expect("Failed to initialize windowed GPU context");
 
-        let project =
-            engine_vfs::ProjectContext::discover(project_dir.as_deref().or(initial_scene.as_deref()))
-                .unwrap_or_else(|_| {
-                    engine_vfs::ProjectContext::discover(None).expect("fallback project")
-                });
-        // Studio renders 3D scene into EditorViewport::FORMAT (Rgba8UnormSrgb), composited by egui
-        let mut host = EngineHost::new_with_project(
-            &gpu.device,
-            &gpu.queue,
-            EditorViewport::FORMAT,
-            size.width,
-            size.height,
-            project,
-            initial_scene.as_deref(),
-        );
-        host.enable_project_log_file("studio");
-        host.install_sample_pack(
-            &engine_samples::sample_builtin_scripts(),
-            &["cues/combat_cues"],
-            engine_samples::sample_audio_cue_routes(),
-            Arc::new(engine_samples::builtin_world_by_name),
-        );
-        if initial_scene.is_none()
-            && !host
-                .project
-                .vfs
-                .exists_res(&host.project.manifest.startup_scene)
-        {
-            let _ = host.execute_command(
-                &gpu.device,
-                &gpu.queue,
-                CommandSource::Ui,
-                EngineCommand::LoadPreset {
-                    name: "floating_island".into(),
-                },
-                None,
-            );
-        }
+        let project = discover_project(project_dir.as_deref(), initial_scene.as_deref());
+        let host = build_engine_host(&gpu, size, project, initial_scene.as_deref());
+        let ipc = start_ipc(&host, proxy);
+        Self::finish_from_parts(window, gpu, surface, surface_config, host, ipc)
+    }
 
-        let wake_fn = Arc::new(move || {
-            let _ = proxy.send_event(AppEvent::RpcWakeup);
-        });
-        let ipc = match IpcServer::start("studio", &host.state.world.meta.name, wake_fn, true) {
-            Ok(mut s) => {
-                s.set_project_root(
-                    host.project
-                        .vfs
-                        .project_root()
-                        .map(|p| p.display().to_string()),
-                );
-                Some(s)
-            }
-            Err(e) => {
-                log::warn!("IPC server unavailable: {e}");
-                None
-            }
-        };
+    fn finish_from_parts(
+        window: Arc<Window>,
+        gpu: GpuContext,
+        surface: wgpu::Surface<'static>,
+        surface_config: wgpu::SurfaceConfiguration,
+        host: EngineHost,
+        ipc: Option<IpcServer>,
+    ) -> Self {
+        let size = sanitized_window_size(window.inner_size());
         let endpoint = ipc
             .as_ref()
             .map(|s| s.descriptor.endpoint.clone())
@@ -130,26 +166,26 @@ impl StudioState {
         let viewport = EditorViewport::new(
             &gpu.device,
             &mut egui_renderer,
-            size.width / 2,
-            size.height / 2,
+            (size.width / 2).max(1),
+            (size.height / 2).max(1),
         );
         let mut editor = EditorShell::new(endpoint);
         editor.load_project_layout(host.project.vfs.project_root());
 
         let last_ipc_scene_name = host.state.world.meta.name.clone();
         Self {
-            window,
-            gpu,
+            ipc,
+            host,
+            egui_renderer,
             surface,
             surface_config,
-            host,
-            ipc,
+            window,
+            gpu,
             last_ipc_scene_name,
             editor,
             viewport,
             egui_ctx,
             egui_state,
-            egui_renderer,
             modifiers: ModifiersState::empty(),
             last_frame: Instant::now(),
         }
@@ -368,32 +404,315 @@ impl StudioState {
     }
 }
 
+fn sanitized_window_size(size: PhysicalSize<u32>) -> PhysicalSize<u32> {
+    if size.width == 0 || size.height == 0 {
+        PhysicalSize::new(
+            STUDIO_DEFAULT_LOGICAL_WIDTH as u32,
+            STUDIO_DEFAULT_LOGICAL_HEIGHT as u32,
+        )
+    } else {
+        size
+    }
+}
+
+fn discover_project(
+    project_dir: Option<&std::path::Path>,
+    initial_scene: Option<&std::path::Path>,
+) -> engine_vfs::ProjectContext {
+    engine_vfs::ProjectContext::discover(project_dir.or(initial_scene)).unwrap_or_else(|_| {
+        engine_vfs::ProjectContext::discover(None).expect("fallback project")
+    })
+}
+
+fn build_engine_host(
+    gpu: &GpuContext,
+    size: PhysicalSize<u32>,
+    project: engine_vfs::ProjectContext,
+    initial_scene: Option<&std::path::Path>,
+) -> EngineHost {
+    let size = sanitized_window_size(size);
+    // Studio renders 3D scene into EditorViewport::FORMAT (Rgba8UnormSrgb), composited by egui
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        EditorViewport::FORMAT,
+        size.width,
+        size.height,
+        project,
+        initial_scene,
+    );
+    host.enable_project_log_file("studio");
+    host.install_sample_pack(
+        &engine_samples::sample_builtin_scripts(),
+        &["cues/combat_cues"],
+        engine_samples::sample_audio_cue_routes(),
+        Arc::new(engine_samples::builtin_world_by_name),
+    );
+    if initial_scene.is_none()
+        && !host
+            .project
+            .vfs
+            .exists_res(&host.project.manifest.startup_scene)
+    {
+        let _ = host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::LoadPreset {
+                name: "floating_island".into(),
+            },
+            None,
+        );
+    }
+    host
+}
+
+fn start_ipc(host: &EngineHost, proxy: EventLoopProxy<AppEvent>) -> Option<IpcServer> {
+    let wake_fn = Arc::new(move || {
+        let _ = proxy.send_event(AppEvent::RpcWakeup);
+    });
+    match IpcServer::start("studio", &host.state.world.meta.name, wake_fn, true) {
+        Ok(mut s) => {
+            s.set_project_root(
+                host.project
+                    .vfs
+                    .project_root()
+                    .map(|p| p.display().to_string()),
+            );
+            Some(s)
+        }
+        Err(e) => {
+            log::warn!("IPC server unavailable: {e}");
+            None
+        }
+    }
+}
+
+fn create_main_studio_window(event_loop: &ActiveEventLoop, visible: bool) -> Arc<Window> {
+    let mut attrs = Window::default_attributes()
+        .with_title(STUDIO_WINDOW_TITLE)
+        .with_inner_size(LogicalSize::new(
+            STUDIO_DEFAULT_LOGICAL_WIDTH,
+            STUDIO_DEFAULT_LOGICAL_HEIGHT,
+        ))
+        .with_window_icon(load_studio_window_icon())
+        .with_visible(visible);
+    if let Some(pos) = centered_window_position(
+        event_loop,
+        STUDIO_DEFAULT_LOGICAL_WIDTH,
+        STUDIO_DEFAULT_LOGICAL_HEIGHT,
+    ) {
+        attrs = attrs.with_position(pos);
+    }
+    Arc::new(event_loop.create_window(attrs).expect("create_window"))
+}
+
+/// Incremental staged initialization driver rendered behind the floating splash window.
+///
+/// Field declaration order guarantees `ipc`, `host`, `main_surface`, and `splash` always drop
+/// before `main_window`, `gpu`, and `studio` (which holds `gpu` after `WorkspaceAndUi`).
+struct SplashBootstrap {
+    ipc: Option<IpcServer>,
+    host: Option<EngineHost>,
+    main_surface: Option<wgpu::Surface<'static>>,
+    main_surface_config: Option<wgpu::SurfaceConfiguration>,
+    splash: SplashRenderer,
+    main_window: Option<Arc<Window>>,
+    gpu: Option<GpuContext>,
+    studio: Option<Box<StudioState>>,
+    project: Option<engine_vfs::ProjectContext>,
+    stage: SplashStage,
+    frames_in_stage: u32,
+    detail_override: Option<String>,
+}
+
+impl SplashBootstrap {
+    fn gpu_ref(&self) -> &GpuContext {
+        self.gpu
+            .as_ref()
+            .or_else(|| self.studio.as_ref().map(|s| &s.gpu))
+            .expect("GpuContext must be owned by SplashBootstrap or staged StudioState")
+    }
+
+    fn main_window_id(&self) -> Option<WindowId> {
+        self.main_window
+            .as_ref()
+            .map(|w| w.id())
+            .or_else(|| self.studio.as_ref().map(|s| s.window.id()))
+    }
+}
+
+enum StartupPhase {
+    Uninitialized,
+    Splash(Box<SplashBootstrap>),
+    Running(Box<StudioState>),
+}
+
 struct StudioApp {
     project_dir: Option<PathBuf>,
     initial_scene: Option<PathBuf>,
+    no_splash: bool,
     proxy: EventLoopProxy<AppEvent>,
-    state: Option<StudioState>,
+    phase: StartupPhase,
+}
+
+impl StudioApp {
+    fn advance_splash_stage(&mut self, event_loop: &ActiveEventLoop) {
+        let StartupPhase::Splash(boot) = &mut self.phase else {
+            return;
+        };
+
+        // Paint at least two frames per stage BEFORE running its synchronous work so the OS
+        // compositor displays the updated status label and progress bar immediately.
+        if boot.frames_in_stage < 2 && boot.stage != SplashStage::Ready {
+            return;
+        }
+
+        match boot.stage {
+            SplashStage::GpuAndWindow => {
+                let main_win = create_main_studio_window(event_loop, false);
+                let sz = sanitized_window_size(main_win.inner_size());
+                let (surf, cfg) = boot
+                    .gpu_ref()
+                    .recreate_surface(main_win.clone(), sz.width, sz.height)
+                    .expect("Failed to create Studio main surface");
+                boot.main_window = Some(main_win);
+                boot.main_surface = Some(surf);
+                boot.main_surface_config = Some(cfg);
+                boot.stage = SplashStage::ProjectAndVfs;
+                boot.frames_in_stage = 0;
+            }
+            SplashStage::ProjectAndVfs => {
+                let proj = discover_project(
+                    self.project_dir.as_deref(),
+                    self.initial_scene.as_deref(),
+                );
+                boot.project = Some(proj);
+                boot.stage = SplashStage::RendererAndScene;
+                boot.frames_in_stage = 0;
+            }
+            SplashStage::RendererAndScene => {
+                let proj = boot.project.take().expect("project initialized");
+                let sz = boot
+                    .main_window
+                    .as_ref()
+                    .map(|w| sanitized_window_size(w.inner_size()))
+                    .unwrap_or_else(|| {
+                        PhysicalSize::new(
+                            STUDIO_DEFAULT_LOGICAL_WIDTH as u32,
+                            STUDIO_DEFAULT_LOGICAL_HEIGHT as u32,
+                        )
+                    });
+                let host = build_engine_host(
+                    boot.gpu_ref(),
+                    sz,
+                    proj,
+                    self.initial_scene.as_deref(),
+                );
+                boot.detail_override = Some(format!(
+                    "Scene ready: {} — Mounting Luau VM & IPC...",
+                    host.state.world.meta.name
+                ));
+                boot.host = Some(host);
+                boot.stage = SplashStage::ScriptsAndIpc;
+                boot.frames_in_stage = 0;
+            }
+            SplashStage::ScriptsAndIpc => {
+                let host_ref = boot.host.as_ref().expect("host initialized");
+                boot.ipc = start_ipc(host_ref, self.proxy.clone());
+                boot.detail_override = None;
+                boot.stage = SplashStage::WorkspaceAndUi;
+                boot.frames_in_stage = 0;
+            }
+            SplashStage::WorkspaceAndUi => {
+                let win = boot.main_window.take().expect("main window");
+                let gpu = boot.gpu.take().expect("gpu context");
+                let surf = boot.main_surface.take().expect("main surface");
+                let cfg = boot.main_surface_config.take().expect("main surface config");
+                let host = boot.host.take().expect("engine host");
+                let ipc = boot.ipc.take();
+
+                // Build Studio workspace & render targets while Splash stays visible (zero gap).
+                let mut studio =
+                    StudioState::finish_from_parts(win, gpu, surf, cfg, host, ipc);
+                // Pre-render 2 warmup frames into the hidden main swapchain so Studio appears
+                // with settled egui_dock viewport sizing and zero white/black flash.
+                if studio.surface_config.width > 0 && studio.surface_config.height > 0 {
+                    studio.render_frame();
+                    studio.render_frame();
+                }
+                boot.studio = Some(Box::new(studio));
+                boot.stage = SplashStage::Ready;
+                boot.frames_in_stage = 0;
+            }
+            SplashStage::Ready => {
+                let ready_to_reveal = boot.splash.displayed_progress() >= 0.992
+                    && boot.splash.elapsed_secs() >= SPLASH_MIN_DISPLAY_SECS;
+                if !ready_to_reveal {
+                    return;
+                }
+                let old = std::mem::replace(&mut self.phase, StartupPhase::Uninitialized);
+                if let StartupPhase::Splash(mut b) = old {
+                    let studio = b.studio.take().expect("staged studio state");
+                    studio.window.set_visible(true);
+                    studio.window.focus_window();
+                    // Explicitly drop splash (its surface & egui renderer) before entering Running.
+                    drop(b);
+                    studio.window.request_redraw();
+                    self.phase = StartupPhase::Running(studio);
+                }
+            }
+        }
+    }
 }
 
 impl ApplicationHandler<AppEvent> for StudioApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.state.is_some() {
+        if !matches!(self.phase, StartupPhase::Uninitialized) {
             return;
         }
-        let attrs = Window::default_attributes()
-            .with_title("SplaX Studio — Agent-Native Pixel Gaussian Splat Engine")
-            .with_inner_size(PhysicalSize::new(1440, 860));
-        let window = Arc::new(event_loop.create_window(attrs).expect("create_window"));
-        self.state = Some(StudioState::new(
-            window,
-            self.project_dir.clone(),
-            self.initial_scene.clone(),
-            self.proxy.clone(),
-        ));
+        if self.no_splash {
+            let window = create_main_studio_window(event_loop, true);
+            let st = StudioState::new(
+                window,
+                self.project_dir.clone(),
+                self.initial_scene.clone(),
+                self.proxy.clone(),
+            );
+            self.phase = StartupPhase::Running(Box::new(st));
+            return;
+        }
+
+        // Create borderless Splash window HIDDEN first, initialize wgpu + decode artwork +
+        // present 2 warmup frames BEFORE revealing -> eliminates blank white-screen flash.
+        let splash_win = create_splash_window(event_loop);
+        let sz = splash_win.inner_size();
+        let (gpu, splash_surface, splash_cfg) =
+            GpuContext::new_windowed(splash_win.clone(), sz.width.max(1), sz.height.max(1))
+                .expect("Failed to initialize splash GPU context");
+        let mut splash = SplashRenderer::new(splash_win, &gpu, splash_surface, splash_cfg);
+        splash.render_frame(&gpu, SplashStage::GpuAndWindow, None);
+        splash.render_frame(&gpu, SplashStage::GpuAndWindow, None);
+        splash.window.set_visible(true);
+        splash.window.request_redraw();
+        self.phase = StartupPhase::Splash(Box::new(SplashBootstrap {
+            ipc: None,
+            host: None,
+            main_surface: None,
+            main_surface_config: None,
+            splash,
+            main_window: None,
+            gpu: Some(gpu),
+            studio: None,
+            project: None,
+            stage: SplashStage::GpuAndWindow,
+            frames_in_stage: 0,
+            detail_override: None,
+        }));
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: AppEvent) {
-        if let Some(ref st) = self.state {
+        if let StartupPhase::Running(ref st) = self.phase {
             st.window.request_redraw();
         }
     }
@@ -401,25 +720,88 @@ impl ApplicationHandler<AppEvent> for StudioApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
-        let Some(state) = self.state.as_mut() else {
-            return;
-        };
-        if matches!(event, WindowEvent::RedrawRequested) {
-            state.render_frame();
-            return;
-        }
-        if state.handle_event(&event) {
-            event_loop.exit();
+        match &mut self.phase {
+            StartupPhase::Uninitialized => {}
+            StartupPhase::Splash(boot) => {
+                if window_id == boot.splash.window.id() {
+                    if matches!(event, WindowEvent::RedrawRequested) {
+                        boot.frames_in_stage = boot.frames_in_stage.saturating_add(1);
+                        let gpu = boot
+                            .gpu
+                            .as_ref()
+                            .or_else(|| boot.studio.as_ref().map(|s| &s.gpu))
+                            .expect("GpuContext available");
+                        boot.splash.render_frame(
+                            gpu,
+                            boot.stage,
+                            boot.detail_override.as_deref(),
+                        );
+                        self.advance_splash_stage(event_loop);
+                        return;
+                    }
+                    let should_close = {
+                        let gpu = boot
+                            .gpu
+                            .as_ref()
+                            .or_else(|| boot.studio.as_ref().map(|s| &s.gpu))
+                            .expect("GpuContext available");
+                        boot.splash.handle_event(gpu, &event)
+                    };
+                    if should_close {
+                        self.phase = StartupPhase::Uninitialized;
+                        event_loop.exit();
+                    }
+                } else if boot.main_window_id() == Some(window_id) {
+                    if let WindowEvent::Resized(new_sz) = event {
+                        if new_sz.width > 0 && new_sz.height > 0 {
+                            if let Some(studio) = boot.studio.as_mut() {
+                                studio.resize(new_sz);
+                            } else if let (Some(surf), Some(cfg), Some(gpu)) = (
+                                boot.main_surface.as_mut(),
+                                boot.main_surface_config.as_mut(),
+                                boot.gpu.as_ref(),
+                            ) {
+                                cfg.width = new_sz.width;
+                                cfg.height = new_sz.height;
+                                surf.configure(&gpu.device, cfg);
+                            }
+                        }
+                    }
+                }
+            }
+            StartupPhase::Running(state) => {
+                if window_id != state.window.id() {
+                    return;
+                }
+                if matches!(event, WindowEvent::RedrawRequested) {
+                    state.render_frame();
+                    return;
+                }
+                if state.handle_event(&event) {
+                    event_loop.exit();
+                }
+            }
         }
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(ref state) = self.state {
-            state.window.request_redraw();
+        match &self.phase {
+            StartupPhase::Uninitialized => {}
+            StartupPhase::Splash(boot) => {
+                boot.splash.window.request_redraw();
+            }
+            StartupPhase::Running(state) => {
+                state.window.request_redraw();
+            }
         }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Ensure Splash / Studio GPU surfaces and IPC shut down cleanly before the loop tears down.
+        self.phase = StartupPhase::Uninitialized;
     }
 }
 
@@ -456,42 +838,76 @@ fn spawn_external_harness_window(pid: &str, project_root: &std::path::Path) -> R
 }
 
 fn main() {
+    let args = StudioLaunchArgs::parse();
+    if args.show_help {
+        print_studio_usage();
+        return;
+    }
+    if args.show_version {
+        println!("splax-studio {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     let _ = engine_debug::init_global_logger(
         engine_debug::LogLevel::Info,
         true,
         engine_debug::LogLevel::Info,
     );
-    let mut project_dir: Option<PathBuf> = None;
-    let mut initial_scene: Option<PathBuf> = None;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--project" | "-p" => {
-                if let Some(p) = args.next() {
-                    project_dir = Some(PathBuf::from(p));
-                }
-            }
-            "--scene" => {
-                if let Some(s) = args.next() {
-                    initial_scene = Some(PathBuf::from(s));
-                }
-            }
-            other if !other.starts_with('-') && initial_scene.is_none() => {
-                initial_scene = Some(PathBuf::from(other));
-            }
-            _ => {}
-        }
-    }
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("EventLoop");
     event_loop.set_control_flow(ControlFlow::Poll);
     let proxy = event_loop.create_proxy();
     let mut app = StudioApp {
-        project_dir,
-        initial_scene,
+        project_dir: args.project_dir,
+        initial_scene: args.initial_scene,
+        no_splash: args.no_splash,
         proxy,
-        state: None,
+        phase: StartupPhase::Uninitialized,
     };
     event_loop.run_app(&mut app).expect("run_app");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn studio_launch_args_parse_flags_and_env() {
+        let a = StudioLaunchArgs::parse_from(
+            ["--project", "my_proj", "--no-splash", "scenes/demo.ron"],
+            false,
+        );
+        assert_eq!(a.project_dir, Some(PathBuf::from("my_proj")));
+        assert_eq!(a.initial_scene, Some(PathBuf::from("scenes/demo.ron")));
+        assert!(a.no_splash);
+        assert!(!a.show_help);
+        assert!(!a.show_version);
+
+        let b = StudioLaunchArgs::parse_from(["-p", "dir", "--scene", "a.ron", "-h"], true);
+        assert_eq!(b.project_dir, Some(PathBuf::from("dir")));
+        assert_eq!(b.initial_scene, Some(PathBuf::from("a.ron")));
+        assert!(b.no_splash);
+        assert!(b.show_help);
+
+        let c = StudioLaunchArgs::parse_from(["-V"], false);
+        assert!(c.show_version);
+        assert!(!c.no_splash);
+    }
+
+    #[test]
+    fn sanitized_window_size_falls_back_on_zero_dimension() {
+        assert_eq!(
+            sanitized_window_size(PhysicalSize::new(0, 0)),
+            PhysicalSize::new(1440, 860)
+        );
+        assert_eq!(
+            sanitized_window_size(PhysicalSize::new(1920, 0)),
+            PhysicalSize::new(1440, 860)
+        );
+        assert_eq!(
+            sanitized_window_size(PhysicalSize::new(1280, 720)),
+            PhysicalSize::new(1280, 720)
+        );
+    }
 }
