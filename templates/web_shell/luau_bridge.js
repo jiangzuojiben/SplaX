@@ -228,8 +228,11 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, hooks) {
     clear: (t) => {
       if (t && typeof t === "object") {
         const keys = Object.keys(t);
-        for (const k of keys) delete t[k];
-        if (keys.length > 0 && hooks?.onClear) hooks.onClear(t);
+        if (keys.length > 0) {
+          const vals = keys.map((k) => t[k]);
+          for (const k of keys) delete t[k];
+          if (hooks?.onClear) hooks.onClear(t, keys.length, vals);
+        }
       }
     },
   };
@@ -456,7 +459,9 @@ export function compileLuauToJs(source, chunkName = "chunk") {
   const toks = tokenizeLuau(source);
   let pos = 0;
   let tmpId = 0;
-  const fresh = (p = "_t") => `${p}${tmpId++}`;
+  // R7-04: Prefix all compiler-generated JS identifiers with `$` (illegal in Luau, legal in JS)
+  // so generated temp/shadow names can NEVER collide with ANY valid Luau user identifier!
+  const fresh = (p = "_t") => `$${p}_${tmpId++}`;
   const cur = () => toks[pos] || { t: "eof", v: "" };
   const is = (t, v) => cur().t === t && (v === undefined || cur().v === v);
   const eat = (t, v) => {
@@ -1175,6 +1180,10 @@ export class LuauWebRuntime {
     for (const v of this.entityStates.values()) stack.push(v);
     for (const v of this.autoloadStates.values()) stack.push(v);
     for (const v of this.loadedModules.values()) stack.push(v);
+    // R7-01: Include active event-bus listener callbacks as live roots!
+    for (let i = 0; i < this.busListeners.length; i++) {
+      stack.push(this.busListeners[i].fn);
+    }
     // R3-02: Include every top-level module local variable getter so closure-captured
     // module tables (`local secret = {}`) are accounted for identically to `self.*`!
     for (const getters of this.moduleRoots.values()) {
@@ -1330,8 +1339,15 @@ export class LuauWebRuntime {
         continue;
       }
       if (t === "function") {
+        // R7-03: Reference-count functions identically to objects so rotating closures
+        // holding tables reclaim their captured tables locally with 0 full-heap scans!
+        if (typeof cur[__PERSIST_REFS] === "number" && cur[__PERSIST_REFS] > 0) {
+          cur[__PERSIST_REFS] += 1;
+          continue;
+        }
         if (seen.has(cur)) continue;
         seen.add(cur);
+        cur[__PERSIST_REFS] = 1;
         const gs = cur[__SPLAX_ENV];
         if (Array.isArray(gs)) {
           for (let i = 0; i < gs.length; i++) {
@@ -1344,11 +1360,15 @@ export class LuauWebRuntime {
       }
       if (t !== "object") continue;
       if (cur[__HOOK_GEN] !== hookGen) {
-        // Already persistent object getting an additional persistent edge: bump refcount!
         if (typeof cur[__PERSIST_REFS] === "number") {
-          cur[__PERSIST_REFS] += 1;
+          if (cur[__PERSIST_REFS] > 0) {
+            cur[__PERSIST_REFS] += 1;
+            continue;
+          }
+          // R7-02 safety belt: re-attaching a 0-ref object must re-charge its bytes & children!
+        } else {
+          continue;
         }
-        continue;
       }
       if (seen.has(cur)) continue;
       seen.add(cur);
@@ -1372,35 +1392,150 @@ export class LuauWebRuntime {
     }
   }
 
+  _tryCollectLocalCycle(rootObj) {
+    // R7-03: Bounded local trial-deletion ONLY on `rootObj`'s own subgraph (<= 256 nodes):
+    // proves isolated cycles (`t.self = t`) are 100% unreachable from external roots and reclaims
+    // them locally in O(|subgraph|) with ZERO full-heap scan across all entities!
+    const sub = new Map(); // node -> { remainingRefs, edges }
+    const queue = [rootObj];
+    while (queue.length > 0) {
+      if (sub.size >= 256) return false;
+      const cur = queue.pop();
+      if (sub.has(cur)) continue;
+      if (typeof cur[__PERSIST_REFS] !== "number" || cur[__PERSIST_REFS] <= 0) {
+        return false; // reaches an untracked root (self/M/etc.) — cannot prove local isolation
+      }
+      const edges = [];
+      if (typeof cur === "function") {
+        const gs = cur[__SPLAX_ENV];
+        if (Array.isArray(gs)) {
+          for (let i = 0; i < gs.length; i++) {
+            try {
+              const v = gs[i]();
+              if ((typeof v === "object" && v !== null) || typeof v === "function") {
+                edges.push(v);
+              }
+            } catch (_) {}
+          }
+        }
+      } else {
+        const keys = Object.keys(cur);
+        for (let i = 0; i < keys.length; i++) {
+          const v = cur[keys[i]];
+          if ((typeof v === "object" && v !== null) || typeof v === "function") {
+            edges.push(v);
+          }
+        }
+      }
+      sub.set(cur, { rem: cur[__PERSIST_REFS], edges });
+      for (let i = 0; i < edges.length; i++) {
+        if (!sub.has(edges[i])) queue.push(edges[i]);
+      }
+    }
+    // Subtract all internal edges inside `sub` (Bacon-Rajan local trial deletion)
+    for (const entry of sub.values()) {
+      for (let i = 0; i < entry.edges.length; i++) {
+        const target = sub.get(entry.edges[i]);
+        if (target) target.rem -= 1;
+      }
+    }
+    // Mark all nodes with remaining external refs (`rem > 0`) and anything reachable from them as live!
+    const live = new Set();
+    const liveQueue = [];
+    for (const [node, entry] of sub.entries()) {
+      if (entry.rem > 0) {
+        live.add(node);
+        liveQueue.push(node);
+      }
+    }
+    while (liveQueue.length > 0) {
+      const n = liveQueue.pop();
+      const entry = sub.get(n);
+      for (let i = 0; i < entry.edges.length; i++) {
+        const dst = entry.edges[i];
+        if (sub.has(dst) && !live.has(dst)) {
+          live.add(dst);
+          liveQueue.push(dst);
+        }
+      }
+    }
+    if (live.size === sub.size) return false;
+    // Every node in `sub \ live` is 100% proven isolated garbage! Free locally & update live edges.
+    let freed = 0;
+    for (const [node, entry] of sub.entries()) {
+      if (live.has(node)) continue;
+      for (let i = 0; i < entry.edges.length; i++) {
+        const dst = entry.edges[i];
+        if (live.has(dst) && typeof dst[__PERSIST_REFS] === "number" && dst[__PERSIST_REFS] > 0) {
+          dst[__PERSIST_REFS] -= 1;
+        }
+      }
+      node[__PERSIST_REFS] = 0;
+      if (typeof node === "object") {
+        const keys = Object.keys(node);
+        freed += 64 + keys.length * 64;
+        for (let i = 0; i < keys.length; i++) {
+          const v = node[keys[i]];
+          if (typeof v === "string") freed += v.length * 2 + 16;
+        }
+      }
+    }
+    if (freed > 0) this._creditPersistentBytes(freed);
+    return true;
+  }
+
   _detachPersist(oldVal) {
     if (oldVal === null || oldVal === undefined) return;
     if (typeof oldVal === "string") {
       this._creditPersistentBytes(oldVal.length * 2 + 16);
       return;
     }
-    if (typeof oldVal !== "object") {
-      if (typeof oldVal === "function") this._heapMayShrink = true;
-      return;
-    }
+    if (typeof oldVal !== "object" && typeof oldVal !== "function") return;
     if (typeof oldVal[__PERSIST_REFS] !== "number" || oldVal[__PERSIST_REFS] <= 0) {
       this._heapMayShrink = true;
       return;
     }
     oldVal[__PERSIST_REFS] -= 1;
     if (oldVal[__PERSIST_REFS] > 0) {
-      // Shared object or self-cycle: defer exact collection to bounded shrink reconcile.
-      this._heapMayShrink = true;
+      // Try exact local cycle collection before falling back to `_heapMayShrink`!
+      if (!this._tryCollectLocalCycle(oldVal)) {
+        this._heapMayShrink = true;
+      }
       return;
     }
-    // R6-05: Sole-owned persistent subgraph dropped to 0 refs (e.g. rotating `bag = {}` across
-    // 128/256/512 entities): reclaim its exact bytes locally in O(|oldVal|) with ZERO full-heap scan!
+    // R6-05/R7-03: Sole-owned persistent subgraph (objects AND closures!) dropped to 0 refs:
+    // reclaim its exact bytes locally in O(|oldVal|) with ZERO full-heap scan!
     const seen = new WeakSet();
     const stack = [oldVal];
     let freed = 0;
     while (stack.length > 0) {
       const cur = stack.pop();
-      if (!cur || typeof cur !== "object" || seen.has(cur)) continue;
+      if (cur === null || cur === undefined || seen.has(cur)) continue;
+      const t = typeof cur;
+      if (t !== "object" && t !== "function") continue;
       seen.add(cur);
+      if (t === "function") {
+        const gs = cur[__SPLAX_ENV];
+        if (Array.isArray(gs)) {
+          for (let i = 0; i < gs.length; i++) {
+            try {
+              const v = gs[i]();
+              if (typeof v === "string") {
+                freed += v.length * 2 + 16;
+              } else if ((typeof v === "object" && v !== null) || typeof v === "function") {
+                if (typeof v[__PERSIST_REFS] === "number" && v[__PERSIST_REFS] > 0) {
+                  v[__PERSIST_REFS] -= 1;
+                  if (v[__PERSIST_REFS] === 0) stack.push(v);
+                  else if (!this._tryCollectLocalCycle(v)) this._heapMayShrink = true;
+                } else {
+                  this._heapMayShrink = true;
+                }
+              }
+            } catch (_) {}
+          }
+        }
+        continue;
+      }
       const keys = Object.keys(cur);
       freed += 64 + keys.length * 64;
       for (let i = 0; i < keys.length; i++) {
@@ -1409,13 +1544,11 @@ export class LuauWebRuntime {
         const vt = typeof v;
         if (vt === "string") {
           freed += v.length * 2 + 16;
-        } else if (vt === "function") {
-          this._heapMayShrink = true;
-        } else if (vt === "object") {
+        } else if (vt === "object" || vt === "function") {
           if (typeof v[__PERSIST_REFS] === "number" && v[__PERSIST_REFS] > 0) {
             v[__PERSIST_REFS] -= 1;
             if (v[__PERSIST_REFS] === 0) stack.push(v);
-            else this._heapMayShrink = true;
+            else if (!this._tryCollectLocalCycle(v)) this._heapMayShrink = true;
           } else {
             this._heapMayShrink = true;
           }
@@ -1596,10 +1729,21 @@ export class LuauWebRuntime {
             }
           }
         },
-        onClear: (t) => {
+        onClear: (t, deletedCount, deletedVals) => {
           if (!t || typeof t !== "object" || t[__HOOK_GEN] !== this._hookGen) {
             this._hookMutated = true;
-            this._heapMayShrink = true;
+            // R7-03: Credit exact removed slot & value bytes locally on `table.clear(t)`
+            // so 128 entities repeatedly clearing & refilling never exhaust reconcile budget!
+            if (deletedCount > 0) {
+              this._creditPersistentBytes(deletedCount * 64);
+            }
+            if (Array.isArray(deletedVals)) {
+              for (let i = 0; i < deletedVals.length; i++) {
+                if (__isHeapVal(deletedVals[i])) {
+                  this._detachPersist(deletedVals[i]);
+                }
+              }
+            }
           }
         },
       };
@@ -1610,8 +1754,10 @@ export class LuauWebRuntime {
         const newHeap = __isHeapVal(newVal);
         if (!oldHeap && !newHeap) return;
         this._hookMutated = true;
-        if (oldHeap) this._detachPersist(oldVal);
+        // R7-02: ALWAYS promote NEW graph BEFORE detaching OLD graph so overlapping
+        // replacements (`bag = { inner = bag }` or `bag = bag.child`) keep live refs >= 1!
         if (newHeap) this._promoteToPersist(newVal);
+        if (oldHeap) this._detachPersist(oldVal);
       };
       const env = __makeStdlib(logs, () => sourceTag.value, (reqName) => {
         const norm = reqName.replace(/^@game\//, "").replace(/\.luau$/, "");
@@ -1670,8 +1816,9 @@ export class LuauWebRuntime {
           return;
         }
         this._hookMutated = true;
-        if (prevHeap) this._detachPersist(prevVal);
+        // R7-02: Promote NEW before detaching OLD on overlapping field replacements!
         if (valHeap) this._promoteToPersist(val);
+        if (prevHeap) this._detachPersist(prevVal);
       };
       const concatFn = (a, b) => {
         const res = String(__first(a)) + String(__first(b));
@@ -2266,8 +2413,14 @@ export class LuauWebRuntime {
         was_clicked: (nodeId) => clicked.has(String(nodeId)),
       },
       bus: {
-        on: (topic, fn) =>
-          this.busListeners.push({ topic: String(topic), fn, persistent: persistentBus }),
+        on: (topic, fn) => {
+          this.busListeners.push({ topic: String(topic), fn, persistent: persistentBus });
+          if (typeof fn === "function") {
+            this._hookMutated = true;
+            stepMutated = true;
+            this._promoteToPersist(fn);
+          }
+        },
         emit: (topic, payload) => {
           const p = payload || {};
           commands.push({ op: "bus_emit", topic: String(topic), payload: p });

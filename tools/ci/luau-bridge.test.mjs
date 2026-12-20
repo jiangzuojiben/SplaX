@@ -641,6 +641,191 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
   })));
   assert.equal(lexOut.logs.some((l) => l.level === 'error'), false, `R6-06 errors: ${JSON.stringify(lexOut.logs)}`);
   assert.ok(lexOut.logs.some((l) => l.message === 'lex=42:41:3'), `R6-06 output mismatch: ${JSON.stringify(lexOut.logs)}`);
+
+  // R7-01: Callback held ONLY by `ctx.bus.on` (after installer cleared) MUST be counted as a live root!
+  const rtBus = new LuauWebRuntime();
+  rtBus.registerModule('bus_cap', [
+    'local install',
+    'do',
+    '  local history = {}',
+    '  install = function(ctx)',
+    '    ctx.bus.on("ping", function()',
+    '      local base = #history',
+    '      for i = 1, 100 do history[base + i] = i end',
+    '    end)',
+    '  end',
+    'end',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  if install then',
+    '    install(ctx)',
+    '    install = nil',
+    '  end',
+    '  ctx.bus.emit("ping", {})',
+    'end',
+    'return M',
+  ].join('\n'));
+  let hitBusCap = false;
+  for (let s = 0; s < 20; s++) {
+    const out = JSON.parse(rtBus.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: s * 0.016,
+      entities: [{ id: 1, active: true, script_path: 'bus_cap' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    if (out.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded'))) {
+      hitBusCap = true;
+      break;
+    }
+  }
+  assert.ok(hitBusCap, 'R7-01: closure retained only by ctx.bus.on must hit 65536 memory budget');
+  rtBus.reset(true, 1);
+  assert.ok(rtBus.liveHeapBytes < 2048, `R7-01: reset(true) must drop non-persistent bus listeners (${rtBus.liveHeapBytes})`);
+
+  // R7-02: Overlapping wrap (`bag = { inner = bag }`), selfwrap (`self.x = { inner = self.x }`),
+  // and unwrap (`bag = bag.child`) MUST NOT prematurely credit live child bytes!
+  for (const [name, src] of [
+    ['wrap', [
+      'local bag = {}',
+      'local step_n = 0',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  step_n = step_n + 1',
+      '  if step_n == 1 then',
+      '    for i = 1, 900 do bag[i] = i end',
+      '  else',
+      '    bag = { inner = bag }',
+      '    for i = 1, 200 do bag[i] = i end',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n')],
+    ['selfwrap', [
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  if not self.x then',
+      '    self.x = {}',
+      '    for i = 1, 900 do self.x[i] = i end',
+      '  else',
+      '    self.x = { inner = self.x }',
+      '    for i = 1, 200 do self.x[i] = i end',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n')],
+    ['unwrap', [
+      'local bag = {}',
+      'local step_n = 0',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  step_n = step_n + 1',
+      '  if step_n == 1 then',
+      '    local c = {}',
+      '    for i = 1, 900 do c[i] = i end',
+      '    bag = { child = c }',
+      '  else',
+      '    bag = bag.child',
+      '    for i = 901, 1100 do bag[i] = i end',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n')],
+  ]) {
+    const rtOv = new LuauWebRuntime();
+    rtOv.registerModule(name, src);
+    const req = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0,
+      entities: [{ id: 1, active: true, script_path: name }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    const o1 = JSON.parse(rtOv.stepJson(req));
+    assert.equal(o1.logs.some((l) => l.level === 'error'), false, `R7-02 ${name} step 1 failed`);
+    const o2 = JSON.parse(rtOv.stepJson(req));
+    assert.ok(
+      o2.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')),
+      `R7-02 ${name}: overlapping replacement must NOT bypass 65536 budget (live=${rtOv.liveHeapBytes})`,
+    );
+  }
+
+  // R7-03: 128 entities rotating via `table.clear(bag)`, self-cycle (`t.self = t`), or closure capture
+  // MUST all complete 128/128 with 0 errors and 1 scan/step!
+  for (const [label, src] of [
+    ['clear128', [
+      'local bag = {}',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  table.clear(bag)',
+      '  for i = 1, 100 do bag[i] = i end',
+      '  ctx.log("ok:" .. tostring(ctx.owner))',
+      'end',
+      'return M',
+    ].join('\n')],
+    ['cycle128', [
+      'local bag = {}',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  local t = {}',
+      '  t.self = t',
+      '  for i = 1, 100 do t[i] = i end',
+      '  bag = t',
+      '  ctx.log("ok:" .. tostring(ctx.owner))',
+      'end',
+      'return M',
+    ].join('\n')],
+    ['closure128', [
+      'local fn = nil',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  local t = {}',
+      '  for i = 1, 100 do t[i] = i end',
+      '  fn = function() return #t end',
+      '  ctx.log("ok:" .. tostring(ctx.owner))',
+      'end',
+      'return M',
+    ].join('\n')],
+  ]) {
+    const rtFb = new LuauWebRuntime();
+    rtFb.registerModule(label, src);
+    const ents128 = Array.from({ length: 128 }, (_, i) => ({ id: i + 1, active: true, script_path: label }));
+    const req128 = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0, entities: ents128,
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    rtFb.stepJson(req128); // warmup
+    for (let s = 0; s < 2; s++) {
+      const sc0 = rtFb.heapScanCount;
+      const out = JSON.parse(rtFb.stepJson(req128));
+      assert.equal(out.logs.some((l) => l.level === 'error'), false, `R7-03 ${label} errors: ${JSON.stringify(out.logs.filter((l) => l.level === 'error').slice(0, 3))}`);
+      assert.equal(out.logs.filter((l) => l.message.startsWith('ok:')).length, 128, `R7-03 ${label} must complete 128/128`);
+      assert.equal(rtFb.heapScanCount - sc0, 1, `R7-03 ${label} must perform 1 unified scan, got ${rtFb.heapScanCount - sc0}`);
+    }
+  }
+
+  // R7-04: Compiler-generated `$`-prefixed shadow names NEVER collide with user `_bag0` identifiers!
+  const rtCol = new LuauWebRuntime();
+  rtCol.registerModule('no_collision', [
+    'local bag = 41',
+    'local _bag0 = 99',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  local out1, out2',
+    '  do',
+    '    local bag = 42',
+    '    out1 = _bag0',
+    '  end',
+    '  do',
+    '    local _bag0 = 77',
+    '    local bag = 43',
+    '    out2 = _bag0',
+    '  end',
+    '  ctx.log("col=" .. tostring(out1) .. ":" .. tostring(out2) .. ":" .. tostring(bag))',
+    'end',
+    'return M',
+  ].join('\n'));
+  const colOut = JSON.parse(rtCol.stepJson(JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0, entities: [{ id: 1, active: true, script_path: 'no_collision' }],
+  })));
+  assert.equal(colOut.logs.some((l) => l.level === 'error'), false, `R7-04 errors: ${JSON.stringify(colOut.logs)}`);
+  assert.ok(colOut.logs.some((l) => l.message === 'col=99:77:41'), `R7-04 mismatch: ${JSON.stringify(colOut.logs)}`);
 });
 
 test('H04 + N03 + F05: exact Native signatures and 1-based nested payload arrays for on_event, on_cue, and on_trigger_*', () => {
