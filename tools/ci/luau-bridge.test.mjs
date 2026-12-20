@@ -466,6 +466,181 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
   const cntOut = JSON.parse(rtCnt.stepJson(cntReq));
   assert.equal(cntOut.logs.filter((l) => l.level === 'error').length, 64);
   assert.equal(rtCnt.heapScanCount - cntScans0, 1, `R5-05: counter + primitive insert/remove + 10k blowup must run at most 1 unified finishStep scan, got ${rtCnt.heapScanCount - cntScans0}`);
+
+  // R6-01: Module-level generic `for _, history in ipairs({{}}) do count = function() ... end end` MUST hit 65536!
+  const rtModFor = new LuauWebRuntime();
+  rtModFor.registerModule('mod_for_cap', [
+    'local count',
+    'for _, history in ipairs({ {} }) do',
+    '  count = function()',
+    '    local base = #history',
+    '    for i = 1, 100 do history[base + i] = i end',
+    '    return #history',
+    '  end',
+    'end',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  count()',
+    'end',
+    'return M',
+  ].join('\n'));
+  let hitModFor = false;
+  for (let s = 0; s < 20; s++) {
+    const out = JSON.parse(rtModFor.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: s * 0.016,
+      entities: [{ id: 1, active: true, script_path: 'mod_for_cap' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    if (out.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded'))) {
+      hitModFor = true;
+      break;
+    }
+  }
+  assert.ok(hitModFor, 'R6-01: module-level generic-for captured table must hit 65536 memory limit');
+
+  // R6-02: Repeated `self.once = nil` MUST delete key once and NEVER double-credit budget!
+  const rtNil = new LuauWebRuntime();
+  rtNil.registerModule('nil_repeat', [
+    'local bag = {}',
+    'local step_n = 0',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  step_n = step_n + 1',
+    '  if step_n == 1 then',
+    '    for i = 1, 1000 do bag[i] = i end',
+    '    self.once = 1',
+    '  elseif step_n <= 20 then',
+    '    self.once = nil',
+    '  else',
+    '    local tmp = {}',
+    '    for i = 1, 30 do tmp[i] = i end',
+    '    ctx.log("unexpected_ok")',
+    '  end',
+    'end',
+    'return M',
+  ].join('\n'));
+  for (let s = 1; s <= 20; s++) {
+    const out = JSON.parse(rtNil.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: s * 0.016,
+      entities: [{ id: 1, active: true, script_path: 'nil_repeat' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    assert.equal(out.logs.some((l) => l.level === 'error'), false);
+  }
+  assert.equal(rtNil.liveHeapBytes, rtNil._measureReachableHeap(), 'R6-02: cached liveHeapBytes must match exact reachable heap after repeated nil');
+  const nil21 = JSON.parse(rtNil.stepJson(JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 21 * 0.016,
+    entities: [{ id: 1, active: true, script_path: 'nil_repeat' }],
+    extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+  })));
+  assert.ok(nil21.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')), 'R6-02: repeated nil must not grant phantom headroom');
+
+  // R6-03: Replacing persistent `bag = {}`, filling 600 items, then allocating 100-item temp table (~45 KiB < 64 KiB) MUST succeed!
+  const rtMix600 = new LuauWebRuntime();
+  rtMix600.registerModule('mix_600', [
+    'local bag = {}',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  bag = {}',
+    '  for i = 1, 600 do bag[i] = i end',
+    '  local tmp = {}',
+    '  for i = 1, 100 do tmp[i] = i end',
+    '  ctx.log("mix_ok:" .. tostring(#bag) .. ":" .. tostring(#tmp))',
+    'end',
+    'return M',
+  ].join('\n'));
+  for (let s = 1; s <= 5; s++) {
+    const out = JSON.parse(rtMix600.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: s * 0.016,
+      entities: [{ id: 1, active: true, script_path: 'mix_600' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    assert.equal(out.logs.some((l) => l.level === 'error'), false, `R6-03: step ${s} failed: ${JSON.stringify(out.logs)}`);
+    assert.ok(out.logs.some((l) => l.message === 'mix_ok:600:100'));
+  }
+
+  // R6-04: Dead sibling helper `build` capturing `scratch` must NOT pin `scratch` on surviving `reader`!
+  const rtSib = new LuauWebRuntime();
+  rtSib.registerModule('sibling_closure', [
+    'local function make_with_helper()',
+    '  local scratch = {}',
+    '  local function build()',
+    '    for i = 1, 1000 do scratch[i] = i end',
+    '  end',
+    '  build()',
+    '  local n = #scratch',
+    '  return function() return n end',
+    'end',
+    'local reader = make_with_helper()',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  local tmp = {}',
+    '  for i = 1, 20 do tmp[i] = i end',
+    '  ctx.log("sib=" .. tostring(reader()) .. ":" .. tostring(#tmp))',
+    'end',
+    'return M',
+  ].join('\n'));
+  for (let s = 1; s <= 4; s++) {
+    const out = JSON.parse(rtSib.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: s * 0.016,
+      entities: [{ id: 1, active: true, script_path: 'sibling_closure' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    assert.equal(out.logs.some((l) => l.level === 'error'), false, `R6-04: step ${s} failed: ${JSON.stringify(out.logs)}`);
+    assert.ok(out.logs.some((l) => l.message === 'sib=1000:20'));
+  }
+  assert.ok(rtSib.liveHeapBytes < 2048, `R6-04: dead sibling scratch must not inflate liveHeapBytes (${rtSib.liveHeapBytes})`);
+
+  // R6-05: 256 entities rotating `bag = {}; for i=1,100 do bag[i]=i end` under 64 KiB MUST complete 256/256 with 1 scan/step!
+  const rtRot = new LuauWebRuntime();
+  rtRot.registerModule('rotate_bag', [
+    'local bag = {}',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  bag = {}',
+    '  for i = 1, 100 do bag[i] = i end',
+    '  ctx.log("rot:" .. tostring(ctx.owner))',
+    'end',
+    'return M',
+  ].join('\n'));
+  const rotEnts = Array.from({ length: 256 }, (_, i) => ({ id: i + 1, active: true, script_path: 'rotate_bag' }));
+  const rotReq = JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0, entities: rotEnts,
+    extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+  });
+  rtRot.stepJson(rotReq); // warmup
+  const rotScans0 = rtRot.heapScanCount;
+  const rotOut = JSON.parse(rtRot.stepJson(rotReq));
+  assert.equal(rotOut.logs.some((l) => l.level === 'error'), false, `R6-05: rotate_bag errors: ${JSON.stringify(rotOut.logs.filter((l) => l.level === 'error').slice(0, 5))}`);
+  assert.equal(rotOut.logs.filter((l) => l.message.startsWith('rot:')).length, 256, 'R6-05: all 256 entities must complete');
+  assert.equal(rtRot.heapScanCount - rotScans0, 1, `R6-05: 256-entity bag rotation must perform 1 unified finishStep scan, got ${rtRot.heapScanCount - rotScans0}`);
+
+  // R6-06: Block-local shadowing `do local bag = bag ... end` (no TDZ!) AND `repeat local done = true until done` + `continue`!
+  const rtLex = new LuauWebRuntime();
+  rtLex.registerModule('lex_sem', [
+    'local bag = 41',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  local sum = 0',
+    '  do',
+    '    local bag = bag + 1',
+    '    sum = bag',
+    '  end',
+    '  local iters = 0',
+    '  repeat',
+    '    iters = iters + 1',
+    '    local done = (iters >= 3)',
+    '    if iters == 2 then continue end',
+    '  until done',
+    '  ctx.log("lex=" .. tostring(sum) .. ":" .. tostring(bag) .. ":" .. tostring(iters))',
+    'end',
+    'return M',
+  ].join('\n'));
+  const lexOut = JSON.parse(rtLex.stepJson(JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0, entities: [{ id: 1, active: true, script_path: 'lex_sem' }],
+  })));
+  assert.equal(lexOut.logs.some((l) => l.level === 'error'), false, `R6-06 errors: ${JSON.stringify(lexOut.logs)}`);
+  assert.ok(lexOut.logs.some((l) => l.message === 'lex=42:41:3'), `R6-06 output mismatch: ${JSON.stringify(lexOut.logs)}`);
 });
 
 test('H04 + N03 + F05: exact Native signatures and 1-based nested payload arrays for on_event, on_cue, and on_trigger_*', () => {

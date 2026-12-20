@@ -11,11 +11,12 @@
 
 const __MRET = Symbol("luau_mret");
 const __HOOK_GEN = Symbol("luau_hook_gen");
+const __PERSIST_REFS = Symbol("luau_persist_refs");
 const __SPLAX_ENV = Symbol("luau_closure_env");
 let __activeHookGen = 0;
-function __bindEnv(fn, env) {
-  if (typeof fn === "function" && env) {
-    fn[__SPLAX_ENV] = env;
+function __bindEnv(fn, getters) {
+  if (typeof fn === "function" && Array.isArray(getters) && getters.length > 0) {
+    fn[__SPLAX_ENV] = getters;
   }
   return fn;
 }
@@ -548,68 +549,41 @@ export function compileLuauToJs(source, chunkName = "chunk") {
   const scopeStack = [
     {
       isFn: false,
-      isFor: false,
+      isModuleRoot: true,
       ownerFnId: 0,
-      envVar: null,
-      neededEnv: false,
-      parentEnvScope: null,
+      freeBindings: null,
       vars: new Map(),
     },
   ];
+  const loopStack = [];
   function curScope() {
     return scopeStack[scopeStack.length - 1];
   }
+  function curFnScope() {
+    for (let i = scopeStack.length - 1; i >= 0; i--) {
+      if (scopeStack[i].isFn) return scopeStack[i];
+    }
+    return null;
+  }
   function curFnId() {
     return curScope().ownerFnId;
-  }
-  function nearestEnvOwnerScope() {
-    for (let i = scopeStack.length - 1; i >= 0; i--) {
-      if (scopeStack[i].envVar) return scopeStack[i];
-    }
-    return null;
-  }
-  function nearestActiveEnvVar(scope) {
-    let s = scope;
-    while (s) {
-      if (s.neededEnv && s.envVar) return s.envVar;
-      s = s.parentEnvScope;
-    }
-    return null;
   }
   function pushBlockScope() {
     const top = curScope();
     scopeStack.push({
       isFn: false,
-      isFor: false,
+      isModuleRoot: false,
       ownerFnId: top.ownerFnId,
-      envVar: null,
-      neededEnv: false,
-      parentEnvScope: nearestEnvOwnerScope(),
+      freeBindings: null,
       vars: new Map(),
     });
-  }
-  function pushForScope() {
-    const top = curScope();
-    const envScope = {
-      isFn: false,
-      isFor: true,
-      ownerFnId: top.ownerFnId,
-      envVar: top.ownerFnId > 0 ? fresh("_fenv") : null,
-      neededEnv: false,
-      parentEnvScope: nearestEnvOwnerScope(),
-      vars: new Map(),
-    };
-    scopeStack.push(envScope);
-    return envScope;
   }
   function pushFnScope() {
     const fnScope = {
       isFn: true,
-      isFor: false,
+      isModuleRoot: false,
       ownerFnId: nextFnId++,
-      envVar: fresh("_env"),
-      neededEnv: false,
-      parentEnvScope: nearestEnvOwnerScope(),
+      freeBindings: new Set(),
       vars: new Map(),
     };
     scopeStack.push(fnScope);
@@ -618,14 +592,22 @@ export function compileLuauToJs(source, chunkName = "chunk") {
   function popScope() {
     return scopeStack.pop();
   }
+  function hasVisibleBinding(name) {
+    for (let i = scopeStack.length - 1; i >= 0; i--) {
+      if (scopeStack[i].vars.has(name)) return true;
+    }
+    return false;
+  }
   function declareVar(name) {
     const sc = curScope();
-    const envOwner = sc.envVar ? sc : nearestEnvOwnerScope();
+    // R6-06: Assign a unique JS identifier whenever a block/loop/function local shadows an
+    // outer (or earlier same-block) binding so `do local bag = bag end` never hits JS TDZ!
+    const jsName = hasVisibleBinding(name) ? fresh(`_${name}`) : name;
     const binding = {
       name,
+      jsName,
       ownerFnId: sc.ownerFnId,
-      envOwner,
-      captured: false,
+      isModuleTop: sc.isModuleRoot,
     };
     sc.vars.set(name, binding);
     return binding;
@@ -636,17 +618,12 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       const sc = scopeStack[i];
       if (sc.vars.has(name)) {
         const b = sc.vars.get(name);
-        if (markCapture && b.ownerFnId !== activeFn && b.ownerFnId > 0 && b.envOwner) {
-          b.captured = true;
-          b.envOwner.neededEnv = true;
-          // Ensure every intermediate env-capable scope between b.envOwner and current function
-          // links its `p` pointer so inner closures walk the complete captured chain!
-          let chain = nearestEnvOwnerScope();
-          while (chain && chain !== b.envOwner) {
-            if (chain.ownerFnId !== activeFn) {
-              chain.neededEnv = true;
-            }
-            chain = chain.parentEnvScope;
+        // R6-01 + R6-04: Attach ONLY this closure's exact captured free variables (including
+        // module-level block/for-loop vars where `!b.isModuleTop` AND outer function locals!).
+        // Never merges dead sibling closures' captures into a shared parent env!
+        if (markCapture && b.ownerFnId !== activeFn && !b.isModuleTop) {
+          for (let j = scopeStack.length - 1; j > i; j--) {
+            if (scopeStack[j].isFn) scopeStack[j].freeBindings.add(b);
           }
         }
         return b;
@@ -655,13 +632,10 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     return null;
   }
   function envRegChunk(binding) {
-    if (binding.ownerFnId === 0) {
-      return ` __regRoot(() => ${binding.name});`;
+    if (binding.isModuleTop) {
+      return ` __regRoot(() => ${binding.jsName});`;
     }
-    return () =>
-      binding.captured && binding.envOwner && binding.envOwner.neededEnv
-        ? ` ${binding.envOwner.envVar}.g.push(() => ${binding.name});`
-        : "";
+    return "";
   }
 
   function parseBlock(stopWords) {
@@ -697,38 +671,36 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     const params = parseParams();
     if (prependSelf && params[0] !== "self") params.unshift("self");
     const fnScope = pushFnScope();
-    const paramBindings = [];
+    const jsParams = [];
     for (const p of params) {
-      if (!p.startsWith("...")) paramBindings.push(declareVar(p));
+      if (p.startsWith("...")) {
+        jsParams.push(p);
+      } else {
+        jsParams.push(declareVar(p).jsName);
+      }
     }
     const body = parseBlock(["end"]);
     popScope();
     expect("kw", "end");
-    const envSetupChunk = () => {
-      if (!fnScope.neededEnv) return "";
-      const pVar = nearestActiveEnvVar(fnScope.parentEnvScope);
-      const pRef = pVar || "null";
-      const capturedParams = paramBindings
-        .filter((b) => b.captured)
-        .map((b) => `() => ${b.name}`)
-        .join(", ");
-      return `const ${fnScope.envVar} = { p: ${pRef}, g: [${capturedParams}] };\n`;
-    };
-    const fnChunk = c`function(${params.join(", ")}) {\n__enter(); try {\n${envSetupChunk}${body}\n} finally { __exit(); }\n}`;
+    const fnChunk = c`function(${jsParams.join(", ")}) {\n__enter(); try {\n${body}\n} finally { __exit(); }\n}`;
     return () => {
-      const bindVar = nearestActiveEnvVar(fnScope.parentEnvScope);
-      return bindVar ? c`__bindEnv(${fnChunk}, ${bindVar})` : fnChunk;
+      if (fnScope.freeBindings.size === 0) return fnChunk;
+      const getters = Array.from(fnScope.freeBindings)
+        .map((b) => `() => ${b.jsName}`)
+        .join(", ");
+      return c`__bindEnv(${fnChunk}, [${getters}])`;
     };
   }
 
   function emitIdentAssign(name, binding, valChunk) {
+    const jsId = binding ? binding.jsName : name;
     const activeFn = curFnId();
     if (activeFn > 0 && (!binding || binding.ownerFnId !== activeFn)) {
       const oVar = fresh("_o");
       const nVar = fresh("_n");
-      return c`{ const ${oVar} = typeof ${name} === "undefined" ? undefined : ${name}; const ${nVar} = ${valChunk}; ${name} = ${nVar}; __rebind(${oVar}, ${nVar}); }`;
+      return c`{ const ${oVar} = typeof ${jsId} === "undefined" ? undefined : ${jsId}; const ${nVar} = ${valChunk}; ${jsId} = ${nVar}; __rebind(${oVar}, ${nVar}); }`;
     }
-    return c`${name} = ${valChunk};`;
+    return c`${jsId} = ${valChunk};`;
   }
 
   function emitLhsAssign(lhs, valChunk) {
@@ -756,7 +728,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
         const name = expect("id").v;
         const b = declareVar(name);
         const fnChunk = parseFuncBody(false);
-        return c`let ${name} = ${fnChunk};${envRegChunk(b)}`;
+        return c`let ${b.jsName} = ${fnChunk};${envRegChunk(b)}`;
       }
       const names = [];
       do {
@@ -771,17 +743,18 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       const bindings = names.map((n) => declareVar(n));
       const regChunks = bindings.map((b) => envRegChunk(b));
       if (exprs) {
-        if (names.length === 1 && exprs.length === 1) {
-          return c`let ${names[0]} = __first(${exprs[0]});${regChunks}`;
+        if (bindings.length === 1 && exprs.length === 1) {
+          return c`let ${bindings[0].jsName} = __first(${exprs[0]});${regChunks}`;
         }
-        return c`${compileMultiAssign(names, exprs, true)}${regChunks}`;
+        return c`${compileMultiAssign(bindings, exprs, true)}${regChunks}`;
       }
-      return c`${names.map((n) => `let ${n} = undefined;`).join(" ")}${regChunks}`;
+      return c`${bindings.map((b) => `let ${b.jsName} = undefined;`).join(" ")}${regChunks}`;
     }
     if (eat("kw", "function")) {
       const head = expect("id").v;
       const headBinding = resolveVar(head, true);
-      let lhs = { kind: "ident", name: head, binding: headBinding, chunk: head };
+      const headJs = headBinding ? headBinding.jsName : head;
+      let lhs = { kind: "ident", name: head, binding: headBinding, chunk: headJs };
       let isMethod = false;
       while (eat("op", ".")) {
         const prop = expect("id").v;
@@ -818,19 +791,27 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     if (eat("kw", "while")) {
       const cond = parseExpr();
       expect("kw", "do");
+      loopStack.push({ isRepeat: false, condChunk: null });
       pushBlockScope();
       const body = parseBlock(["end"]);
       popScope();
+      loopStack.pop();
       expect("kw", "end");
       return c`while (__truthy(${cond})) {\n__tick();\n${body}\n}`;
     }
     if (eat("kw", "repeat")) {
+      // R6-06: Evaluate `until cond` INSIDE the repeat block scope so `repeat local done = true until done`
+      // sees locals declared inside the loop body, and `continue` evaluates `cond` before looping!
+      const loopInfo = { isRepeat: true, condChunk: null };
+      loopStack.push(loopInfo);
       pushBlockScope();
       const body = parseBlock(["until"]);
       expect("kw", "until");
       const cond = parseExpr();
+      loopInfo.condChunk = cond;
       popScope();
-      return c`do {\n__tick();\n${body}\n} while (!__truthy(${cond}));`;
+      loopStack.pop();
+      return c`for (;;) {\n__tick();\n${body}\nif (__truthy(${cond})) break;\n}`;
     }
     if (eat("kw", "do")) {
       pushBlockScope();
@@ -848,20 +829,16 @@ export function compileLuauToJs(source, chunkName = "chunk") {
         const limit = parseExpr();
         const step = eat("op", ",") ? parseExpr() : "1";
         expect("kw", "do");
-        const forScope = pushForScope();
+        loopStack.push({ isRepeat: false, condChunk: null });
+        pushBlockScope();
         const bFirst = declareVar(firstVar);
         const body = parseBlock(["end"]);
         popScope();
+        loopStack.pop();
         expect("kw", "end");
         const sVar = fresh("_step");
         const lVar = fresh("_lim");
-        const forEnvChunk = () => {
-          if (!forScope.neededEnv || !forScope.envVar) return "";
-          const pRef = nearestActiveEnvVar(forScope.parentEnvScope) || "null";
-          const g = bFirst.captured ? `() => ${firstVar}` : "";
-          return `const ${forScope.envVar} = { p: ${pRef}, g: [${g}] };\n`;
-        };
-        return c`{ let ${sVar} = ${step}; let ${lVar} = ${limit}; for (let ${firstVar} = ${start}; ${sVar} >= 0 ? ${firstVar} <= ${lVar} : ${firstVar} >= ${lVar}; ${firstVar} += ${sVar}) {\n__tick();\n${forEnvChunk}${body}\n} }`;
+        return c`{ let ${sVar} = ${step}; let ${lVar} = ${limit}; for (let ${bFirst.jsName} = ${start}; ${sVar} >= 0 ? ${bFirst.jsName} <= ${lVar} : ${bFirst.jsName} >= ${lVar}; ${bFirst.jsName} += ${sVar}) {\n__tick();\n${body}\n} }`;
       } else {
         const vars = [firstVar];
         while (eat("op", ",")) {
@@ -871,23 +848,16 @@ export function compileLuauToJs(source, chunkName = "chunk") {
         expect("kw", "in");
         const iter = parseExprList();
         expect("kw", "do");
-        const forScope = pushForScope();
+        loopStack.push({ isRepeat: false, condChunk: null });
+        pushBlockScope();
         const varBindings = vars.map((v) => declareVar(v));
         const body = parseBlock(["end"]);
         popScope();
+        loopStack.pop();
         expect("kw", "end");
         const row = fresh("_row");
-        const assign = vars.map((v, idx) => `let ${v} = ${row}[${idx}];`).join(" ");
-        const forEnvChunk = () => {
-          if (!forScope.neededEnv || !forScope.envVar) return "";
-          const pRef = nearestActiveEnvVar(forScope.parentEnvScope) || "null";
-          const captured = varBindings
-            .filter((b) => b.captured)
-            .map((b) => `() => ${b.name}`)
-            .join(", ");
-          return `const ${forScope.envVar} = { p: ${pRef}, g: [${captured}] };\n`;
-        };
-        return c`for (const ${row} of (${iter[0]})) {\n__tick();\n${assign}\n${forEnvChunk}${body}\n}`;
+        const assign = varBindings.map((b, idx) => `let ${b.jsName} = ${row}[${idx}];`).join(" ");
+        return c`for (const ${row} of (${iter[0]})) {\n__tick();\n${assign}\n${body}\n}`;
       }
     }
     if (eat("kw", "return")) {
@@ -899,7 +869,13 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       return c`return __mret(${cJoin(vals, ", ")});`;
     }
     if (eat("kw", "break")) return "break;";
-    if (eat("kw", "continue")) return "continue;";
+    if (eat("kw", "continue")) {
+      const curLoop = loopStack.length > 0 ? loopStack[loopStack.length - 1] : null;
+      if (curLoop && curLoop.isRepeat) {
+        return () => c`{ if (__truthy(${curLoop.condChunk})) break; continue; }`;
+      }
+      return "continue;";
+    }
 
     // Assignment or Call expression
     const lhs = [parseLhsTarget()];
@@ -927,7 +903,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     if (rhs.length === 1) {
       lines.push(c`const ${tmp} = __unpackMret(${rhs[0]});`);
       for (let i = 0; i < lhs.length; i++) {
-        lines.push(isDecl ? c`let ${lhs[i]} = ${tmp}[${i}];` : emitLhsAssign(lhs[i], c`${tmp}[${i}]`));
+        lines.push(isDecl ? c`let ${lhs[i].jsName} = ${tmp}[${i}];` : emitLhsAssign(lhs[i], c`${tmp}[${i}]`));
       }
     } else {
       const evals = rhs.slice(0, -1).map((e) => c`__first(${e})`);
@@ -937,7 +913,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       for (let i = 0; combined.length < lhs.length; i++) combined.push(`${lastTmp}[${i}]`);
       lines.push(c`const ${tmp} = [${cJoin(combined, ", ")}];`);
       for (let i = 0; i < lhs.length; i++) {
-        lines.push(isDecl ? c`let ${lhs[i]} = ${tmp}[${i}];` : emitLhsAssign(lhs[i], c`${tmp}[${i}]`));
+        lines.push(isDecl ? c`let ${lhs[i].jsName} = ${tmp}[${i}];` : emitLhsAssign(lhs[i], c`${tmp}[${i}]`));
       }
     }
     return cJoin(lines, " ");
@@ -1056,7 +1032,8 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     } else {
       const name = expect("id").v;
       const binding = resolveVar(name, true);
-      info = { kind: "ident", name, binding, chunk: name };
+      const jsId = binding ? binding.jsName : name;
+      info = { kind: "ident", name, binding, chunk: jsId };
     }
     while (true) {
       if (eat("op", ".")) {
@@ -1091,8 +1068,8 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       return c`(${e})`;
     }
     const name = expect("id").v;
-    resolveVar(name, true);
-    return name;
+    const binding = resolveVar(name, true);
+    return binding ? binding.jsName : name;
   }
   function parseCallArgs() {
     if (eat("op", "(")) {
@@ -1216,21 +1193,18 @@ export class LuauWebRuntime {
         total += cur.length * 2 + 16;
         continue;
       }
-      // R4-01: Traverse live closure environments attached via `__bindEnv` so tables retained
-      // inside returned factory closures are measured identically to `self.*` and module locals!
+      // R4-01/R6-01/R6-04: Traverse each live closure's exact captured free-variable getters
+      // attached via `__bindEnv(fn, [() => b1, ...])` (never merges dead sibling captures!).
       if (t === "function") {
         if (seen.has(cur)) continue;
         seen.add(cur);
-        let env = cur[__SPLAX_ENV];
-        while (env && !seen.has(env)) {
-          seen.add(env);
-          const gs = env.g;
+        const gs = cur[__SPLAX_ENV];
+        if (Array.isArray(gs)) {
           for (let i = 0; i < gs.length; i++) {
             try {
               stack.push(gs[i]());
             } catch (_) {}
           }
-          env = env.p;
         }
         continue;
       }
@@ -1358,23 +1332,28 @@ export class LuauWebRuntime {
       if (t === "function") {
         if (seen.has(cur)) continue;
         seen.add(cur);
-        let env = cur[__SPLAX_ENV];
-        while (env && !seen.has(env)) {
-          seen.add(env);
-          for (let i = 0; i < env.g.length; i++) {
+        const gs = cur[__SPLAX_ENV];
+        if (Array.isArray(gs)) {
+          for (let i = 0; i < gs.length; i++) {
             try {
-              stack.push(env.g[i]());
+              stack.push(gs[i]());
             } catch (_) {}
           }
-          env = env.p;
         }
         continue;
       }
       if (t !== "object") continue;
-      if (cur[__HOOK_GEN] !== hookGen) continue;
+      if (cur[__HOOK_GEN] !== hookGen) {
+        // Already persistent object getting an additional persistent edge: bump refcount!
+        if (typeof cur[__PERSIST_REFS] === "number") {
+          cur[__PERSIST_REFS] += 1;
+        }
+        continue;
+      }
       if (seen.has(cur)) continue;
       seen.add(cur);
       cur[__HOOK_GEN] = 0;
+      cur[__PERSIST_REFS] = 1;
       const keys = Object.keys(cur);
       promoted += 64 + keys.length * 64;
       for (let i = 0; i < keys.length; i++) {
@@ -1390,6 +1369,82 @@ export class LuauWebRuntime {
       const fromTemp = Math.min(b.tempBytes, promoted);
       b.tempBytes -= fromTemp;
       b.persistBytes += promoted;
+    }
+  }
+
+  _detachPersist(oldVal) {
+    if (oldVal === null || oldVal === undefined) return;
+    if (typeof oldVal === "string") {
+      this._creditPersistentBytes(oldVal.length * 2 + 16);
+      return;
+    }
+    if (typeof oldVal !== "object") {
+      if (typeof oldVal === "function") this._heapMayShrink = true;
+      return;
+    }
+    if (typeof oldVal[__PERSIST_REFS] !== "number" || oldVal[__PERSIST_REFS] <= 0) {
+      this._heapMayShrink = true;
+      return;
+    }
+    oldVal[__PERSIST_REFS] -= 1;
+    if (oldVal[__PERSIST_REFS] > 0) {
+      // Shared object or self-cycle: defer exact collection to bounded shrink reconcile.
+      this._heapMayShrink = true;
+      return;
+    }
+    // R6-05: Sole-owned persistent subgraph dropped to 0 refs (e.g. rotating `bag = {}` across
+    // 128/256/512 entities): reclaim its exact bytes locally in O(|oldVal|) with ZERO full-heap scan!
+    const seen = new WeakSet();
+    const stack = [oldVal];
+    let freed = 0;
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur || typeof cur !== "object" || seen.has(cur)) continue;
+      seen.add(cur);
+      const keys = Object.keys(cur);
+      freed += 64 + keys.length * 64;
+      for (let i = 0; i < keys.length; i++) {
+        const v = cur[keys[i]];
+        if (v === null || v === undefined) continue;
+        const vt = typeof v;
+        if (vt === "string") {
+          freed += v.length * 2 + 16;
+        } else if (vt === "function") {
+          this._heapMayShrink = true;
+        } else if (vt === "object") {
+          if (typeof v[__PERSIST_REFS] === "number" && v[__PERSIST_REFS] > 0) {
+            v[__PERSIST_REFS] -= 1;
+            if (v[__PERSIST_REFS] === 0) stack.push(v);
+            else this._heapMayShrink = true;
+          } else {
+            this._heapMayShrink = true;
+          }
+        }
+      }
+    }
+    if (freed > 0) {
+      this._creditPersistentBytes(freed);
+    }
+  }
+
+  _creditPersistentBytes(bytes) {
+    let rem = Math.max(0, bytes);
+    const b = this._budget;
+    if (b && b.persistBytes > 0) {
+      const take = Math.min(b.persistBytes, rem);
+      b.persistBytes -= take;
+      rem -= take;
+    }
+    if (rem > 0 && this._stepPendingDelta > 0) {
+      const take = Math.min(this._stepPendingDelta, rem);
+      this._stepPendingDelta -= take;
+      if (b) b.baseMem = Math.max(0, b.baseMem - take);
+      rem -= take;
+    }
+    if (rem > 0 && this.liveHeapBytes > 0) {
+      const take = Math.min(this.liveHeapBytes, rem);
+      this.liveHeapBytes -= take;
+      if (b) b.baseMem = Math.max(0, b.baseMem - take);
     }
   }
 
@@ -1411,25 +1466,23 @@ export class LuauWebRuntime {
     const limit = b ? b.memoryLimitBytes : this.memoryLimitBytes;
     let next = (b ? b.baseMem + b.persistBytes + b.tempBytes : this.liveHeapBytes) + bytes;
     if (next > limit && b && !b.reconciled) {
-      const hookLocalTotal = b.persistBytes + b.tempBytes + bytes;
-      // R4-02/R4-03/R5-05: Reconcile only when this hook's own allocations don't already exceed
-      // `limit`, AND either a heap-bearing value was released (`_heapMayShrink`) or bounded
-      // mid-step `_stepPendingDelta` reconciliation (`_stepReconciles < 2`) can reclaim headroom.
-      const canShrinkReconcile = this._heapMayShrink && this._stepFutileShrinks < 2;
-      const canGrowthReconcile = this._stepPendingDelta > 0 && this._stepReconciles < 2;
-      if (hookLocalTotal <= limit && (canShrinkReconcile || canGrowthReconcile)) {
+      // R6-03: Only unattached `tempBytes` (not already-attached `persistBytes` which `_measureReachableHeap`
+      // will include in `exactLive`!) needs to fit under `limit` on its own.
+      const hookTempPlusNew = b.tempBytes + bytes;
+      // R6-05: Strict O(1) per-step ceiling across ALL mid-step reconciles (`_stepReconciles < 4`);
+      // sole-owned rotation (`bag = {}`) already reclaims locally via `_detachPersist` with 0 scans!
+      const canReconcile = (this._heapMayShrink || this._stepPendingDelta > 0) && this._stepReconciles < 4;
+      if (hookTempPlusNew <= limit && canReconcile) {
         b.reconciled = true;
-        const prevEstimate = this.liveHeapBytes + this._stepPendingDelta;
-        const wasShrink = canShrinkReconcile;
-        if (!wasShrink) this._stepReconciles += 1;
+        this._stepReconciles += 1;
         const exactLive = this._measureReachableHeap(limit + 1);
-        if (wasShrink && prevEstimate - exactLive < 1024) {
-          this._stepFutileShrinks += 1;
-        }
         this.liveHeapBytes = exactLive;
         this._stepPendingDelta = 0;
         this._heapMayShrink = false;
         b.baseMem = exactLive;
+        // R6-03: `exactLive` ALREADY includes all persistent writes made earlier in this hook;
+        // reset `b.persistBytes = 0` so those bytes are NEVER double-counted!
+        b.persistBytes = 0;
         next = b.baseMem + b.persistBytes + b.tempBytes + bytes;
       }
     }
@@ -1445,16 +1498,7 @@ export class LuauWebRuntime {
   }
 
   _creditPrimitiveSlotFreed() {
-    const b = this._budget;
-    if (b && b.persistBytes >= 64) {
-      b.persistBytes -= 64;
-    } else if (this._stepPendingDelta >= 64) {
-      this._stepPendingDelta -= 64;
-      if (b) b.baseMem = Math.max(0, b.baseMem - 64);
-    } else if (this.liveHeapBytes >= 64) {
-      this.liveHeapBytes -= 64;
-      if (b) b.baseMem = Math.max(0, b.baseMem - 64);
-    }
+    this._creditPersistentBytes(64);
   }
 
   _enterBudget() {
@@ -1545,12 +1589,10 @@ export class LuauWebRuntime {
         },
         onRemove: (t, removedVal) => {
           if (!t || typeof t !== "object" || t[__HOOK_GEN] !== this._hookGen) {
+            this._creditPrimitiveSlotFreed();
             if (__isHeapVal(removedVal)) {
               this._hookMutated = true;
-              this._heapMayShrink = true;
-            } else {
-              // R5-05: Removing a primitive only frees 64 bytes — adjust in O(1) without full scan!
-              this._creditPrimitiveSlotFreed();
+              this._detachPersist(removedVal);
             }
           }
         },
@@ -1562,12 +1604,13 @@ export class LuauWebRuntime {
         },
       };
       const rebindFn = (oldVal, newVal) => {
+        if (oldVal === newVal) return;
         // R5-05: Pure scalar counter updates (`count = count + 1`) have ZERO heap impact!
         const oldHeap = __isHeapVal(oldVal);
         const newHeap = __isHeapVal(newVal);
         if (!oldHeap && !newHeap) return;
         this._hookMutated = true;
-        if (oldHeap) this._heapMayShrink = true;
+        if (oldHeap) this._detachPersist(oldVal);
         if (newHeap) this._promoteToPersist(newVal);
       };
       const env = __makeStdlib(logs, () => sourceTag.value, (reqName) => {
@@ -1584,9 +1627,25 @@ export class LuauWebRuntime {
           return;
         }
         const isPersist = obj[__HOOK_GEN] !== this._hookGen;
-        const hadKey = key in obj;
+        const hadKey = Object.prototype.hasOwnProperty.call(obj, key);
+        const isNil = val === undefined || val === null;
+        // R6-02: In Luau, assigning `nil` deletes the key from the table (`delete obj[key]`).
+        // Assigning `nil` to a missing key is a strict no-op (never creates a slot or double-credits!).
+        if (isNil) {
+          if (!hadKey) return;
+          const prevVal = obj[key];
+          delete obj[key];
+          if (isPersist) {
+            this._creditPrimitiveSlotFreed();
+            if (__isHeapVal(prevVal)) {
+              this._hookMutated = true;
+              this._detachPersist(prevVal);
+            }
+          }
+          return;
+        }
         if (!isPersist) {
-          if (!hadKey && val !== undefined) {
+          if (!hadKey) {
             this._allocBudget(64, false);
           }
           obj[key] = val;
@@ -1595,24 +1654,15 @@ export class LuauWebRuntime {
         const prevVal = hadKey ? obj[key] : undefined;
         const prevHeap = __isHeapVal(prevVal);
         const valHeap = __isHeapVal(val);
-        if (!hadKey && val !== undefined) {
+        if (!hadKey) {
           this._allocBudget(64, true);
           this._hookMutated = true;
           if (valHeap) this._promoteToPersist(val);
           obj[key] = val;
           return;
         }
-        if (hadKey && val === undefined) {
-          obj[key] = undefined;
-          if (prevHeap) {
-            this._hookMutated = true;
-            this._heapMayShrink = true;
-          } else {
-            this._creditPrimitiveSlotFreed();
-          }
-          return;
-        }
-        // Existing key overwritten with non-undefined value:
+        // Existing key overwritten with non-nil value:
+        if (prevVal === val) return;
         obj[key] = val;
         if (!prevHeap && !valHeap) {
           // R5-02/R5-05: Primitive-to-primitive overwrite on existing key (`self.i = self.i + 1`)
@@ -1620,7 +1670,7 @@ export class LuauWebRuntime {
           return;
         }
         this._hookMutated = true;
-        if (prevHeap) this._heapMayShrink = true;
+        if (prevHeap) this._detachPersist(prevVal);
         if (valHeap) this._promoteToPersist(val);
       };
       const concatFn = (a, b) => {
