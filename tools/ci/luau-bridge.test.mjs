@@ -157,8 +157,81 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
   }
   assert.ok(hitClosureBudget, 'R3-02: module-level closure-retained table must exceed memory_limit_bytes');
 
-  // R3-05: 512 active entities allocating ONLY temporary vectors must execute ZERO full-heap scans
-  // per steady-state frame (O(N), NOT O(N^2)!)
+  // R4-01: Factory-returned closure retaining a local table (`function make() local h={} return function() ... end end`)
+  // MUST also be accounted for and hit 65536 bytes on frame 11 (identical to `self` and top-level locals)!
+  const rtFactory = new LuauWebRuntime();
+  rtFactory.registerModule('factory_leak', [
+    'local function make_counter()',
+    '  local hist = {}',
+    '  return function()',
+    '    local base = #hist',
+    '    for i = 1, 100 do hist[base + i] = i end',
+    '    return #hist',
+    '  end',
+    'end',
+    'local bump = make_counter()',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  bump()',
+    'end',
+    'return M',
+  ].join('\n'));
+  let hitFactoryBudget = false;
+  for (let step = 0; step < 20; step++) {
+    const out = JSON.parse(rtFactory.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: step * 0.016,
+      entities: [{ id: 1, active: true, script_path: 'factory_leak' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    if (out.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded'))) {
+      hitFactoryBudget = true;
+      break;
+    }
+  }
+  assert.ok(hitFactoryBudget, 'R4-01: factory-returned closure retained table must exceed memory_limit_bytes');
+
+  // R4-02: Rebinding/releasing a large module table (`bag = nil`) without any other table write
+  // MUST reclaim liveHeapBytes immediately so subsequent frames allocating temporary tables succeed!
+  const rtRebind = new LuauWebRuntime();
+  rtRebind.registerModule('rebind_mod', [
+    'local bag = {}',
+    'local step_n = 0',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  step_n = step_n + 1',
+    '  if step_n == 1 then',
+    '    for i = 1, 1000 do bag[i] = i end',
+    '  elseif step_n == 2 then',
+    '    bag = nil',
+    '    ctx.log("cleared:" .. tostring(bag))',
+    '  else',
+    '    local tmp = {}',
+    '    for i = 1, 20 do tmp[i] = i end',
+    '    ctx.log("ok:" .. tostring(#tmp))',
+    '  end',
+    'end',
+    'return M',
+  ].join('\n'));
+  for (let s = 1; s <= 5; s++) {
+    const out = JSON.parse(rtRebind.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: s * 0.016,
+      entities: [{ id: 1, active: true, script_path: 'rebind_mod' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    assert.equal(
+      out.logs.some((l) => l.level === 'error'),
+      false,
+      `R4-02: step ${s} failed unexpectedly after releasing bag=nil: ${JSON.stringify(out.logs)}`,
+    );
+    if (s >= 3) {
+      assert.ok(out.logs.some((l) => l.message === 'ok:20'));
+    }
+  }
+  assert.ok(rtRebind.liveHeapBytes < 2048, `R4-02: liveHeapBytes should drop after bag=nil, got ${rtRebind.liveHeapBytes}`);
+
+  // R3-05 + R4-03: 512 active entities allocating ONLY temporary vectors must execute ZERO full-heap scans
+  // per steady-state frame, AND 512 distinct cold-loaded modules must perform only 1 unified scan (NOT 513!),
+  // AND 32 entities writing 100-item / 10000-item local temporary tables must perform 0 mid-step scans!
   const rtMany = new LuauWebRuntime();
   rtMany.registerModule('many_tmp', [
     'local M = {}',
@@ -187,6 +260,39 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
     `R3-05: steady-state 512-entity temporary-only frames must perform 0 full-heap scans, got ${rtMany.heapScanCount - scansBefore}`,
   );
   assert.ok(avgMs < 20, `R3-05: 512-entity steady-state step should stay fast (got ${avgMs.toFixed(2)}ms)`);
+
+  // R4-03a: 512 distinct modules cold-loaded in one step -> 1 total scan (NOT 513!)
+  const rtCold = new LuauWebRuntime();
+  const coldEntities = [];
+  for (let i = 1; i <= 512; i++) {
+    const mName = `cold_m_${i}`;
+    rtCold.registerModule(mName, 'local M = {}\nfunction M.on_frame(ctx, self, dt)\n  local v = {1, 2, 3}\nend\nreturn M');
+    coldEntities.push({ id: i, active: true, script_path: mName });
+  }
+  const coldOut = JSON.parse(rtCold.stepJson(JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0, entities: coldEntities,
+  })));
+  assert.equal(coldOut.logs.some((l) => l.level === 'error'), false);
+  assert.equal(rtCold.heapScanCount, 1, `R4-03: 512 distinct cold-loaded modules should run 1 unified scan, got ${rtCold.heapScanCount}`);
+
+  // R4-03b: 32 entities writing 100-item local temp tables & 32 entities blowing up 10000-item local tables -> 0 scans!
+  const rtPress = new LuauWebRuntime();
+  rtPress.registerModule('local_100', 'local M = {}\nfunction M.on_frame(ctx, self, dt)\n  local t = {}\n  for i = 1, 100 do t[i] = i end\nend\nreturn M');
+  rtPress.registerModule('local_10k', 'local M = {}\nfunction M.on_frame(ctx, self, dt)\n  local t = {}\n  for i = 1, 10000 do t[i] = i end\nend\nreturn M');
+  const ents100 = Array.from({ length: 32 }, (_, i) => ({ id: i + 1, active: true, script_path: 'local_100' }));
+  const ents10k = Array.from({ length: 32 }, (_, i) => ({ id: i + 1, active: true, script_path: 'local_10k' }));
+  // Warmup
+  rtPress.stepJson(JSON.stringify({ phase: 'frame', dt: 0.016, sim_time: 0, entities: ents100, extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } } }));
+  const pScans0 = rtPress.heapScanCount;
+  const out100 = JSON.parse(rtPress.stepJson(JSON.stringify({ phase: 'frame', dt: 0.016, sim_time: 0.016, entities: ents100, extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } } })));
+  assert.equal(out100.logs.some((l) => l.level === 'error'), false);
+  assert.equal(rtPress.heapScanCount - pScans0, 0, `R4-03: 32 entities writing 100-item local temp tables should run 0 scans, got ${rtPress.heapScanCount - pScans0}`);
+  // Warmup module load for local_10k then measure steady-state blowup step
+  rtPress.stepJson(JSON.stringify({ phase: 'frame', dt: 0.016, sim_time: 0.032, entities: ents10k, extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } } }));
+  const pScans1 = rtPress.heapScanCount;
+  const out10k = JSON.parse(rtPress.stepJson(JSON.stringify({ phase: 'frame', dt: 0.016, sim_time: 0.048, entities: ents10k, extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } } })));
+  assert.equal(out10k.logs.filter((l) => l.level === 'error').length, 32);
+  assert.equal(rtPress.heapScanCount - pScans1, 0, `R4-03: 32 entities blowing up 10k local temp tables should run 0 scans, got ${rtPress.heapScanCount - pScans1}`);
 });
 
 test('H04 + N03 + F05: exact Native signatures and 1-based nested payload arrays for on_event, on_cue, and on_trigger_*', () => {

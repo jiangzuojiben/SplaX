@@ -10,6 +10,14 @@
 //    typed annotations) deterministically in any WebGPU browser with zero external toolchain dependencies.
 
 const __MRET = Symbol("luau_mret");
+const __HOOK_GEN = Symbol("luau_hook_gen");
+const __SPLAX_ENV = Symbol("luau_closure_env");
+function __bindEnv(fn, env) {
+  if (typeof fn === "function" && env) {
+    fn[__SPLAX_ENV] = env;
+  }
+  return fn;
+}
 function __mret(...vals) {
   return { [__MRET]: vals };
 }
@@ -32,8 +40,9 @@ function __len(v) {
   }
   return 0;
 }
-function __tbl(arr, kv, allocFn) {
+function __tbl(arr, kv, allocFn, hookGen) {
   const o = {};
+  if (hookGen !== undefined) o[__HOOK_GEN] = hookGen;
   let count = 1;
   if (arr) {
     count += arr.length;
@@ -158,7 +167,7 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, mutFn) {
     insert: (t, posOrVal, valOpt) => {
       const n = __len(t);
       if (allocFn) allocFn(64);
-      if (mutFn) mutFn();
+      if (mutFn) mutFn(t);
       if (valOpt === undefined) {
         t[n + 1] = posOrVal;
       } else {
@@ -170,7 +179,7 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, mutFn) {
     remove: (t, posOpt) => {
       const n = __len(t);
       if (n === 0) return undefined;
-      if (mutFn) mutFn();
+      if (mutFn) mutFn(t);
       const pos = posOpt === undefined ? n : Number(posOpt);
       if (pos < 1 || pos > n) return undefined;
       const removed = t[pos];
@@ -521,16 +530,40 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     return params;
   }
 
-  let fnDepth = 0;
+  let nextFrameId = 1;
+  const fnFrames = [];
 
   function parseFuncBody(prependSelf = false) {
     const params = parseParams();
     if (prependSelf && params[0] !== "self") params.unshift("self");
-    fnDepth += 1;
-    const body = parseBlock(["end"]);
-    fnDepth -= 1;
+    for (let i = 0; i < fnFrames.length; i++) fnFrames[i].hasChildFn = true;
+    const parentFrame = fnFrames.length > 0 ? fnFrames[fnFrames.length - 1] : null;
+    const fid = nextFrameId++;
+    const frame = {
+      id: fid,
+      envVar: fresh("_env"),
+      hasChildFn: false,
+      locals: new Set(params.filter((p) => !p.startsWith("..."))),
+    };
+    fnFrames.push(frame);
+    let body = parseBlock(["end"]);
+    fnFrames.pop();
     expect("kw", "end");
-    return `function(${params.join(", ")}) {\n__enter(); try {\n${body}\n} finally { __exit(); }\n}`;
+    const markerRe = new RegExp(`/\\*SPLAX_ENV_${fid}:([A-Za-z_][A-Za-z0-9_]*)\\*/`, "g");
+    let envSetup = "";
+    if (frame.hasChildFn) {
+      const paramGetters = params
+        .filter((p) => !p.startsWith("..."))
+        .map((p) => `() => ${p}`)
+        .join(", ");
+      const parentRef = parentFrame ? parentFrame.envVar : "null";
+      envSetup = `const ${frame.envVar} = { p: ${parentRef}, g: [${paramGetters}] };\n`;
+      body = body.replace(markerRe, (_, name) => ` ${frame.envVar}.g.push(() => ${name});`);
+    } else {
+      body = body.replace(markerRe, "");
+    }
+    const fnExpr = `function(${params.join(", ")}) {\n__enter(); try {\n${envSetup}${body}\n} finally { __exit(); }\n}`;
+    return parentFrame ? `__bindEnv(${fnExpr}, ${parentFrame.envVar})` : fnExpr;
   }
 
   function parseStmt() {
@@ -541,19 +574,24 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       return "";
     }
     if (eat("kw", "local")) {
+      const curFrame = fnFrames.length > 0 ? fnFrames[fnFrames.length - 1] : null;
       if (eat("kw", "function")) {
         const name = expect("id").v;
+        if (curFrame) curFrame.locals.add(name);
         const decl = `let ${name} = ${parseFuncBody(false)};`;
-        return fnDepth === 0 ? `${decl} __regRoot(() => ${name});` : decl;
+        return curFrame ? `${decl}/*SPLAX_ENV_${curFrame.id}:${name}*/` : `${decl} __regRoot(() => ${name});`;
       }
       const names = [];
       do {
         names.push(expect("id").v);
         if (eat("op", ":")) skipTypeAnnotation();
       } while (eat("op", ","));
-      const regSuffix = fnDepth === 0
-        ? " " + names.map((n) => `__regRoot(() => ${n});`).join(" ")
-        : "";
+      if (curFrame) {
+        for (const n of names) curFrame.locals.add(n);
+      }
+      const regSuffix = curFrame
+        ? names.map((n) => `/*SPLAX_ENV_${curFrame.id}:${n}*/`).join("")
+        : " " + names.map((n) => `__regRoot(() => ${n});`).join(" ");
       if (eat("op", "=")) {
         const exprs = parseExprList();
         if (names.length === 1 && exprs.length === 1) {
@@ -573,7 +611,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
         target += `.${expect("id").v}`;
         isMethod = true;
       }
-      return `${target} = ${parseFuncBody(isMethod)};`;
+      return emitAssign(target, parseFuncBody(isMethod));
     }
     if (eat("kw", "if")) {
       let js = `if (__truthy(${parseExpr()})) {\n`;
@@ -609,7 +647,9 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       return `{\n${body}\n}`;
     }
     if (eat("kw", "for")) {
+      const curFrame = fnFrames.length > 0 ? fnFrames[fnFrames.length - 1] : null;
       const firstVar = expect("id").v;
+      if (curFrame) curFrame.locals.add(firstVar);
       if (eat("op", ":")) skipTypeAnnotation();
       if (eat("op", "=")) {
         const start = parseExpr();
@@ -625,7 +665,9 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       } else {
         const vars = [firstVar];
         while (eat("op", ",")) {
-          vars.push(expect("id").v);
+          const vn = expect("id").v;
+          if (curFrame) curFrame.locals.add(vn);
+          vars.push(vn);
           if (eat("op", ":")) skipTypeAnnotation();
         }
         expect("kw", "in");
@@ -705,6 +747,12 @@ export function compileLuauToJs(source, chunkName = "chunk") {
         }
         break;
       }
+    }
+    // R4-02: Rebinding an outer/module-level/captured identifier (e.g. `bag = nil`)
+    // marks persistent roots dirty so released tables reclaim heap budget immediately!
+    const curFrame = fnFrames.length > 0 ? fnFrames[fnFrames.length - 1] : null;
+    if (curFrame && /^[A-Za-z_][A-Za-z0-9_]*$/.test(t) && !curFrame.locals.has(t)) {
+      return `(${target} = ${valExpr}, __rebind());`;
     }
     return `${target} = ${valExpr};`;
   }
@@ -953,8 +1001,11 @@ export class LuauWebRuntime {
     this.maxStepMs = 50;
     this.liveHeapBytes = 0;
     this.heapScanCount = 0;
+    this._hookGen = 1;
     this._hookMutated = false;
+    this._heapMayShrink = false;
     this._stepPendingDelta = 0;
+    this._stepReconciles = 0;
     this._budget = null;
     this.mode = "web_luau_transpiler_vm";
   }
@@ -984,6 +1035,24 @@ export class LuauWebRuntime {
         total += cur.length * 2 + 16;
         continue;
       }
+      // R4-01: Traverse live closure environments attached via `__bindEnv` so tables retained
+      // inside returned factory closures are measured identically to `self.*` and module locals!
+      if (t === "function") {
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        let env = cur[__SPLAX_ENV];
+        while (env && !seen.has(env)) {
+          seen.add(env);
+          const gs = env.g;
+          for (let i = 0; i < gs.length; i++) {
+            try {
+              stack.push(gs[i]());
+            } catch (_) {}
+          }
+          env = env.p;
+        }
+        continue;
+      }
       if (t !== "object") {
         continue;
       }
@@ -998,7 +1067,7 @@ export class LuauWebRuntime {
           const vt = typeof val;
           if (vt === "string") {
             total += val.length * 2 + 16;
-          } else if (vt === "object") {
+          } else if (vt === "object" || vt === "function") {
             stack.push(val);
           }
         }
@@ -1037,6 +1106,8 @@ export class LuauWebRuntime {
         "__set",
         "__concat",
         "__regRoot",
+        "__bindEnv",
+        "__rebind",
         `with (env) {\n${jsBody}\n}`,
       );
       return "";
@@ -1050,6 +1121,7 @@ export class LuauWebRuntime {
       ? () => performance.now()
       : () => Date.now();
     const startMem = this.liveHeapBytes + pendingDelta;
+    this._hookGen += 1;
     this._hookMutated = false;
     this._budget = {
       ticks: 0,
@@ -1057,6 +1129,7 @@ export class LuauWebRuntime {
       maxDepth: 128,
       startMem,
       memBytes: startMem,
+      reconciled: false,
       interruptLimit: this.interruptLimit,
       memoryLimitBytes: this.memoryLimitBytes,
       deadlineMs: now() + this.maxStepMs,
@@ -1064,21 +1137,14 @@ export class LuauWebRuntime {
     };
   }
 
-  _endBudget(forceScan = false) {
+  _endBudget(threw = false) {
     const b = this._budget;
     const allocDelta = b ? Math.max(0, b.memBytes - b.startMem) : 0;
     this._budget = null;
-    if (forceScan) {
-      this.liveHeapBytes = this._measureReachableHeap(this.memoryLimitBytes + 1);
-      this._stepPendingDelta = 0;
-      return allocDelta;
-    }
     if (this._hookMutated) {
+      // Both normal and throwing persistent mutations can only retain <= allocDelta bytes;
+      // defer full deduplicated reconciliation to `finishStep()` (or bounded mid-step check).
       this._stepPendingDelta += allocDelta;
-      if (this.liveHeapBytes + this._stepPendingDelta > this.memoryLimitBytes) {
-        this.liveHeapBytes = this._measureReachableHeap(this.memoryLimitBytes + 1);
-        this._stepPendingDelta = 0;
-      }
     }
     return allocDelta;
   }
@@ -1100,15 +1166,23 @@ export class LuauWebRuntime {
     const b = this._budget;
     const limit = b ? b.memoryLimitBytes : this.memoryLimitBytes;
     let next = (b ? b.memBytes : this.liveHeapBytes) + bytes;
-    if (next > limit && this._stepPendingDelta > 0 && b) {
-      // Reconcile pending delta against true reachable heap before rejecting to avoid false positives!
-      const exactLive = this._measureReachableHeap(limit + 1);
-      const hookLocalAlloc = Math.max(0, b.memBytes - b.startMem);
-      this.liveHeapBytes = exactLive;
-      this._stepPendingDelta = 0;
-      b.startMem = exactLive;
-      b.memBytes = exactLive + hookLocalAlloc;
-      next = b.memBytes + bytes;
+    if (next > limit && b && !b.reconciled) {
+      const hookLocalAlloc = Math.max(0, b.memBytes - b.startMem) + bytes;
+      // R4-02/R4-03: Reconcile immediately if a prior rebind/remove may have freed memory
+      // (`_heapMayShrink`), OR at most twice per step if prior hooks accumulated `_stepPendingDelta`
+      // (strictly O(1) bounded mid-step scans even under 512-entity quota pressure!).
+      const canReconcile = this._heapMayShrink || (this._stepPendingDelta > 0 && this._stepReconciles < 2);
+      if (hookLocalAlloc <= limit && canReconcile) {
+        b.reconciled = true;
+        if (!this._heapMayShrink) this._stepReconciles += 1;
+        const exactLive = this._measureReachableHeap(limit + 1);
+        this.liveHeapBytes = exactLive;
+        this._stepPendingDelta = 0;
+        this._heapMayShrink = false;
+        b.startMem = exactLive;
+        b.memBytes = exactLive + (hookLocalAlloc - bytes);
+        next = b.memBytes + bytes;
+      }
     }
     if (next > limit) {
       throw new Error(`Luau memory budget exceeded (${limit} bytes)`);
@@ -1147,6 +1221,8 @@ export class LuauWebRuntime {
     this.entityStates.clear();
     this.initializedEntities.clear();
     this._stepPendingDelta = 0;
+    this._stepReconciles = 0;
+    this._heapMayShrink = false;
     if (!keepAutoloads) {
       this.gameState = {};
       this.autoloadStates.clear();
@@ -1183,6 +1259,8 @@ export class LuauWebRuntime {
           "__set",
           "__concat",
           "__regRoot",
+          "__bindEnv",
+          "__rebind",
           `with (env) {\n${jsBody}\n}`,
         );
         this.compiled.set(name, fn);
@@ -1192,14 +1270,21 @@ export class LuauWebRuntime {
         if (typeof getter === "function") rootGetters.push(getter);
       };
       const allocFn = (bytes) => this._allocBudget(bytes);
-      const mutFn = () => {
+      const mutFn = (obj) => {
+        if (!obj || typeof obj !== "object" || obj[__HOOK_GEN] !== this._hookGen) {
+          this._hookMutated = true;
+          this._heapMayShrink = true;
+        }
+      };
+      const rebindFn = () => {
         this._hookMutated = true;
+        this._heapMayShrink = true;
       };
       const env = __makeStdlib(logs, () => sourceTag.value, (reqName) => {
         const norm = reqName.replace(/^@game\//, "").replace(/\.luau$/, "");
         return this._compileModule(norm, logs, sourceTag) || {};
       }, allocFn, mutFn);
-      const allocTbl = (arr, kv) => __tbl(arr, kv, allocFn);
+      const allocTbl = (arr, kv) => __tbl(arr, kv, allocFn, this._hookGen);
       const tickFn = () => this._tickBudget();
       const enterFn = () => this._enterBudget();
       const exitFn = () => this._exitBudget();
@@ -1207,7 +1292,14 @@ export class LuauWebRuntime {
         if (obj && typeof obj === "object" && !(key in obj) && val !== undefined) {
           this._allocBudget(64);
         }
-        this._hookMutated = true;
+        // R4-03: Only mark persistent mutation when writing to a pre-existing object (not a fresh
+        // hook-local temporary table created in the current `_hookGen`)!
+        if (obj && typeof obj === "object" && obj[__HOOK_GEN] !== this._hookGen) {
+          this._hookMutated = true;
+          if (val === undefined || val === null) {
+            this._heapMayShrink = true;
+          }
+        }
         obj[key] = val;
       };
       const concatFn = (a, b) => {
@@ -1215,7 +1307,7 @@ export class LuauWebRuntime {
         this._allocBudget(res.length * 2 + 16);
         return res;
       };
-      const exported = fn(env, __mret, __first, __unpackMret, __truthy, __len, allocTbl, tickFn, enterFn, exitFn, setFn, concatFn, regRootFn) || {};
+      const exported = fn(env, __mret, __first, __unpackMret, __truthy, __len, allocTbl, tickFn, enterFn, exitFn, setFn, concatFn, regRootFn, __bindEnv, rebindFn) || {};
       this.loadedModules.set(name, exported);
       this.moduleRoots.set(name, rootGetters);
       return exported;
@@ -1248,6 +1340,7 @@ export class LuauWebRuntime {
       }
     }
     this._stepPendingDelta = 0;
+    this._stepReconciles = 0;
     let stepMutated = false;
     if (req.extra && req.extra.limits) {
       this.setLimits(req.extra.limits);
@@ -2202,22 +2295,28 @@ export class LuauWebRuntime {
       return v;
     };
 
-    // R3-05: Fast-path cached module lookup (zero budget/heap scan overhead on cache hits!)
+    // R3-05 / R4-03: Fast-path cached module lookup; cold-load defers full-heap scan to `finishStep()`
+    // so loading 512 distinct modules in one step performs 1 unified scan instead of 513!
     const getMod = (modName) => {
       const cached = this.loadedModules.get(modName);
       if (cached) return cached;
       this._beginBudget(this._stepPendingDelta);
       const loaded = this._compileModule(modName, logs, sourceTag);
-      this._endBudget(true);
-      if (loaded) stepMutated = true;
+      if (loaded) {
+        this._hookMutated = true;
+        stepMutated = true;
+      }
+      this._endBudget(false);
       return loaded;
     };
 
     const finishStep = () => {
-      if (stepMutated || prunedAnyEntity) {
+      if (stepMutated || prunedAnyEntity || this._heapMayShrink) {
         this.liveHeapBytes = this._measureReachableHeap(this.memoryLimitBytes + 1);
+        this._heapMayShrink = false;
       }
       this._stepPendingDelta = 0;
+      this._stepReconciles = 0;
       return JSON.stringify({ logs, commands });
     };
 
@@ -2233,7 +2332,7 @@ export class LuauWebRuntime {
         logs.push({ level: "error", source: sourceTag.value, message: `${fnName}: ${err?.message || err}` });
       } finally {
         if (this._hookMutated) stepMutated = true;
-        this._endBudget(threw && this._hookMutated);
+        this._endBudget(threw);
       }
     };
 
@@ -2250,7 +2349,7 @@ export class LuauWebRuntime {
         logs.push({ level: "error", source: sourceTag.value, message: `${fnName}: ${err?.message || err}` });
       } finally {
         if (this._hookMutated) stepMutated = true;
-        this._endBudget(threw && this._hookMutated);
+        this._endBudget(threw);
       }
     };
 
