@@ -650,7 +650,7 @@ impl AssetServer {
                 } else {
                     let format = crate::codecs::AssetFormat::from_path(path_hint).ok_or_else(|| {
                         format!(
-                            "Unsupported packed 3D asset extension on '{vfs_uri}'. Supported: .ply, .compressed.ply, .spz, .splat, .bin, .glb, .gltf, .obj, .vox, .ron, .json"
+                            "Unsupported packed 3D asset extension on '{vfs_uri}'. Supported: .ply, .compressed.ply, .spz, .splat, .bin, .spxg2, .glb, .gltf, .obj, .stl, .skp, .vox, .ron, .json"
                         )
                     })?;
                     let (wb, _) =

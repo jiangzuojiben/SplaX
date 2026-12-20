@@ -221,8 +221,8 @@ pub fn draw_menu_bar(
                     .add_filter(
                         "Scenes, 3D & 3DGS Assets",
                         &[
-                            "ron", "json", "glb", "gltf", "obj", "vox", "spz", "gsz", "ply",
-                            "splat", "bin",
+                            "ron", "json", "glb", "gltf", "obj", "stl", "skp", "vox", "spz",
+                            "gsz", "ply", "splat", "bin",
                         ],
                     )
                     .pick_file()
@@ -269,8 +269,8 @@ pub fn draw_menu_bar(
                     .add_filter(
                         "3D & 3DGS Assets",
                         &[
-                            "glb", "gltf", "obj", "stl", "vox", "spz", "gsz", "ply", "splat",
-                            "bin", "spxg2", "fbx",
+                            "glb", "gltf", "obj", "stl", "skp", "vox", "spz", "gsz", "ply",
+                            "splat", "bin", "spxg2", "fbx",
                         ],
                     )
                     .pick_file()

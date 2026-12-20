@@ -299,15 +299,15 @@ impl ComponentInspector for SplatAssetRefInspector {
         ui.horizontal(|ui| {
             if ui
                 .button("📂 Browse 3D / 3DGS...")
-                .on_hover_text("Attach .glb, .gltf, .obj, .stl, .vox, .spz, .compressed.ply, .ply, .splat, .bin, .spxg2, or .fbx")
+                .on_hover_text("Attach .glb, .gltf, .obj, .stl, .skp, .vox, .spz, .compressed.ply, .ply, .splat, .bin, .spxg2, or .fbx")
                 .clicked()
             {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter(
                         "3D & 3DGS Assets",
                         &[
-                            "glb", "gltf", "obj", "stl", "vox", "spz", "gsz", "ply", "splat",
-                            "bin", "spxg2", "fbx",
+                            "glb", "gltf", "obj", "stl", "skp", "vox", "spz", "gsz", "ply",
+                            "splat", "bin", "spxg2", "fbx",
                         ],
                     )
                     .pick_file()

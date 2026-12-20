@@ -1032,6 +1032,31 @@ fn decode_grid_thumb(
             GridThumb::None
         }
         AssetKind::Mesh3D => {
+            if rel_path.to_ascii_lowercase().ends_with(".skp") {
+                if let Some(png_bytes) =
+                    engine_assets::codecs::skp_codec::extract_skp_thumbnail_png(&bytes)
+                {
+                    if let Ok(img) = image::load_from_memory(&png_bytes) {
+                        let thumb = img.thumbnail(96, 96).to_rgba8();
+                        let (w, h) = thumb.dimensions();
+                        let pixels = thumb
+                            .as_raw()
+                            .chunks_exact(4)
+                            .map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+                            .collect();
+                        let color_img = ColorImage {
+                            size: [w as usize, h as usize],
+                            pixels,
+                        };
+                        let handle = ctx.load_texture(
+                            format!("thumb_skp:{rel_path}"),
+                            color_img,
+                            TextureOptions::LINEAR,
+                        );
+                        return GridThumb::Texture(handle);
+                    }
+                }
+            }
             if let PreviewPayload::Mesh3D(m) = decode_mesh3d_payload(vfs, &bytes, rel_path) {
                 let color_img =
                     rasterize_turntable(&m.model, &TurntableCamera::thumbnail_default(), 88, 88);

@@ -716,6 +716,7 @@ pub fn world_from_external_splat_file_with_options(
                 | engine_assets::codecs::AssetFormat::Gltf
                 | engine_assets::codecs::AssetFormat::Obj
                 | engine_assets::codecs::AssetFormat::Stl
+                | engine_assets::codecs::AssetFormat::Skp
                 | engine_assets::codecs::AssetFormat::Vox
         )
     ) && opts.stylize_pixel;

@@ -3468,7 +3468,7 @@ impl EngineHost {
         } else {
             AssetFormat::from_path(path).ok_or_else(|| {
                 format!(
-                    "Unsupported 3D asset extension for '{}'. Supported: .glb, .gltf, .obj, .stl, .vox, .spz, .compressed.ply, .ply, .splat, .bin, .spxg2, .fbx",
+                    "Unsupported 3D asset extension for '{}'. Supported: .glb, .gltf, .obj, .stl, .skp, .vox, .spz, .compressed.ply, .ply, .splat, .bin, .spxg2, .fbx",
                     path.display()
                 )
             })?
@@ -3563,6 +3563,7 @@ impl EngineHost {
                 | AssetFormat::Gltf
                 | AssetFormat::Obj
                 | AssetFormat::Stl
+                | AssetFormat::Skp
                 | AssetFormat::Vox
         ) && import_opts.stylize_pixel;
 

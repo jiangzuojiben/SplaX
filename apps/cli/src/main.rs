@@ -1807,7 +1807,7 @@ enum AssetAction {
     /// Convert any supported 3D, scene (.ron/.json), or 3DGS file into another standard 3D or compressed 3DGS format.
     #[command(after_help = "Format guide:\n  spxg2          Native SPXG v2 (lossless 64B splats, explicit signed normals, PBR material table, skinning, chunked LOD — recommended for SplaX)\n  spxg / bin     Native SPXG v1 gzip bundle (lossless 64B splats, explicit signed normals, PBR material table)\n  spz            Niantic SPZ v2/v3 (compact 3DGS; drops PBR material table & skinning; SplaX canonicalizes shortest local +Z to +normal)\n  ply            Standard 3DGS PLY (writes explicit nx/ny/nz & SH; drops PBR material table)\n  compressed.ply PlayCanvas chunk-quantized PLY (compact 3DGS; drops PBR & explicit normals)\n  splat          antimatter15 32B/splat binary (drops PBR, SH & explicit normals)\n  glb / gltf     glTF 2.0 (controlled by --gltf-mode)\n  obj / stl / vox Standard polygon mesh or MagicaVoxel export")]
     Convert {
-        /// Source 3D mesh (.glb/.gltf/.obj/.stl/.fbx), 3DGS (.spz/.ply/.compressed.ply/.splat/.spxg2/.spxg/.bin), .vox, or scene (.ron/.json).
+        /// Source 3D mesh (.glb/.gltf/.obj/.stl/.skp/.fbx), 3DGS (.spz/.ply/.compressed.ply/.splat/.spxg2/.spxg/.bin), .vox, or scene (.ron/.json).
         input: PathBuf,
         /// Destination output file path.
         #[arg(long)]
@@ -5965,6 +5965,7 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                             | AssetFormat::Gltf
                             | AssetFormat::Obj
                             | AssetFormat::Stl
+                            | AssetFormat::Skp
                             | AssetFormat::Vox
                     ) && imp_opts.stylize_pixel;
                     let mut bp = EntityBlueprint {

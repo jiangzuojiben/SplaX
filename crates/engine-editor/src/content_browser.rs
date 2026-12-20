@@ -154,6 +154,8 @@ pub fn classify_asset_path(rel_path: &str) -> AssetKind {
     } else if lower.ends_with(".glb")
         || lower.ends_with(".gltf")
         || lower.ends_with(".obj")
+        || lower.ends_with(".stl")
+        || lower.ends_with(".skp")
         || lower.ends_with(".vox")
         || lower.ends_with(".spz")
         || lower.ends_with(".gsz")
@@ -639,8 +641,8 @@ pub fn draw_content_browser(
                         .add_filter(
                             "SplaX Assets",
                             &[
-                                "glb", "gltf", "obj", "stl", "vox", "spz", "ply", "splat", "spxg2",
-                                "fbx", "wav", "ogg", "mp3", "flac", "png",
+                                "glb", "gltf", "obj", "stl", "skp", "vox", "spz", "ply", "splat",
+                                "spxg2", "fbx", "wav", "ogg", "mp3", "flac", "png",
                             ],
                         )
                         .pick_file()

@@ -1,5 +1,5 @@
 //! Studio Modal Dialog for importing external 3D / 3DGS assets (`.glb`, `.gltf`, `.obj`, `.stl`,
-//! `.vox`, `.ply`, `.compressed.ply`, `.spz`, `.splat`, `.bin`, `.spxg2`, `.fbx`) with interactive
+//! `.skp`, `.vox`, `.ply`, `.compressed.ply`, `.spz`, `.splat`, `.bin`, `.spxg2`, `.fbx`) with interactive
 //! Mesh-to-Splat parameters, normalization/pivot/up-axis controls, and `ImportDiagnostics` preview.
 
 use egui;
@@ -27,27 +27,50 @@ pub struct ImportDialogState {
     pub options: AssetImportOptions,
     pub as_destructible: bool,
     pub also_pack_spxg2: bool,
+    pub skp_version: Option<String>,
     pub preview_diag: Option<Result<ImportDiagnostics, String>>,
 }
 
 impl ImportDialogState {
     pub fn open_for_path(&mut self, path: PathBuf) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_skp = ext == "skp";
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("ImportedAsset")
             .to_string();
+        let skp_version = if is_skp {
+            engine_assets::codecs::skp_codec::inspect_skp_version_from_path(&path)
+        } else {
+            None
+        };
+        let mut options = AssetImportOptions::default();
+        if is_skp {
+            // SketchUp level whiteboxes benefit from a generous splat budget, double-sided faces,
+            // and BottomCenter pivot so models authored far from origin land cleanly at (0, 0, 0).
+            options.max_splats = 150_000;
+            options.bake_double_sided = true;
+            options.anisotropic_fit = true;
+            options.pivot_mode = PivotMode::BottomCenter;
+        }
         self.path = Some(path);
         self.entity_name = stem;
-        self.options = AssetImportOptions::default();
+        self.options = options;
         self.as_destructible = false;
         self.also_pack_spxg2 = false;
+        self.skp_version = skp_version;
         self.preview_diag = None;
         self.open = true;
     }
 
     pub fn close(&mut self) {
         self.open = false;
+        self.skp_version = None;
         self.preview_diag = None;
     }
 
@@ -71,6 +94,7 @@ impl ImportDialogState {
             .to_ascii_lowercase();
         let is_vox = ext == "vox";
         let is_fbx = ext == "fbx";
+        let is_skp = ext == "skp";
         let fmt_label = if is_fbx {
             match fbx_bridge::detect_fbx_bridge() {
                 Some(b) => format!("Autodesk FBX (via {} bridge)", b.label()),
@@ -90,6 +114,17 @@ impl ImportDialogState {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new(fmt_label).strong());
+                if is_skp {
+                    let badge = match &self.skp_version {
+                        Some(ver) => {
+                            format!("SketchUp {ver} Native Parser (Inches->Meters, Z-Up->Y-Up)")
+                        }
+                        None => {
+                            "SketchUp 2021+ Native Parser (Inches->Meters, Z-Up->Y-Up)".to_string()
+                        }
+                    };
+                    ui.colored_label(egui::Color32::from_rgb(125, 200, 255), badge);
+                }
                 ui.small(path.display().to_string());
                 ui.separator();
 

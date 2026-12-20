@@ -192,8 +192,8 @@ impl StudioState {
                     }
                 } else if matches!(
                     ext.as_str(),
-                    "glb" | "gltf" | "obj" | "stl" | "vox" | "ply" | "spz" | "gsz" | "splat"
-                        | "bin" | "spxg2" | "fbx"
+                    "glb" | "gltf" | "obj" | "stl" | "skp" | "vox" | "ply" | "spz" | "gsz"
+                        | "splat" | "bin" | "spxg2" | "fbx"
                 ) {
                     // Open interactive Import Dialog instead of wiping the active scene!
                     self.editor.open_import_dialog(path.clone());
