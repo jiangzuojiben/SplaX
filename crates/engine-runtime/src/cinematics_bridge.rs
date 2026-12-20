@@ -37,38 +37,23 @@ static NEXT_PROBE_CALL_GEN: AtomicU64 = AtomicU64::new(1);
 /// into `LuauRuntime`) before entering any script hook. Allows both Native `mlua` and Web WASM/JS
 /// synchronous callbacks to query `WorldSpatialCache` without re-borrowing `&mut EngineHost` or
 /// retaining stale references after script exit!
-pub struct RuntimeSpatialProbeSnapshot {
-    pub cache: Arc<WorldSpatialCache>,
-    pub children_map: HashMap<u64, Vec<u64>>,
-    pub call_gen: u64,
-    /// Shared per-display-frame atomic probe counter owned by `EngineHost` so `on_frame`, `on_tick`,
-    /// `on_late_frame`, Native, and Web all enforce ONE combined 16-probe display-frame budget.
-    pub calls_used: Arc<AtomicU32>,
-    /// Lightweight read-only world surface snapshot for Web WASM `ctx.contact.resolve_surface` parity.
+/// Cached read-only world surface snapshot (built lazily ONLY on `wasm32` when `play_spatial_cache_dirty`
+/// is set — ZERO `TerrainComp` / `EnvironmentFieldComp` grid cloning on Native or clean frames!).
+/// Matches Native 5-level surface priority including `DestructibleVoxelComp`.
+pub struct WorldSurfaceSnapshot {
     pub entity_surfaces: HashMap<u64, String>,
+    pub destruct_volumes: HashMap<u64, (Mat4, engine_destruct::DestructibleVoxelComp)>,
     pub terrains: Vec<(u64, Mat4, engine_terrain::TerrainComp)>,
     pub chem_fields: Vec<(u64, engine_chemistry::EnvironmentFieldComp)>,
     pub custom_providers: Vec<Arc<dyn engine_contact::SurfaceProvider>>,
 }
 
-impl RuntimeSpatialProbeSnapshot {
+impl WorldSurfaceSnapshot {
     pub fn build(
         world: &GameWorld,
-        cache: Arc<WorldSpatialCache>,
-        calls_used: Arc<AtomicU32>,
         custom_providers: Vec<Arc<dyn engine_contact::SurfaceProvider>>,
         metallic_fallback: Option<(f32, &str)>,
     ) -> Arc<Self> {
-        let mut children_map = HashMap::new();
-        for (_, (&id, ch)) in world
-            .ecs
-            .query::<(&EntityId, &engine_ecs::components::Children)>()
-            .iter()
-        {
-            if !ch.0.is_empty() {
-                children_map.insert(id.0, ch.0.iter().map(|c| c.0).collect());
-            }
-        }
         let mut entity_surfaces = HashMap::new();
         for (_, (&id, sm)) in world
             .ecs
@@ -97,6 +82,23 @@ impl RuntimeSpatialProbeSnapshot {
                 }
             }
         }
+        let mut destruct_volumes = HashMap::new();
+        for (_, (&id, dv, gt_opt, tr_opt)) in world
+            .ecs
+            .query::<(
+                &EntityId,
+                &engine_destruct::DestructibleVoxelComp,
+                Option<&GlobalTransform>,
+                Option<&Transform>,
+            )>()
+            .iter()
+        {
+            let global = gt_opt
+                .map(|g| g.0)
+                .or_else(|| tr_opt.map(|t| t.to_mat4()))
+                .unwrap_or(Mat4::IDENTITY);
+            destruct_volumes.insert(id.0, (global, dv.clone()));
+        }
         let mut terrains: Vec<(u64, Mat4, engine_terrain::TerrainComp)> = world
             .ecs
             .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &engine_terrain::TerrainComp)>()
@@ -113,18 +115,16 @@ impl RuntimeSpatialProbeSnapshot {
         chem_fields.sort_unstable_by_key(|(id, _)| *id);
 
         Arc::new(Self {
-            cache,
-            children_map,
-            call_gen: NEXT_PROBE_CALL_GEN.fetch_add(1, Ordering::Relaxed),
-            calls_used,
             entity_surfaces,
+            destruct_volumes,
             terrains,
             chem_fields,
             custom_providers,
         })
     }
 
-    /// Resolve world surface material at `pos` with optional `entity_hint` matching Native 5-level priority.
+    /// Resolve world surface material at `pos` with optional `entity_hint` matching Native 5-level priority
+    /// (`CustomProvider -> ChemistryField -> SurfaceMaterialComp -> DestructibleVoxelComp -> PixelMaterial -> Terrain -> "stone"`).
     pub fn resolve_surface(&self, pos: [f32; 3], entity_hint: Option<u64>) -> String {
         for prov in &self.custom_providers {
             if let Some(mat) = prov.resolve_surface(pos, entity_hint) {
@@ -152,6 +152,16 @@ impl RuntimeSpatialProbeSnapshot {
                     return mat.clone();
                 }
             }
+            if let Some((global, dv)) = self.destruct_volumes.get(&eid) {
+                let local = global.inverse().transform_point3(Vec3::from(pos));
+                let vol = dv.volume_cow();
+                if let Some([vx, vy, vz]) = vol.local_to_voxel(local) {
+                    let mat_kind = vol.get(vx, vy, vz);
+                    if mat_kind.is_solid() {
+                        return format!("{mat_kind:?}").to_ascii_lowercase();
+                    }
+                }
+            }
         }
         for (_, gt, tc) in &self.terrains {
             let sample = tc.sample_world(*gt, pos[0], pos[2]);
@@ -163,6 +173,54 @@ impl RuntimeSpatialProbeSnapshot {
             }
         }
         "stone".into()
+    }
+}
+
+pub struct RuntimeSpatialProbeSnapshot {
+    pub cache: Arc<WorldSpatialCache>,
+    pub children_map: HashMap<u64, Vec<u64>>,
+    pub call_gen: u64,
+    /// Shared per-display-frame atomic probe counter owned by `EngineHost` so `on_frame`, `on_tick`,
+    /// `on_late_frame`, Native, and Web all enforce ONE combined 16-probe display-frame budget.
+    pub calls_used: Arc<AtomicU32>,
+    /// Cached Web-only surface snapshot (`None` on Native — zero grid clones!).
+    pub surface_snapshot: Option<Arc<WorldSurfaceSnapshot>>,
+    /// Cached read-only ContactMatrixRegistry for Rust-exact Web `ctx.contact.preview`.
+    pub contact_registry: Option<Arc<engine_contact::ContactMatrixRegistry>>,
+}
+
+impl RuntimeSpatialProbeSnapshot {
+    pub fn build(
+        world: &GameWorld,
+        cache: Arc<WorldSpatialCache>,
+        calls_used: Arc<AtomicU32>,
+        surface_snapshot: Option<Arc<WorldSurfaceSnapshot>>,
+        contact_registry: Option<Arc<engine_contact::ContactMatrixRegistry>>,
+    ) -> Arc<Self> {
+        let mut children_map = HashMap::new();
+        for (_, (&id, ch)) in world
+            .ecs
+            .query::<(&EntityId, &engine_ecs::components::Children)>()
+            .iter()
+        {
+            if !ch.0.is_empty() {
+                children_map.insert(id.0, ch.0.iter().map(|c| c.0).collect());
+            }
+        }
+        Arc::new(Self {
+            cache,
+            children_map,
+            call_gen: NEXT_PROBE_CALL_GEN.fetch_add(1, Ordering::Relaxed),
+            calls_used,
+            surface_snapshot,
+            contact_registry,
+        })
+    }
+
+    pub fn resolve_surface(&self, pos: [f32; 3], entity_hint: Option<u64>) -> Option<String> {
+        self.surface_snapshot
+            .as_ref()
+            .map(|s| s.resolve_surface(pos, entity_hint))
     }
 
     fn collect_ignore_subtrees(&self, roots: &[u64]) -> HashSet<EntityId> {
@@ -291,7 +349,9 @@ pub fn probe_active_spring_arm_snapshot(
 
 /// Synchronous read-only entry point for Web WASM/JS `globalThis.__splaxSpatialCast` (`ctx.world.raycast`
 /// & `ctx.world.sphere_cast`), using the exact same `WorldSpatialCache` SDF/Terrain/subtree/tag solver as Native!
-pub fn cast_active_spatial_snapshot(
+/// Return `Some(Some(hit))` on hit, `Some(None)` on legitimate miss, or `None` when no active
+/// spatial snapshot is published (allowing JS bridge to distinguish miss from unavailable).
+pub fn cast_active_spatial_snapshot_checked(
     origin: [f32; 3],
     dir: [f32; 3],
     max_dist: f32,
@@ -299,14 +359,15 @@ pub fn cast_active_spatial_snapshot(
     ignore_entities: &[u64],
     ignore_subtrees: &[u64],
     ignore_tags: &[String],
-) -> Option<(Option<u64>, [f32; 3], [f32; 3], f32)> {
+) -> Option<Option<(Option<u64>, [f32; 3], [f32; 3], f32)>> {
     let snap = ACTIVE_PROBE_SNAPSHOT.with(|slot| slot.borrow().clone())?;
     let ign_ents: Vec<EntityId> = ignore_entities.iter().copied().map(EntityId).collect();
     let ign_subs: Vec<EntityId> = ignore_subtrees.iter().copied().map(EntityId).collect();
     let ignore = snap
         .cache
         .expand_exclusions(&ign_ents, &ign_subs, ignore_tags);
-    snap.cache
+    let hit = snap
+        .cache
         .sphere_cast_detailed(
             Vec3::from(origin),
             Vec3::from(dir),
@@ -321,13 +382,87 @@ pub fn cast_active_spatial_snapshot(
                 h.normal.to_array(),
                 h.distance,
             )
-        })
+        });
+    Some(hit)
+}
+
+pub fn cast_active_spatial_snapshot(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+    radius: f32,
+    ignore_entities: &[u64],
+    ignore_subtrees: &[u64],
+    ignore_tags: &[String],
+) -> Option<(Option<u64>, [f32; 3], [f32; 3], f32)> {
+    cast_active_spatial_snapshot_checked(
+        origin,
+        dir,
+        max_dist,
+        radius,
+        ignore_entities,
+        ignore_subtrees,
+        ignore_tags,
+    )?
 }
 
 /// Synchronous read-only entry point for Web WASM/JS `globalThis.__splaxResolveSurface` (`ctx.contact.resolve_surface`).
 pub fn resolve_active_surface_snapshot(pos: [f32; 3], entity_hint: Option<u64>) -> Option<String> {
     let snap = ACTIVE_PROBE_SNAPSHOT.with(|slot| slot.borrow().clone())?;
-    Some(snap.resolve_surface(pos, entity_hint))
+    snap.resolve_surface(pos, entity_hint)
+}
+
+/// Synchronous read-only entry point for Web WASM/JS `globalThis.__splaxPreviewContact` (`ctx.contact.preview`),
+/// delegating directly to Rust `ContactMatrixRegistry::resolve` for exact Curve1D, [0.1, 2.0] clamp,
+/// rumble scaling, and surface switch title-casing parity with Native.
+pub fn preview_active_contact_snapshot(
+    mut ev: engine_contact::ContactEvent,
+) -> Option<Option<engine_contact::ContactResponsePlan>> {
+    let snap = ACTIVE_PROBE_SNAPSHOT.with(|slot| slot.borrow().clone())?;
+    let reg = snap.contact_registry.as_ref()?;
+    if ev.surface_a.trim().is_empty() {
+        ev.surface_a = snap
+            .resolve_surface(ev.pos, ev.entity_a)
+            .unwrap_or_else(|| "stone".to_string());
+    }
+    if ev.surface_b.trim().is_empty() {
+        ev.surface_b = snap
+            .resolve_surface(ev.pos, ev.entity_b)
+            .unwrap_or_else(|| "stone".to_string());
+    }
+    Some(reg.resolve(&ev))
+}
+
+/// JSON wrapper around `preview_active_contact_snapshot` so L4 `splax-player-web` does not need a
+/// direct dependency on `engine-contact` while still invoking exact Rust `ContactMatrixRegistry::resolve`.
+pub fn preview_active_contact_snapshot_json(ev_json: &str) -> Option<String> {
+    let ev: engine_contact::ContactEvent = serde_json::from_str(ev_json).ok()?;
+    match preview_active_contact_snapshot(ev)? {
+        Some(plan) => Some(
+            serde_json::json!({
+                "available": true,
+                "plan": {
+                    "matched_layer": plan.matched_layer,
+                    "matched_rule_index": plan.matched_rule_index,
+                    "surface_a": plan.surface_a,
+                    "surface_b": plan.surface_b,
+                    "kind": plan.kind.as_str(),
+                    "intensity": plan.intensity,
+                    "vfx_recipe": plan.vfx_recipe,
+                    "audio_event": plan.audio_event,
+                    "surface_switch_group": plan.surface_switch_group,
+                    "surface_switch_state": plan.surface_switch_state,
+                    "rumble": plan.rumble,
+                    "gameplay_cue": plan.gameplay_cue,
+                    "has_contact_mark": plan.contact_mark.is_some(),
+                    "custom_params": plan.custom_params,
+                    "tags": plan.tags,
+                }
+            })
+            .to_string(),
+        ),
+        None => Some(r#"{"available":true,"plan":null}"#.to_string()),
+    }
 }
 
 struct CachedSequenceEntry {
@@ -1204,29 +1339,63 @@ impl EngineHost {
             self.play_spatial_cache.as_deref(),
         ));
         self.play_spatial_cache = Some(Arc::clone(&rebuilt));
+        self.play_surface_snapshot = None;
         self.play_spatial_cache_dirty = false;
         rebuilt
     }
 
     /// Build & install an immutable `RuntimeSpatialProbeSnapshot` for the duration of a script hook,
     /// returning an RAII guard that automatically revokes the active slot on drop.
+    /// N05: On Native, skips building the Web-only `WorldSurfaceSnapshot` completely (zero grid clones!).
+    /// On `wasm32`, caches `Arc<WorldSurfaceSnapshot>` behind `play_spatial_cache_dirty` + `contact_matrix_version`.
     pub(crate) fn publish_probe_snapshot_for_world(
         &mut self,
         world: &GameWorld,
     ) -> ProbeSnapshotGuard {
         let cache = self.ensure_play_spatial_cache(world);
-        let metallic_fb = self
-            .contacts
-            .registry
-            .metallic_fallback()
-            .map(|(thr, s)| (thr, s.to_string()));
-        let metallic_fb_ref = metallic_fb.as_ref().map(|(thr, s)| (*thr, s.as_str()));
+        #[cfg(target_arch = "wasm32")]
+        let (surface_snap, contact_reg) = {
+            let ver = self.contacts.registry.version();
+            let surf = match &self.play_surface_snapshot {
+                Some((cached_ver, s)) if *cached_ver == ver => Arc::clone(s),
+                _ => {
+                    let metallic_fb = self
+                        .contacts
+                        .registry
+                        .metallic_fallback()
+                        .map(|(thr, s)| (thr, s.to_string()));
+                    let metallic_fb_ref = metallic_fb.as_ref().map(|(thr, s)| (*thr, s.as_str()));
+                    let built = WorldSurfaceSnapshot::build(
+                        world,
+                        self.contacts.custom_providers.clone(),
+                        metallic_fb_ref,
+                    );
+                    self.play_surface_snapshot = Some((ver, Arc::clone(&built)));
+                    built
+                }
+            };
+            let reg = match &self.cached_contact_registry_arc {
+                Some((cached_ver, r)) if *cached_ver == ver => Arc::clone(r),
+                _ => {
+                    let built = Arc::new(self.contacts.registry.clone());
+                    self.cached_contact_registry_arc = Some((ver, Arc::clone(&built)));
+                    built
+                }
+            };
+            (Some(surf), Some(reg))
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (surface_snap, contact_reg): (
+            Option<Arc<WorldSurfaceSnapshot>>,
+            Option<Arc<engine_contact::ContactMatrixRegistry>>,
+        ) = (None, None);
+
         let snap = RuntimeSpatialProbeSnapshot::build(
             world,
             cache,
             Arc::clone(&self.frame_probe_calls),
-            self.contacts.custom_providers.clone(),
-            metallic_fb_ref,
+            surface_snap,
+            contact_reg,
         );
         self.scripts
             .set_spring_arm_probe_provider(Some(snap.clone() as Arc<dyn SpringArmProbeProvider>));

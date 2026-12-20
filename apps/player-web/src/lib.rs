@@ -206,7 +206,7 @@ mod web_app {
             ignore_tags: Vec<String>,
         }
         let f: FilterDto = serde_json::from_str(filter_json).unwrap_or_default();
-        match engine_runtime::cinematics_bridge::cast_active_spatial_snapshot(
+        match engine_runtime::cinematics_bridge::cast_active_spatial_snapshot_checked(
             [ox, oy, oz],
             [dx, dy, dz],
             max_dist,
@@ -215,21 +215,25 @@ mod web_app {
             &f.ignore_subtrees,
             &f.ignore_tags,
         ) {
-            Some((ent, pos, normal, distance)) => {
+            Some(Some((ent, pos, normal, distance))) => {
                 let json = serde_json::json!({
-                    "entity": ent,
-                    "pos": pos,
-                    "normal": normal,
-                    "distance": distance,
+                    "available": true,
+                    "hit": {
+                        "entity": ent,
+                        "pos": pos,
+                        "normal": normal,
+                        "distance": distance,
+                    }
                 });
                 JsValue::from_str(&json.to_string())
             }
+            Some(None) => JsValue::from_str(r#"{"available":true,"hit":null}"#),
             None => JsValue::UNDEFINED,
         }
     }
 
     /// Synchronous WASM callback installed at `globalThis.__splaxResolveSurface` for Native-parity
-    /// `ctx.contact.resolve_surface` (chemistry + terrain water/biome + entity surface).
+    /// `ctx.contact.resolve_surface` (chemistry + destructible voxels + terrain water/biome + entity surface).
     #[wasm_bindgen]
     pub fn splax_resolve_surface_wasm(x: f32, y: f32, z: f32, entity_opt: JsValue) -> JsValue {
         let eid = entity_opt
@@ -238,6 +242,16 @@ mod web_app {
             .map(|v| v as u64);
         match engine_runtime::cinematics_bridge::resolve_active_surface_snapshot([x, y, z], eid) {
             Some(mat) => JsValue::from_str(&mat),
+            None => JsValue::UNDEFINED,
+        }
+    }
+
+    /// Synchronous WASM callback installed at `globalThis.__splaxPreviewContact` delegating
+    /// `ctx.contact.preview` directly to Rust `ContactMatrixRegistry::resolve` (Curve1D + [0.1, 2.0] clamp + rumble scaling).
+    #[wasm_bindgen]
+    pub fn splax_preview_contact_wasm(ev_json: &str) -> JsValue {
+        match engine_runtime::cinematics_bridge::preview_active_contact_snapshot_json(ev_json) {
+            Some(json) => JsValue::from_str(&json),
             None => JsValue::UNDEFINED,
         }
     }
@@ -1079,6 +1093,13 @@ mod web_app {
             });
         set_global_js_prop("__splaxResolveSurface", surface_cb.into_js_value());
 
+        let preview_cb =
+            Closure::<dyn Fn(JsValue) -> JsValue>::new(|arg: JsValue| {
+                let ev_json = arg.as_string().unwrap_or_default();
+                splax_preview_contact_wasm(&ev_json)
+            });
+        set_global_js_prop("__splaxPreviewContact", preview_cb.into_js_value());
+
         let app = WebPlayerApp {
             canvas_id,
             pak_bytes: Some(pak_bytes),
@@ -1105,6 +1126,6 @@ mod web_app {
 
 #[cfg(target_arch = "wasm32")]
 pub use web_app::{
-    splax_probe_spring_arm_wasm, splax_resolve_surface_wasm, splax_spatial_cast_wasm,
-    start_web_player,
+    splax_preview_contact_wasm, splax_probe_spring_arm_wasm, splax_resolve_surface_wasm,
+    splax_spatial_cast_wasm, start_web_player,
 };

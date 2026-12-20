@@ -267,11 +267,27 @@ pub fn resolve_world_surface_material(
 
 impl EngineHost {
     /// Load (or reload) the project contact matrix configuration declared in `splax.project.ron`:
-    /// - `vfx.use_starter_contact_matrix` controls mounting/unmounting the opt-in `engine_default` starter preset.
-    /// - `vfx.contact_matrix` mounts/reloads the `project` layer (`PRIORITY_PROJECT = 100`).
-    /// Always clears any stale `project` layer before loading so a failed or missing matrix in project B
-    /// can never silently inherit project A's rules.
+    /// - When `vfx.contact_matrix` is `Some(uri)`, reads and parses the file FIRST before mutating
+    ///   any mounted layer so a same-project reload failure never drops the previous valid `project`
+    ///   or `engine_default` layer (N04).
+    /// - Switching projects (`apply_project_context`) calls `clear_all_layers()` beforehand so a
+    ///   missing or broken matrix in Project B still starts clean with zero rules from Project A (H06).
     pub fn load_project_contact_matrix(&mut self) -> Result<usize, String> {
+        let parsed_project_asset = if let Some(ref mat_uri) =
+            self.project.manifest.vfx.contact_matrix.clone()
+        {
+            let src = self
+                .project
+                .vfs
+                .read_res_string(mat_uri)
+                .map_err(|e| format!("Failed to read contact matrix '{mat_uri}': {e}"))?;
+            let asset = ContactMatrixAsset::from_ron(&src)
+                .map_err(|e| format!("Failed to parse contact matrix '{mat_uri}': {e}"))?;
+            Some(asset)
+        } else {
+            None
+        };
+
         if self.project.manifest.vfx.use_starter_contact_matrix {
             self.contacts.registry.mount_layer(
                 LAYER_ENGINE_DEFAULT,
@@ -283,22 +299,13 @@ impl EngineHost {
             self.contacts.registry.unmount_layer(LAYER_ENGINE_DEFAULT);
         }
 
-        // Always drop stale project layer first (prevents inheriting previous project's rules on error/absence).
-        self.contacts.registry.unmount_layer(LAYER_PROJECT);
-
-        let Some(ref mat_uri) = self.project.manifest.vfx.contact_matrix.clone() else {
-            return Ok(self.contacts.registry.total_active_rules());
-        };
-        let src = self
-            .project
-            .vfs
-            .read_res_string(mat_uri)
-            .map_err(|e| format!("Failed to read contact matrix '{mat_uri}': {e}"))?;
-        let asset = ContactMatrixAsset::from_ron(&src)
-            .map_err(|e| format!("Failed to parse contact matrix '{mat_uri}': {e}"))?;
-        self.contacts
-            .registry
-            .mount_layer(LAYER_PROJECT, PRIORITY_PROJECT, false, asset);
+        if let Some(asset) = parsed_project_asset {
+            self.contacts
+                .registry
+                .mount_layer(LAYER_PROJECT, PRIORITY_PROJECT, false, asset);
+        } else {
+            self.contacts.registry.unmount_layer(LAYER_PROJECT);
+        }
         Ok(self.contacts.registry.total_active_rules())
     }
 
@@ -800,6 +807,7 @@ impl EngineHost {
         if contact_cues.is_empty() {
             return;
         }
+        let _cue_probe_guard = self.publish_probe_snapshot_for_world(world);
         for cue in contact_cues {
             let _ = self.scripts.dispatch_gameplay_cue(world, cue.clone(), sim_time);
             if let Some(ref mut dst) = audio_cues_out {
@@ -813,6 +821,8 @@ impl EngineHost {
                 );
             }
         }
+        drop(_cue_probe_guard);
+        self.scripts.clear_spring_arm_probe_provider();
     }
 
     /// Public entry point for RPC / external callers: dispatches against `play_world` if playing

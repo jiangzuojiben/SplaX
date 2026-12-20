@@ -270,8 +270,19 @@ impl Default for ProjectScriptConfig {
     }
 }
 
+/// Lossless raw configuration fragment for `ProjectManifest::render_defaults` so L1 `engine-vfs`
+/// stays strictly decoupled from L0.5 `engine-render-config` while L3 `engine-runtime` decodes
+/// typed `RenderSettings` (preserving all RON enum variants such as `CustomLutDomain`) losslessly.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RawRenderDefaults {
+    /// Exact verbatim RON expression captured from `render_defaults: Some(<expr>)`.
+    Ron(String),
+    /// Exact JSON value captured from a JSON project manifest.
+    Json(serde_json::Value),
+}
+
 /// Configurable engine-to-GAS/Chemistry/Anim conventions (zero hardcoded RPG strings in Rust!).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct GameplayConventions {
     #[serde(default = "default_move_speed_attr")]
     pub kcc_speed_attribute: String,
@@ -292,6 +303,75 @@ pub struct GameplayConventions {
     pub chemistry_auto_gas_tags: bool,
     #[serde(default = "default_true")]
     pub anim_notify_auto_terrain_trails: bool,
+}
+
+fn deserialize_present_slow_tags<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, f32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    BTreeMap::<String, f32>::deserialize(deserializer).map(Some)
+}
+
+impl<'de> Deserialize<'de> for GameplayConventions {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default = "default_move_speed_attr")]
+            kcc_speed_attribute: String,
+            #[serde(default = "default_immobile_tags")]
+            kcc_immobile_tags: Vec<String>,
+            #[serde(default, deserialize_with = "deserialize_present_slow_tags")]
+            kcc_slow_tags: Option<BTreeMap<String, f32>>,
+            #[serde(default = "default_anim_speed")]
+            anim_param_speed: String,
+            #[serde(default = "default_anim_grounded")]
+            anim_param_grounded: String,
+            #[serde(default = "default_anim_vertical_vel")]
+            anim_param_vertical_vel: String,
+            #[serde(default = "default_anim_moving")]
+            anim_param_moving: String,
+            #[serde(default = "default_true")]
+            chemistry_auto_gas_tags: bool,
+            #[serde(default = "default_true")]
+            anim_notify_auto_terrain_trails: bool,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let (kcc_immobile_tags, kcc_slow_tags) = match wire.kcc_slow_tags {
+            // Explicit modern config: preserve author's exact immobile & slow tag maps verbatim!
+            Some(explicit_slow) => (wire.kcc_immobile_tags, explicit_slow),
+            // Legacy manifest without `kcc_slow_tags`: migrate legacy default Frozen tags from
+            // `kcc_immobile_tags` into `kcc_slow_tags` (0.45x) so persisted legacy projects keep
+            // 45% movement speed instead of becoming fully immobile!
+            None => {
+                let mut slow = default_slow_tags();
+                let mut immobile = Vec::with_capacity(wire.kcc_immobile_tags.len());
+                for tag in wire.kcc_immobile_tags {
+                    if tag == "State.Debuff.Frozen" || tag == "State.Frozen" {
+                        slow.entry(tag).or_insert(0.45);
+                    } else {
+                        immobile.push(tag);
+                    }
+                }
+                (immobile, slow)
+            }
+        };
+        Ok(Self {
+            kcc_speed_attribute: wire.kcc_speed_attribute,
+            kcc_immobile_tags,
+            kcc_slow_tags,
+            anim_param_speed: wire.anim_param_speed,
+            anim_param_grounded: wire.anim_param_grounded,
+            anim_param_vertical_vel: wire.anim_param_vertical_vel,
+            anim_param_moving: wire.anim_param_moving,
+            chemistry_auto_gas_tags: wire.chemistry_auto_gas_tags,
+            anim_notify_auto_terrain_trails: wire.anim_notify_auto_terrain_trails,
+        })
+    }
 }
 
 fn default_move_speed_attr() -> String {
@@ -434,6 +514,16 @@ impl Default for ProjectVfxConfig {
     }
 }
 
+fn deserialize_ignored_render_defaults<'de, D>(
+    deserializer: D,
+) -> Result<Option<RawRenderDefaults>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok(None)
+}
+
 /// Canonical external game project manifest (`splax.project.ron`).
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectManifest {
@@ -462,10 +552,15 @@ pub struct ProjectManifest {
     #[serde(default)]
     pub conventions: GameplayConventions,
     /// Raw project-level render defaults decoded into `RenderSettings` by L3 `engine-runtime`,
-    /// keeping L1 `engine-vfs` completely decoupled from high-churn `engine-render-config`.
-    #[serde(default)]
+    /// keeping L1 `engine-vfs` completely decoupled from high-churn `engine-render-config` while
+    /// preserving verbatim RON enum variants and JSON objects across load/save round-trips.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "deserialize_ignored_render_defaults"
+    )]
     #[schemars(with = "Option<serde_json::Value>")]
-    pub render_defaults: Option<ron::Value>,
+    pub render_defaults: Option<RawRenderDefaults>,
     #[serde(default)]
     pub shipping: ShippingConfig,
     #[serde(default)]
@@ -511,9 +606,24 @@ impl ProjectManifest {
             .unwrap_or(false)
             || text.trim_start().starts_with('{');
         let mut manifest: Self = if is_json {
-            serde_json::from_str(text).map_err(|e| format!("Invalid JSON project manifest: {e}"))?
+            let mut m: Self = serde_json::from_str(text)
+                .map_err(|e| format!("Invalid JSON project manifest: {e}"))?;
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
+            {
+                if let Some(val) = map.get("render_defaults") {
+                    if !val.is_null() {
+                        m.render_defaults = Some(RawRenderDefaults::Json(val.clone()));
+                    }
+                }
+            }
+            m
         } else {
-            ron::from_str(text).map_err(|e| format!("Invalid RON project manifest: {e}"))?
+            let mut m: Self = ron::from_str(text)
+                .map_err(|e| format!("Invalid RON project manifest: {e}"))?;
+            if let Some(raw_ron) = extract_ron_option_field(text, "render_defaults") {
+                m.render_defaults = Some(RawRenderDefaults::Ron(raw_ron));
+            }
+            m
         };
         manifest.sanitize();
         Ok(manifest)
@@ -530,8 +640,22 @@ impl ProjectManifest {
             .depth_limit(6)
             .separate_tuple_members(true)
             .enumerate_arrays(false);
-        let text = ron::ser::to_string_pretty(self, pretty)
+        let mut text = ron::ser::to_string_pretty(self, pretty)
             .map_err(|e| format!("Failed to serialize splax.project.ron: {e}"))?;
+        if let Some(ref rd) = self.render_defaults {
+            let raw_expr = match rd {
+                RawRenderDefaults::Ron(s) => Some(s.trim().to_string()),
+                RawRenderDefaults::Json(v) => ron::to_string(v).ok(),
+            };
+            if let Some(expr) = raw_expr {
+                if let Some(last_paren) = text.rfind(')') {
+                    let prefix = text[..last_paren].trim_end();
+                    let needs_comma = !prefix.ends_with(',') && !prefix.ends_with('(');
+                    let sep = if needs_comma { ",\n" } else { "\n" };
+                    text = format!("{prefix}{sep}    render_defaults: Some({expr}),\n)\n");
+                }
+            }
+        }
         std::fs::write(path, text)
             .map_err(|e| format!("Failed to write '{}': {e}", path.display()))
     }
@@ -550,4 +674,131 @@ impl ProjectManifest {
         self.window.height = self.window.height.clamp(200, 4320);
         self.scripts.memory_limit_mb = self.scripts.memory_limit_mb.clamp(8, 2048);
     }
+}
+
+/// Extract the exact verbatim RON inner expression of a top-level `Option<T>` struct field
+/// (e.g. `render_defaults: Some((...))` or `render_defaults: (...)`), preserving every enum
+/// variant and nested structure with zero type erasure!
+fn extract_ron_option_field(src: &str, field_name: &str) -> Option<String> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+
+    let skip_ws_and_comments = |mut pos: usize| -> usize {
+        loop {
+            while pos < n && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos + 1 < n && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+                pos += 2;
+                while pos < n && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if pos + 1 < n && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                pos += 2;
+                let mut cdepth = 1usize;
+                while pos + 1 < n && cdepth > 0 {
+                    if bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                        cdepth += 1;
+                        pos += 2;
+                    } else if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        cdepth -= 1;
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+        pos
+    };
+
+    let scan_string = |mut pos: usize| -> usize {
+        if pos < n && bytes[pos] == b'"' {
+            pos += 1;
+            while pos < n {
+                if bytes[pos] == b'\\' {
+                    pos = (pos + 2).min(n);
+                } else if bytes[pos] == b'"' {
+                    return pos + 1;
+                } else {
+                    pos += 1;
+                }
+            }
+        }
+        pos
+    };
+
+    while i < n {
+        i = skip_ws_and_comments(i);
+        if i >= n {
+            break;
+        }
+        match bytes[i] {
+            b'"' => {
+                i = scan_string(i);
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            c if depth == 1 && (c.is_ascii_alphabetic() || c == b'_') => {
+                let start = i;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &src[start..i];
+                let after_ident = skip_ws_and_comments(i);
+                if ident == field_name && after_ident < n && bytes[after_ident] == b':' {
+                    let val_start = skip_ws_and_comments(after_ident + 1);
+                    let mut j = val_start;
+                    let mut vdepth = 0i32;
+                    while j < n {
+                        j = skip_ws_and_comments(j);
+                        if j >= n {
+                            break;
+                        }
+                        match bytes[j] {
+                            b'"' => j = scan_string(j),
+                            b'(' | b'[' | b'{' => {
+                                vdepth += 1;
+                                j += 1;
+                            }
+                            b')' | b']' | b'}' => {
+                                if vdepth == 0 {
+                                    break;
+                                }
+                                vdepth -= 1;
+                                j += 1;
+                            }
+                            b',' if vdepth == 0 => break,
+                            _ => j += 1,
+                        }
+                    }
+                    let raw = src[val_start..j].trim();
+                    if raw.is_empty() || raw == "None" {
+                        return None;
+                    }
+                    if let Some(rest) = raw.strip_prefix("Some") {
+                        let rest = rest.trim();
+                        if rest.starts_with('(') && rest.ends_with(')') && rest.len() >= 2 {
+                            return Some(rest[1..rest.len() - 1].trim().to_string());
+                        }
+                    }
+                    return Some(raw.to_string());
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }

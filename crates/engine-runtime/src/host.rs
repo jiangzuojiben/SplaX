@@ -332,6 +332,11 @@ pub struct EngineHost {
     /// Play-session cached `WorldSpatialCache` (reuses `Arc<HeightfieldGrid>`, invalidated on topology/transform/terrain edits).
     pub(crate) play_spatial_cache: Option<Arc<engine_scene::spatial::WorldSpatialCache>>,
     pub(crate) play_spatial_cache_dirty: bool,
+    /// Cached Web-only read-only surface snapshot `(contact_matrix_version, Arc<WorldSurfaceSnapshot>)`.
+    pub(crate) play_surface_snapshot: Option<(u64, Arc<crate::cinematics_bridge::WorldSurfaceSnapshot>)>,
+    /// Cached read-only ContactMatrixRegistry Arc `(contact_matrix_version, Arc<ContactMatrixRegistry>)`.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) cached_contact_registry_arc: Option<(u64, Arc<engine_contact::ContactMatrixRegistry>)>,
     /// Recorded Level Sequencer impulse events (for manifest & inspection).
     pub cinematics_events: Vec<crate::cinematics_bridge::CinematicsEventRecord>,
     /// Transient Edit-mode Sequencer scrub preview camera & render settings (never mutates Edit world/Undo).
@@ -533,13 +538,22 @@ fn load_project_debug_cvars(project: &ProjectContext) -> engine_debug::CVarRegis
     reg
 }
 
-/// Decode raw project manifest `render_defaults` (`ron::Value`) into `RenderSettings`
-/// at L3 so L1 `engine-vfs` stays strictly decoupled from `engine-render-config`.
+/// Decode lossless raw project manifest `render_defaults` (`RawRenderDefaults`) into `RenderSettings`
+/// at L3 so L1 `engine-vfs` stays strictly decoupled from `engine-render-config` while preserving
+/// every RON enum variant (e.g. `CustomLutDomain`) and JSON object verbatim.
 pub(crate) fn parse_manifest_render_defaults(
     manifest: &engine_vfs::manifest::ProjectManifest,
 ) -> Option<RenderSettings> {
     let raw = manifest.render_defaults.as_ref()?;
-    match raw.clone().into_rust::<RenderSettings>() {
+    let decoded = match raw {
+        engine_vfs::manifest::RawRenderDefaults::Ron(s) => {
+            ron::from_str::<RenderSettings>(s).map_err(|e| e.to_string())
+        }
+        engine_vfs::manifest::RawRenderDefaults::Json(v) => {
+            serde_json::from_value::<RenderSettings>(v.clone()).map_err(|e| e.to_string())
+        }
+    };
+    match decoded {
         Ok(rs) => Some(rs),
         Err(e) => {
             log::warn!("Ignoring malformed splax.project.ron render_defaults: {e}");
@@ -885,6 +899,8 @@ impl EngineHost {
             camera_clock_time: 0.0,
             play_spatial_cache: None,
             play_spatial_cache_dirty: true,
+            play_surface_snapshot: None,
+            cached_contact_registry_arc: None,
             cinematics_events: Vec::new(),
             edit_seq_preview_camera: None,
             edit_seq_preview_settings: None,
@@ -1093,6 +1109,8 @@ impl EngineHost {
         self.contacts.registry.clear_all_layers();
         self.contacts.custom_providers.clear();
         self.contacts.reset_runtime();
+        self.play_surface_snapshot = None;
+        self.cached_contact_registry_arc = None;
         self.last_pushed_contact_matrix_version = u64::MAX;
         self.project = project;
         if let Err(e) = self.load_project_contact_matrix() {
@@ -3416,6 +3434,7 @@ impl EngineHost {
         self.camera_clock_time = 0.0;
         self.play_spatial_cache = None;
         self.play_spatial_cache_dirty = true;
+        self.play_surface_snapshot = None;
         self.scripts.clear_spring_arm_probe_provider();
         self.input.cursor_lock_requested = false;
         self.input.cursor_relock_on_next_click = false;
@@ -3494,6 +3513,7 @@ impl EngineHost {
         self.camera_clock_time = 0.0;
         self.play_spatial_cache = None;
         self.play_spatial_cache_dirty = true;
+        self.play_surface_snapshot = None;
         self.scripts.clear_spring_arm_probe_provider();
         self.cinematics_events.clear();
         self.edit_seq_preview_camera = None;
@@ -4647,8 +4667,10 @@ impl EngineHost {
                     pw = self.play_world.take().expect("play_world restored");
                 }
                 // Standard Gameplay Tick (2.5D NavGrid + NavAgent RVO + 3-source KCC + Anim sync + Luau TriggerVolumes)
+                // Publish spatial/surface snapshot across TriggerVolume callbacks so Web raycast/surface queries stay live!
                 let t_gp = engine_core::time::Instant::now();
                 let mut landing_contacts = Vec::new();
+                let _gp_probe_guard = self.publish_probe_snapshot_for_world(&pw);
                 step_play_gameplay_tick(
                     &mut pw,
                     &mut self.scripts,
@@ -4664,6 +4686,8 @@ impl EngineHost {
                     &mut merged_out,
                     &mut landing_contacts,
                 );
+                drop(_gp_probe_guard);
+                self.scripts.clear_spring_arm_probe_provider();
                 self.profiler
                     .record_scope_us("Gameplay", "gameplay", t_gp.elapsed().as_micros() as u64);
                 engine_ecs::plugin::NativeExtensionHost::tick_all(
@@ -5882,12 +5906,12 @@ impl EngineHost {
         self.pending_late_frame_dt = None;
         self.late_frame_mouse_delta = [0.0, 0.0];
         self.late_frame_mouse_wheel = 0.0;
-        self.frame_probe_calls
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        // M03: Do NOT reset `frame_probe_calls` on mid-frame scene transition (only new display frames mint quota).
         self.camera_clock_time = self.clock.sim_time_f64;
         self.camera_shake = None;
         self.play_spatial_cache = None;
         self.play_spatial_cache_dirty = true;
+        self.play_surface_snapshot = None;
         self.pending_dropped_backlog = false;
         self.input.clear_all();
         self.enhanced_input.raw.clear_all();
@@ -5921,9 +5945,12 @@ impl EngineHost {
         self.play_world_structure_dirty = true;
         self.pending_anim_init_pose = true;
 
+        let _scene_probe_guard = self.publish_probe_snapshot_for_world(&new_pw);
         let loaded_out = self
             .scripts
             .notify_scene_loaded(&mut new_pw, uri, self.clock.sim_time);
+        drop(_scene_probe_guard);
+        self.scripts.clear_spring_arm_probe_provider();
         self.play_world = Some(new_pw);
         self.apply_play_world_script_output(device, queue, &loaded_out);
         self.status_message = format!("Transitioned Play scene -> {uri}");
@@ -9204,7 +9231,10 @@ impl EngineHost {
                         position,
                         payload: notify.payload,
                     };
+                    let _cue_probe_guard = self.publish_probe_snapshot_for_world(&pw);
                     let out = self.scripts.dispatch_gameplay_cue(&mut pw, cue, notify_time);
+                    drop(_cue_probe_guard);
+                    self.scripts.clear_spring_arm_probe_provider();
                     if !out.contact_actions.is_empty() {
                         let cacts = out.contact_actions.clone();
                         let mut contact_cues = Vec::new();
@@ -9833,6 +9863,7 @@ impl EngineHost {
                         }
                         let t_gp = engine_core::time::Instant::now();
                         let mut landing_contacts = Vec::new();
+                        let _gp_probe_guard = self.publish_probe_snapshot_for_world(&pw);
                         step_play_gameplay_tick(
                             &mut pw,
                             &mut self.scripts,
@@ -9848,6 +9879,8 @@ impl EngineHost {
                             &mut out,
                             &mut landing_contacts,
                         );
+                        drop(_gp_probe_guard);
+                        self.scripts.clear_spring_arm_probe_provider();
                         self.profiler
                             .record_scope_us("Gameplay", "gameplay", t_gp.elapsed().as_micros() as u64);
                         self.step_play_water_ecosystem(&mut pw, &eff_cam, tick_dt, step_time);

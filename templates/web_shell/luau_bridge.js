@@ -80,6 +80,25 @@ function __normalizeLuaDto(val, depth = 0) {
   }
   return obj;
 }
+function __normalizeRuleDto(r) {
+  if (!r || typeof r !== "object") return r;
+  const norm = __normalizeLuaDto(r);
+  norm.required_tags = __toSeqArray(r.required_tags).map(String);
+  if (r.tags !== undefined && r.tags !== null) {
+    norm.tags = __toSeqArray(r.tags).map(String);
+  }
+  if (r.rumble !== undefined && r.rumble !== null) {
+    const rb = __toSeqArray(r.rumble).map(Number);
+    if (rb.length >= 3 && rb.every(Number.isFinite)) norm.rumble = [rb[0], rb[1], rb[2]];
+  }
+  return norm;
+}
+function __normalizeMatrixAssetDto(a) {
+  if (!a || typeof a !== "object") return a;
+  const norm = __normalizeLuaDto(a);
+  norm.rules = __toSeqArray(a.rules).map(__normalizeRuleDto);
+  return norm;
+}
 function __isReservedContactLayer(layer) {
   const s = String(layer || "").trim().toLowerCase();
   return s === "engine_default" || s === "project" || s === "scene";
@@ -97,7 +116,7 @@ function __vecToLua(arr) {
   return __tbl([Number(arr[0] ?? 0), Number(arr[1] ?? 0), Number(arr[2] ?? 0)]);
 }
 
-function __makeStdlib(logs, sourceName, moduleLoader) {
+function __makeStdlib(logs, sourceName, moduleLoader, allocFn) {
   const mathLib = {
     abs: Math.abs,
     acos: Math.acos,
@@ -138,6 +157,7 @@ function __makeStdlib(logs, sourceName, moduleLoader) {
   const tableLib = {
     insert: (t, posOrVal, valOpt) => {
       const n = __len(t);
+      if (allocFn) allocFn(64);
       if (valOpt === undefined) {
         t[n + 1] = posOrVal;
       } else {
@@ -159,7 +179,9 @@ function __makeStdlib(logs, sourceName, moduleLoader) {
     concat: (t, sep = "", i = 1, j = __len(t)) => {
       const parts = [];
       for (let k = i; k <= j; k++) parts.push(String(t[k] ?? ""));
-      return parts.join(sep);
+      const res = parts.join(sep);
+      if (allocFn) allocFn(res.length * 2 + 16);
+      return res;
     },
     sort: (t, cmp) => {
       const n = __len(t);
@@ -168,7 +190,14 @@ function __makeStdlib(logs, sourceName, moduleLoader) {
       arr.sort(cmp ? (a, b) => (__truthy(cmp(a, b)) ? -1 : __truthy(cmp(b, a)) ? 1 : 0) : (a, b) => (a < b ? -1 : a > b ? 1 : 0));
       for (let i = 0; i < n; i++) t[i + 1] = arr[i];
     },
-    clone: (t) => (t && typeof t === "object" ? { ...t } : t),
+    clone: (t) => {
+      if (t && typeof t === "object") {
+        const keys = Object.keys(t);
+        if (allocFn) allocFn((keys.length + 1) * 64);
+        return { ...t };
+      }
+      return t;
+    },
     find: (t, needle, init = 1) => {
       const n = __len(t);
       for (let i = init; i <= n; i++) if (t[i] === needle) return i;
@@ -210,9 +239,14 @@ function __makeStdlib(logs, sourceName, moduleLoader) {
     },
     split: (s, sep = "") => {
       const parts = String(s).split(String(sep));
-      return __tbl(parts);
+      return __tbl(parts, null, allocFn);
     },
-    rep: (s, n) => String(s).repeat(Math.max(0, n | 0)),
+    rep: (s, n) => {
+      const count = Math.max(0, n | 0);
+      const str = String(s);
+      if (allocFn) allocFn(str.length * count * 2 + 16);
+      return str.repeat(count);
+    },
   };
   return {
     math: mathLib,
@@ -610,7 +644,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     if (is("op", "+=") || is("op", "-=") || is("op", "*=") || is("op", "/=")) {
       const op = eat("op").v;
       const rhs = parseExpr();
-      return `${lhs[0]} = (${lhs[0]}) ${op[0]} (${rhs});`;
+      return emitAssign(lhs[0], `(${lhs[0]}) ${op[0]} (${rhs})`);
     }
     while (eat("op", ",")) {
       lhs.push(parseSuffixedExpr());
@@ -618,11 +652,51 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     if (eat("op", "=")) {
       const rhs = parseExprList();
       if (lhs.length === 1 && rhs.length === 1) {
-        return `${lhs[0]} = __first(${rhs[0]});`;
+        return emitAssign(lhs[0], `__first(${rhs[0]})`);
       }
       return compileMultiAssign(lhs, rhs, false);
     }
     return `${lhs[0]};`;
+  }
+
+  function emitAssign(target, valExpr) {
+    const t = target.trim();
+    if (t.endsWith("]")) {
+      let d = 0;
+      let inStr = false;
+      for (let i = t.length - 1; i >= 0; i--) {
+        const ch = t[i];
+        if (ch === '"' && t[i - 1] !== "\\") inStr = !inStr;
+        if (inStr) continue;
+        if (ch === "]" || ch === ")" || ch === "}") d++;
+        else if (ch === "[" || ch === "(" || ch === "{") {
+          d--;
+          if (d === 0 && ch === "[") {
+            const obj = t.slice(0, i);
+            const key = t.slice(i + 1, -1);
+            return `__set(${obj}, ${key}, ${valExpr});`;
+          }
+        }
+      }
+    }
+    let d = 0;
+    let inStr = false;
+    for (let i = t.length - 1; i >= 0; i--) {
+      const ch = t[i];
+      if (ch === '"' && t[i - 1] !== "\\") inStr = !inStr;
+      if (inStr) continue;
+      if (ch === "]" || ch === ")" || ch === "}") d++;
+      else if (ch === "[" || ch === "(" || ch === "{") d--;
+      else if (d === 0 && ch === ".") {
+        const obj = t.slice(0, i);
+        const prop = t.slice(i + 1);
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(prop)) {
+          return `__set(${obj}, ${JSON.stringify(prop)}, ${valExpr});`;
+        }
+        break;
+      }
+    }
+    return `${target} = ${valExpr};`;
   }
 
   function compileMultiAssign(lhs, rhs, isDecl) {
@@ -631,7 +705,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     if (rhs.length === 1) {
       lines.push(`const ${tmp} = __unpackMret(${rhs[0]});`);
       for (let i = 0; i < lhs.length; i++) {
-        lines.push(`${isDecl ? "let " : ""}${lhs[i]} = ${tmp}[${i}];`);
+        lines.push(isDecl ? `let ${lhs[i]} = ${tmp}[${i}];` : emitAssign(lhs[i], `${tmp}[${i}]`));
       }
     } else {
       const evals = rhs.slice(0, -1).map((e) => `__first(${e})`);
@@ -641,7 +715,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       for (let i = 0; combined.length < lhs.length; i++) combined.push(`${lastTmp}[${i}]`);
       lines.push(`const ${tmp} = [${combined.join(", ")}];`);
       for (let i = 0; i < lhs.length; i++) {
-        lines.push(`${isDecl ? "let " : ""}${lhs[i]} = ${tmp}[${i}];`);
+        lines.push(isDecl ? `let ${lhs[i]} = ${tmp}[${i}];` : emitAssign(lhs[i], `${tmp}[${i}]`));
       }
     }
     return lines.join(" ");
@@ -688,7 +762,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     let e = parseAdd();
     if (eat("op", "..")) {
       const r = parseConcat();
-      return `(String(__first(${e})) + String(__first(${r})))`;
+      return `__concat(${e}, ${r})`;
     }
     return e;
   }
@@ -866,6 +940,7 @@ export class LuauWebRuntime {
     this.interruptLimit = 200000;
     this.memoryLimitBytes = 64 * 1024 * 1024;
     this.maxStepMs = 50;
+    this.heapBytes = 0;
     this._budget = null;
     this.mode = "web_luau_transpiler_vm";
   }
@@ -897,6 +972,8 @@ export class LuauWebRuntime {
         "__tick",
         "__enter",
         "__exit",
+        "__set",
+        "__concat",
         `with (env) {\n${jsBody}\n}`,
       );
       return "";
@@ -911,7 +988,6 @@ export class LuauWebRuntime {
       : () => Date.now();
     this._budget = {
       ticks: 0,
-      bytes: 0,
       depth: 0,
       maxDepth: 128,
       interruptLimit: this.interruptLimit,
@@ -934,11 +1010,11 @@ export class LuauWebRuntime {
   }
 
   _allocBudget(bytes) {
-    const b = this._budget;
-    if (!b) return;
-    b.bytes += bytes;
-    if (b.bytes > b.memoryLimitBytes) {
-      throw new Error(`Luau memory budget exceeded (${b.memoryLimitBytes} bytes)`);
+    if (!Number.isFinite(bytes) || bytes <= 0) return;
+    this.heapBytes += bytes;
+    const limit = this._budget ? this._budget.memoryLimitBytes : this.memoryLimitBytes;
+    if (this.heapBytes > limit) {
+      throw new Error(`Luau memory budget exceeded (${limit} bytes)`);
     }
   }
 
@@ -973,6 +1049,7 @@ export class LuauWebRuntime {
       this.initializedAutoloads.clear();
       this.loadedModules.clear();
       this.busListeners = [];
+      this.heapBytes = 0;
     } else {
       this.busListeners = this.busListeners.filter((l) => l.persistent);
     }
@@ -997,19 +1074,33 @@ export class LuauWebRuntime {
           "__tick",
           "__enter",
           "__exit",
+          "__set",
+          "__concat",
           `with (env) {\n${jsBody}\n}`,
         );
         this.compiled.set(name, fn);
       }
+      const allocFn = (bytes) => this._allocBudget(bytes);
       const env = __makeStdlib(logs, () => sourceTag.value, (reqName) => {
         const norm = reqName.replace(/^@game\//, "").replace(/\.luau$/, "");
         return this._compileModule(norm, logs, sourceTag) || {};
-      });
-      const allocTbl = (arr, kv) => __tbl(arr, kv, (bytes) => this._allocBudget(bytes));
+      }, allocFn);
+      const allocTbl = (arr, kv) => __tbl(arr, kv, allocFn);
       const tickFn = () => this._tickBudget();
       const enterFn = () => this._enterBudget();
       const exitFn = () => this._exitBudget();
-      const exported = fn(env, __mret, __first, __unpackMret, __truthy, __len, allocTbl, tickFn, enterFn, exitFn) || {};
+      const setFn = (obj, key, val) => {
+        if (obj && typeof obj === "object" && !(key in obj) && val !== undefined) {
+          this._allocBudget(64);
+        }
+        obj[key] = val;
+      };
+      const concatFn = (a, b) => {
+        const res = String(__first(a)) + String(__first(b));
+        this._allocBudget(res.length * 2 + 16);
+        return res;
+      };
+      const exported = fn(env, __mret, __first, __unpackMret, __truthy, __len, allocTbl, tickFn, enterFn, exitFn, setFn, concatFn) || {};
       this.loadedModules.set(name, exported);
       return exported;
     } catch (err) {
@@ -1064,12 +1155,22 @@ export class LuauWebRuntime {
       }
       return { ok: true, val: [x, y, z] };
     };
-    const parsePoseModeStrict = (mode) => {
-      if (mode === undefined || mode === null) return "replace";
-      const s = String(mode).trim().toLowerCase();
-      if (s === "" || s === "replace") return "replace";
+    const parseReqVec3Strict = (v) => {
+      if (v === undefined || v === null) return { ok: false, val: null };
+      return parseOptVec3Strict(v);
+    };
+    const parsePoseModeStrict = (mode, defaultMode = "replace") => {
+      if (mode === undefined || mode === null) return defaultMode;
+      if (typeof mode !== "string") return null;
+      const s = mode.trim().toLowerCase();
+      if (s === "replace" || s === "override") return "replace";
       if (s === "additive" || s === "add") return "additive";
       return null;
+    };
+    const parseOptWeightStrict = (w) => {
+      if (w === undefined || w === null) return { ok: true, val: 1.0 };
+      if (typeof w !== "number" || !Number.isFinite(w)) return { ok: false, val: 1.0 };
+      return { ok: true, val: Math.max(0, Math.min(1, w)) };
     };
     const resolveBoneDto = (eid, boneName) => {
       const ent = entitiesById.get(Number(eid));
@@ -1142,15 +1243,115 @@ export class LuauWebRuntime {
       const idx = chain.indexOf(pat);
       return idx >= 0 ? idx : -1;
     };
+    const evalCurve1D = (curve, x) => {
+      const keys = Array.isArray(curve?.keys) ? curve.keys : null;
+      if (!keys || keys.length === 0) return x;
+      const cx = Number.isFinite(x) ? x : 0;
+      const clampOut = (val) => {
+        let v = Number.isFinite(val) ? val : 0;
+        if (typeof curve.clamp_min === "number" && Number.isFinite(curve.clamp_min)) v = Math.max(curve.clamp_min, v);
+        if (typeof curve.clamp_max === "number" && Number.isFinite(curve.clamp_max)) v = Math.min(curve.clamp_max, v);
+        return v;
+      };
+      const kTime = (k) => Number(k?.time ?? k?.t ?? 0);
+      const kVal = (k) => Number(k?.value ?? 0);
+      if (keys.length === 1 || cx <= kTime(keys[0])) return clampOut(kVal(keys[0]));
+      const last = keys[keys.length - 1];
+      if (cx >= kTime(last)) return clampOut(kVal(last));
+      for (let i = 1; i < keys.length; i++) {
+        const k0 = keys[i - 1];
+        const k1 = keys[i];
+        const t0 = kTime(k0);
+        const t1 = kTime(k1);
+        if (cx <= t1) {
+          const dt = Math.max(1e-6, t1 - t0);
+          const u = Math.max(0, Math.min(1, (cx - t0) / dt));
+          const v0 = kVal(k0);
+          const v1 = kVal(k1);
+          const interp = String(k0?.interp ?? "linear").toLowerCase();
+          if (interp === "step") return clampOut(u >= 1 ? v1 : v0);
+          if (interp === "ease_in") return clampOut(v0 + (v1 - v0) * (u * u));
+          if (interp === "ease_out") {
+            const e = 1 - (1 - u) * (1 - u);
+            return clampOut(v0 + (v1 - v0) * e);
+          }
+          if (interp === "ease_in_out") {
+            const e = u * u * (3 - 2 * u);
+            return clampOut(v0 + (v1 - v0) * e);
+          }
+          if (interp === "hermite") {
+            const u2 = u * u;
+            const u3 = u2 * u;
+            const h00 = 2 * u3 - 3 * u2 + 1;
+            const h10 = u3 - 2 * u2 + u;
+            const h01 = -2 * u3 + 3 * u2;
+            const h11 = u3 - u2;
+            const m0 = Number(k0?.out_tangent ?? 0) * dt;
+            const m1 = Number(k1?.in_tangent ?? 0) * dt;
+            return clampOut(h00 * v0 + h10 * m0 + h01 * v1 + h11 * m1);
+          }
+          return clampOut(v0 + (v1 - v0) * u);
+        }
+      }
+      return clampOut(kVal(last));
+    };
+    const capitalizeSwitch = (s) => {
+      const clean = String(s || "stone").trim();
+      return clean ? clean[0].toUpperCase() + clean.slice(1) : "Stone";
+    };
     const previewContactPlan = (opts, ownerId) => {
       const pos = opts && opts.pos ? __toVec3(opts.pos) : [0, 0, 0];
+      const normal = opts && opts.normal ? __toVec3(opts.normal, [0, 1, 0]) : [0, 1, 0];
       const ea = opts?.entity_a !== undefined && opts?.entity_a !== null ? Number(opts.entity_a) : ownerId;
       const eb = opts?.entity_b !== undefined && opts?.entity_b !== null ? Number(opts.entity_b) : null;
-      const sa = String(opts?.surface_a || "").trim().toLowerCase() || resolveSurfaceAt(pos, ea);
-      const sb = String(opts?.surface_b || "").trim().toLowerCase() || resolveSurfaceAt(pos, eb);
+      const saRaw = String(opts?.surface_a || "").trim().toLowerCase();
+      const sbRaw = String(opts?.surface_b || "").trim().toLowerCase();
       const kind = String(opts?.kind || "impact").trim().toLowerCase();
       const impulse = Number.isFinite(Number(opts?.impulse)) ? Number(opts.impulse) : 5.0;
-      const evTags = new Set(__toSeqArray(opts?.tags).map((t) => String(t).trim().toLowerCase()).filter(Boolean));
+      const evTagsArr = __toSeqArray(opts?.tags).map((t) => String(t).trim().toLowerCase()).filter(Boolean);
+      // M06: Prefer exact Rust `ContactMatrixRegistry::resolve` WASM callback when running in player-web!
+      if (typeof globalThis.__splaxPreviewContact === "function") {
+        try {
+          const raw = globalThis.__splaxPreviewContact(JSON.stringify({
+            pos,
+            normal,
+            surface_a: saRaw,
+            surface_b: sbRaw,
+            kind,
+            impulse,
+            entity_a: ea,
+            entity_b: eb,
+            tags: evTagsArr,
+          }));
+          if (typeof raw === "string" && raw.length > 0) {
+            const resp = JSON.parse(raw);
+            if (resp && resp.available) {
+              if (!resp.plan) return undefined;
+              const p = resp.plan;
+              return __tbl([], [
+                ["matched_layer", String(p.matched_layer || "")],
+                ["matched_rule_index", Number(p.matched_rule_index || 0)],
+                ["surface_a", String(p.surface_a || "")],
+                ["surface_b", String(p.surface_b || "")],
+                ["kind", String(p.kind || kind)],
+                ["intensity", Number(p.intensity ?? 0)],
+                ["vfx_recipe", p.vfx_recipe ?? undefined],
+                ["audio_event", p.audio_event ?? undefined],
+                ["surface_switch_group", String(p.surface_switch_group || "Surface")],
+                ["surface_switch_state", String(p.surface_switch_state || "")],
+                ["rumble", Array.isArray(p.rumble) ? __tbl(p.rumble) : undefined],
+                ["gameplay_cue", p.gameplay_cue ?? undefined],
+                ["has_contact_mark", Boolean(p.has_contact_mark)],
+                ["custom_params", p.custom_params && Object.keys(p.custom_params).length > 0 ? { ...p.custom_params } : undefined],
+                ["tags", Array.isArray(p.tags) && p.tags.length > 0 ? __tbl(p.tags) : undefined],
+              ]);
+            }
+          }
+        } catch (_) {}
+      }
+      const sa = saRaw || resolveSurfaceAt(pos, ea);
+      const sb = sbRaw || resolveSurfaceAt(pos, eb);
+      const evTags = new Set(evTagsArr);
       const layers = effectiveContactLayers();
       let best = null;
       for (const layer of layers) {
@@ -1184,20 +1385,30 @@ export class LuauWebRuntime {
       }
       if (!best || best.rule.suppress) return undefined;
       const r = best.rule;
-      const maxImp = Math.max(Number(r.max_impulse ?? 10), Number(r.min_impulse ?? 0) + 1e-4);
-      const t = Math.max(0, Math.min(1, (impulse - Number(r.min_impulse ?? 0)) / (maxImp - Number(r.min_impulse ?? 0))));
+      const minImp = Number(r.min_impulse ?? 0);
+      const maxImp = Math.max(Number(r.max_impulse ?? 10), minImp + 1e-4);
+      const rawT = Math.max(0, Math.min(1, (impulse - minImp) / (maxImp - minImp)));
+      const intensity = Math.max(0.1, Math.min(2.0, evalCurve1D(r.intensity_curve, rawT)));
+      const rumbleScale = Math.min(1.0, intensity);
+      const scaledRumble = Array.isArray(r.rumble) && r.rumble.length >= 3
+        ? __tbl([
+            Math.max(0, Math.min(1, Number(r.rumble[0]) * rumbleScale)),
+            Math.max(0, Math.min(1, Number(r.rumble[1]) * rumbleScale)),
+            Number(r.rumble[2]),
+          ])
+        : undefined;
       return __tbl([], [
         ["matched_layer", String(best.layerId || "")],
         ["matched_rule_index", Number(best.ruleIndex || 0)],
         ["surface_a", sa],
         ["surface_b", sb],
         ["kind", kind],
-        ["intensity", t],
+        ["intensity", intensity],
         ["vfx_recipe", r.vfx_recipe ?? undefined],
         ["audio_event", r.audio_event ?? undefined],
         ["surface_switch_group", r.surface_switch_group ?? "Surface"],
-        ["surface_switch_state", sb],
-        ["rumble", Array.isArray(r.rumble) ? __tbl(r.rumble) : undefined],
+        ["surface_switch_state", capitalizeSwitch(sb)],
+        ["rumble", scaledRumble],
         ["gameplay_cue", r.gameplay_cue ?? undefined],
         ["has_contact_mark", Boolean(r.contact_mark)],
         ["custom_params", r.custom_params ? { ...r.custom_params } : undefined],
@@ -1277,15 +1488,31 @@ export class LuauWebRuntime {
             o[0], o[1], o[2], d[0], d[1], d[2], maxD, r, JSON.stringify(filter),
           ]);
           if (typeof raw === "string" && raw.length > 0) {
-            const hit = JSON.parse(raw);
-            return __tbl([], [
-              ["entity", hit.entity ?? undefined],
-              ["pos", __vecToLua(hit.pos || [0, 0, 0])],
-              ["normal", __vecToLua(hit.normal || [0, 1, 0])],
-              ["distance", Number(hit.distance ?? 0)],
-            ]);
+            const parsed = JSON.parse(raw);
+            // Support both structured `{ available: true, hit: ... }` and legacy flat hit DTO
+            const isEnvelope = parsed && typeof parsed === "object" && "available" in parsed;
+            if (isEnvelope) {
+              if (!parsed.available) {
+                // Fall through to proxy only when snapshot was not available
+              } else {
+                const hit = parsed.hit;
+                if (!hit) return undefined;
+                return __tbl([], [
+                  ["entity", hit.entity ?? undefined],
+                  ["pos", __vecToLua(hit.pos || [0, 0, 0])],
+                  ["normal", __vecToLua(hit.normal || [0, 1, 0])],
+                  ["distance", Number(hit.distance ?? 0)],
+                ]);
+              }
+            } else {
+              return __tbl([], [
+                ["entity", parsed.entity ?? undefined],
+                ["pos", __vecToLua(parsed.pos || [0, 0, 0])],
+                ["normal", __vecToLua(parsed.normal || [0, 1, 0])],
+                ["distance", Number(parsed.distance ?? 0)],
+              ]);
+            }
           }
-          return undefined;
         } catch (e) {
           logs.push({ level: "warn", source: sourceTag.value, message: `spatial_cast: ${e?.message || e}` });
           return undefined;
@@ -1416,7 +1643,6 @@ export class LuauWebRuntime {
         just_pressed: (k) => keysJust.has(String(k).toLowerCase()),
         just_released: (k) => keysReleased.has(String(k).toLowerCase()),
         is_key_down: (k) => keysDown.has(String(k).toLowerCase()),
-        is_pressed: (k) => keysDown.has(String(k).toLowerCase()),
         was_key_just_pressed: (k) => keysJust.has(String(k).toLowerCase()),
         action_pressed: actionDown,
         is_action_pressed: actionDown,
@@ -1510,24 +1736,26 @@ export class LuauWebRuntime {
           const posVal = typeof a1 === "number" ? a3 : a2;
           const weightVal = typeof a1 === "number" ? a4 : a3;
           const enabledVal = typeof a1 === "number" ? a5 : a4;
-          if (!isFiniteVec3(posVal)) return;
+          const parsed = parseReqVec3Strict(posVal);
+          if (!parsed.ok || !parsed.val) return;
           commands.push({
             op: "anim_set_ik_target",
             entity: eid,
             ik_name: ikName,
-            target_world: __toVec3(posVal),
-            weight: weightVal !== undefined && weightVal !== null ? Number(weightVal) : null,
+            target_world: parsed.val,
+            weight: typeof weightVal === "number" && Number.isFinite(weightVal) ? weightVal : null,
             enabled: enabledVal !== undefined && enabledVal !== null ? Boolean(enabledVal) : null,
           });
         },
         set_aim_target: (eid, aimName, posVal, weightVal, enabledVal) => {
-          if (!isFiniteVec3(posVal)) return;
+          const parsed = parseReqVec3Strict(posVal);
+          if (!parsed.ok || !parsed.val) return;
           commands.push({
             op: "anim_set_aim_target",
             entity: Number(eid),
             aim_name: String(aimName),
-            target_world: __toVec3(posVal),
-            weight: weightVal !== undefined && weightVal !== null ? Number(weightVal) : null,
+            target_world: parsed.val,
+            weight: typeof weightVal === "number" && Number.isFinite(weightVal) ? weightVal : null,
             enabled: enabledVal !== undefined && enabledVal !== null ? Boolean(enabledVal) : null,
           });
         },
@@ -1549,9 +1777,9 @@ export class LuauWebRuntime {
           const pos = parseOptVec3Strict(poseTbl.pos);
           const rot = parseOptVec3Strict(poseTbl.rot_deg ?? poseTbl.rot);
           const scale = parseOptVec3Strict(poseTbl.scale);
-          const mode = parsePoseModeStrict(poseTbl.mode);
-          const w = poseTbl.weight !== undefined && poseTbl.weight !== null ? Number(poseTbl.weight) : 1.0;
-          if (!pos.ok || !rot.ok || !scale.ok || !mode || !Number.isFinite(w)) return false;
+          const mode = parsePoseModeStrict(poseTbl.mode, "replace");
+          const w = parseOptWeightStrict(poseTbl.weight);
+          if (!pos.ok || !rot.ok || !scale.ok || !mode || !w.ok) return false;
           commands.push({
             op: "anim_set_bone_pose",
             entity: Number(eid),
@@ -1560,13 +1788,13 @@ export class LuauWebRuntime {
             rot_deg: rot.val,
             scale: scale.val,
             mode,
-            weight: Math.max(0, Math.min(1, w)),
+            weight: w.val,
           });
           return true;
         },
         set_pose_batch: (eid, posesTbl, defaultMode) => {
           if (!posesTbl || typeof posesTbl !== "object") return false;
-          const defMode = parsePoseModeStrict(defaultMode);
+          const defMode = parsePoseModeStrict(defaultMode, "replace");
           if (!defMode) return false;
           const entries = [];
           for (const [k, v] of Object.entries(posesTbl)) {
@@ -1577,16 +1805,16 @@ export class LuauWebRuntime {
             const pos = parseOptVec3Strict(v.pos);
             const rot = parseOptVec3Strict(v.rot_deg ?? v.rot);
             const scale = parseOptVec3Strict(v.scale);
-            const mode = v.mode !== undefined && v.mode !== null ? parsePoseModeStrict(v.mode) : defMode;
-            const w = v.weight !== undefined && v.weight !== null ? Number(v.weight) : 1.0;
-            if (!pos.ok || !rot.ok || !scale.ok || !mode || !Number.isFinite(w)) return false;
+            const mode = parsePoseModeStrict(v.mode, defMode);
+            const w = parseOptWeightStrict(v.weight);
+            if (!pos.ok || !rot.ok || !scale.ok || !mode || !w.ok) return false;
             entries.push({
               bone,
               pos: pos.val,
               rot_deg: rot.val,
               scale: scale.val,
               mode,
-              weight: Math.max(0, Math.min(1, w)),
+              weight: w.val,
             });
           }
           if (entries.length > 0) {
@@ -1656,7 +1884,7 @@ export class LuauWebRuntime {
           if (typeof uriOrTbl === "string") {
             commands.push({ op: "contact_mount_matrix", layer: lStr, uri: uriOrTbl, priority: prio });
           } else if (uriOrTbl && typeof uriOrTbl === "object") {
-            commands.push({ op: "contact_mount_matrix", layer: lStr, asset: __normalizeLuaDto(uriOrTbl), priority: prio });
+            commands.push({ op: "contact_mount_matrix", layer: lStr, asset: __normalizeMatrixAssetDto(uriOrTbl), priority: prio });
           }
         },
         unmount_matrix: (layer) => {
@@ -1678,7 +1906,7 @@ export class LuauWebRuntime {
           commands.push({
             op: "contact_set_rule",
             layer: lStr,
-            rule: __normalizeLuaDto(ruleTbl),
+            rule: __normalizeRuleDto(ruleTbl),
             priority: priority !== undefined && priority !== null ? Number(priority) : null,
           });
         },
@@ -1837,7 +2065,7 @@ export class LuauWebRuntime {
       },
     });
 
-    // Match native `vm.rs` hook convention: `(ctx, self, ...extra)` with per-hook resource budget!
+    // Invoke a hook with `(ctx, self, ...extra)` (on_ready, on_physics_tick, on_frame, on_late_frame, on_scene_loaded)
     const invokeHook = (mod, ctx, selfTbl, fnName, extraArgs) => {
       if (!mod || typeof mod[fnName] !== "function") return;
       this._beginBudget();
@@ -1850,46 +2078,122 @@ export class LuauWebRuntime {
       }
     };
 
-    const gameplayEvents = Array.isArray(req.extra?.gameplay_events) ? req.extra.gameplay_events : [];
-    const dispatchGameplayEventsToMod = (mod, ctx, st) => {
-      for (const gev of gameplayEvents) {
-        if (typeof mod.on_event === "function") invokeHook(mod, ctx, st, "on_event", [gev]);
-        if (typeof mod.on_gameplay_event === "function") invokeHook(mod, ctx, st, "on_gameplay_event", [gev]);
+    // Invoke a direct-signature Native callback `(ctx, ...args)` WITHOUT inserting `self`
+    // (matches `vm.rs` for `on_event`, `on_cue`, `on_trigger_enter`, `on_trigger_stay`, `on_trigger_exit`!)
+    const invokeDirectHook = (mod, ctx, fnName, args) => {
+      if (!mod || typeof mod[fnName] !== "function") return;
+      this._beginBudget();
+      try {
+        mod[fnName](ctx, ...(args || []));
+      } catch (err) {
+        logs.push({ level: "error", source: sourceTag.value, message: `${fnName}: ${err?.message || err}` });
+      } finally {
+        this._budget = null;
       }
     };
 
+    const gameplayEvents = Array.isArray(req.extra?.gameplay_events) ? req.extra.gameplay_events : [];
+
+    // N03: Exact Native `on_cue(ctx, cue)` protocol: `ctx.owner = cue.source_entity`, `ctx.target = cue.target_entity`,
+    // verbatim `GameplayCueEvent` fields (`cue_tag`, `op`, `source_entity`, `target_entity`, ...), NO `self` inserted!
     if (req.phase === "gameplay_cue") {
       const cue = req.extra?.cue;
-      for (const modName of req.extra?.cue_handlers || []) {
-        sourceTag.value = modName;
-        this._beginBudget();
-        const mod = this._compileModule(modName, logs, sourceTag);
-        this._budget = null;
-        if (!mod) continue;
-        const st = this.autoloadStates.get(modName) || {};
-        const ctx = makeCtx(Number(cue?.target ?? 0), modName, true, {}, st);
-        invokeHook(mod, ctx, st, "on_cue", [cue]);
+      if (cue && typeof cue === "object") {
+        const normCue = {
+          cue_tag: cue.cue_tag ?? cue.tag ?? "",
+          op: cue.op ?? "executed",
+          source_entity: Number(cue.source_entity ?? cue.instigator ?? 0),
+          target_entity: Number(cue.target_entity ?? cue.target ?? 0),
+          magnitude: Number(cue.magnitude ?? 0),
+          position: cue.position ? __vecToLua(cue.position) : undefined,
+          payload: cue.payload ?? undefined,
+        };
+        for (const modName of req.extra?.cue_handlers || []) {
+          sourceTag.value = modName;
+          this._beginBudget();
+          const mod = this._compileModule(modName, logs, sourceTag);
+          this._budget = null;
+          if (!mod) continue;
+          const st = this.autoloadStates.get(modName) || {};
+          const ctx = makeCtx(normCue.source_entity, modName, true, {}, st);
+          ctx.target = normCue.target_entity;
+          invokeDirectHook(mod, ctx, "on_cue", [normCue]);
+        }
       }
       return JSON.stringify({ logs, commands });
     }
 
+    // N03: Exact Native dual-sided `on_trigger_enter/stay/exit(ctx, counterparty_id, trigger_id[, stay_dt])` protocol!
     if (req.phase === "trigger_events") {
       for (const tev of req.extra?.trigger_events || []) {
-        const trigEnt = entitiesById.get(Number(tev.trigger_entity));
-        if (!trigEnt || trigEnt.active === false || destroyedThisStep.has(Number(trigEnt.id))) continue;
-        if (!trigEnt.script_path || !this.modules.has(trigEnt.script_path)) continue;
-        sourceTag.value = trigEnt.script_path;
-        this._beginBudget();
-        const mod = this._compileModule(trigEnt.script_path, logs, sourceTag);
-        this._budget = null;
-        if (!mod) continue;
-        const paramsObj = trigEnt.params && typeof trigEnt.params === "object" ? trigEnt.params : {};
-        const st = this.entityStates.get(trigEnt.id) || { id: Number(trigEnt.id), name: trigEnt.name || "" };
-        const ctx = makeCtx(trigEnt.id, trigEnt.script_path, false, paramsObj, st);
-        const hookName = tev.kind === "enter" ? "on_trigger_enter" : tev.kind === "exit" ? "on_trigger_exit" : "on_trigger_stay";
-        invokeHook(mod, ctx, st, hookName, [Number(tev.other_entity), tev]);
+        const triggerId = Number(tev.trigger_entity ?? tev.trigger_id ?? 0);
+        const otherId = Number(tev.other_entity ?? tev.other_id ?? 0);
+        const kind = String(tev.kind || "stay").toLowerCase();
+        const hookName = kind === "enter" ? "on_trigger_enter" : kind === "exit" ? "on_trigger_exit" : "on_trigger_stay";
+        const allowInactive = kind === "exit";
+        const sides = [[triggerId, otherId, otherId]];
+        if (otherId !== triggerId) {
+          sides.push([otherId, triggerId, triggerId]);
+        }
+        for (const [ownerId, targetId, counterpartyId] of sides) {
+          const ent = entitiesById.get(ownerId);
+          if (!ent || destroyedThisStep.has(ownerId)) continue;
+          if (!allowInactive && ent.active === false) continue;
+          if (!ent.script_path || !this.modules.has(ent.script_path)) continue;
+          sourceTag.value = ent.script_path;
+          this._beginBudget();
+          const mod = this._compileModule(ent.script_path, logs, sourceTag);
+          this._budget = null;
+          if (!mod) continue;
+          const paramsObj = ent.params && typeof ent.params === "object" ? ent.params : {};
+          if (ent.active !== false && !this.initializedEntities.has(ent.id)) {
+            this.initializedEntities.add(ent.id);
+            const st = { id: Number(ent.id), name: ent.name || "" };
+            Object.assign(st, paramsObj);
+            this.entityStates.set(ent.id, st);
+            const readyCtx = makeCtx(ownerId, ent.script_path, false, paramsObj, st);
+            invokeHook(mod, readyCtx, st, "on_ready", []);
+            if (destroyedThisStep.has(ownerId)) continue;
+          }
+          const st = this.entityStates.get(ent.id) || { id: ownerId, name: ent.name || "" };
+          const ctx = makeCtx(ownerId, ent.script_path, false, paramsObj, st);
+          ctx.target = targetId;
+          const args = kind === "stay"
+            ? [counterpartyId, triggerId, Number(tev.dt ?? req.dt ?? 0)]
+            : [counterpartyId, triggerId];
+          invokeDirectHook(mod, ctx, hookName, args);
+        }
       }
       return JSON.stringify({ logs, commands });
+    }
+
+    // H04: Exact Native targeted `on_event(ctx, tag, magnitude, payload)` dispatch (ONLY to active `ev.target` entity!)
+    if (req.phase === "physics_tick" && gameplayEvents.length > 0) {
+      for (const gev of gameplayEvents) {
+        const targetId = Number(gev.target ?? 0);
+        const ent = entitiesById.get(targetId);
+        if (!ent || ent.active === false || destroyedThisStep.has(targetId)) continue;
+        if (!ent.script_path || !this.modules.has(ent.script_path)) continue;
+        sourceTag.value = ent.script_path;
+        this._beginBudget();
+        const mod = this._compileModule(ent.script_path, logs, sourceTag);
+        this._budget = null;
+        if (!mod) continue;
+        const paramsObj = ent.params && typeof ent.params === "object" ? ent.params : {};
+        if (!this.initializedEntities.has(ent.id)) {
+          this.initializedEntities.add(ent.id);
+          const st = { id: targetId, name: ent.name || "" };
+          Object.assign(st, paramsObj);
+          this.entityStates.set(ent.id, st);
+          const readyCtx = makeCtx(targetId, ent.script_path, false, paramsObj, st);
+          invokeHook(mod, readyCtx, st, "on_ready", []);
+          if (destroyedThisStep.has(targetId)) continue;
+        }
+        const st = this.entityStates.get(ent.id) || { id: targetId, name: ent.name || "" };
+        const ctx = makeCtx(targetId, ent.script_path, false, paramsObj, st);
+        const payloadArg = gev.payload === null || gev.payload === undefined ? undefined : gev.payload;
+        invokeDirectHook(mod, ctx, "on_event", [String(gev.tag || ""), Number(gev.magnitude ?? 0), payloadArg]);
+      }
     }
 
     for (const modName of req.autoloads || []) {
@@ -1908,7 +2212,6 @@ export class LuauWebRuntime {
       const st = this.autoloadStates.get(modName) || {};
       const ctx = makeCtx(0, modName, true, {}, st);
       if (req.phase === "physics_tick") {
-        dispatchGameplayEventsToMod(mod, ctx, st);
         invokeHook(mod, ctx, st, "on_physics_tick", [req.dt || 0]);
       } else if (req.phase === "late_frame") {
         invokeHook(mod, ctx, st, "on_late_frame", [req.dt || 0]);
@@ -1939,10 +2242,7 @@ export class LuauWebRuntime {
       const st = this.entityStates.get(ent.id);
       const ctx = makeCtx(ent.id, ent.script_path, false, paramsObj, st);
       if (req.phase === "physics_tick") {
-        dispatchGameplayEventsToMod(mod, ctx, st);
-        if (!destroyedThisStep.has(Number(ent.id))) {
-          invokeHook(mod, ctx, st, "on_physics_tick", [req.dt || 0]);
-        }
+        invokeHook(mod, ctx, st, "on_physics_tick", [req.dt || 0]);
       } else if (req.phase === "frame") {
         invokeHook(mod, ctx, st, "on_frame", [req.dt || 0]);
       } else if (req.phase === "late_frame") {

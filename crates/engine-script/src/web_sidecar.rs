@@ -31,10 +31,13 @@ const DEFAULT_WEB_INTERRUPT_LIMIT: u64 = 200_000;
 const DEFAULT_WEB_MAX_STEP_MS: u32 = 50;
 
 fn parse_pose_mode_strict(mode: Option<&str>) -> Option<PoseOverrideMode> {
-    match mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") | Some("replace") => Some(PoseOverrideMode::Replace),
-        Some("additive") | Some("add") => Some(PoseOverrideMode::Additive),
-        _ => None,
+    match mode {
+        None => Some(PoseOverrideMode::Replace),
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "replace" | "override" => Some(PoseOverrideMode::Replace),
+            "additive" | "add" => Some(PoseOverrideMode::Additive),
+            _ => None,
+        },
     }
 }
 
@@ -1676,17 +1679,10 @@ impl LuauRuntime {
                 "cue_handlers".into(),
                 serde_json::json!(self.cue_handler_modules),
             );
+            // N03: Preserve exact Native `GameplayCueEvent` field names (`cue_tag`, `source_entity`, `target_entity`, ...).
             obj.insert(
                 "cue".into(),
-                serde_json::json!({
-                    "tag": cue.cue_tag.0,
-                    "op": format!("{:?}", cue.op).to_ascii_lowercase(),
-                    "target": cue.target_entity,
-                    "instigator": cue.source_entity,
-                    "magnitude": cue.magnitude,
-                    "position": cue.position,
-                    "payload": cue.payload,
-                }),
+                serde_json::to_value(&cue).unwrap_or(serde_json::Value::Null),
             );
         }
         let payload = SidecarTickPayload {

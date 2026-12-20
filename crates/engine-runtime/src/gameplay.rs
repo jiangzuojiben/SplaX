@@ -751,18 +751,17 @@ pub(crate) fn step_play_gameplay_tick(
             }
         }
 
-        // Emit automatic Material Contact event when the character lands on a surface
+        // Emit automatic Material Contact event when the character lands on a surface.
+        // Leave `surface_a` / `surface_b` empty so `dispatch_contact_event_in_world` resolves BOTH
+        // through the single unified project resolver (custom providers + data-driven metallic fallback
+        // + chemistry + destructible voxels + terrain biomes).
         if step_out.landed_this_tick {
-            let pos = Vec3::from(step_out.new_pos);
-            let surface_a = crate::vfx_bridge::resolve_world_surface_material(pw, Some(cid), pos);
-            let ground_eid = step_out.ground_entity.map(EntityId);
-            let surface_b = crate::vfx_bridge::resolve_world_surface_material(pw, ground_eid, pos);
             let impulse = (step_out.vertical_speed.abs()).clamp(2.0, 20.0);
             contact_events_out.push(engine_contact::ContactEvent {
                 pos: step_out.new_pos,
                 normal: [0.0, 1.0, 0.0],
-                surface_a,
-                surface_b,
+                surface_a: String::new(),
+                surface_b: String::new(),
                 kind: engine_contact::ContactKind::Land,
                 impulse,
                 entity_a: Some(cid.0),

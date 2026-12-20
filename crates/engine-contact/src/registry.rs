@@ -2,11 +2,9 @@
 
 use crate::kind::ContactKind;
 use crate::rule::{
-    ContactEvent, ContactMarkDef, ContactMarkTier, ContactResponsePlan, ContactRule, CooldownScope,
-    TrailChannelSpec,
+    ContactEvent, ContactResponsePlan, ContactRule, CooldownScope, TrailChannelSpec,
 };
 use crate::surface::{SurfaceHierarchy, normalize_surface_tag};
-use engine_curve::Curve1D;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -103,202 +101,12 @@ impl ContactMatrixAsset {
         )
     }
 
-    /// Generic engine physical baseline matrix (zero game-specific surface names).
+    /// Optional starter contact matrix loaded strictly from the template data asset
+    /// (`crates/engine-contact/assets/starter_contacts.contacts.ron`) so zero gameplay audio/VFX
+    /// rule literals live in L1 engine Rust source.
     pub fn default_gameplay_matrix() -> Self {
-        let ramp = Curve1D::linear(0.35, 1.0);
-        let mut surface_parents = BTreeMap::new();
-        surface_parents.insert("dirt".into(), "ground".into());
-        surface_parents.insert("grass".into(), "ground".into());
-        surface_parents.insert("mud".into(), "soft_ground".into());
-        surface_parents.insert("snow".into(), "soft_ground".into());
-
-        let mut surface_trail_channels = BTreeMap::new();
-        surface_trail_channels.insert("water".into(), TrailChannelSpec::Ripple);
-        surface_trail_channels.insert("grass".into(), TrailChannelSpec::Press);
-
-        Self {
-            name: "DefaultSplaXContacts".into(),
-            merge_mode: MergeMode::Overlay,
-            surface_parents,
-            surface_trail_channels,
-            metallic_fallback_surface: Some("metal".into()),
-            metallic_fallback_threshold: Some(0.65),
-            rules: vec![
-                // 1. Metal x Stone Slash/Impact -> Golden Sparks + Scratch Mark + Surface Audio + Crisp Rumble
-                ContactRule {
-                    surface_a: "metal".into(),
-                    surface_b: "stone".into(),
-                    kind: ContactKind::Slash,
-                    min_impulse: 0.5,
-                    max_impulse: 8.0,
-                    cooldown_sec: 0.04,
-                    intensity_curve: ramp.clone(),
-                    vfx_recipe: Some("metal_sparks".into()),
-                    contact_mark: Some(ContactMarkDef {
-                        tier: ContactMarkTier::TransientSplat,
-                        radius: 0.24,
-                        color: [48, 44, 42],
-                        ttl_sec: 12.0,
-                        splat_count: 14,
-                        streak_aspect: 3.2,
-                        trail_channel: TrailChannelSpec::Auto,
-                    }),
-                    audio_event: Some("Play_Impact_Metal_Stone".into()),
-                    surface_switch_group: "Surface".into(),
-                    rumble: Some([0.35, 0.78, 0.14]),
-                    gameplay_cue: None,
-                    ..Default::default()
-                },
-                ContactRule {
-                    surface_a: "metal".into(),
-                    surface_b: "stone".into(),
-                    kind: ContactKind::Impact,
-                    min_impulse: 0.5,
-                    max_impulse: 10.0,
-                    cooldown_sec: 0.05,
-                    intensity_curve: ramp.clone(),
-                    vfx_recipe: Some("metal_sparks".into()),
-                    contact_mark: Some(ContactMarkDef {
-                        tier: ContactMarkTier::TransientSplat,
-                        radius: 0.26,
-                        color: [38, 36, 36],
-                        ttl_sec: 12.0,
-                        splat_count: 12,
-                        streak_aspect: 2.4,
-                        trail_channel: TrailChannelSpec::Auto,
-                    }),
-                    audio_event: Some("Play_Impact_Metal_Stone".into()),
-                    surface_switch_group: "Surface".into(),
-                    rumble: Some([0.45, 0.85, 0.16]),
-                    gameplay_cue: None,
-                    ..Default::default()
-                },
-                // 2. Metal x Wood Slash -> Wood Splinters + Gouge Mark
-                ContactRule {
-                    surface_a: "metal".into(),
-                    surface_b: "wood".into(),
-                    kind: ContactKind::Slash,
-                    min_impulse: 0.5,
-                    max_impulse: 8.0,
-                    cooldown_sec: 0.04,
-                    intensity_curve: ramp.clone(),
-                    vfx_recipe: Some("wood_splinters".into()),
-                    contact_mark: Some(ContactMarkDef {
-                        tier: ContactMarkTier::TransientSplat,
-                        radius: 0.22,
-                        color: [66, 44, 28],
-                        ttl_sec: 10.0,
-                        splat_count: 10,
-                        streak_aspect: 2.8,
-                        trail_channel: TrailChannelSpec::Auto,
-                    }),
-                    audio_event: Some("Play_Impact_Wood".into()),
-                    surface_switch_group: "Surface".into(),
-                    rumble: Some([0.30, 0.55, 0.11]),
-                    gameplay_cue: None,
-                    ..Default::default()
-                },
-                // 3. Water Footstep -> Water Splash + Terrain Ripple + Water Audio
-                ContactRule {
-                    surface_a: "*".into(),
-                    surface_b: "water".into(),
-                    kind: ContactKind::Footstep,
-                    min_impulse: 0.1,
-                    max_impulse: 6.0,
-                    cooldown_sec: 0.08,
-                    intensity_curve: ramp.clone(),
-                    vfx_recipe: Some("water_splash".into()),
-                    contact_mark: Some(ContactMarkDef {
-                        tier: ContactMarkTier::TerrainTrail,
-                        radius: 0.45,
-                        color: [160, 225, 255],
-                        ttl_sec: 3.0,
-                        splat_count: 6,
-                        streak_aspect: 1.0,
-                        trail_channel: TrailChannelSpec::Ripple,
-                    }),
-                    audio_event: Some("Play_Footstep".into()),
-                    surface_switch_group: "Surface".into(),
-                    rumble: Some([0.12, 0.22, 0.06]),
-                    gameplay_cue: None,
-                    ..Default::default()
-                },
-                // 4. Generic Footstep / Land -> Dust Puff + Terrain Trail / Footprint
-                ContactRule {
-                    surface_a: "*".into(),
-                    surface_b: "*".into(),
-                    kind: ContactKind::Footstep,
-                    min_impulse: 0.1,
-                    max_impulse: 6.0,
-                    cooldown_sec: 0.08,
-                    intensity_curve: ramp.clone(),
-                    vfx_recipe: Some("dust_puff".into()),
-                    contact_mark: Some(ContactMarkDef {
-                        tier: ContactMarkTier::TerrainTrail,
-                        radius: 0.35,
-                        color: [90, 82, 74],
-                        ttl_sec: 5.0,
-                        splat_count: 6,
-                        streak_aspect: 1.0,
-                        trail_channel: TrailChannelSpec::Auto,
-                    }),
-                    audio_event: Some("Play_Footstep".into()),
-                    surface_switch_group: "Surface".into(),
-                    rumble: None,
-                    gameplay_cue: None,
-                    ..Default::default()
-                },
-                ContactRule {
-                    surface_a: "*".into(),
-                    surface_b: "*".into(),
-                    kind: ContactKind::Land,
-                    min_impulse: 1.5,
-                    max_impulse: 12.0,
-                    cooldown_sec: 0.1,
-                    intensity_curve: ramp.clone(),
-                    vfx_recipe: Some("dust_puff".into()),
-                    contact_mark: Some(ContactMarkDef {
-                        tier: ContactMarkTier::TransientSplat,
-                        radius: 0.38,
-                        color: [56, 52, 48],
-                        ttl_sec: 8.0,
-                        splat_count: 10,
-                        streak_aspect: 1.0,
-                        trail_channel: TrailChannelSpec::Auto,
-                    }),
-                    audio_event: Some("Play_Land".into()),
-                    surface_switch_group: "Surface".into(),
-                    rumble: Some([0.45, 0.35, 0.14]),
-                    gameplay_cue: None,
-                    ..Default::default()
-                },
-                // 5. Fracture / Explosion -> Scorch Mark + Embers + Heavy Rumble
-                ContactRule {
-                    surface_a: "*".into(),
-                    surface_b: "*".into(),
-                    kind: ContactKind::Fracture,
-                    min_impulse: 0.5,
-                    max_impulse: 15.0,
-                    cooldown_sec: 0.05,
-                    intensity_curve: ramp,
-                    vfx_recipe: Some("metal_sparks".into()),
-                    contact_mark: Some(ContactMarkDef {
-                        tier: ContactMarkTier::TransientSplat,
-                        radius: 0.55,
-                        color: [28, 24, 24],
-                        ttl_sec: 16.0,
-                        splat_count: 16,
-                        streak_aspect: 1.2,
-                        trail_channel: TrailChannelSpec::Auto,
-                    }),
-                    audio_event: Some("Play_Destruct_Blast".into()),
-                    surface_switch_group: "Surface".into(),
-                    rumble: Some([0.85, 0.65, 0.25]),
-                    gameplay_cue: None,
-                    ..Default::default()
-                },
-            ],
-        }
+        Self::from_ron(include_str!("../assets/starter_contacts.contacts.ron"))
+            .expect("built-in starter_contacts.contacts.ron must parse cleanly")
     }
 }
 
