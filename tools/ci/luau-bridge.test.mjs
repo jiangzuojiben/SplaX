@@ -293,6 +293,179 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
   const out10k = JSON.parse(rtPress.stepJson(JSON.stringify({ phase: 'frame', dt: 0.016, sim_time: 0.048, entities: ents10k, extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } } })));
   assert.equal(out10k.logs.filter((l) => l.level === 'error').length, 32);
   assert.equal(rtPress.heapScanCount - pScans1, 0, `R4-03: 32 entities blowing up 10k local temp tables should run 0 scans, got ${rtPress.heapScanCount - pScans1}`);
+
+  // R5-01: Generic `for _, history in ipairs({{}}) do return function() ... end end` captures loop var!
+  const rtLoopCap = new LuauWebRuntime();
+  rtLoopCap.registerModule('loop_cap', [
+    'local function make_loop_counter()',
+    '  for _, history in ipairs({ {} }) do',
+    '    return function()',
+    '      local base = #history',
+    '      for i = 1, 100 do history[base + i] = i end',
+    '      return #history',
+    '    end',
+    '  end',
+    'end',
+    'local bump = make_loop_counter()',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  bump()',
+    'end',
+    'return M',
+  ].join('\n'));
+  let hitLoopCap = false;
+  for (let s = 0; s < 20; s++) {
+    const out = JSON.parse(rtLoopCap.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: s * 0.016,
+      entities: [{ id: 1, active: true, script_path: 'loop_cap' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    if (out.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded'))) {
+      hitLoopCap = true;
+      break;
+    }
+  }
+  assert.ok(hitLoopCap, 'R5-01: generic-for captured table in returned closure must hit 65536 budget');
+
+  // R5-03: Uncaptured factory scratch table (1000 items) must NOT be retained by returned closure!
+  const rtScratch = new LuauWebRuntime();
+  rtScratch.registerModule('scratch_mod', [
+    'local function make_reader()',
+    '  local scratch = {}',
+    '  for i = 1, 1000 do scratch[i] = i end',
+    '  local n = #scratch',
+    '  return function() return n end',
+    'end',
+    'local read_n = make_reader()',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  local tmp = {}',
+    '  for i = 1, 20 do tmp[i] = i end',
+    '  ctx.log("n=" .. tostring(read_n()) .. ",t=" .. tostring(#tmp))',
+    'end',
+    'return M',
+  ].join('\n'));
+  for (let s = 0; s < 5; s++) {
+    const out = JSON.parse(rtScratch.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: s * 0.016,
+      entities: [{ id: 1, active: true, script_path: 'scratch_mod' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    assert.equal(out.logs.some((l) => l.level === 'error'), false, `R5-03: uncaptured scratch blocked step ${s}: ${JSON.stringify(out.logs)}`);
+    assert.ok(out.logs.some((l) => l.message === 'n=1000,t=20'));
+  }
+  assert.ok(rtScratch.liveHeapBytes < 2048, `R5-03: uncaptured scratch must not inflate liveHeapBytes (${rtScratch.liveHeapBytes})`);
+
+  // R5-04: Shadowed inner `do local bag = 1 end` must NOT suppress outer `bag = nil` reclaim!
+  const rtShadow = new LuauWebRuntime();
+  rtShadow.registerModule('shadow_rebind', [
+    'local bag = {}',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  do local bag = 1 end',
+    '  if bag == nil then',
+    '    local tmp = {}',
+    '    for i = 1, 20 do tmp[i] = i end',
+    '    ctx.log("ok:" .. tostring(#tmp))',
+    '  elseif #bag == 0 then',
+    '    for i = 1, 1000 do bag[i] = i end',
+    '  else',
+    '    bag = nil',
+    '    ctx.log("cleared:" .. tostring(bag))',
+    '  end',
+    'end',
+    'return M',
+  ].join('\n'));
+  for (let s = 1; s <= 5; s++) {
+    const out = JSON.parse(rtShadow.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: s * 0.016,
+      entities: [{ id: 1, active: true, script_path: 'shadow_rebind' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    assert.equal(out.logs.some((l) => l.level === 'error'), false, `R5-04: step ${s} failed: ${JSON.stringify(out.logs)}`);
+    if (s >= 3) assert.ok(out.logs.some((l) => l.message === 'ok:20'));
+  }
+
+  // R5-02 + R5-05 + R5-06: Mixed persistent writes (`self.i = (self.i or 0) + 1`) + 100-item local table,
+  // `string.split` local table, `count = count + 1` + 10k blowup, `insert+remove` + 10k blowup,
+  // AND string literal `"/*SPLAX_ENV_1:bag*/"` preserved verbatim!
+  const rtMixed = new LuauWebRuntime();
+  rtMixed.registerModule('mixed_self', [
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  self.i = (self.i or 0) + 1',
+    '  local t = {}',
+    '  for k = 1, 100 do t[k] = k end',
+    '  local parts = string.split("x,y", ",")',
+    '  for k = 1, 50 do parts[k + 2] = k end',
+    '  ctx.log("done:" .. tostring(ctx.owner) .. ":" .. "/*SPLAX_ENV_1:bag*/")',
+    'end',
+    'return M',
+  ].join('\n'));
+  const mixedEnts = Array.from({ length: 32 }, (_, i) => ({ id: i + 1, active: true, script_path: 'mixed_self' }));
+  const mixedReq = JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0, entities: mixedEnts,
+    extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+  });
+  // Step 1 initializes `self.i`, Step 2+ is steady-state: ALL 32 entities must complete with 0 errors!
+  for (let s = 0; s < 3; s++) {
+    const sc0 = rtMixed.heapScanCount;
+    const out = JSON.parse(rtMixed.stepJson(mixedReq));
+    assert.equal(out.logs.some((l) => l.level === 'error'), false, `R5-02: mixed step ${s} errors: ${JSON.stringify(out.logs.filter((l) => l.level === 'error'))}`);
+    assert.equal(out.logs.filter((l) => l.message.endsWith(':/*SPLAX_ENV_1:bag*/')).length, 32, 'R5-02/R5-06: all 32 entities must reach end with literal marker intact');
+    if (s >= 1) {
+      assert.equal(rtMixed.heapScanCount - sc0, 0, `R5-02/R5-05: steady-state mixed scalar+local must run 0 scans, got ${rtMixed.heapScanCount - sc0}`);
+    }
+  }
+
+  // R5-05: 64 entities doing `count = count + 1` + 10k local blowup -> 0 scans;
+  // 64 entities doing `table.insert(p,1)` + `table.remove(p)` + 10k local blowup -> 1 scan total (NOT 65!)
+  const rtCntOnly = new LuauWebRuntime();
+  rtCntOnly.registerModule('cnt_only_10k', [
+    'local count = 0',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  count = count + 1',
+    '  local t = {}',
+    '  for i = 1, 10000 do t[i] = i end',
+    'end',
+    'return M',
+  ].join('\n'));
+  const cntOnlyEnts = Array.from({ length: 64 }, (_, i) => ({ id: i + 1, active: true, script_path: 'cnt_only_10k' }));
+  const cntOnlyReq = JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0, entities: cntOnlyEnts,
+    extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+  });
+  rtCntOnly.stepJson(cntOnlyReq); // warmup
+  const cntOnlyScans0 = rtCntOnly.heapScanCount;
+  const cntOnlyOut = JSON.parse(rtCntOnly.stepJson(cntOnlyReq));
+  assert.equal(cntOnlyOut.logs.filter((l) => l.level === 'error').length, 64);
+  assert.equal(rtCntOnly.heapScanCount - cntOnlyScans0, 0, `R5-05: scalar counter + 10k blowup must run 0 scans, got ${rtCntOnly.heapScanCount - cntOnlyScans0}`);
+
+  const rtCnt = new LuauWebRuntime();
+  rtCnt.registerModule('cnt_10k', [
+    'local count = 0',
+    'local p = {}',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  count = count + 1',
+    '  table.insert(p, 1)',
+    '  table.remove(p)',
+    '  local t = {}',
+    '  for i = 1, 10000 do t[i] = i end',
+    'end',
+    'return M',
+  ].join('\n'));
+  const cntEnts = Array.from({ length: 64 }, (_, i) => ({ id: i + 1, active: true, script_path: 'cnt_10k' }));
+  const cntReq = JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0, entities: cntEnts,
+    extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+  });
+  rtCnt.stepJson(cntReq); // warmup
+  const cntScans0 = rtCnt.heapScanCount;
+  const cntOut = JSON.parse(rtCnt.stepJson(cntReq));
+  assert.equal(cntOut.logs.filter((l) => l.level === 'error').length, 64);
+  assert.equal(rtCnt.heapScanCount - cntScans0, 1, `R5-05: counter + primitive insert/remove + 10k blowup must run at most 1 unified finishStep scan, got ${rtCnt.heapScanCount - cntScans0}`);
 });
 
 test('H04 + N03 + F05: exact Native signatures and 1-based nested payload arrays for on_event, on_cue, and on_trigger_*', () => {

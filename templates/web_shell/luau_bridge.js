@@ -12,11 +12,15 @@
 const __MRET = Symbol("luau_mret");
 const __HOOK_GEN = Symbol("luau_hook_gen");
 const __SPLAX_ENV = Symbol("luau_closure_env");
+let __activeHookGen = 0;
 function __bindEnv(fn, env) {
   if (typeof fn === "function" && env) {
     fn[__SPLAX_ENV] = env;
   }
   return fn;
+}
+function __isHeapVal(v) {
+  return (typeof v === "object" && v !== null) || typeof v === "function" || typeof v === "string";
 }
 function __mret(...vals) {
   return { [__MRET]: vals };
@@ -40,9 +44,9 @@ function __len(v) {
   }
   return 0;
 }
-function __tbl(arr, kv, allocFn, hookGen) {
+function __tbl(arr, kv, allocFn, hookGen = __activeHookGen) {
   const o = {};
-  if (hookGen !== undefined) o[__HOOK_GEN] = hookGen;
+  if (hookGen) o[__HOOK_GEN] = hookGen;
   let count = 1;
   if (arr) {
     count += arr.length;
@@ -125,7 +129,7 @@ function __vecToLua(arr) {
   return __tbl([Number(arr[0] ?? 0), Number(arr[1] ?? 0), Number(arr[2] ?? 0)]);
 }
 
-function __makeStdlib(logs, sourceName, moduleLoader, allocFn, mutFn) {
+function __makeStdlib(logs, sourceName, moduleLoader, allocFn, hooks) {
   const mathLib = {
     abs: Math.abs,
     acos: Math.acos,
@@ -166,8 +170,12 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, mutFn) {
   const tableLib = {
     insert: (t, posOrVal, valOpt) => {
       const n = __len(t);
-      if (allocFn) allocFn(64);
-      if (mutFn) mutFn(t);
+      const inserted = valOpt === undefined ? posOrVal : valOpt;
+      if (hooks?.onInsert) {
+        hooks.onInsert(t, inserted);
+      } else if (allocFn) {
+        allocFn(64);
+      }
       if (valOpt === undefined) {
         t[n + 1] = posOrVal;
       } else {
@@ -179,12 +187,12 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, mutFn) {
     remove: (t, posOpt) => {
       const n = __len(t);
       if (n === 0) return undefined;
-      if (mutFn) mutFn(t);
       const pos = posOpt === undefined ? n : Number(posOpt);
       if (pos < 1 || pos > n) return undefined;
       const removed = t[pos];
       for (let i = pos; i < n; i++) t[i] = t[i + 1];
       delete t[n];
+      if (hooks?.onRemove) hooks.onRemove(t, removed);
       return removed;
     },
     concat: (t, sep = "", i = 1, j = __len(t)) => {
@@ -205,7 +213,9 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, mutFn) {
       if (t && typeof t === "object") {
         const keys = Object.keys(t);
         if (allocFn) allocFn((keys.length + 1) * 64);
-        return { ...t };
+        const copy = { ...t };
+        if (__activeHookGen) copy[__HOOK_GEN] = __activeHookGen;
+        return copy;
       }
       return t;
     },
@@ -215,7 +225,11 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, mutFn) {
       return undefined;
     },
     clear: (t) => {
-      if (t && typeof t === "object") for (const k of Object.keys(t)) delete t[k];
+      if (t && typeof t === "object") {
+        const keys = Object.keys(t);
+        for (const k of keys) delete t[k];
+        if (keys.length > 0 && hooks?.onClear) hooks.onClear(t);
+      }
     },
   };
   const stringLib = {
@@ -501,6 +515,155 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     }
   }
 
+  // Structured chunk builders + true lexical scope stack & free-variable capture analysis
+  // (eliminates string-regex corruption R5-06, tracks generic-for captures R5-01, avoids
+  // retaining uncaptured factory temporaries R5-03, and respects block shadowing R5-04!).
+  function c(strings, ...vals) {
+    const out = [];
+    for (let i = 0; i < strings.length; i++) {
+      if (strings[i]) out.push(strings[i]);
+      if (i < vals.length) out.push(vals[i]);
+    }
+    return out;
+  }
+  function cJoin(arr, sep) {
+    const out = [];
+    for (let i = 0; i < arr.length; i++) {
+      if (i > 0 && sep) out.push(sep);
+      out.push(arr[i]);
+    }
+    return out;
+  }
+  function flattenChunks(x) {
+    if (typeof x === "function") return flattenChunks(x());
+    if (Array.isArray(x)) {
+      let s = "";
+      for (let i = 0; i < x.length; i++) s += flattenChunks(x[i]);
+      return s;
+    }
+    return x === null || x === undefined ? "" : String(x);
+  }
+
+  let nextFnId = 1;
+  const scopeStack = [
+    {
+      isFn: false,
+      isFor: false,
+      ownerFnId: 0,
+      envVar: null,
+      neededEnv: false,
+      parentEnvScope: null,
+      vars: new Map(),
+    },
+  ];
+  function curScope() {
+    return scopeStack[scopeStack.length - 1];
+  }
+  function curFnId() {
+    return curScope().ownerFnId;
+  }
+  function nearestEnvOwnerScope() {
+    for (let i = scopeStack.length - 1; i >= 0; i--) {
+      if (scopeStack[i].envVar) return scopeStack[i];
+    }
+    return null;
+  }
+  function nearestActiveEnvVar(scope) {
+    let s = scope;
+    while (s) {
+      if (s.neededEnv && s.envVar) return s.envVar;
+      s = s.parentEnvScope;
+    }
+    return null;
+  }
+  function pushBlockScope() {
+    const top = curScope();
+    scopeStack.push({
+      isFn: false,
+      isFor: false,
+      ownerFnId: top.ownerFnId,
+      envVar: null,
+      neededEnv: false,
+      parentEnvScope: nearestEnvOwnerScope(),
+      vars: new Map(),
+    });
+  }
+  function pushForScope() {
+    const top = curScope();
+    const envScope = {
+      isFn: false,
+      isFor: true,
+      ownerFnId: top.ownerFnId,
+      envVar: top.ownerFnId > 0 ? fresh("_fenv") : null,
+      neededEnv: false,
+      parentEnvScope: nearestEnvOwnerScope(),
+      vars: new Map(),
+    };
+    scopeStack.push(envScope);
+    return envScope;
+  }
+  function pushFnScope() {
+    const fnScope = {
+      isFn: true,
+      isFor: false,
+      ownerFnId: nextFnId++,
+      envVar: fresh("_env"),
+      neededEnv: false,
+      parentEnvScope: nearestEnvOwnerScope(),
+      vars: new Map(),
+    };
+    scopeStack.push(fnScope);
+    return fnScope;
+  }
+  function popScope() {
+    return scopeStack.pop();
+  }
+  function declareVar(name) {
+    const sc = curScope();
+    const envOwner = sc.envVar ? sc : nearestEnvOwnerScope();
+    const binding = {
+      name,
+      ownerFnId: sc.ownerFnId,
+      envOwner,
+      captured: false,
+    };
+    sc.vars.set(name, binding);
+    return binding;
+  }
+  function resolveVar(name, markCapture) {
+    const activeFn = curFnId();
+    for (let i = scopeStack.length - 1; i >= 0; i--) {
+      const sc = scopeStack[i];
+      if (sc.vars.has(name)) {
+        const b = sc.vars.get(name);
+        if (markCapture && b.ownerFnId !== activeFn && b.ownerFnId > 0 && b.envOwner) {
+          b.captured = true;
+          b.envOwner.neededEnv = true;
+          // Ensure every intermediate env-capable scope between b.envOwner and current function
+          // links its `p` pointer so inner closures walk the complete captured chain!
+          let chain = nearestEnvOwnerScope();
+          while (chain && chain !== b.envOwner) {
+            if (chain.ownerFnId !== activeFn) {
+              chain.neededEnv = true;
+            }
+            chain = chain.parentEnvScope;
+          }
+        }
+        return b;
+      }
+    }
+    return null;
+  }
+  function envRegChunk(binding) {
+    if (binding.ownerFnId === 0) {
+      return ` __regRoot(() => ${binding.name});`;
+    }
+    return () =>
+      binding.captured && binding.envOwner && binding.envOwner.neededEnv
+        ? ` ${binding.envOwner.envVar}.g.push(() => ${binding.name});`
+        : "";
+  }
+
   function parseBlock(stopWords) {
     const out = [];
     while (!is("eof")) {
@@ -508,7 +671,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       if (is("eof") || (cur().t === "kw" && stopWords.includes(cur().v))) break;
       out.push(parseStmt());
     }
-    return out.join("\n");
+    return cJoin(out, "\n");
   }
 
   function parseParams() {
@@ -530,40 +693,55 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     return params;
   }
 
-  let nextFrameId = 1;
-  const fnFrames = [];
-
   function parseFuncBody(prependSelf = false) {
     const params = parseParams();
     if (prependSelf && params[0] !== "self") params.unshift("self");
-    for (let i = 0; i < fnFrames.length; i++) fnFrames[i].hasChildFn = true;
-    const parentFrame = fnFrames.length > 0 ? fnFrames[fnFrames.length - 1] : null;
-    const fid = nextFrameId++;
-    const frame = {
-      id: fid,
-      envVar: fresh("_env"),
-      hasChildFn: false,
-      locals: new Set(params.filter((p) => !p.startsWith("..."))),
-    };
-    fnFrames.push(frame);
-    let body = parseBlock(["end"]);
-    fnFrames.pop();
-    expect("kw", "end");
-    const markerRe = new RegExp(`/\\*SPLAX_ENV_${fid}:([A-Za-z_][A-Za-z0-9_]*)\\*/`, "g");
-    let envSetup = "";
-    if (frame.hasChildFn) {
-      const paramGetters = params
-        .filter((p) => !p.startsWith("..."))
-        .map((p) => `() => ${p}`)
-        .join(", ");
-      const parentRef = parentFrame ? parentFrame.envVar : "null";
-      envSetup = `const ${frame.envVar} = { p: ${parentRef}, g: [${paramGetters}] };\n`;
-      body = body.replace(markerRe, (_, name) => ` ${frame.envVar}.g.push(() => ${name});`);
-    } else {
-      body = body.replace(markerRe, "");
+    const fnScope = pushFnScope();
+    const paramBindings = [];
+    for (const p of params) {
+      if (!p.startsWith("...")) paramBindings.push(declareVar(p));
     }
-    const fnExpr = `function(${params.join(", ")}) {\n__enter(); try {\n${envSetup}${body}\n} finally { __exit(); }\n}`;
-    return parentFrame ? `__bindEnv(${fnExpr}, ${parentFrame.envVar})` : fnExpr;
+    const body = parseBlock(["end"]);
+    popScope();
+    expect("kw", "end");
+    const envSetupChunk = () => {
+      if (!fnScope.neededEnv) return "";
+      const pVar = nearestActiveEnvVar(fnScope.parentEnvScope);
+      const pRef = pVar || "null";
+      const capturedParams = paramBindings
+        .filter((b) => b.captured)
+        .map((b) => `() => ${b.name}`)
+        .join(", ");
+      return `const ${fnScope.envVar} = { p: ${pRef}, g: [${capturedParams}] };\n`;
+    };
+    const fnChunk = c`function(${params.join(", ")}) {\n__enter(); try {\n${envSetupChunk}${body}\n} finally { __exit(); }\n}`;
+    return () => {
+      const bindVar = nearestActiveEnvVar(fnScope.parentEnvScope);
+      return bindVar ? c`__bindEnv(${fnChunk}, ${bindVar})` : fnChunk;
+    };
+  }
+
+  function emitIdentAssign(name, binding, valChunk) {
+    const activeFn = curFnId();
+    if (activeFn > 0 && (!binding || binding.ownerFnId !== activeFn)) {
+      const oVar = fresh("_o");
+      const nVar = fresh("_n");
+      return c`{ const ${oVar} = typeof ${name} === "undefined" ? undefined : ${name}; const ${nVar} = ${valChunk}; ${name} = ${nVar}; __rebind(${oVar}, ${nVar}); }`;
+    }
+    return c`${name} = ${valChunk};`;
+  }
+
+  function emitLhsAssign(lhs, valChunk) {
+    if (lhs.kind === "prop") {
+      return c`__set(${lhs.obj}, ${JSON.stringify(lhs.prop)}, ${valChunk});`;
+    }
+    if (lhs.kind === "index") {
+      return c`__set(${lhs.obj}, ${lhs.key}, ${valChunk});`;
+    }
+    if (lhs.kind === "ident") {
+      return emitIdentAssign(lhs.name, lhs.binding, valChunk);
+    }
+    return c`${lhs.chunk} = ${valChunk};`;
   }
 
   function parseStmt() {
@@ -574,82 +752,95 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       return "";
     }
     if (eat("kw", "local")) {
-      const curFrame = fnFrames.length > 0 ? fnFrames[fnFrames.length - 1] : null;
       if (eat("kw", "function")) {
         const name = expect("id").v;
-        if (curFrame) curFrame.locals.add(name);
-        const decl = `let ${name} = ${parseFuncBody(false)};`;
-        return curFrame ? `${decl}/*SPLAX_ENV_${curFrame.id}:${name}*/` : `${decl} __regRoot(() => ${name});`;
+        const b = declareVar(name);
+        const fnChunk = parseFuncBody(false);
+        return c`let ${name} = ${fnChunk};${envRegChunk(b)}`;
       }
       const names = [];
       do {
         names.push(expect("id").v);
         if (eat("op", ":")) skipTypeAnnotation();
       } while (eat("op", ","));
-      if (curFrame) {
-        for (const n of names) curFrame.locals.add(n);
-      }
-      const regSuffix = curFrame
-        ? names.map((n) => `/*SPLAX_ENV_${curFrame.id}:${n}*/`).join("")
-        : " " + names.map((n) => `__regRoot(() => ${n});`).join(" ");
+      let exprs = null;
       if (eat("op", "=")) {
-        const exprs = parseExprList();
-        if (names.length === 1 && exprs.length === 1) {
-          return `let ${names[0]} = __first(${exprs[0]});${regSuffix}`;
-        }
-        return compileMultiAssign(names, exprs, true) + regSuffix;
+        // Parse RHS BEFORE declaring LHS names in current scope (matches Lua semantics `local x = x`)
+        exprs = parseExprList();
       }
-      return names.map((n) => `let ${n} = undefined;`).join(" ") + regSuffix;
+      const bindings = names.map((n) => declareVar(n));
+      const regChunks = bindings.map((b) => envRegChunk(b));
+      if (exprs) {
+        if (names.length === 1 && exprs.length === 1) {
+          return c`let ${names[0]} = __first(${exprs[0]});${regChunks}`;
+        }
+        return c`${compileMultiAssign(names, exprs, true)}${regChunks}`;
+      }
+      return c`${names.map((n) => `let ${n} = undefined;`).join(" ")}${regChunks}`;
     }
     if (eat("kw", "function")) {
-      let target = expect("id").v;
+      const head = expect("id").v;
+      const headBinding = resolveVar(head, true);
+      let lhs = { kind: "ident", name: head, binding: headBinding, chunk: head };
       let isMethod = false;
       while (eat("op", ".")) {
-        target += `.${expect("id").v}`;
+        const prop = expect("id").v;
+        lhs = { kind: "prop", obj: lhs.chunk, prop, chunk: c`${lhs.chunk}.${prop}` };
       }
       if (eat("op", ":")) {
-        target += `.${expect("id").v}`;
+        const prop = expect("id").v;
+        lhs = { kind: "prop", obj: lhs.chunk, prop, chunk: c`${lhs.chunk}.${prop}` };
         isMethod = true;
       }
-      return emitAssign(target, parseFuncBody(isMethod));
+      return emitLhsAssign(lhs, parseFuncBody(isMethod));
     }
     if (eat("kw", "if")) {
-      let js = `if (__truthy(${parseExpr()})) {\n`;
+      const parts = [c`if (__truthy(${parseExpr()})) {\n`];
       expect("kw", "then");
-      js += parseBlock(["elseif", "else", "end"]) + "\n}";
+      pushBlockScope();
+      parts.push(parseBlock(["elseif", "else", "end"]), "\n}");
+      popScope();
       while (eat("kw", "elseif")) {
-        js += ` else if (__truthy(${parseExpr()})) {\n`;
+        parts.push(c` else if (__truthy(${parseExpr()})) {\n`);
         expect("kw", "then");
-        js += parseBlock(["elseif", "else", "end"]) + "\n}";
+        pushBlockScope();
+        parts.push(parseBlock(["elseif", "else", "end"]), "\n}");
+        popScope();
       }
       if (eat("kw", "else")) {
-        js += ` else {\n${parseBlock(["end"])}\n}`;
+        pushBlockScope();
+        parts.push(c` else {\n${parseBlock(["end"])}\n}`);
+        popScope();
       }
       expect("kw", "end");
-      return js;
+      return parts;
     }
     if (eat("kw", "while")) {
       const cond = parseExpr();
       expect("kw", "do");
+      pushBlockScope();
       const body = parseBlock(["end"]);
+      popScope();
       expect("kw", "end");
-      return `while (__truthy(${cond})) {\n__tick();\n${body}\n}`;
+      return c`while (__truthy(${cond})) {\n__tick();\n${body}\n}`;
     }
     if (eat("kw", "repeat")) {
+      pushBlockScope();
       const body = parseBlock(["until"]);
       expect("kw", "until");
       const cond = parseExpr();
-      return `do {\n__tick();\n${body}\n} while (!__truthy(${cond}));`;
+      popScope();
+      return c`do {\n__tick();\n${body}\n} while (!__truthy(${cond}));`;
     }
     if (eat("kw", "do")) {
+      pushBlockScope();
       const body = parseBlock(["end"]);
+      popScope();
       expect("kw", "end");
-      return `{\n${body}\n}`;
+      return c`{\n${body}\n}`;
     }
     if (eat("kw", "for")) {
-      const curFrame = fnFrames.length > 0 ? fnFrames[fnFrames.length - 1] : null;
       const firstVar = expect("id").v;
-      if (curFrame) curFrame.locals.add(firstVar);
       if (eat("op", ":")) skipTypeAnnotation();
       if (eat("op", "=")) {
         const start = parseExpr();
@@ -657,27 +848,46 @@ export function compileLuauToJs(source, chunkName = "chunk") {
         const limit = parseExpr();
         const step = eat("op", ",") ? parseExpr() : "1";
         expect("kw", "do");
+        const forScope = pushForScope();
+        const bFirst = declareVar(firstVar);
         const body = parseBlock(["end"]);
+        popScope();
         expect("kw", "end");
         const sVar = fresh("_step");
         const lVar = fresh("_lim");
-        return `{ let ${sVar} = ${step}; let ${lVar} = ${limit}; for (let ${firstVar} = ${start}; ${sVar} >= 0 ? ${firstVar} <= ${lVar} : ${firstVar} >= ${lVar}; ${firstVar} += ${sVar}) {\n__tick();\n${body}\n} }`;
+        const forEnvChunk = () => {
+          if (!forScope.neededEnv || !forScope.envVar) return "";
+          const pRef = nearestActiveEnvVar(forScope.parentEnvScope) || "null";
+          const g = bFirst.captured ? `() => ${firstVar}` : "";
+          return `const ${forScope.envVar} = { p: ${pRef}, g: [${g}] };\n`;
+        };
+        return c`{ let ${sVar} = ${step}; let ${lVar} = ${limit}; for (let ${firstVar} = ${start}; ${sVar} >= 0 ? ${firstVar} <= ${lVar} : ${firstVar} >= ${lVar}; ${firstVar} += ${sVar}) {\n__tick();\n${forEnvChunk}${body}\n} }`;
       } else {
         const vars = [firstVar];
         while (eat("op", ",")) {
-          const vn = expect("id").v;
-          if (curFrame) curFrame.locals.add(vn);
-          vars.push(vn);
+          vars.push(expect("id").v);
           if (eat("op", ":")) skipTypeAnnotation();
         }
         expect("kw", "in");
         const iter = parseExprList();
         expect("kw", "do");
+        const forScope = pushForScope();
+        const varBindings = vars.map((v) => declareVar(v));
         const body = parseBlock(["end"]);
+        popScope();
         expect("kw", "end");
         const row = fresh("_row");
         const assign = vars.map((v, idx) => `let ${v} = ${row}[${idx}];`).join(" ");
-        return `for (const ${row} of (${iter[0]})) {\n__tick();\n${assign}\n${body}\n}`;
+        const forEnvChunk = () => {
+          if (!forScope.neededEnv || !forScope.envVar) return "";
+          const pRef = nearestActiveEnvVar(forScope.parentEnvScope) || "null";
+          const captured = varBindings
+            .filter((b) => b.captured)
+            .map((b) => `() => ${b.name}`)
+            .join(", ");
+          return `const ${forScope.envVar} = { p: ${pRef}, g: [${captured}] };\n`;
+        };
+        return c`for (const ${row} of (${iter[0]})) {\n__tick();\n${assign}\n${forEnvChunk}${body}\n}`;
       }
     }
     if (eat("kw", "return")) {
@@ -685,98 +895,52 @@ export function compileLuauToJs(source, chunkName = "chunk") {
         return "return undefined;";
       }
       const vals = parseExprList();
-      if (vals.length === 1) return `return ${vals[0]};`;
-      return `return __mret(${vals.join(", ")});`;
+      if (vals.length === 1) return c`return ${vals[0]};`;
+      return c`return __mret(${cJoin(vals, ", ")});`;
     }
     if (eat("kw", "break")) return "break;";
     if (eat("kw", "continue")) return "continue;";
 
     // Assignment or Call expression
-    const lhs = [parseSuffixedExpr()];
+    const lhs = [parseLhsTarget()];
     if (is("op", "+=") || is("op", "-=") || is("op", "*=") || is("op", "/=")) {
       const op = eat("op").v;
       const rhs = parseExpr();
-      return emitAssign(lhs[0], `(${lhs[0]}) ${op[0]} (${rhs})`);
+      return emitLhsAssign(lhs[0], c`(${lhs[0].chunk}) ${op[0]} (${rhs})`);
     }
     while (eat("op", ",")) {
-      lhs.push(parseSuffixedExpr());
+      lhs.push(parseLhsTarget());
     }
     if (eat("op", "=")) {
       const rhs = parseExprList();
       if (lhs.length === 1 && rhs.length === 1) {
-        return emitAssign(lhs[0], `__first(${rhs[0]})`);
+        return emitLhsAssign(lhs[0], c`__first(${rhs[0]})`);
       }
       return compileMultiAssign(lhs, rhs, false);
     }
-    return `${lhs[0]};`;
-  }
-
-  function emitAssign(target, valExpr) {
-    const t = target.trim();
-    if (t.endsWith("]")) {
-      let d = 0;
-      let inStr = false;
-      for (let i = t.length - 1; i >= 0; i--) {
-        const ch = t[i];
-        if (ch === '"' && t[i - 1] !== "\\") inStr = !inStr;
-        if (inStr) continue;
-        if (ch === "]" || ch === ")" || ch === "}") d++;
-        else if (ch === "[" || ch === "(" || ch === "{") {
-          d--;
-          if (d === 0 && ch === "[") {
-            const obj = t.slice(0, i);
-            const key = t.slice(i + 1, -1);
-            return `__set(${obj}, ${key}, ${valExpr});`;
-          }
-        }
-      }
-    }
-    let d = 0;
-    let inStr = false;
-    for (let i = t.length - 1; i >= 0; i--) {
-      const ch = t[i];
-      if (ch === '"' && t[i - 1] !== "\\") inStr = !inStr;
-      if (inStr) continue;
-      if (ch === "]" || ch === ")" || ch === "}") d++;
-      else if (ch === "[" || ch === "(" || ch === "{") d--;
-      else if (d === 0 && ch === ".") {
-        const obj = t.slice(0, i);
-        const prop = t.slice(i + 1);
-        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(prop)) {
-          return `__set(${obj}, ${JSON.stringify(prop)}, ${valExpr});`;
-        }
-        break;
-      }
-    }
-    // R4-02: Rebinding an outer/module-level/captured identifier (e.g. `bag = nil`)
-    // marks persistent roots dirty so released tables reclaim heap budget immediately!
-    const curFrame = fnFrames.length > 0 ? fnFrames[fnFrames.length - 1] : null;
-    if (curFrame && /^[A-Za-z_][A-Za-z0-9_]*$/.test(t) && !curFrame.locals.has(t)) {
-      return `(${target} = ${valExpr}, __rebind());`;
-    }
-    return `${target} = ${valExpr};`;
+    return c`${lhs[0].chunk};`;
   }
 
   function compileMultiAssign(lhs, rhs, isDecl) {
     const tmp = fresh("_rhs");
-    let lines = [];
+    const lines = [];
     if (rhs.length === 1) {
-      lines.push(`const ${tmp} = __unpackMret(${rhs[0]});`);
+      lines.push(c`const ${tmp} = __unpackMret(${rhs[0]});`);
       for (let i = 0; i < lhs.length; i++) {
-        lines.push(isDecl ? `let ${lhs[i]} = ${tmp}[${i}];` : emitAssign(lhs[i], `${tmp}[${i}]`));
+        lines.push(isDecl ? c`let ${lhs[i]} = ${tmp}[${i}];` : emitLhsAssign(lhs[i], c`${tmp}[${i}]`));
       }
     } else {
-      const evals = rhs.slice(0, -1).map((e) => `__first(${e})`);
+      const evals = rhs.slice(0, -1).map((e) => c`__first(${e})`);
       const lastTmp = fresh("_last");
-      lines.push(`const ${lastTmp} = __unpackMret(${rhs[rhs.length - 1]});`);
+      lines.push(c`const ${lastTmp} = __unpackMret(${rhs[rhs.length - 1]});`);
       const combined = [...evals];
       for (let i = 0; combined.length < lhs.length; i++) combined.push(`${lastTmp}[${i}]`);
-      lines.push(`const ${tmp} = [${combined.join(", ")}];`);
+      lines.push(c`const ${tmp} = [${cJoin(combined, ", ")}];`);
       for (let i = 0; i < lhs.length; i++) {
-        lines.push(isDecl ? `let ${lhs[i]} = ${tmp}[${i}];` : emitAssign(lhs[i], `${tmp}[${i}]`));
+        lines.push(isDecl ? c`let ${lhs[i]} = ${tmp}[${i}];` : emitLhsAssign(lhs[i], c`${tmp}[${i}]`));
       }
     }
-    return lines.join(" ");
+    return cJoin(lines, " ");
   }
 
   function parseExprList() {
@@ -793,7 +957,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     while (eat("kw", "or")) {
       const r = parseAnd();
       const t = fresh("_or");
-      e = `((() => { const ${t} = ${e}; return __truthy(${t}) ? ${t} : ${r}; })())`;
+      e = c`((() => { const ${t} = ${e}; return __truthy(${t}) ? ${t} : ${r}; })())`;
     }
     return e;
   }
@@ -802,7 +966,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     while (eat("kw", "and")) {
       const r = parseCmp();
       const t = fresh("_and");
-      e = `((() => { const ${t} = ${e}; return __truthy(${t}) ? ${r} : ${t}; })())`;
+      e = c`((() => { const ${t} = ${e}; return __truthy(${t}) ? ${r} : ${t}; })())`;
     }
     return e;
   }
@@ -812,7 +976,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       const op = eat("op").v;
       const r = parseConcat();
       const jsOp = op === "~=" ? "!==" : op === "==" ? "===" : op;
-      e = `((__first(${e})) ${jsOp} (__first(${r})))`;
+      e = c`((__first(${e})) ${jsOp} (__first(${r})))`;
     }
     return e;
   }
@@ -820,7 +984,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     let e = parseAdd();
     if (eat("op", "..")) {
       const r = parseConcat();
-      return `__concat(${e}, ${r})`;
+      return c`__concat(${e}, ${r})`;
     }
     return e;
   }
@@ -829,7 +993,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     while (cur().t === "op" && (cur().v === "+" || cur().v === "-")) {
       const op = eat("op").v;
       const r = parseMul();
-      e = `(__first(${e}) ${op} __first(${r}))`;
+      e = c`(__first(${e}) ${op} __first(${r}))`;
     }
     return e;
   }
@@ -838,22 +1002,22 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     while (cur().t === "op" && ["*", "/", "//", "%"].includes(cur().v)) {
       const op = eat("op").v;
       const r = parseUnary();
-      if (op === "//") e = `Math.floor(__first(${e}) / __first(${r}))`;
-      else e = `(__first(${e}) ${op} __first(${r}))`;
+      if (op === "//") e = c`Math.floor(__first(${e}) / __first(${r}))`;
+      else e = c`(__first(${e}) ${op} __first(${r}))`;
     }
     return e;
   }
   function parseUnary() {
-    if (eat("kw", "not")) return `(!__truthy(${parseUnary()}))`;
-    if (eat("op", "-")) return `(-__first(${parseUnary()}))`;
-    if (eat("op", "#")) return `(__len(${parseUnary()}))`;
+    if (eat("kw", "not")) return c`(!__truthy(${parseUnary()}))`;
+    if (eat("op", "-")) return c`(-__first(${parseUnary()}))`;
+    if (eat("op", "#")) return c`(__len(${parseUnary()}))`;
     return parsePow();
   }
   function parsePow() {
     let e = parsePrimary();
     if (eat("op", "^")) {
       const r = parseUnary();
-      return `Math.pow(__first(${e}), __first(${r}))`;
+      return c`Math.pow(__first(${e}), __first(${r}))`;
     }
     if (eat("op", "::")) {
       skipTypeAnnotation();
@@ -864,55 +1028,71 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     let e = parseSimpleExpr();
     while (true) {
       if (eat("op", ".")) {
-        e = `${e}.${expect("id").v}`;
+        e = c`${e}.${expect("id").v}`;
       } else if (eat("op", "[")) {
         const idx = parseExpr();
         expect("op", "]");
-        e = `${e}[__first(${idx})]`;
+        e = c`${e}[__first(${idx})]`;
       } else if (eat("op", ":")) {
         const method = expect("id").v;
         const args = parseCallArgs();
         const recv = fresh("_recv");
-        e = `((() => { const ${recv} = ${e}; return ${recv}.${method}(${[recv, ...args].join(", ")}); })())`;
+        e = c`((() => { const ${recv} = ${e}; return ${recv}.${method}(${cJoin([recv, ...args], ", ")}); })())`;
       } else if (is("op", "(") || is("op", "{") || is("str")) {
         const args = parseCallArgs();
-        e = `(${e})(${args.join(", ")})`;
+        e = c`(${e})(${cJoin(args, ", ")})`;
       } else {
         break;
       }
     }
     return e;
   }
-  function parseSuffixedExpr() {
-    let e = parseAtomExpr();
+  function parseLhsTarget() {
+    let info;
+    if (eat("op", "(")) {
+      const inner = parseExpr();
+      expect("op", ")");
+      info = { kind: "other", chunk: c`(${inner})` };
+    } else {
+      const name = expect("id").v;
+      const binding = resolveVar(name, true);
+      info = { kind: "ident", name, binding, chunk: name };
+    }
     while (true) {
       if (eat("op", ".")) {
-        e = `${e}.${expect("id").v}`;
+        const prop = expect("id").v;
+        info = { kind: "prop", obj: info.chunk, prop, chunk: c`${info.chunk}.${prop}` };
       } else if (eat("op", "[")) {
         const idx = parseExpr();
         expect("op", "]");
-        e = `${e}[__first(${idx})]`;
+        const key = c`__first(${idx})`;
+        info = { kind: "index", obj: info.chunk, key, chunk: c`${info.chunk}[${key}]` };
       } else if (eat("op", ":")) {
         const method = expect("id").v;
         const args = parseCallArgs();
         const recv = fresh("_recv");
-        e = `((() => { const ${recv} = ${e}; return ${recv}.${method}(${[recv, ...args].join(", ")}); })())`;
+        info = {
+          kind: "call",
+          chunk: c`((() => { const ${recv} = ${info.chunk}; return ${recv}.${method}(${cJoin([recv, ...args], ", ")}); })())`,
+        };
       } else if (is("op", "(") || is("op", "{") || is("str")) {
         const args = parseCallArgs();
-        e = `(${e})(${args.join(", ")})`;
+        info = { kind: "call", chunk: c`(${info.chunk})(${cJoin(args, ", ")})` };
       } else {
         break;
       }
     }
-    return e;
+    return info;
   }
   function parseAtomExpr() {
     if (eat("op", "(")) {
       const e = parseExpr();
       expect("op", ")");
-      return `(${e})`;
+      return c`(${e})`;
     }
-    return expect("id").v;
+    const name = expect("id").v;
+    resolveVar(name, true);
+    return name;
   }
   function parseCallArgs() {
     if (eat("op", "(")) {
@@ -939,19 +1119,19 @@ export function compileLuauToJs(source, chunkName = "chunk") {
         expect("op", "]");
         expect("op", "=");
         const v = parseExpr();
-        kv.push(`[__first(${k}), __first(${v})]`);
+        kv.push(c`[__first(${k}), __first(${v})]`);
       } else if (is("id") && toks[pos + 1]?.t === "op" && toks[pos + 1]?.v === "=") {
         const k = eat("id").v;
         eat("op", "=");
         const v = parseExpr();
-        kv.push(`[${JSON.stringify(k)}, __first(${v})]`);
+        kv.push(c`[${JSON.stringify(k)}, __first(${v})]`);
       } else {
-        arr.push(`__first(${parseExpr()})`);
+        arr.push(c`__first(${parseExpr()})`);
       }
       if (!eat("op", ",") && !eat("op", ";")) break;
     }
     expect("op", "}");
-    return `__tbl([${arr.join(", ")}], [${kv.join(", ")}])`;
+    return c`__tbl([${cJoin(arr, ", ")}], [${cJoin(kv, ", ")}])`;
   }
   function parseSimpleExpr() {
     if (eat("kw", "nil")) return "undefined";
@@ -963,23 +1143,23 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     if (is("op", "{")) return parseTable();
     if (eat("kw", "function")) return parseFuncBody(false);
     if (eat("kw", "if")) {
-      let js = `(__truthy(${parseExpr()}) ? (`;
+      const parts = [c`(__truthy(${parseExpr()}) ? (`];
       expect("kw", "then");
-      js += `${parseExpr()}) : `;
+      parts.push(c`${parseExpr()}) : `);
       while (eat("kw", "elseif")) {
-        js += `(__truthy(${parseExpr()}) ? (`;
+        parts.push(c`(__truthy(${parseExpr()}) ? (`);
         expect("kw", "then");
-        js += `${parseExpr()}) : `;
+        parts.push(c`${parseExpr()}) : `);
       }
       expect("kw", "else");
-      js += `(${parseExpr()}))`;
-      return js;
+      parts.push(c`(${parseExpr()}))`);
+      return parts;
     }
     return parseAtomExpr();
   }
 
-  const body = parseBlock(["eof"]);
-  return body;
+  const bodyChunks = parseBlock(["eof"]);
+  return flattenChunks(bodyChunks);
 }
 
 export class LuauWebRuntime {
@@ -1006,6 +1186,7 @@ export class LuauWebRuntime {
     this._heapMayShrink = false;
     this._stepPendingDelta = 0;
     this._stepReconciles = 0;
+    this._stepFutileShrinks = 0;
     this._budget = null;
     this.mode = "web_luau_transpiler_vm";
   }
@@ -1120,15 +1301,16 @@ export class LuauWebRuntime {
     const now = typeof performance !== "undefined" && typeof performance.now === "function"
       ? () => performance.now()
       : () => Date.now();
-    const startMem = this.liveHeapBytes + pendingDelta;
     this._hookGen += 1;
+    __activeHookGen = this._hookGen;
     this._hookMutated = false;
     this._budget = {
       ticks: 0,
       depth: 0,
       maxDepth: 128,
-      startMem,
-      memBytes: startMem,
+      baseMem: this.liveHeapBytes + pendingDelta,
+      tempBytes: 0,
+      persistBytes: 0,
       reconciled: false,
       interruptLimit: this.interruptLimit,
       memoryLimitBytes: this.memoryLimitBytes,
@@ -1137,16 +1319,78 @@ export class LuauWebRuntime {
     };
   }
 
-  _endBudget(threw = false) {
+  _endBudget(_threw = false) {
     const b = this._budget;
-    const allocDelta = b ? Math.max(0, b.memBytes - b.startMem) : 0;
     this._budget = null;
-    if (this._hookMutated) {
-      // Both normal and throwing persistent mutations can only retain <= allocDelta bytes;
-      // defer full deduplicated reconciliation to `finishStep()` (or bounded mid-step check).
-      this._stepPendingDelta += allocDelta;
+    __activeHookGen = 0;
+    const persistDelta = b ? Math.max(0, b.persistBytes) : 0;
+    if (persistDelta > 0) {
+      // R5-02: Only add ACTUAL persistent growth (NEVER dead hook-local `tempBytes`!)
+      // into `_stepPendingDelta`, eliminating false mid-step quota rejections in mixed workloads!
+      this._stepPendingDelta += persistDelta;
     }
-    return allocDelta;
+    return persistDelta;
+  }
+
+  _promoteToPersist(rootVal) {
+    const b = this._budget;
+    if (!b || rootVal === null || rootVal === undefined) return;
+    if (typeof rootVal === "string") {
+      const sz = rootVal.length * 2 + 16;
+      const fromTemp = Math.min(b.tempBytes, sz);
+      b.tempBytes -= fromTemp;
+      b.persistBytes += sz;
+      return;
+    }
+    if (typeof rootVal !== "object" && typeof rootVal !== "function") return;
+    const hookGen = this._hookGen;
+    const seen = new WeakSet();
+    const stack = [rootVal];
+    let promoted = 0;
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur === null || cur === undefined) continue;
+      const t = typeof cur;
+      if (t === "string") {
+        promoted += cur.length * 2 + 16;
+        continue;
+      }
+      if (t === "function") {
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        let env = cur[__SPLAX_ENV];
+        while (env && !seen.has(env)) {
+          seen.add(env);
+          for (let i = 0; i < env.g.length; i++) {
+            try {
+              stack.push(env.g[i]());
+            } catch (_) {}
+          }
+          env = env.p;
+        }
+        continue;
+      }
+      if (t !== "object") continue;
+      if (cur[__HOOK_GEN] !== hookGen) continue;
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      cur[__HOOK_GEN] = 0;
+      const keys = Object.keys(cur);
+      promoted += 64 + keys.length * 64;
+      for (let i = 0; i < keys.length; i++) {
+        const val = cur[keys[i]];
+        if (val !== null && val !== undefined) {
+          const vt = typeof val;
+          if (vt === "string") promoted += val.length * 2 + 16;
+          else if (vt === "object" || vt === "function") stack.push(val);
+        }
+      }
+    }
+    if (promoted > 0) {
+      const fromTemp = Math.min(b.tempBytes, promoted);
+      b.tempBytes -= fromTemp;
+      b.persistBytes += promoted;
+    }
   }
 
   _tickBudget() {
@@ -1161,36 +1405,55 @@ export class LuauWebRuntime {
     }
   }
 
-  _allocBudget(bytes) {
+  _allocBudget(bytes, isPersist = false) {
     if (!Number.isFinite(bytes) || bytes <= 0) return;
     const b = this._budget;
     const limit = b ? b.memoryLimitBytes : this.memoryLimitBytes;
-    let next = (b ? b.memBytes : this.liveHeapBytes) + bytes;
+    let next = (b ? b.baseMem + b.persistBytes + b.tempBytes : this.liveHeapBytes) + bytes;
     if (next > limit && b && !b.reconciled) {
-      const hookLocalAlloc = Math.max(0, b.memBytes - b.startMem) + bytes;
-      // R4-02/R4-03: Reconcile immediately if a prior rebind/remove may have freed memory
-      // (`_heapMayShrink`), OR at most twice per step if prior hooks accumulated `_stepPendingDelta`
-      // (strictly O(1) bounded mid-step scans even under 512-entity quota pressure!).
-      const canReconcile = this._heapMayShrink || (this._stepPendingDelta > 0 && this._stepReconciles < 2);
-      if (hookLocalAlloc <= limit && canReconcile) {
+      const hookLocalTotal = b.persistBytes + b.tempBytes + bytes;
+      // R4-02/R4-03/R5-05: Reconcile only when this hook's own allocations don't already exceed
+      // `limit`, AND either a heap-bearing value was released (`_heapMayShrink`) or bounded
+      // mid-step `_stepPendingDelta` reconciliation (`_stepReconciles < 2`) can reclaim headroom.
+      const canShrinkReconcile = this._heapMayShrink && this._stepFutileShrinks < 2;
+      const canGrowthReconcile = this._stepPendingDelta > 0 && this._stepReconciles < 2;
+      if (hookLocalTotal <= limit && (canShrinkReconcile || canGrowthReconcile)) {
         b.reconciled = true;
-        if (!this._heapMayShrink) this._stepReconciles += 1;
+        const prevEstimate = this.liveHeapBytes + this._stepPendingDelta;
+        const wasShrink = canShrinkReconcile;
+        if (!wasShrink) this._stepReconciles += 1;
         const exactLive = this._measureReachableHeap(limit + 1);
+        if (wasShrink && prevEstimate - exactLive < 1024) {
+          this._stepFutileShrinks += 1;
+        }
         this.liveHeapBytes = exactLive;
         this._stepPendingDelta = 0;
         this._heapMayShrink = false;
-        b.startMem = exactLive;
-        b.memBytes = exactLive + (hookLocalAlloc - bytes);
-        next = b.memBytes + bytes;
+        b.baseMem = exactLive;
+        next = b.baseMem + b.persistBytes + b.tempBytes + bytes;
       }
     }
     if (next > limit) {
       throw new Error(`Luau memory budget exceeded (${limit} bytes)`);
     }
     if (b) {
-      b.memBytes = next;
+      if (isPersist) b.persistBytes += bytes;
+      else b.tempBytes += bytes;
     } else {
       this.liveHeapBytes = next;
+    }
+  }
+
+  _creditPrimitiveSlotFreed() {
+    const b = this._budget;
+    if (b && b.persistBytes >= 64) {
+      b.persistBytes -= 64;
+    } else if (this._stepPendingDelta >= 64) {
+      this._stepPendingDelta -= 64;
+      if (b) b.baseMem = Math.max(0, b.baseMem - 64);
+    } else if (this.liveHeapBytes >= 64) {
+      this.liveHeapBytes -= 64;
+      if (b) b.baseMem = Math.max(0, b.baseMem - 64);
     }
   }
 
@@ -1222,6 +1485,7 @@ export class LuauWebRuntime {
     this.initializedEntities.clear();
     this._stepPendingDelta = 0;
     this._stepReconciles = 0;
+    this._stepFutileShrinks = 0;
     this._heapMayShrink = false;
     if (!keepAutoloads) {
       this.gameState = {};
@@ -1269,47 +1533,110 @@ export class LuauWebRuntime {
       const regRootFn = (getter) => {
         if (typeof getter === "function") rootGetters.push(getter);
       };
-      const allocFn = (bytes) => this._allocBudget(bytes);
-      const mutFn = (obj) => {
-        if (!obj || typeof obj !== "object" || obj[__HOOK_GEN] !== this._hookGen) {
-          this._hookMutated = true;
-          this._heapMayShrink = true;
-        }
+      const allocTempFn = (bytes) => this._allocBudget(bytes, false);
+      const tableHooks = {
+        onInsert: (t, insertedVal) => {
+          const isPersist = !t || typeof t !== "object" || t[__HOOK_GEN] !== this._hookGen;
+          this._allocBudget(64, isPersist);
+          if (isPersist) {
+            this._hookMutated = true;
+            this._promoteToPersist(insertedVal);
+          }
+        },
+        onRemove: (t, removedVal) => {
+          if (!t || typeof t !== "object" || t[__HOOK_GEN] !== this._hookGen) {
+            if (__isHeapVal(removedVal)) {
+              this._hookMutated = true;
+              this._heapMayShrink = true;
+            } else {
+              // R5-05: Removing a primitive only frees 64 bytes — adjust in O(1) without full scan!
+              this._creditPrimitiveSlotFreed();
+            }
+          }
+        },
+        onClear: (t) => {
+          if (!t || typeof t !== "object" || t[__HOOK_GEN] !== this._hookGen) {
+            this._hookMutated = true;
+            this._heapMayShrink = true;
+          }
+        },
       };
-      const rebindFn = () => {
+      const rebindFn = (oldVal, newVal) => {
+        // R5-05: Pure scalar counter updates (`count = count + 1`) have ZERO heap impact!
+        const oldHeap = __isHeapVal(oldVal);
+        const newHeap = __isHeapVal(newVal);
+        if (!oldHeap && !newHeap) return;
         this._hookMutated = true;
-        this._heapMayShrink = true;
+        if (oldHeap) this._heapMayShrink = true;
+        if (newHeap) this._promoteToPersist(newVal);
       };
       const env = __makeStdlib(logs, () => sourceTag.value, (reqName) => {
         const norm = reqName.replace(/^@game\//, "").replace(/\.luau$/, "");
         return this._compileModule(norm, logs, sourceTag) || {};
-      }, allocFn, mutFn);
-      const allocTbl = (arr, kv) => __tbl(arr, kv, allocFn, this._hookGen);
+      }, allocTempFn, tableHooks);
+      const allocTbl = (arr, kv) => __tbl(arr, kv, allocTempFn, this._hookGen);
       const tickFn = () => this._tickBudget();
       const enterFn = () => this._enterBudget();
       const exitFn = () => this._exitBudget();
       const setFn = (obj, key, val) => {
-        if (obj && typeof obj === "object" && !(key in obj) && val !== undefined) {
-          this._allocBudget(64);
+        if (!obj || typeof obj !== "object") {
+          obj[key] = val;
+          return;
         }
-        // R4-03: Only mark persistent mutation when writing to a pre-existing object (not a fresh
-        // hook-local temporary table created in the current `_hookGen`)!
-        if (obj && typeof obj === "object" && obj[__HOOK_GEN] !== this._hookGen) {
-          this._hookMutated = true;
-          if (val === undefined || val === null) {
-            this._heapMayShrink = true;
+        const isPersist = obj[__HOOK_GEN] !== this._hookGen;
+        const hadKey = key in obj;
+        if (!isPersist) {
+          if (!hadKey && val !== undefined) {
+            this._allocBudget(64, false);
           }
+          obj[key] = val;
+          return;
         }
+        const prevVal = hadKey ? obj[key] : undefined;
+        const prevHeap = __isHeapVal(prevVal);
+        const valHeap = __isHeapVal(val);
+        if (!hadKey && val !== undefined) {
+          this._allocBudget(64, true);
+          this._hookMutated = true;
+          if (valHeap) this._promoteToPersist(val);
+          obj[key] = val;
+          return;
+        }
+        if (hadKey && val === undefined) {
+          obj[key] = undefined;
+          if (prevHeap) {
+            this._hookMutated = true;
+            this._heapMayShrink = true;
+          } else {
+            this._creditPrimitiveSlotFreed();
+          }
+          return;
+        }
+        // Existing key overwritten with non-undefined value:
         obj[key] = val;
+        if (!prevHeap && !valHeap) {
+          // R5-02/R5-05: Primitive-to-primitive overwrite on existing key (`self.i = self.i + 1`)
+          // changes zero reachable bytes — no persistent mutation or heap scan needed!
+          return;
+        }
+        this._hookMutated = true;
+        if (prevHeap) this._heapMayShrink = true;
+        if (valHeap) this._promoteToPersist(val);
       };
       const concatFn = (a, b) => {
         const res = String(__first(a)) + String(__first(b));
-        this._allocBudget(res.length * 2 + 16);
+        this._allocBudget(res.length * 2 + 16, false);
         return res;
       };
       const exported = fn(env, __mret, __first, __unpackMret, __truthy, __len, allocTbl, tickFn, enterFn, exitFn, setFn, concatFn, regRootFn, __bindEnv, rebindFn) || {};
       this.loadedModules.set(name, exported);
       this.moduleRoots.set(name, rootGetters);
+      this._promoteToPersist(exported);
+      for (let i = 0; i < rootGetters.length; i++) {
+        try {
+          this._promoteToPersist(rootGetters[i]());
+        } catch (_) {}
+      }
       return exported;
     } catch (err) {
       logs.push({ level: "error", source: name, message: `Luau web compile/load error: ${err?.message || err}` });
@@ -1341,6 +1668,7 @@ export class LuauWebRuntime {
     }
     this._stepPendingDelta = 0;
     this._stepReconciles = 0;
+    this._stepFutileShrinks = 0;
     let stepMutated = false;
     if (req.extra && req.extra.limits) {
       this.setLimits(req.extra.limits);
@@ -2317,6 +2645,7 @@ export class LuauWebRuntime {
       }
       this._stepPendingDelta = 0;
       this._stepReconciles = 0;
+      this._stepFutileShrinks = 0;
       return JSON.stringify({ logs, commands });
     };
 
