@@ -1440,6 +1440,75 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
     assert.deepEqual(s3.logs.map((l) => l.message), [expectedNext]);
   }
 
+  // R12-01: Leading-zero string keys ("01", "002", "003") and sparse keys (> n, e.g. 8)
+  // MUST be preserved untouched by table.sort (asc/desc), table.insert, and table.remove,
+  // while old big string + 100-item unrelated temp table STILL rejects on overflow!
+  for (const [label, keyExpr, opLine, expectedNext] of [
+    ['sort_asc_01', '"01"', 'table.sort(t)', 'az29000'],
+    ['sort_asc_002', '"002"', 'table.sort(t)', 'az29000'],
+    ['sort_asc_003', '"003"', 'table.sort(t)', 'az29000'],
+    ['sort_desc_01', '"01"', 'table.sort(t, function(a, b) return a > b end)', 'za29000'],
+    ['sort_sparse_8', '8', 'table.sort(t)', 'az29000'],
+    ['insert_01', '"01"', 'table.insert(t, 1, "p")', 'pz29000'],
+    ['insert_sparse_8', '8', 'table.insert(t, 1, "p")', 'pz29000'],
+    ['remove_01', '"01"', 'table.remove(t, 1)', 'a_29000'],
+    ['remove_sparse_8', '8', 'table.remove(t, 1)', 'a_29000'],
+  ]) {
+    const rtKey = new LuauWebRuntime();
+    rtKey.registerModule(`r12_${label}`, [
+      'local keep = {"z", "a"}',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  if not self.phase then',
+      '    self.phase = 1',
+      '  elseif self.phase == 1 then',
+      '    self.phase = 2',
+      '    local t = keep; keep = nil',
+      `    t[${keyExpr}] = string.rep("x", 29000)`,
+      `    ${opLine}`,
+      '    keep = t',
+      '    ctx.log("attached")',
+      '  else',
+      `    ctx.log((keep[1] or "_") .. (keep[2] or "_") .. tostring(#keep[${keyExpr}]))`,
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'));
+    const reqKey = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0,
+      entities: [{ id: 1, active: true, script_path: `r12_${label}` }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    assert.equal(JSON.parse(rtKey.stepJson(reqKey)).logs.length, 0);
+    const k2 = JSON.parse(rtKey.stepJson(reqKey));
+    assert.deepEqual(k2.logs.map((l) => l.message), ['attached'], `R12-01 ${label} failed: ${JSON.stringify(k2.logs)}`);
+    const fullHeap = rtKey._measureReachableHeap(10 * 1024 * 1024);
+    assert.equal(rtKey.liveHeapBytes, fullHeap, `R12-01 ${label}: liveHeapBytes must match independent full scan`);
+    const k3 = JSON.parse(rtKey.stepJson(reqKey));
+    assert.deepEqual(k3.logs.map((l) => l.message), [expectedNext], `R12-01 ${label} next-frame mismatch`);
+  }
+  // R12-01 negative control: old big string at "01" sorted/shifted alongside 100-item temp table MUST still reject at 29500 chars!
+  const rtKeyNeg = new LuauWebRuntime();
+  rtKeyNeg.registerModule('r12_old01_neg', [
+    'local keep = {"z", "a"}',
+    'keep["01"] = string.rep("x", 29500)',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  local t = keep; keep = nil',
+    '  local v = {}; for i = 1, 100 do v[i] = i end',
+    '  table.sort(t)',
+    '  keep = t',
+    '  ctx.log("leaked=" .. tostring(#v) .. ":" .. tostring(#keep["01"]))',
+    'end',
+    'return M',
+  ].join('\n'));
+  const negOut = JSON.parse(rtKeyNeg.stepJson(JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0,
+    entities: [{ id: 1, active: true, script_path: 'r12_old01_neg' }],
+    extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+  })));
+  assert.ok(negOut.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')), 'R12-01 negative control must reject');
+
   // R11-02: table.clone MUST NOT share internal Symbol metadata with source table — mutating/deleting
   // keys on the clone MUST NOT affect the original detached table's written-key accounting!
   for (const [label, cloneMut] of [

@@ -31,6 +31,11 @@ function __bindEnv(fn, cells) {
   }
   return fn;
 }
+function __canonicalArrayIndex(k, maxN) {
+  if (typeof k !== "string" || k.length === 0) return -1;
+  const idx = Number(k);
+  return Number.isSafeInteger(idx) && idx >= 1 && idx <= maxN && String(idx) === k ? idx : -1;
+}
 function __isHeapVal(v) {
   return (typeof v === "object" && v !== null) || typeof v === "function" || typeof v === "string";
 }
@@ -1435,7 +1440,7 @@ export class LuauWebRuntime {
     }
   }
 
-  _shiftWrittenKeys(obj, pos, delta, insertedIsStr = false) {
+  _shiftWrittenKeys(obj, pos, delta, n, insertedIsStr = false) {
     if (!obj || typeof obj !== "object" || !this._hookGen) return;
     if (obj[__HOOK_GEN] === this._hookGen) return;
     const hasSet = obj[__WRITTEN_KEYS_GEN] === this._hookGen && obj[__WRITTEN_KEYS];
@@ -1443,8 +1448,8 @@ export class LuauWebRuntime {
     const next = new Set();
     if (hasSet) {
       for (const k of obj[__WRITTEN_KEYS]) {
-        if (/^\d+$/.test(k)) {
-          const idx = Number(k);
+        const idx = __canonicalArrayIndex(k, n);
+        if (idx >= 1) {
           if (delta > 0 && idx >= pos) next.add(String(idx + delta));
           else if (delta < 0) {
             if (idx === pos) continue;
@@ -2231,17 +2236,17 @@ export class LuauWebRuntime {
       const allocTempFn = (bytes) => this._allocBudget(bytes, false);
       const tableHooks = {
         onAllocString: (s) => this._allocTempString(s),
-        onInsert: (t, insertedVal, pos = 1) => {
+        onInsert: (t, insertedVal, pos = 1, n = 0) => {
           const isPersist = this._isPersistentTable(t);
           if (!isPersist) {
             this._allocBudget(64, false);
             this._recordTempPaid(t, 64);
-            this._shiftWrittenKeys(t, pos, +1, typeof insertedVal === "string");
+            this._shiftWrittenKeys(t, pos, +1, n, typeof insertedVal === "string");
             return;
           }
           this._transactPersistWrite(undefined, insertedVal, 64, null);
         },
-        onRemove: (t, removedVal, pos = 1) => {
+        onRemove: (t, removedVal, pos = 1, n = 0) => {
           if (this._isPersistentTable(t)) {
             this._creditPrimitiveSlotFreed();
             if (__isHeapVal(removedVal)) {
@@ -2249,7 +2254,7 @@ export class LuauWebRuntime {
               this._detachPersist(removedVal);
             }
           } else {
-            this._shiftWrittenKeys(t, pos, -1, false);
+            this._shiftWrittenKeys(t, pos, -1, n, false);
           }
         },
         onClear: (t, deletedCount, deletedVals) => {
@@ -2281,10 +2286,7 @@ export class LuauWebRuntime {
           const prev = t[__WRITTEN_KEYS];
           const next = new Set();
           for (const k of prev) {
-            if (/^\d+$/.test(k)) {
-              const idx = Number(k);
-              if (idx < 1 || idx > n) next.add(k);
-            } else {
+            if (__canonicalArrayIndex(k, n) < 0) {
               next.add(k);
             }
           }
