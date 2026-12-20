@@ -8,6 +8,7 @@ pub mod reloader;
 #[cfg(feature = "mlua-native")]
 pub mod sdk_bridge;
 pub mod snapshot;
+pub mod spatial;
 pub mod stubs;
 #[cfg(feature = "mlua-native")]
 pub mod tasks;
@@ -34,6 +35,7 @@ pub use snapshot::{
     EnhancedInputSnapshot, PlayerInputSnapshot, ScriptBackendKind, ScriptRuntimeSnapshot,
     normalize_module_name,
 };
+pub use spatial::{SpatialCastFilter, SpatialCastHit, SpatialQueryFactory, SpatialQueryProvider};
 pub use stubs::{
     ScriptSymbolDiagnostic, generate_luau_type_stubs, generate_luaurc_json,
     validate_script_sdk_symbols,
@@ -873,5 +875,177 @@ mod tests {
         assert!(luaurc.contains("splax"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn late_frame_third_person_orbit_script_sphere_cast_and_external_camera_pose() {
+        let script_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/camera/third_person_orbit.luau");
+        let source = std::fs::read_to_string(&script_path)
+            .expect("scripts/camera/third_person_orbit.luau must exist");
+
+        // 1. Validate every ctx.* symbol against splax.d.luau stubs (0 unknown symbols!)
+        let diags = validate_script_sdk_symbols(&source);
+        assert!(
+            diags.is_empty(),
+            "third_person_orbit.luau must have zero unknown SDK symbols: {diags:?}"
+        );
+
+        // 2. Execute on_frame + on_late_frame with injected SpatialQueryProvider
+        struct WallSpatialProvider {
+            wall_id: engine_ecs::components::EntityId,
+            wall_dist: f32,
+        }
+        impl SpatialQueryProvider for WallSpatialProvider {
+            fn raycast(
+                &self,
+                origin: [f32; 3],
+                dir: [f32; 3],
+                max_dist: f32,
+                filter: &SpatialCastFilter,
+            ) -> Option<SpatialCastHit> {
+                self.sphere_cast(origin, dir, max_dist, 0.0, filter)
+            }
+            fn sphere_cast(
+                &self,
+                origin: [f32; 3],
+                dir: [f32; 3],
+                max_dist: f32,
+                _radius: f32,
+                filter: &SpatialCastFilter,
+            ) -> Option<SpatialCastHit> {
+                // Verify logic-layer camera passes player subtree & camera_ignore tag filter
+                if filter.ignore_subtrees.is_empty()
+                    || !filter.ignore_tags.iter().any(|t| t == "camera_ignore")
+                {
+                    return None;
+                }
+                if self.wall_dist <= max_dist {
+                    Some(SpatialCastHit {
+                        entity: Some(self.wall_id),
+                        pos: [
+                            origin[0] + dir[0] * self.wall_dist,
+                            origin[1] + dir[1] * self.wall_dist,
+                            origin[2] + dir[2] * self.wall_dist,
+                        ],
+                        normal: [-dir[0], -dir[1], -dir[2]],
+                        distance: self.wall_dist,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+
+        let mut world = test_world();
+        let player_id = world.spawn_blueprint(EntityBlueprint {
+            name: "Player".into(),
+            tags: vec!["player".into()],
+            transform: Transform {
+                pos: [2.0, 0.0, -3.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let wall_id = world.spawn_blueprint(EntityBlueprint {
+            name: "Wall".into(),
+            transform: Transform {
+                pos: [2.0, 1.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut params = BTreeMap::new();
+        params.insert("target_entity".into(), ScriptValue::Number(player_id.0 as f64));
+        params.insert("distance".into(), ScriptValue::Number(6.5));
+        params.insert("debug_draw".into(), ScriptValue::Bool(true));
+        let cam_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ThirdPersonCam".into(),
+                transform: Transform {
+                    pos: [2.0, 3.0, 3.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "camera/third_person_orbit.luau".into(),
+                    enabled: true,
+                    params,
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        let mut rt = LuauRuntime::new("scripts").expect("LuauRuntime::new");
+        rt.register_inline_module("camera/third_person_orbit", source);
+        let wall_for_factory = wall_id;
+        rt.set_spatial_query_factory(Some(std::sync::Arc::new(move |_| {
+            std::sync::Arc::new(WallSpatialProvider {
+                wall_id: wall_for_factory,
+                wall_dist: 2.4,
+            })
+        })));
+
+        // Simulate locked cursor mouse drag in `on_frame`, then post-KCC `on_late_frame`
+        let mut snap = ScriptRuntimeSnapshot::default();
+        snap.cursor_locked = true;
+        snap.mouse_delta = [40.0, 10.0];
+        snap.mouse_wheel = 1.0;
+        rt.set_runtime_snapshot(snap);
+
+        let empty = HashSet::new();
+        let frame_out = rt.step_frame(&mut world, 1.0 / 60.0, 0.016, &empty, &empty);
+        assert!(
+            frame_out.logs.iter().all(|l| l.level != ScriptLogLevel::Error),
+            "on_frame must have zero errors: {:?}",
+            frame_out.logs
+        );
+        let basis_yaw = frame_out.camera_actions.iter().find_map(|a| match a {
+            ScriptCameraAction::SetMoveBasisYaw { yaw_deg } => *yaw_deg,
+            _ => None,
+        });
+        assert!(
+            basis_yaw.is_some(),
+            "on_frame must publish SetMoveBasisYaw for 0-frame-lag KCC movement"
+        );
+
+        let late_out = rt.step_late_frame(&mut world, 1.0 / 60.0, 0.016, &empty, &empty);
+        assert!(
+            late_out.logs.iter().all(|l| l.level != ScriptLogLevel::Error),
+            "on_late_frame must have zero errors: {:?}",
+            late_out.logs
+        );
+        let vpose = late_out.camera_actions.iter().find_map(|a| match a {
+            ScriptCameraAction::SetVirtualPose {
+                entity,
+                eye,
+                target,
+                fov_y_deg,
+                ..
+            } if *entity == cam_id => Some((*eye, *target, *fov_y_deg)),
+            _ => None,
+        });
+        let (eye, target, fov) = vpose.expect("on_late_frame must emit SetVirtualPose");
+        let dist = glam::Vec3::from(eye).distance(glam::Vec3::from(target));
+        assert!(
+            dist < 5.5,
+            "logic-layer SpringArm via sphere_cast must pull camera inside wall hit, got dist={dist}"
+        );
+        assert!(fov.unwrap_or(0.0) >= 20.0);
+
+        // Verify Camera-category debug draws were emitted!
+        assert!(
+            late_out.debug_actions.iter().any(|d| matches!(
+                d,
+                ScriptDebugAction::Draw {
+                    category: engine_debug::DebugDrawCategory::Camera,
+                    ..
+                }
+            )),
+            "debug_draw=true must emit DebugDrawCategory::Camera primitives"
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! Cinemachine-style Virtual Camera Stack (`VirtualCameraComp`, `CameraBrainComp`, `CameraBrainRuntime`).
 //! Supports priority arbitration, smooth Easing blend (pose/FOV/ortho/roll), damped follow,
-//! Dolly-on-Spline rail, LookAt dead/soft-zone framing, SpringArm SDF anti-clipping,
+//! Dolly-on-Spline rail, LookAt dead/soft-zone framing, externally driven poses (`CameraBodyMode::External`),
 //! and multi-layer Trauma/Perlin shake.
 
 use engine_core::camera::{OrbitCamera, ProjectionMode};
@@ -113,6 +113,9 @@ pub enum CameraBodyMode {
         #[serde(default)]
         apply_spline_bank: bool,
     },
+    /// Pose (`eye`, `target`, optional FOV/roll) is supplied externally each frame (e.g. by Luau or native controller),
+    /// while still participating in `CameraBrain` priority arbitration, Easing blends, Sequencer cuts, and Trauma shake.
+    External,
 }
 
 fn default_follow_offset() -> [f32; 3] {
@@ -159,46 +162,6 @@ fn default_soft_zone() -> [f32; 2] {
 }
 fn default_aim_damping() -> f32 {
     10.0
-}
-
-/// SpringArm obstacle-avoidance configuration (fast pull-in, damped return).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct SpringArmConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_probe_radius")]
-    pub probe_radius: f32,
-    #[serde(default = "default_min_dist")]
-    pub min_dist: f32,
-    #[serde(default = "default_pull_in")]
-    pub pull_in_speed: f32,
-    #[serde(default = "default_return_speed")]
-    pub return_speed: f32,
-}
-
-fn default_probe_radius() -> f32 {
-    0.22
-}
-fn default_min_dist() -> f32 {
-    0.65
-}
-fn default_pull_in() -> f32 {
-    28.0
-}
-fn default_return_speed() -> f32 {
-    5.5
-}
-
-impl Default for SpringArmConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            probe_radius: default_probe_radius(),
-            min_dist: default_min_dist(),
-            pull_in_speed: default_pull_in(),
-            return_speed: default_return_speed(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -272,8 +235,6 @@ pub struct VirtualCameraComp {
     #[serde(default)]
     pub aim: CameraAimMode,
     #[serde(default)]
-    pub spring_arm: Option<SpringArmConfig>,
-    #[serde(default)]
     pub blend_in: CameraBlendDef,
     #[serde(default)]
     pub noise: Option<CameraNoiseProfile>,
@@ -292,7 +253,6 @@ impl Default for VirtualCameraComp {
             lens: CameraLensDef::default(),
             body: CameraBodyMode::Fixed,
             aim: CameraAimMode::SameAsTransform,
-            spring_arm: None,
             blend_in: CameraBlendDef::default(),
             noise: None,
         }
@@ -302,12 +262,6 @@ impl Default for VirtualCameraComp {
 impl VirtualCameraComp {
     pub fn sanitize(&mut self) {
         self.lens.sanitize();
-        if let Some(ref mut sa) = self.spring_arm {
-            sa.probe_radius = sa.probe_radius.clamp(0.05, 2.0);
-            sa.min_dist = sa.min_dist.clamp(0.15, 20.0);
-            sa.pull_in_speed = sa.pull_in_speed.clamp(1.0, 120.0);
-            sa.return_speed = sa.return_speed.clamp(0.5, 60.0);
-        }
         self.blend_in.duration = if self.blend_in.duration.is_finite() {
             self.blend_in.duration.clamp(0.0, 20.0)
         } else {
@@ -341,6 +295,32 @@ impl Default for CameraBrainComp {
     }
 }
 
+/// Externally supplied camera pose for `CameraBodyMode::External` virtual cameras
+/// (e.g. written by Luau `ctx.camera.set_virtual_pose` or a native controller).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalCameraPose {
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    #[serde(default)]
+    pub fov_y_deg: Option<f32>,
+    #[serde(default)]
+    pub roll_deg: Option<f32>,
+}
+
+/// Generic camera pipeline telemetry exposed to runtime diagnostics, editor overlays, and tests.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CameraDebugTelemetry {
+    pub active_vcam_id: Option<u64>,
+    pub active_vcam_name: String,
+    pub is_blending: bool,
+    pub blend_progress: f32,
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    pub fov_y_deg: f32,
+    pub roll_deg: f32,
+    pub trauma: f32,
+}
+
 /// Fully evaluated camera pose ready to convert directly into `OrbitCamera`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ResolvedCameraPose {
@@ -353,9 +333,6 @@ pub struct ResolvedCameraPose {
     pub roll_deg: f32,
     pub projection: ProjectionMode,
     pub pixel_snap: bool,
-    /// True if SpringArm pulled the camera closer than desired to avoid clipping an obstacle.
-    pub spring_arm_clipped: bool,
-    pub spring_arm_distance: f32,
 }
 
 impl Default for ResolvedCameraPose {
@@ -370,8 +347,6 @@ impl Default for ResolvedCameraPose {
             roll_deg: 0.0,
             projection: ProjectionMode::Perspective,
             pixel_snap: false,
-            spring_arm_clipped: false,
-            spring_arm_distance: 6.5,
         }
     }
 }
@@ -389,8 +364,6 @@ impl ResolvedCameraPose {
             roll_deg: cam.roll_rad.to_degrees(),
             projection: cam.projection,
             pixel_snap: cam.pixel_snap,
-            spring_arm_clipped: false,
-            spring_arm_distance: cam.distance,
         }
     }
 
@@ -409,8 +382,6 @@ impl ResolvedCameraPose {
             roll_deg: self.roll_deg + (other.roll_deg - self.roll_deg) * w,
             projection: if w < 0.5 { self.projection } else { other.projection },
             pixel_snap: if w < 0.5 { self.pixel_snap } else { other.pixel_snap },
-            spring_arm_clipped: other.spring_arm_clipped,
-            spring_arm_distance: eye.distance(target).max(0.05),
         }
     }
 
@@ -444,10 +415,12 @@ impl ResolvedCameraPose {
 /// Read-only world context passed to `CameraBrainRuntime::step` by `engine-runtime`.
 pub struct CameraWorldInput<'a> {
     pub entity_transforms: &'a HashMap<u64, Mat4>,
+    /// Optional per-entity generation tokens (e.g. `hecs::Entity::to_bits()`) used to detect ECS ID reuse.
+    pub entity_generations: &'a HashMap<u64, u64>,
     pub splines: &'a HashMap<u64, (Mat4, ArcLengthLut)>,
     pub virtual_cameras: &'a [(u64, String, VirtualCameraComp)],
-    /// Deterministic obstacle raycast `(origin, dir, max_dist, probe_radius, ignore_entity) -> Option<hit_dist>`.
-    pub spring_arm_probe: &'a dyn Fn(Vec3, Vec3, f32, f32, Option<u64>) -> Option<f32>,
+    /// Externally supplied per-VCam poses for `CameraBodyMode::External` virtual cameras.
+    pub external_poses: &'a HashMap<u64, ExternalCameraPose>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -467,8 +440,9 @@ pub struct VirtualCameraSnapshot {
 struct PerCamDampState {
     eye: Option<Vec3>,
     target: Option<Vec3>,
-    spring_dist: Option<f32>,
     dolly_t: Option<f32>,
+    bound_body_target: Option<(u64, u64)>,
+    bound_aim_target: Option<(u64, u64)>,
 }
 
 /// Active blend transition between two virtual cameras.
@@ -487,6 +461,7 @@ pub struct CameraBrainRuntime {
     /// Optional forced override set by `Sequencer` `CameraCutTrack` or `ctx.camera.blend_to` / CLI `splax cam blend`.
     pub forced_vcam: Option<u64>,
     pub current_pose: Option<ResolvedCameraPose>,
+    pub last_telemetry: Option<CameraDebugTelemetry>,
     blend: Option<ActiveBlend>,
     per_cam: HashMap<u64, PerCamDampState>,
     /// Multi-layer trauma `[0, 1]` producing Perlin/sinusoidal pos + roll shake.
@@ -500,6 +475,7 @@ impl CameraBrainRuntime {
         self.active_vcam = None;
         self.forced_vcam = None;
         self.current_pose = None;
+        self.last_telemetry = None;
         self.blend = None;
         self.per_cam.clear();
         self.trauma = 0.0;
@@ -564,8 +540,18 @@ impl CameraBrainRuntime {
         self.trauma = (self.trauma - brain_cfg.trauma_decay.max(0.1) * dt).max(0.0);
 
         if !brain_cfg.enabled || world.virtual_cameras.is_empty() {
+            self.per_cam.clear();
+            self.last_telemetry = None;
             return None;
         }
+
+        // Prune damping states belonging to despawned / removed VirtualCamera entities.
+        self.per_cam.retain(|id, _| {
+            world
+                .virtual_cameras
+                .iter()
+                .any(|(vid, _, _)| vid == id)
+        });
 
         // 1. Select highest-priority active virtual camera (or forced Sequencer/CLI camera)
         let chosen = if let Some(fid) = self.forced_vcam {
@@ -584,7 +570,7 @@ impl CameraBrainRuntime {
                 .max_by(|a, b| a.2.priority.cmp(&b.2.priority).then_with(|| b.0.cmp(&a.0)))
         })?;
 
-        let (cam_id, _, vcam) = chosen;
+        let (cam_id, cam_name, vcam) = chosen;
         if self.active_vcam != Some(*cam_id) {
             if let Some(ref cur) = self.current_pose {
                 let dur = if vcam.blend_in.duration > 0.0 {
@@ -606,7 +592,7 @@ impl CameraBrainRuntime {
             self.active_vcam = Some(*cam_id);
         }
 
-        // 2. Evaluate target VirtualCamera pose (Body + Aim + SpringArm)
+        // 2. Evaluate target VirtualCamera pose (Body + Aim or External)
         let mut target_pose = self.eval_single_vcam(*cam_id, vcam, dt, world);
 
         // 3. Apply smooth ease blend from previous camera pose if transitioning
@@ -639,6 +625,17 @@ impl CameraBrainRuntime {
             target_pose.roll_deg += nr * profile.amplitude_roll_deg * shake;
         }
 
+        self.last_telemetry = Some(CameraDebugTelemetry {
+            active_vcam_id: Some(*cam_id),
+            active_vcam_name: cam_name.clone(),
+            is_blending: self.is_blending(),
+            blend_progress: self.blend_progress(),
+            eye: target_pose.eye,
+            target: target_pose.target,
+            fov_y_deg: target_pose.fov_y_deg,
+            roll_deg: target_pose.roll_deg,
+            trauma: self.trauma,
+        });
         self.current_pose = Some(target_pose.clone());
         Some(target_pose)
     }
@@ -664,41 +661,84 @@ impl CameraBrainRuntime {
         };
 
         let st = self.per_cam.entry(cam_id).or_default();
+
+        // Fast-path: externally supplied pose (`CameraBodyMode::External`).
+        if matches!(vcam.body, CameraBodyMode::External) {
+            if let Some(ext) = world.external_poses.get(&cam_id) {
+                let eye = Vec3::from(ext.eye);
+                let target = Vec3::from(ext.target);
+                if eye.is_finite() && target.is_finite() {
+                    st.eye = Some(eye);
+                    st.target = Some(target);
+                    let fov_y_deg = ext
+                        .fov_y_deg
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(vcam.lens.fov_y_deg)
+                        .clamp(10.0, 140.0);
+                    let roll_deg = ext
+                        .roll_deg
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(vcam.lens.roll_deg)
+                        .clamp(-180.0, 180.0);
+                    return ResolvedCameraPose {
+                        eye: eye.to_array(),
+                        target: target.to_array(),
+                        fov_y_deg,
+                        ortho_half_height: vcam.lens.ortho_half_height,
+                        near: vcam.lens.near,
+                        far: vcam.lens.far,
+                        roll_deg,
+                        projection: vcam.lens.projection,
+                        pixel_snap: vcam.lens.pixel_snap,
+                    };
+                }
+            }
+        }
+
         let mut extra_bank_deg = 0.0f32;
 
         // A. Body evaluation -> desired eye position
         let desired_eye = match &vcam.body {
-            CameraBodyMode::Fixed => cam_pos,
+            CameraBodyMode::Fixed | CameraBodyMode::External => cam_pos,
             CameraBodyMode::FollowTarget {
                 target_entity,
                 offset,
                 damping,
                 world_space_offset,
             } => {
-                let target_mat = world
-                    .entity_transforms
-                    .get(target_entity)
-                    .copied()
-                    .unwrap_or(Mat4::IDENTITY);
-                let tpos = target_mat.transform_point3(Vec3::ZERO);
-                let off = Vec3::from(*offset);
-                let goal = if *world_space_offset {
-                    tpos + off
-                } else {
-                    target_mat.transform_point3(off)
-                };
-                if let Some(prev) = st.eye {
-                    if dt > 0.0 {
-                        Vec3::new(
-                            damp_scalar(prev.x, goal.x, damping[0], dt),
-                            damp_scalar(prev.y, goal.y, damping[1], dt),
-                            damp_scalar(prev.z, goal.z, damping[2], dt),
-                        )
+                if let Some(&target_mat) = world.entity_transforms.get(target_entity) {
+                    let generation = world
+                        .entity_generations
+                        .get(target_entity)
+                        .copied()
+                        .unwrap_or(0);
+                    if st.bound_body_target != Some((*target_entity, generation)) {
+                        st.eye = None;
+                        st.bound_body_target = Some((*target_entity, generation));
+                    }
+                    let tpos = target_mat.transform_point3(Vec3::ZERO);
+                    let off = Vec3::from(*offset);
+                    let goal = if *world_space_offset {
+                        tpos + off
+                    } else {
+                        target_mat.transform_point3(off)
+                    };
+                    if let Some(prev) = st.eye {
+                        if dt > 0.0 {
+                            Vec3::new(
+                                damp_scalar(prev.x, goal.x, damping[0], dt),
+                                damp_scalar(prev.y, goal.y, damping[1], dt),
+                                damp_scalar(prev.z, goal.z, damping[2], dt),
+                            )
+                        } else {
+                            goal
+                        }
                     } else {
                         goal
                     }
                 } else {
-                    goal
+                    // Target despawned/missing: freeze last valid eye or fall back to VCam transform (never world origin).
+                    st.eye.unwrap_or(cam_pos)
                 }
             }
             CameraBodyMode::DollyOnSpline {
@@ -719,7 +759,7 @@ impl CameraBrainRuntime {
                             };
                             lut.closest_point(inv.transform_point3(wpos)).t
                         } else {
-                            *path_t
+                            st.dolly_t.unwrap_or(*path_t)
                         }
                     } else {
                         *path_t
@@ -738,7 +778,7 @@ impl CameraBrainRuntime {
                     }
                     Vec3::from(sample.pos)
                 } else {
-                    cam_pos
+                    st.eye.unwrap_or(cam_pos)
                 }
             }
         };
@@ -754,90 +794,57 @@ impl CameraBrainRuntime {
                 soft_zone,
                 damping,
             } => {
-                let target_mat = world
-                    .entity_transforms
-                    .get(target_entity)
-                    .copied()
-                    .unwrap_or(Mat4::IDENTITY);
-                let raw_goal = target_mat.transform_point3(Vec3::ZERO) + Vec3::from(*offset);
-                if let Some(prev_t) = st.target {
-                    if dt > 0.0 {
-                        // Compute angular offset in screen-like right/up plane relative to dead_zone / soft_zone
-                        let to_prev = (prev_t - desired_eye).normalize_or_zero();
-                        let dist = (raw_goal - desired_eye).length().max(0.25);
-                        let right = to_prev.cross(Vec3::Y).normalize_or_zero();
-                        let up = right.cross(to_prev).normalize_or_zero();
-                        let delta = raw_goal - prev_t;
-                        let half_h = (vcam.lens.fov_y_deg.to_radians() * 0.5).tan() * dist;
-                        let norm = Vec2::new(
-                            delta.dot(right) / half_h.max(0.2),
-                            delta.dot(up) / half_h.max(0.2),
-                        );
-                        let dx = soft_dead_zone_factor(norm.x.abs(), dead_zone[0], soft_zone[0]);
-                        let dy = soft_dead_zone_factor(norm.y.abs(), dead_zone[1], soft_zone[1]);
-                        let factor = dx.max(dy);
-                        if factor <= 1e-4 {
-                            prev_t
+                if let Some(&target_mat) = world.entity_transforms.get(target_entity) {
+                    let generation = world
+                        .entity_generations
+                        .get(target_entity)
+                        .copied()
+                        .unwrap_or(0);
+                    if st.bound_aim_target != Some((*target_entity, generation)) {
+                        st.target = None;
+                        st.bound_aim_target = Some((*target_entity, generation));
+                    }
+                    let raw_goal = target_mat.transform_point3(Vec3::ZERO) + Vec3::from(*offset);
+                    if let Some(prev_t) = st.target {
+                        if dt > 0.0 {
+                            // Compute angular offset in screen-like right/up plane relative to dead_zone / soft_zone
+                            let to_prev = (prev_t - desired_eye).normalize_or_zero();
+                            let dist = (raw_goal - desired_eye).length().max(0.25);
+                            let right = to_prev.cross(Vec3::Y).normalize_or_zero();
+                            let up = right.cross(to_prev).normalize_or_zero();
+                            let delta = raw_goal - prev_t;
+                            let half_h = (vcam.lens.fov_y_deg.to_radians() * 0.5).tan() * dist;
+                            let norm = Vec2::new(
+                                delta.dot(right) / half_h.max(0.2),
+                                delta.dot(up) / half_h.max(0.2),
+                            );
+                            let dx =
+                                soft_dead_zone_factor(norm.x.abs(), dead_zone[0], soft_zone[0]);
+                            let dy =
+                                soft_dead_zone_factor(norm.y.abs(), dead_zone[1], soft_zone[1]);
+                            let factor = dx.max(dy);
+                            if factor <= 1e-4 {
+                                prev_t
+                            } else {
+                                let eff_damp = (*damping).max(0.1) * (0.35 + 1.65 * factor);
+                                prev_t.lerp(raw_goal, 1.0 - (-eff_damp * dt).exp())
+                            }
                         } else {
-                            let eff_damp = (*damping).max(0.1) * (0.35 + 1.65 * factor);
-                            prev_t.lerp(raw_goal, 1.0 - (-eff_damp * dt).exp())
+                            raw_goal
                         }
                     } else {
                         raw_goal
                     }
                 } else {
-                    raw_goal
+                    // Target despawned/missing: freeze last valid target or look forward from VCam.
+                    st.target.unwrap_or(desired_eye + cam_fwd * 6.0)
                 }
             }
         };
         st.target = Some(desired_target);
 
-        // C. SpringArm anti-clipping (probe from target/pivot towards desired_eye, ignoring target actor itself)
-        let ignore_ent = match &vcam.aim {
-            CameraAimMode::LookAtTarget { target_entity, .. } => Some(*target_entity),
-            CameraAimMode::SameAsTransform => match &vcam.body {
-                CameraBodyMode::FollowTarget { target_entity, .. } => Some(*target_entity),
-                _ => None,
-            },
-        };
-        let mut final_eye = desired_eye;
-        let mut spring_clipped = false;
-        let mut final_dist = (desired_eye - desired_target).length().max(0.1);
-        if let Some(ref sa) = vcam.spring_arm {
-            if sa.enabled && final_dist > sa.min_dist {
-                let arm_dir = (desired_eye - desired_target) / final_dist;
-                let probe_hit = (world.spring_arm_probe)(
-                    desired_target,
-                    arm_dir,
-                    final_dist,
-                    sa.probe_radius,
-                    ignore_ent,
-                );
-                let target_dist = if let Some(hit_d) = probe_hit {
-                    spring_clipped = true;
-                    (hit_d - sa.probe_radius).clamp(sa.min_dist, final_dist)
-                } else {
-                    final_dist
-                };
-                let cur_dist = match st.spring_dist {
-                    Some(prev_d) if dt > 0.0 => {
-                        let speed = if target_dist < prev_d {
-                            sa.pull_in_speed
-                        } else {
-                            sa.return_speed
-                        };
-                        damp_scalar(prev_d, target_dist, speed, dt)
-                    }
-                    _ => target_dist,
-                };
-                st.spring_dist = Some(cur_dist);
-                final_dist = cur_dist.clamp(sa.min_dist, final_dist);
-                final_eye = desired_target + arm_dir * final_dist;
-            }
-        }
-
         ResolvedCameraPose {
-            eye: final_eye.to_array(),
+            eye: desired_eye.to_array(),
             target: desired_target.to_array(),
             fov_y_deg: vcam.lens.fov_y_deg,
             ortho_half_height: vcam.lens.ortho_half_height,
@@ -846,8 +853,6 @@ impl CameraBrainRuntime {
             roll_deg: vcam.lens.roll_deg + extra_bank_deg,
             projection: vcam.lens.projection,
             pixel_snap: vcam.lens.pixel_snap,
-            spring_arm_clipped: spring_clipped,
-            spring_arm_distance: final_dist,
         }
     }
 }

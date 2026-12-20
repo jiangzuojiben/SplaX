@@ -20,6 +20,7 @@ use crate::commands::{
     ScriptBusEvent, ScriptCameraAction, ScriptCommand, ScriptPaintAction, ScriptSceneAction,
 };
 use crate::gas_bridge::{FrameBridge, finite_f32, parse_rgb, parse_vec3};
+use crate::spatial::{SpatialCastFilter, SpatialCastHit};
 use engine_ecs::components::{EntityId, Transform};
 use engine_ecs::world::EntityBlueprint;
 use engine_gas::AbilityDef;
@@ -586,77 +587,53 @@ pub(crate) fn attach_sdk_apis(
         world_api.set(
             "raycast",
             lua.create_function(
-                |lua, (origin_v, dir_v, max_dist): (Value, Value, f32)| -> LuaResult<Value> {
-                    let orig = Vec3::from(parse_vec3(&origin_v)?);
+                |lua, (origin_v, dir_v, max_dist, opts_v): (Value, Value, f32, Option<Value>)| -> LuaResult<Value> {
+                    let orig = parse_vec3(&origin_v)?;
                     let dir_raw = Vec3::from(parse_vec3(&dir_v)?);
                     if dir_raw.length_squared() < 1e-8 {
                         return Ok(Value::Nil);
                     }
-                    let dir = dir_raw.normalize();
+                    let dir = dir_raw.normalize().to_array();
                     let max_d = finite_f32(max_dist, 100.0).clamp(0.01, 500.0);
+                    let filter = parse_spatial_cast_filter(opts_v)?;
                     let hit = lua
                         .app_data_ref::<RefCell<FrameBridge>>()
                         .and_then(|b| {
                             let br = b.borrow();
-                            let mut best_t = max_d;
-                            let mut best: Option<(Option<u64>, Vec3, Vec3, f32)> = None;
-                            // 1. Check active entity bounding spheres (radius ~0.65 * max_scale)
-                            for (&id, &pos) in &br.positions {
-                                if !br.active.get(&id).copied().unwrap_or(false) {
-                                    continue;
-                                }
-                                let sc = br.scales.get(&id).copied().unwrap_or([1.0; 3]);
-                                let rad = 0.65 * sc[0].abs().max(sc[1].abs()).max(sc[2].abs()).max(0.15);
-                                let oc = orig - Vec3::from(pos);
-                                let b_dot = oc.dot(dir);
-                                let c_val = oc.dot(oc) - rad * rad;
-                                let disc = b_dot * b_dot - c_val;
-                                if disc >= 0.0 {
-                                    let t = -b_dot - disc.sqrt();
-                                    if t > 0.01 && t < best_t {
-                                        let hp = orig + dir * t;
-                                        let hn = (hp - Vec3::from(pos)).normalize_or_zero();
-                                        best_t = t;
-                                        best = Some((Some(id.0), hp, hn, t));
-                                    }
-                                }
+                            if let Some(ref sq) = br.spatial_query {
+                                sq.raycast(orig, dir, max_d, &filter)
+                            } else {
+                                fallback_bridge_cast(&br, orig, dir, max_d, 0.0, &filter)
                             }
-                            // 2. Raymarch active terrains (coarse-to-fine)
-                            for (tid, mat, tc) in &br.terrains {
-                                let steps = 64;
-                                let step_len = best_t / steps as f32;
-                                let mut prev_diff = f32::INFINITY;
-                                for s in 1..=steps {
-                                    let t = s as f32 * step_len;
-                                    let wp = orig + dir * t;
-                                    let sample = tc.sample_world(*mat, wp.x, wp.z);
-                                    let diff = wp.y - sample.pos[1];
-                                    if diff <= 0.0 && prev_diff > 0.0 {
-                                        best_t = t;
-                                        best = Some((
-                                            Some(tid.0),
-                                            wp,
-                                            Vec3::from(sample.normal).normalize_or_zero(),
-                                            t,
-                                        ));
-                                        break;
-                                    }
-                                    prev_diff = diff;
-                                }
-                            }
-                            best
                         });
-                    let Some((eid, hp, hn, dist)) = hit else {
+                    spatial_hit_to_lua(lua, hit)
+                },
+            )?,
+        )?;
+        world_api.set(
+            "sphere_cast",
+            lua.create_function(
+                |lua, (origin_v, dir_v, max_dist, radius, opts_v): (Value, Value, f32, f32, Option<Value>)| -> LuaResult<Value> {
+                    let orig = parse_vec3(&origin_v)?;
+                    let dir_raw = Vec3::from(parse_vec3(&dir_v)?);
+                    if dir_raw.length_squared() < 1e-8 {
                         return Ok(Value::Nil);
-                    };
-                    let tbl = lua.create_table()?;
-                    if let Some(id) = eid {
-                        tbl.set("entity", id)?;
                     }
-                    tbl.set("pos", vec3_to_table(lua, hp.to_array())?)?;
-                    tbl.set("normal", vec3_to_table(lua, hn.to_array())?)?;
-                    tbl.set("distance", dist)?;
-                    Ok(Value::Table(tbl))
+                    let dir = dir_raw.normalize().to_array();
+                    let max_d = finite_f32(max_dist, 100.0).clamp(0.01, 500.0);
+                    let r = finite_f32(radius, 0.25).clamp(0.0, 2.0);
+                    let filter = parse_spatial_cast_filter(opts_v)?;
+                    let hit = lua
+                        .app_data_ref::<RefCell<FrameBridge>>()
+                        .and_then(|b| {
+                            let br = b.borrow();
+                            if let Some(ref sq) = br.spatial_query {
+                                sq.sphere_cast(orig, dir, max_d, r, &filter)
+                            } else {
+                                fallback_bridge_cast(&br, orig, dir, max_d, r, &filter)
+                            }
+                        });
+                    spatial_hit_to_lua(lua, hit)
                 },
             )?,
         )?;
@@ -779,11 +756,20 @@ pub(crate) fn attach_sdk_apis(
             "set_cursor_locked",
             lua.create_function(|lua, locked: bool| -> LuaResult<()> {
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut()
-                        .commands
-                        .push(ScriptCommand::SetCursorLocked(locked));
+                    let mut br = b.borrow_mut();
+                    br.cursor_locked = locked;
+                    br.commands.push(ScriptCommand::SetCursorLocked(locked));
                 }
                 Ok(())
+            })?,
+        )?;
+        input_api.set(
+            "is_cursor_locked",
+            lua.create_function(|lua, ()| -> LuaResult<bool> {
+                Ok(lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| b.borrow().cursor_locked)
+                    .unwrap_or(false))
             })?,
         )?;
         input_api.set(
@@ -1016,6 +1002,47 @@ pub(crate) fn attach_sdk_apis(
                         entity: EntityId(eid),
                         path_t: t,
                     },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    camera_api.set(
+        "set_virtual_pose",
+        lua.create_function(
+            |lua, (eid, eye_v, target_v, fov_opt, roll_opt): (u64, Value, Value, Option<f32>, Option<f32>)| -> LuaResult<()> {
+                let eye = parse_vec3(&eye_v)?;
+                let target = parse_vec3(&target_v)?;
+                let fov_y_deg = fov_opt.filter(|v| v.is_finite()).map(|v| v.clamp(10.0, 140.0));
+                let roll_deg = roll_opt.filter(|v| v.is_finite()).map(|v| v.clamp(-180.0, 180.0));
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    br.camera_eye = eye;
+                    br.camera_target = target;
+                    if let Some(f) = fov_y_deg {
+                        br.camera_fov_deg = f;
+                    }
+                    br.commands.push(ScriptCommand::CameraAction(
+                        crate::commands::ScriptCameraAction::SetVirtualPose {
+                            entity: EntityId(eid),
+                            eye,
+                            target,
+                            fov_y_deg,
+                            roll_deg,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    camera_api.set(
+        "set_move_basis_yaw",
+        lua.create_function(|lua, yaw_opt: Option<f32>| -> LuaResult<()> {
+            let yaw_deg = yaw_opt.filter(|v| v.is_finite());
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::CameraAction(
+                    crate::commands::ScriptCameraAction::SetMoveBasisYaw { yaw_deg },
                 ));
             }
             Ok(())
@@ -2442,7 +2469,7 @@ fn parse_debug_rgba(val: Option<Value>, fallback: [u8; 4]) -> [u8; 4] {
 
 fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
     use crate::commands::ScriptDebugAction;
-    use engine_debug::{DebugDrawCategory, DebugPrimitive, LogCategory, LogLevel};
+    use engine_debug::{DebugPrimitive, LogCategory, LogLevel};
 
     let src_dbg = source.to_string();
     ctx.set(
@@ -2493,16 +2520,17 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
     debug_api.set(
         "draw_line",
         lua.create_function(
-            |lua, (a_v, b_v, col_v, dur): (Value, Value, Option<Value>, Option<f32>)| -> LuaResult<()> {
+            |lua, (a_v, b_v, col_v, dur, cat_opt): (Value, Value, Option<Value>, Option<f32>, Option<String>)| -> LuaResult<()> {
                 let start = parse_vec3(&a_v)?;
                 let end = parse_vec3(&b_v)?;
                 let color = parse_debug_rgba(col_v, [80, 235, 140, 255]);
+                let category = parse_debug_category(cat_opt.as_deref());
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     b.borrow_mut().commands.push(ScriptCommand::DebugAction(
                         ScriptDebugAction::Draw {
                             primitive: DebugPrimitive::Line { start, end },
                             color,
-                            category: DebugDrawCategory::User,
+                            category,
                             duration_sec: dur.unwrap_or(0.0),
                             thickness: 1.5,
                         },
@@ -2516,10 +2544,11 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
     debug_api.set(
         "draw_ray",
         lua.create_function(
-            |lua, (o_v, d_v, len, col_v, dur): (Value, Value, f32, Option<Value>, Option<f32>)| -> LuaResult<()> {
+            |lua, (o_v, d_v, len, col_v, dur, cat_opt): (Value, Value, f32, Option<Value>, Option<f32>, Option<String>)| -> LuaResult<()> {
                 let origin = parse_vec3(&o_v)?;
                 let dir = parse_vec3(&d_v)?;
                 let color = parse_debug_rgba(col_v, [255, 220, 75, 255]);
+                let category = parse_debug_category(cat_opt.as_deref());
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     b.borrow_mut().commands.push(ScriptCommand::DebugAction(
                         ScriptDebugAction::Draw {
@@ -2529,7 +2558,7 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
                                 length: len,
                             },
                             color,
-                            category: DebugDrawCategory::User,
+                            category,
                             duration_sec: dur.unwrap_or(0.0),
                             thickness: 1.5,
                         },
@@ -2543,10 +2572,11 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
     debug_api.set(
         "draw_arrow",
         lua.create_function(
-            |lua, (a_v, b_v, col_v, dur): (Value, Value, Option<Value>, Option<f32>)| -> LuaResult<()> {
+            |lua, (a_v, b_v, col_v, dur, cat_opt): (Value, Value, Option<Value>, Option<f32>, Option<String>)| -> LuaResult<()> {
                 let start = parse_vec3(&a_v)?;
                 let end = parse_vec3(&b_v)?;
                 let color = parse_debug_rgba(col_v, [110, 210, 255, 255]);
+                let category = parse_debug_category(cat_opt.as_deref());
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     b.borrow_mut().commands.push(ScriptCommand::DebugAction(
                         ScriptDebugAction::Draw {
@@ -2556,7 +2586,7 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
                                 head_size: 0.18,
                             },
                             color,
-                            category: DebugDrawCategory::User,
+                            category,
                             duration_sec: dur.unwrap_or(0.0),
                             thickness: 1.8,
                         },
@@ -2570,10 +2600,11 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
     debug_api.set(
         "draw_box",
         lua.create_function(
-            |lua, (c_v, h_v, col_v, dur): (Value, Value, Option<Value>, Option<f32>)| -> LuaResult<()> {
+            |lua, (c_v, h_v, col_v, dur, cat_opt): (Value, Value, Option<Value>, Option<f32>, Option<String>)| -> LuaResult<()> {
                 let center = parse_vec3(&c_v)?;
                 let half_extents = parse_vec3(&h_v)?;
                 let color = parse_debug_rgba(col_v, [255, 165, 65, 255]);
+                let category = parse_debug_category(cat_opt.as_deref());
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     b.borrow_mut().commands.push(ScriptCommand::DebugAction(
                         ScriptDebugAction::Draw {
@@ -2582,7 +2613,7 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
                                 half_extents,
                             },
                             color,
-                            category: DebugDrawCategory::User,
+                            category,
                             duration_sec: dur.unwrap_or(0.0),
                             thickness: 1.5,
                         },
@@ -2596,9 +2627,10 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
     debug_api.set(
         "draw_sphere",
         lua.create_function(
-            |lua, (c_v, radius, col_v, dur): (Value, f32, Option<Value>, Option<f32>)| -> LuaResult<()> {
+            |lua, (c_v, radius, col_v, dur, cat_opt): (Value, f32, Option<Value>, Option<f32>, Option<String>)| -> LuaResult<()> {
                 let center = parse_vec3(&c_v)?;
                 let color = parse_debug_rgba(col_v, [95, 225, 255, 255]);
+                let category = parse_debug_category(cat_opt.as_deref());
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     b.borrow_mut().commands.push(ScriptCommand::DebugAction(
                         ScriptDebugAction::Draw {
@@ -2608,7 +2640,7 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
                                 segments: 20,
                             },
                             color,
-                            category: DebugDrawCategory::User,
+                            category,
                             duration_sec: dur.unwrap_or(0.0),
                             thickness: 1.5,
                         },
@@ -2622,9 +2654,10 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
     debug_api.set(
         "draw_capsule",
         lua.create_function(
-            |lua, (c_v, radius, half_h, col_v, dur): (Value, f32, f32, Option<Value>, Option<f32>)| -> LuaResult<()> {
+            |lua, (c_v, radius, half_h, col_v, dur, cat_opt): (Value, f32, f32, Option<Value>, Option<f32>, Option<String>)| -> LuaResult<()> {
                 let center = parse_vec3(&c_v)?;
                 let color = parse_debug_rgba(col_v, [160, 255, 110, 255]);
+                let category = parse_debug_category(cat_opt.as_deref());
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     b.borrow_mut().commands.push(ScriptCommand::DebugAction(
                         ScriptDebugAction::Draw {
@@ -2634,7 +2667,7 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
                                 half_height: half_h,
                             },
                             color,
-                            category: DebugDrawCategory::User,
+                            category,
                             duration_sec: dur.unwrap_or(0.0),
                             thickness: 1.5,
                         },
@@ -2648,8 +2681,9 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
     debug_api.set(
         "draw_axes",
         lua.create_function(
-            |lua, (o_v, size, dur): (Value, Option<f32>, Option<f32>)| -> LuaResult<()> {
+            |lua, (o_v, size, dur, cat_opt): (Value, Option<f32>, Option<f32>, Option<String>)| -> LuaResult<()> {
                 let origin = parse_vec3(&o_v)?;
+                let category = parse_debug_category(cat_opt.as_deref());
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     b.borrow_mut().commands.push(ScriptCommand::DebugAction(
                         ScriptDebugAction::Draw {
@@ -2658,7 +2692,7 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
                                 size: size.unwrap_or(0.5),
                             },
                             color: [255, 255, 255, 255],
-                            category: DebugDrawCategory::User,
+                            category,
                             duration_sec: dur.unwrap_or(0.0),
                             thickness: 1.8,
                         },
@@ -2672,15 +2706,16 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, source: &str) -> LuaResult<()> {
     debug_api.set(
         "draw_text_3d",
         lua.create_function(
-            |lua, (p_v, text, col_v, dur): (Value, String, Option<Value>, Option<f32>)| -> LuaResult<()> {
+            |lua, (p_v, text, col_v, dur, cat_opt): (Value, String, Option<Value>, Option<f32>, Option<String>)| -> LuaResult<()> {
                 let pos = parse_vec3(&p_v)?;
                 let color = parse_debug_rgba(col_v, [255, 240, 140, 255]);
+                let category = parse_debug_category(cat_opt.as_deref());
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     b.borrow_mut().commands.push(ScriptCommand::DebugAction(
                         ScriptDebugAction::Draw {
                             primitive: DebugPrimitive::WorldText { pos, text },
                             color,
-                            category: DebugDrawCategory::User,
+                            category,
                             duration_sec: dur.unwrap_or(0.0),
                             thickness: 1.0,
                         },
@@ -3527,4 +3562,149 @@ fn attach_render_ext_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
     ctx.set("splat", splat_api)?;
 
     Ok(())
+}
+
+fn parse_debug_category(raw: Option<&str>) -> engine_debug::DebugDrawCategory {
+    use engine_debug::DebugDrawCategory;
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("gameplay") => DebugDrawCategory::Gameplay,
+        Some("nav") => DebugDrawCategory::Nav,
+        Some("trigger") => DebugDrawCategory::Trigger,
+        Some("physics") => DebugDrawCategory::Physics,
+        Some("audio") => DebugDrawCategory::Audio,
+        Some("volume") => DebugDrawCategory::Volume,
+        Some("camera") => DebugDrawCategory::Camera,
+        _ => DebugDrawCategory::User,
+    }
+}
+
+fn parse_spatial_cast_filter(opts_v: Option<Value>) -> LuaResult<SpatialCastFilter> {
+    let mut filter = SpatialCastFilter::default();
+    let Some(Value::Table(tbl)) = opts_v else {
+        return Ok(filter);
+    };
+    if let Ok(Value::Table(list)) = tbl.get::<Value>("ignore_entities") {
+        for v in list.sequence_values::<u64>().flatten() {
+            filter.ignore_entities.push(EntityId(v));
+        }
+    }
+    if let Ok(Value::Table(list)) = tbl.get::<Value>("ignore_subtrees") {
+        for v in list.sequence_values::<u64>().flatten() {
+            filter.ignore_subtrees.push(EntityId(v));
+        }
+    }
+    if let Ok(Value::Table(list)) = tbl.get::<Value>("ignore_tags") {
+        for v in list.sequence_values::<String>().flatten() {
+            filter.ignore_tags.push(v);
+        }
+    }
+    Ok(filter)
+}
+
+fn spatial_hit_to_lua(lua: &Lua, hit: Option<SpatialCastHit>) -> LuaResult<Value> {
+    let Some(h) = hit else {
+        return Ok(Value::Nil);
+    };
+    let tbl = lua.create_table()?;
+    if let Some(id) = h.entity {
+        tbl.set("entity", id.0)?;
+    }
+    tbl.set("pos", vec3_to_table(lua, h.pos)?)?;
+    tbl.set("normal", vec3_to_table(lua, h.normal)?)?;
+    tbl.set("distance", h.distance)?;
+    Ok(Value::Table(tbl))
+}
+
+fn fallback_bridge_cast(
+    br: &FrameBridge,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+    radius: f32,
+    filter: &SpatialCastFilter,
+) -> Option<SpatialCastHit> {
+    let orig = Vec3::from(origin);
+    let dir_v = Vec3::from(dir).normalize_or_zero();
+    if dir_v.length_squared() < 0.5 {
+        return None;
+    }
+    let mut excluded = std::collections::HashSet::<EntityId>::new();
+    for &id in &filter.ignore_entities {
+        excluded.insert(id);
+    }
+    let mut stack: Vec<EntityId> = filter.ignore_subtrees.clone();
+    if !filter.ignore_tags.is_empty() {
+        for (&id, tags) in &br.entity_tags {
+            if tags.iter().any(|t| filter.ignore_tags.iter().any(|q| q == t)) {
+                stack.push(id);
+            }
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if !excluded.insert(id) {
+            continue;
+        }
+        if let Some(children) = br.children.get(&id) {
+            for &c in children {
+                if !excluded.contains(&c) {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+
+    let mut best_t = max_dist;
+    let mut best: Option<SpatialCastHit> = None;
+    for (&id, &pos) in &br.positions {
+        if excluded.contains(&id) || !br.active.get(&id).copied().unwrap_or(false) {
+            continue;
+        }
+        let sc = br.scales.get(&id).copied().unwrap_or([1.0; 3]);
+        let rad = 0.65 * sc[0].abs().max(sc[1].abs()).max(sc[2].abs()).max(0.15) + radius;
+        let oc = orig - Vec3::from(pos);
+        let b_dot = oc.dot(dir_v);
+        let c_val = oc.dot(oc) - rad * rad;
+        let disc = b_dot * b_dot - c_val;
+        if disc >= 0.0 {
+            let t = -b_dot - disc.sqrt();
+            if t > 0.01 && t < best_t {
+                let hp = orig + dir_v * t;
+                let hn = (hp - Vec3::from(pos)).normalize_or_zero();
+                best_t = t;
+                best = Some(SpatialCastHit {
+                    entity: Some(id),
+                    pos: (hp - hn * radius).to_array(),
+                    normal: hn.to_array(),
+                    distance: t,
+                });
+            }
+        }
+    }
+    for (tid, mat, tc) in &br.terrains {
+        if excluded.contains(tid) {
+            continue;
+        }
+        let steps = 64;
+        let step_len = best_t / steps as f32;
+        let mut prev_diff = f32::INFINITY;
+        for s in 1..=steps {
+            let t = s as f32 * step_len;
+            let wp = orig + dir_v * t;
+            let sample = tc.sample_world(*mat, wp.x, wp.z);
+            let diff = wp.y - sample.pos[1] - radius;
+            if diff <= 0.0 && prev_diff > 0.0 {
+                best_t = t;
+                let hn = Vec3::from(sample.normal).normalize_or_zero();
+                best = Some(SpatialCastHit {
+                    entity: Some(*tid),
+                    pos: (wp - hn * radius).to_array(),
+                    normal: hn.to_array(),
+                    distance: t,
+                });
+                break;
+            }
+            prev_diff = diff;
+        }
+    }
+    best
 }

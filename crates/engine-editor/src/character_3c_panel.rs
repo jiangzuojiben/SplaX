@@ -17,7 +17,7 @@ use crate::project_3c_config::{
 };
 use crate::theme;
 use egui::{Color32, RichText, Slider, Vec2};
-use engine_cinematics::{CameraAimMode, CameraBodyMode, SpringArmConfig, VirtualCameraComp};
+use engine_cinematics::{CameraAimMode, CameraBodyMode, VirtualCameraComp};
 use engine_command::command::{EngineCommand, SimControl};
 use engine_ecs::components::{EntityId, Name, Transform};
 use engine_ecs::world::EntityPatch;
@@ -1325,30 +1325,23 @@ fn draw_camera_tab(
     });
 
     if let Some(ref pose) = host.camera_brain.current_pose {
-        let clip_str = if pose.spring_arm_clipped {
-            "CLIPPED"
-        } else {
-            "CLEAR"
-        };
         let eye = glam::Vec3::from_array(pose.eye);
         let tgt = glam::Vec3::from_array(pose.target);
-        let eff_dist = if pose.spring_arm_distance > 0.0 {
-            pose.spring_arm_distance
-        } else {
-            eye.distance(tgt)
+        let eff_dist = eye.distance(tgt);
+        let body_label = match vc.body {
+            CameraBodyMode::Fixed => "Fixed",
+            CameraBodyMode::FollowTarget { .. } => "FollowTarget",
+            CameraBodyMode::DollyOnSpline { .. } => "DollyOnSpline",
+            CameraBodyMode::External => "External (Script)",
         };
         ui.label(
             RichText::new(format!(
-                "Live Dist: {:.2}m | FOV: {:.1}° | SpringArm: {clip_str}",
+                "Live Dist: {:.2}m | FOV: {:.1}° | Body: {body_label}",
                 eff_dist, pose.fov_y_deg
             ))
             .size(10.5)
             .monospace()
-            .color(if pose.spring_arm_clipped {
-                theme::PAUSE_AMBER
-            } else {
-                theme::TEXT_SECONDARY
-            }),
+            .color(theme::TEXT_SECONDARY),
         );
     }
 
@@ -1573,59 +1566,6 @@ fn draw_camera_tab(
             });
     }
 
-    // ── SpringArm Anti-Clipping ──
-    ui.add_space(4.0);
-    egui::CollapsingHeader::new(RichText::new("SpringArm Obstacle Avoidance").strong())
-        .default_open(true)
-        .show(ui, |ui| {
-            let mut has_arm = vc.spring_arm.is_some();
-            if ui
-                .checkbox(&mut has_arm, "Enable SpringArm Component")
-                .changed()
-            {
-                vc.spring_arm = if has_arm {
-                    Some(SpringArmConfig::default())
-                } else {
-                    None
-                };
-                cam_changed = true;
-            }
-            if let Some(ref mut arm) = vc.spring_arm {
-                egui::Grid::new("char_3c_spring_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 5.0])
-                    .show(ui, |ui| {
-                        ui.label("Enabled");
-                        cam_changed |= ui.checkbox(&mut arm.enabled, "").changed();
-                        ui.end_row();
-
-                        ui.label("Probe Radius");
-                        cam_changed |= ui
-                            .add(Slider::new(&mut arm.probe_radius, 0.05..=0.8).suffix(" m"))
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("Min Pull-In Dist");
-                        cam_changed |= ui
-                            .add(Slider::new(&mut arm.min_dist, 0.3..=3.0).suffix(" m"))
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("Pull-In Speed");
-                        cam_changed |= ui
-                            .add(Slider::new(&mut arm.pull_in_speed, 5.0..=80.0))
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("Return Speed");
-                        cam_changed |= ui
-                            .add(Slider::new(&mut arm.return_speed, 1.0..=25.0))
-                            .changed();
-                        ui.end_row();
-                    });
-            }
-        });
-
     if cam_changed {
         vc.sanitize();
         actions.patch_vcam = Some((cam_id, vc, persist));
@@ -1653,9 +1593,6 @@ fn apply_follow_rig_preset(
         soft_zone: [0.30, 0.30],
         damping: 10.0,
     };
-    if vc.spring_arm.is_none() {
-        vc.spring_arm = Some(SpringArmConfig::default());
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

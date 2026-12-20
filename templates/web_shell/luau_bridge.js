@@ -899,6 +899,92 @@ export class LuauWebRuntime {
       const binds = inputMap[act] || defaultActionKeys(act);
       return binds.some((k) => keysJust.has(String(k).toLowerCase()));
     };
+    const snap = req.snapshot || {};
+    const mousePos = Array.isArray(snap.mouse_pos) ? snap.mouse_pos : [0, 0];
+    const mouseDelta = Array.isArray(snap.mouse_delta) ? snap.mouse_delta : [0, 0];
+    const mouseWheel = Number(snap.mouse_wheel ?? 0);
+    const mousePressed = Array.isArray(snap.mouse_pressed) ? snap.mouse_pressed : [false, false, false];
+    const mouseJust = Array.isArray(snap.mouse_just_pressed) ? snap.mouse_just_pressed : [false, false, false];
+    let cursorLocked = Boolean(snap.cursor_locked);
+    const parseMouseBtn = (btn) => {
+      if (typeof btn === "number") return btn >= 0 && btn <= 2 ? btn : null;
+      const s = String(btn || "").toLowerCase();
+      if (s === "left" || s === "lmb" || s === "0") return 0;
+      if (s === "right" || s === "rmb" || s === "1") return 1;
+      if (s === "middle" || s === "mmb" || s === "2") return 2;
+      return null;
+    };
+    const collectExcluded = (opts) => {
+      const ex = new Set();
+      if (!opts || typeof opts !== "object") return ex;
+      const stack = [];
+      const addList = (tbl, fn) => {
+        if (!tbl || typeof tbl !== "object") return;
+        const n = __len(tbl);
+        for (let i = 1; i <= n; i++) fn(tbl[i]);
+      };
+      addList(opts.ignore_entities, (id) => ex.add(Number(id)));
+      addList(opts.ignore_subtrees, (id) => stack.push(Number(id)));
+      const ignoreTags = new Set();
+      addList(opts.ignore_tags, (t) => ignoreTags.add(String(t)));
+      if (ignoreTags.size > 0) {
+        for (const e of req.entities || []) {
+          if (Array.isArray(e.tags) && e.tags.some((t) => ignoreTags.has(String(t)))) {
+            stack.push(Number(e.id));
+          }
+        }
+      }
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        if (ex.has(cur)) continue;
+        ex.add(cur);
+        const ent = entitiesById.get(cur);
+        if (ent && Array.isArray(ent.children)) {
+          for (const c of ent.children) stack.push(Number(c));
+        }
+      }
+      return ex;
+    };
+    const castWorld = (origin, dir, maxDist, radius, opts) => {
+      const o = __toVec3(origin);
+      const dRaw = __toVec3(dir, [0, 0, -1]);
+      const dLen = Math.hypot(dRaw[0], dRaw[1], dRaw[2]);
+      if (dLen < 1e-6) return undefined;
+      const d = [dRaw[0] / dLen, dRaw[1] / dLen, dRaw[2] / dLen];
+      const maxD = Math.max(0.01, Math.min(500, Number(maxDist ?? 100)));
+      const r = Math.max(0, Math.min(2, Number(radius ?? 0)));
+      const ex = collectExcluded(opts);
+      let bestT = maxD;
+      let best = undefined;
+      for (const ent of req.entities || []) {
+        const id = Number(ent.id);
+        if (ex.has(id)) continue;
+        const p = ent.pos || [0, 0, 0];
+        const sc = ent.scale || [1, 1, 1];
+        const rad = 0.65 * Math.max(Math.abs(sc[0]), Math.abs(sc[1]), Math.abs(sc[2]), 0.15) + r;
+        const ocx = o[0] - p[0], ocy = o[1] - p[1], ocz = o[2] - p[2];
+        const bDot = ocx * d[0] + ocy * d[1] + ocz * d[2];
+        const cVal = ocx * ocx + ocy * ocy + ocz * ocz - rad * rad;
+        const disc = bDot * bDot - cVal;
+        if (disc >= 0) {
+          const t = -bDot - Math.sqrt(disc);
+          if (t > 0.01 && t < bestT) {
+            const hx = o[0] + d[0] * t, hy = o[1] + d[1] * t, hz = o[2] + d[2] * t;
+            let nx = hx - p[0], ny = hy - p[1], nz = hz - p[2];
+            const nl = Math.hypot(nx, ny, nz) || 1;
+            nx /= nl; ny /= nl; nz /= nl;
+            bestT = t;
+            best = __tbl([], [
+              ["entity", id],
+              ["pos", __vecToLua([hx - nx * r, hy - ny * r, hz - nz * r])],
+              ["normal", __vecToLua([nx, ny, nz])],
+              ["distance", t],
+            ]);
+          }
+        }
+      }
+      return best;
+    };
 
     const makeCtx = (ownerId, sourceName, persistentBus) => ({
       owner: ownerId,
@@ -938,6 +1024,8 @@ export class LuauWebRuntime {
           const ids = (req.entities || []).filter((e) => Array.isArray(e.tags) && e.tags.includes(String(tag))).map((e) => Number(e.id));
           return __tbl(ids);
         },
+        raycast: (origin, dir, maxDist, opts) => castWorld(origin, dir, maxDist, 0, opts),
+        sphere_cast: (origin, dir, maxDist, radius, opts) => castWorld(origin, dir, maxDist, radius, opts),
         destroy: (eid) => commands.push({ op: "destroy_entity", entity: Number(eid) }),
         spawn_prefab: (uri, opts) =>
           commands.push({
@@ -949,10 +1037,29 @@ export class LuauWebRuntime {
       },
       input: {
         is_key_down: (k) => keysDown.has(String(k).toLowerCase()),
+        is_pressed: (k) => keysDown.has(String(k).toLowerCase()),
         was_key_just_pressed: (k) => keysJust.has(String(k).toLowerCase()),
+        just_pressed: (k) => keysJust.has(String(k).toLowerCase()),
         action_pressed: actionDown,
+        is_action_pressed: actionDown,
         action_just_pressed: actionJust,
         action_axis: (neg, pos) => (actionDown(pos) ? 1 : 0) - (actionDown(neg) ? 1 : 0),
+        mouse_pos: () => __tbl([Number(mousePos[0] ?? 0), Number(mousePos[1] ?? 0)]),
+        mouse_delta: () => __tbl([Number(mouseDelta[0] ?? 0), Number(mouseDelta[1] ?? 0)]),
+        mouse_wheel: () => mouseWheel,
+        mouse_pressed: (btn) => {
+          const idx = parseMouseBtn(btn);
+          return idx !== null ? Boolean(mousePressed[idx]) : false;
+        },
+        mouse_just_pressed: (btn) => {
+          const idx = parseMouseBtn(btn);
+          return idx !== null ? Boolean(mouseJust[idx]) : false;
+        },
+        set_cursor_locked: (locked) => {
+          cursorLocked = Boolean(locked);
+          commands.push({ op: "set_cursor_locked", locked: cursorLocked });
+        },
+        is_cursor_locked: () => cursorLocked,
       },
       ui: {
         set_text: (nodeId, text) =>
@@ -1019,6 +1126,31 @@ export class LuauWebRuntime {
             duration: Number(duration),
             frequency: frequency ? Number(frequency) : 24.0,
           }),
+        set_virtual_pose: (eid, eye, target, fovDeg, rollDeg) =>
+          commands.push({
+            op: "camera_set_virtual_pose",
+            entity: Number(eid),
+            eye: __toVec3(eye),
+            target: __toVec3(target),
+            fov_y_deg: fovDeg !== undefined && fovDeg !== null ? Number(fovDeg) : null,
+            roll_deg: rollDeg !== undefined && rollDeg !== null ? Number(rollDeg) : null,
+          }),
+        set_move_basis_yaw: (yawDeg) =>
+          commands.push({
+            op: "camera_set_move_basis_yaw",
+            yaw_deg: yawDeg !== undefined && yawDeg !== null ? Number(yawDeg) : null,
+          }),
+      },
+      debug: {
+        draw_line: () => {},
+        draw_ray: () => {},
+        draw_arrow: () => {},
+        draw_box: () => {},
+        draw_sphere: () => {},
+        draw_capsule: () => {},
+        draw_axes: () => {},
+        draw_text_3d: () => {},
+        clear_draw: () => {},
       },
       scene: {
         load: (uri) => commands.push({ op: "load_scene", uri: String(uri) }),
@@ -1119,6 +1251,7 @@ export class LuauWebRuntime {
       const st = this.autoloadStates.get(modName) || {};
       if (req.phase === "physics_tick") invokeHook(mod, st, "on_physics_tick", [makeCtx(0, modName, true), req.dt || 0]);
       else if (req.phase === "frame") invokeHook(mod, st, "on_frame", [makeCtx(0, modName, true), req.dt || 0]);
+      else if (req.phase === "late_frame") invokeHook(mod, st, "on_late_frame", [makeCtx(0, modName, true), req.dt || 0]);
       else if (req.phase === "scene_loaded") invokeHook(mod, st, "on_scene_loaded", [makeCtx(0, modName, true), req.extra?.scene_uri || ""]);
     }
 
@@ -1138,6 +1271,7 @@ export class LuauWebRuntime {
       const st = this.entityStates.get(ent.id);
       if (req.phase === "physics_tick") invokeHook(mod, st, "on_physics_tick", [ctx, req.dt || 0]);
       else if (req.phase === "frame") invokeHook(mod, st, "on_frame", [ctx, req.dt || 0]);
+      else if (req.phase === "late_frame") invokeHook(mod, st, "on_late_frame", [ctx, req.dt || 0]);
       else if (req.phase === "scene_loaded") invokeHook(mod, st, "on_scene_loaded", [ctx, req.extra?.scene_uri || ""]);
     }
 

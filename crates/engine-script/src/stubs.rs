@@ -226,6 +226,12 @@ export type RaycastHit = {
     distance: number,
 }
 
+export type RaycastOptions = {
+    ignore_entities: { EntityId }?,
+    ignore_subtrees: { EntityId }?,
+    ignore_tags: { string }?,
+}
+
 export type InputEvent = {
     kind: "key_down" | "key_up" | "mouse_down" | "mouse_up",
     key: string,
@@ -257,7 +263,8 @@ export type WorldApi = {
     find_by_tag: (tag: string) -> { EntityId },
     query_radius: (center: Vec3, radius: number, exclude: EntityId?) -> { EntityId },
     overlap_sphere: (center: Vec3, radius: number, exclude: EntityId?) -> { EntityId },
-    raycast: (origin: Vec3, dir: Vec3, max_dist: number) -> RaycastHit?,
+    raycast: (origin: Vec3, dir: Vec3, max_dist: number, opts: RaycastOptions?) -> RaycastHit?,
+    sphere_cast: (origin: Vec3, dir: Vec3, max_dist: number, radius: number, opts: RaycastOptions?) -> RaycastHit?,
     set_color: (entity: EntityId, color: ColorRgb, ramp_id: number?) -> (),
     flash_color: (entity: EntityId, color: ColorRgb, duration: number, ramp_id: number?) -> (),
     set_emissive: (entity: EntityId, intensity: number?, color: Vec3?) -> (),
@@ -336,6 +343,7 @@ export type InputApi = EnhancedInputPlayerApi & {
     mouse_just_pressed: (button: number | string) -> boolean,
     mouse_wheel: () -> number,
     set_cursor_locked: (locked: boolean) -> (),
+    is_cursor_locked: () -> boolean,
     screen_to_world_ray: (x: number, y: number) -> { origin: Vec3, dir: Vec3 },
     player: (index: number) -> EnhancedInputPlayerApi,
 }
@@ -352,6 +360,8 @@ export type CameraApi = {
     blend_to: (entity: EntityId, duration: number?, easing: string?) -> (),
     add_trauma: (amount: number) -> (),
     set_dolly: (entity: EntityId, path_t: number) -> (),
+    set_virtual_pose: (entity: EntityId, eye: Vec3, target: Vec3, fov_deg: number?, roll_deg: number?) -> (),
+    set_move_basis_yaw: (yaw_deg: number?) -> (),
 }
 
 export type SequenceApi = {
@@ -600,14 +610,14 @@ export type SplatApi = {
 }
 
 export type DebugApi = {
-    draw_line: (start: Vec3, end_pos: Vec3, color: ColorRgba?, duration: number?) -> (),
-    draw_ray: (origin: Vec3, dir: Vec3, length: number, color: ColorRgba?, duration: number?) -> (),
-    draw_arrow: (start: Vec3, end_pos: Vec3, color: ColorRgba?, duration: number?) -> (),
-    draw_box: (center: Vec3, half_extents: Vec3, color: ColorRgba?, duration: number?) -> (),
-    draw_sphere: (center: Vec3, radius: number, color: ColorRgba?, duration: number?) -> (),
-    draw_capsule: (center: Vec3, radius: number, half_height: number, color: ColorRgba?, duration: number?) -> (),
-    draw_axes: (origin: Vec3, size: number?, duration: number?) -> (),
-    draw_text_3d: (pos: Vec3, text: string, color: ColorRgba?, duration: number?) -> (),
+    draw_line: (start: Vec3, end_pos: Vec3, color: ColorRgba?, duration: number?, category: string?) -> (),
+    draw_ray: (origin: Vec3, dir: Vec3, length: number, color: ColorRgba?, duration: number?, category: string?) -> (),
+    draw_arrow: (start: Vec3, end_pos: Vec3, color: ColorRgba?, duration: number?, category: string?) -> (),
+    draw_box: (center: Vec3, half_extents: Vec3, color: ColorRgba?, duration: number?, category: string?) -> (),
+    draw_sphere: (center: Vec3, radius: number, color: ColorRgba?, duration: number?, category: string?) -> (),
+    draw_capsule: (center: Vec3, radius: number, half_height: number, color: ColorRgba?, duration: number?, category: string?) -> (),
+    draw_axes: (origin: Vec3, size: number?, duration: number?, category: string?) -> (),
+    draw_text_3d: (pos: Vec3, text: string, color: ColorRgba?, duration: number?, category: string?) -> (),
     clear_draw: () -> (),
     cvar_get: (name: string) -> string?,
     cvar_set: (name: string, value: boolean | number | string) -> (),
@@ -698,6 +708,7 @@ export type EntityBehavior = {
     on_physics_tick: ((ctx: ScriptContext, self: { [string]: any }, dt: number) -> ())?,
     on_tick: ((ctx: ScriptContext, dt: number) -> ())?,
     on_frame: ((ctx: ScriptContext, self: { [string]: any }, dt: number) -> ())?,
+    on_late_frame: ((ctx: ScriptContext, self: { [string]: any }, dt: number) -> ())?,
     on_input: ((ctx: ScriptContext, self: { [string]: any }, event: InputEvent) -> boolean?)?,
     on_action: ((ctx: ScriptContext, self: { [string]: any }, event: InputActionEvent) -> boolean?)?,
     on_unhandled_input: ((ctx: ScriptContext, self: { [string]: any }, event: InputEvent) -> ())?,
@@ -713,6 +724,7 @@ export type EntityBehavior = {
 export type AutoloadSingleton = {
     on_ready: ((ctx: ScriptContext, self: { [string]: any }) -> ())?,
     on_physics_tick: ((ctx: ScriptContext, self: { [string]: any }, dt: number) -> ())?,
+    on_late_frame: ((ctx: ScriptContext, self: { [string]: any }, dt: number) -> ())?,
     on_scene_changing: ((ctx: ScriptContext, self: { [string]: any }, next_uri: string) -> ())?,
     on_scene_loaded: ((ctx: ScriptContext, self: { [string]: any }, scene_uri: string) -> ())?,
     on_gameplay_cue: ((ctx: ScriptContext, self: { [string]: any }, cue: { [string]: any }) -> ())?,

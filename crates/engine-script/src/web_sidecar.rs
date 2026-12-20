@@ -27,6 +27,7 @@ struct SidecarEntityDto {
     id: u64,
     name: String,
     tags: Vec<String>,
+    children: Vec<u64>,
     pos: [f32; 3],
     rot_deg: [f32; 3],
     scale: [f32; 3],
@@ -82,6 +83,20 @@ enum SidecarCmdDto {
     AudioPlay { event: String, entity: Option<u64> },
     VfxSpawn { recipe: String, pos: [f32; 3], normal: Option<[f32; 3]> },
     CameraShake { amplitude: f32, duration: f32, frequency: Option<f32> },
+    CameraSetVirtualPose {
+        entity: u64,
+        eye: [f32; 3],
+        target: [f32; 3],
+        #[serde(default)]
+        fov_y_deg: Option<f32>,
+        #[serde(default)]
+        roll_deg: Option<f32>,
+    },
+    CameraSetMoveBasisYaw {
+        #[serde(default)]
+        yaw_deg: Option<f32>,
+    },
+    SetCursorLocked { locked: bool },
     SequencePlay { entity: u64 },
     SequenceStop { entity: u64 },
     DestroyEntity { entity: u64 },
@@ -235,6 +250,8 @@ impl LuauRuntime {
         self.audio_backend_label = backend_label.into();
         self.audio_bus_peaks_db = bus_peaks_db;
     }
+
+    pub fn set_spatial_query_factory(&mut self, _factory: Option<crate::spatial::SpatialQueryFactory>) {}
 
     pub fn set_interrupt_limit(&self, _limit: u64) {}
 
@@ -473,11 +490,17 @@ impl LuauRuntime {
                     .get_comp::<Tags>(id)
                     .map(|t| t.0.clone())
                     .unwrap_or_default();
+                let children: Vec<u64> = world.children_of(id).into_iter().map(|c| c.0).collect();
+                let world_pos = world
+                    .get_comp::<engine_ecs::components::GlobalTransform>(id)
+                    .map(|g| g.0.transform_point3(glam::Vec3::ZERO).to_array())
+                    .unwrap_or(tf.pos);
                 SidecarEntityDto {
                     id: id.0,
                     name,
                     tags,
-                    pos: tf.pos,
+                    children,
+                    pos: world_pos,
                     rot_deg: tf.rot_deg,
                     scale: tf.scale,
                     script_path,
@@ -632,6 +655,29 @@ impl LuauRuntime {
                         duration,
                         frequency: frequency.unwrap_or(24.0),
                     });
+                }
+                SidecarCmdDto::CameraSetVirtualPose {
+                    entity,
+                    eye,
+                    target,
+                    fov_y_deg,
+                    roll_deg,
+                } => {
+                    out.camera_actions.push(ScriptCameraAction::SetVirtualPose {
+                        entity: EntityId(entity),
+                        eye,
+                        target,
+                        fov_y_deg: fov_y_deg.filter(|v| v.is_finite()).map(|v| v.clamp(10.0, 140.0)),
+                        roll_deg: roll_deg.filter(|v| v.is_finite()).map(|v| v.clamp(-180.0, 180.0)),
+                    });
+                }
+                SidecarCmdDto::CameraSetMoveBasisYaw { yaw_deg } => {
+                    out.camera_actions.push(ScriptCameraAction::SetMoveBasisYaw {
+                        yaw_deg: yaw_deg.filter(|v| v.is_finite()),
+                    });
+                }
+                SidecarCmdDto::SetCursorLocked { locked } => {
+                    out.cursor_locked = Some(locked);
                 }
                 SidecarCmdDto::SequencePlay { entity } => {
                     out.sequence_actions.push(ScriptSequenceAction::Play {
@@ -912,6 +958,33 @@ impl LuauRuntime {
         self.ensure_modules_synced(world);
         let payload = SidecarTickPayload {
             phase: "frame",
+            dt,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            snapshot: &self.runtime_snapshot,
+            autoloads: &self.autoload_modules,
+            entities: Self::collect_entities(world),
+            extra: serde_json::Value::Null,
+        };
+        if let Some(res) = self.invoke_sidecar_step(&payload) {
+            self.apply_sidecar_result(world, res)
+        } else {
+            ScriptStepOutput::default()
+        }
+    }
+
+    pub fn step_late_frame(
+        &mut self,
+        world: &mut GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+    ) -> ScriptStepOutput {
+        self.ensure_modules_synced(world);
+        let payload = SidecarTickPayload {
+            phase: "late_frame",
             dt,
             sim_time,
             keys_pressed,

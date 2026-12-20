@@ -63,6 +63,7 @@ mod null_backend {
         pub mouse_wheel: f32,
         pub mouse_pressed: [bool; 3],
         pub mouse_just_pressed: [bool; 3],
+        pub cursor_locked: bool,
         pub input_actions: InputActionMap,
         pub enhanced_input: EnhancedInputSnapshot,
         pub cvar_snapshot: HashMap<String, String>,
@@ -86,7 +87,57 @@ mod null_backend {
         BlendTo { entity: EntityId, duration: f32, easing: String },
         AddTrauma { amount: f32 },
         SetDolly { entity: EntityId, path_t: f32 },
+        SetVirtualPose {
+            entity: EntityId,
+            eye: [f32; 3],
+            target: [f32; 3],
+            fov_y_deg: Option<f32>,
+            roll_deg: Option<f32>,
+        },
+        SetMoveBasisYaw {
+            yaw_deg: Option<f32>,
+        },
     }
+
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    pub struct SpatialCastFilter {
+        #[serde(default)]
+        pub ignore_entities: Vec<EntityId>,
+        #[serde(default)]
+        pub ignore_subtrees: Vec<EntityId>,
+        #[serde(default)]
+        pub ignore_tags: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct SpatialCastHit {
+        pub entity: Option<EntityId>,
+        pub pos: [f32; 3],
+        pub normal: [f32; 3],
+        pub distance: f32,
+    }
+
+    pub trait SpatialQueryProvider: Send + Sync {
+        fn raycast(
+            &self,
+            origin: [f32; 3],
+            dir: [f32; 3],
+            max_dist: f32,
+            filter: &SpatialCastFilter,
+        ) -> Option<SpatialCastHit>;
+
+        fn sphere_cast(
+            &self,
+            origin: [f32; 3],
+            dir: [f32; 3],
+            max_dist: f32,
+            radius: f32,
+            filter: &SpatialCastFilter,
+        ) -> Option<SpatialCastHit>;
+    }
+
+    pub type SpatialQueryFactory =
+        Arc<dyn Fn(&GameWorld) -> Arc<dyn SpatialQueryProvider> + Send + Sync>;
 
     #[derive(Clone, Debug)]
     pub enum ScriptSequenceAction {
@@ -318,6 +369,7 @@ mod null_backend {
         pub fn set_autoload_modules(&mut self, modules: &[String]) { self.autoload_modules = modules.to_vec(); }
         pub fn autoload_modules(&self) -> &[String] { &self.autoload_modules }
         pub fn set_audio_telemetry(&mut self, _backend_label: impl Into<String>, _bus_peaks_db: HashMap<String, f32>) {}
+        pub fn set_spatial_query_factory(&mut self, _factory: Option<SpatialQueryFactory>) {}
         pub fn set_interrupt_limit(&self, _limit: u64) {}
         pub fn register_inline_module(&mut self, _module_name: impl Into<String>, _source: impl Into<String>) {}
         pub fn register_cue_handler_module(&mut self, _module_name: impl Into<String>) {}
@@ -348,6 +400,16 @@ mod null_backend {
             ScriptStepOutput::default()
         }
         pub fn step_frame(
+            &mut self,
+            _world: &mut GameWorld,
+            _dt: f32,
+            _sim_time: f32,
+            _keys_pressed: &HashSet<String>,
+            _keys_just_pressed: &HashSet<String>,
+        ) -> ScriptStepOutput {
+            ScriptStepOutput::default()
+        }
+        pub fn step_late_frame(
             &mut self,
             _world: &mut GameWorld,
             _dt: f32,

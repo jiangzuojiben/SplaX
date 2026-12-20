@@ -1,13 +1,14 @@
 //! Runtime bridge connecting `engine-cinematics` (`VirtualCameraComp`, `CameraBrainComp`, `SequencerComp`)
-//! to `EngineHost` ECS worlds, `WorldSpatialCache` SpringArm collision, `AnimPlayerComp`,
+//! to `EngineHost` ECS worlds, `AnimPlayerComp`,
 //! `DirectionalLightComp` / `RenderSettings`, `AudioEngine`, `LuauRuntime`, and offline trailer export.
 
 use crate::host::EngineHost;
 use engine_anim::AnimPlayerComp;
 use engine_cinematics::{
-    CameraAimMode, CameraBodyMode, CameraBrainComp, CameraWorldInput, ResolvedCameraPose,
-    SequenceAsset, SequenceEvalOutput, SequenceImpulse, SequencerComp, TrackBinding,
-    VirtualCameraComp, VirtualCameraSnapshot, evaluate_sequence_scrub, step_sequencer,
+    CameraAimMode, CameraBodyMode, CameraBrainComp, CameraBrainRuntime, CameraDebugTelemetry,
+    CameraWorldInput, ExternalCameraPose, ResolvedCameraPose, SequenceAsset, SequenceEvalOutput,
+    SequenceImpulse, SequencerComp, TrackBinding, VirtualCameraComp, VirtualCameraSnapshot,
+    evaluate_sequence_scrub, step_sequencer,
 };
 use engine_curve::{ArcLengthLut, Easing, SplineComp};
 use engine_ecs::components::{
@@ -15,12 +16,10 @@ use engine_ecs::components::{
     PointLightComp, RectLightComp, SpotLightComp, Tags, Transform,
 };
 use engine_ecs::world::GameWorld;
-use engine_scene::spatial::WorldSpatialCache;
 use crate::script_shim::{ScriptCameraAction, ScriptSequenceAction};
 use engine_splat::PixelMaterialComp;
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
-use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -57,7 +56,6 @@ pub struct SequenceManifestFrame {
     pub camera_target: [f32; 3],
     pub fov_y_deg: f32,
     pub roll_deg: f32,
-    pub spring_arm_clipped: bool,
     pub events: Vec<CinematicsEventRecord>,
 }
 
@@ -380,6 +378,26 @@ impl EngineHost {
                         }
                     }
                 }
+                ScriptCameraAction::SetVirtualPose {
+                    entity,
+                    eye,
+                    target,
+                    fov_y_deg,
+                    roll_deg,
+                } => {
+                    self.external_vcam_poses.insert(
+                        entity.0,
+                        ExternalCameraPose {
+                            eye: *eye,
+                            target: *target,
+                            fov_y_deg: *fov_y_deg,
+                            roll_deg: *roll_deg,
+                        },
+                    );
+                }
+                ScriptCameraAction::SetMoveBasisYaw { yaw_deg } => {
+                    self.move_basis_yaw_override = *yaw_deg;
+                }
                 _ => {}
             }
         }
@@ -520,7 +538,7 @@ impl EngineHost {
         }
         let _ = settings_changed;
 
-        // 3. Step Cinemachine CameraBrainRuntime against WorldSpatialCache (SpringArm anti-clipping!)
+        // 3. Step Cinemachine CameraBrainRuntime
         self.step_camera_brain_for_world(&pw, dt);
 
         self.play_world = Some(pw);
@@ -830,206 +848,31 @@ impl EngineHost {
         }
     }
 
-    /// Evaluate the Cinemachine `CameraBrainRuntime` against `world` (collecting ONLY referenced
-    /// transforms & splines, active `VirtualCameraComp`s, legacy priority-0 `CameraComp` fallback,
-    /// and lazily-built `WorldSpatialCache` SpringArm probe).
+    /// Step `CameraBrainRuntime` against `world` (collecting active `VirtualCameraComp`s,
+    /// `CameraBrainComp`, referenced transforms + ECS generation tokens, splines, and external poses).
     pub fn step_camera_brain_for_world(
         &mut self,
         world: &GameWorld,
         dt: f32,
     ) -> Option<ResolvedCameraPose> {
-        Self::evaluate_camera_brain_on_runtime(&mut self.camera_brain, world, dt)
+        eval_camera_brain_on_world(
+            &mut self.camera_brain,
+            world,
+            dt,
+            &self.external_vcam_poses,
+        )
     }
 
-    /// Read-only Edit-mode preview evaluation of the highest-priority active `VirtualCameraComp`
-    /// (`Fixed`, `FollowTarget`, `DollyOnSpline`, `LookAtTarget`, `SpringArm`) without mutating
-    /// `self.camera_brain`. Used by Studio's `RunTime` window in Edit mode.
+    /// Read-only Edit-mode preview of the highest-priority `VirtualCameraComp` without mutating
+    /// `self.camera_brain`. Used by Studio's `RunTime` window and `preview_game_camera` in Edit mode.
     pub fn evaluate_camera_brain_preview(&self, world: &GameWorld) -> Option<ResolvedCameraPose> {
-        let mut preview_brain = engine_cinematics::CameraBrainRuntime::default();
-        Self::evaluate_camera_brain_on_runtime(&mut preview_brain, world, 0.0)
+        let mut transient = CameraBrainRuntime::default();
+        eval_camera_brain_on_world(&mut transient, world, 0.0, &self.external_vcam_poses)
     }
 
-    fn evaluate_camera_brain_on_runtime(
-        brain: &mut engine_cinematics::CameraBrainRuntime,
-        world: &GameWorld,
-        dt: f32,
-    ) -> Option<ResolvedCameraPose> {
-        // O(1) immediate early-exit when no VirtualCameraComp exists in the scene; clear any stale pose!
-        if world.ecs.query::<&VirtualCameraComp>().iter().next().is_none() {
-            brain.current_pose = None;
-            brain.active_vcam = None;
-            return None;
-        }
-
-        let mut virtual_cameras: Vec<(u64, String, VirtualCameraComp)> = world
-            .ecs
-            .query::<(&EntityId, &EffectiveActive, Option<&Name>, &VirtualCameraComp)>()
-            .iter()
-            .filter_map(|(_, (&id, &eff, nm, vc))| {
-                if !eff.0 {
-                    return None;
-                }
-                let name = nm
-                    .map(|n| n.0.clone())
-                    .unwrap_or_else(|| format!("VCam_{}", id.0));
-                Some((id.0, name, vc.clone()))
-            })
-            .collect();
-        if virtual_cameras.is_empty() {
-            brain.current_pose = None;
-            brain.active_vcam = None;
-            return None;
-        }
-        virtual_cameras.sort_unstable_by_key(|(id, _, _)| *id);
-
-        // Collect active CameraBrainComp (last by EntityId wins, matching entity_ids() order)
-        let mut brain_cfg = CameraBrainComp::default();
-        let mut best_brain_id: Option<u64> = None;
-        for (_, (&id, &eff, bc)) in world
-            .ecs
-            .query::<(&EntityId, &EffectiveActive, &CameraBrainComp)>()
-            .iter()
-        {
-            if eff.0 && best_brain_id.map(|b| id.0 >= b).unwrap_or(true) {
-                best_brain_id = Some(id.0);
-                brain_cfg = bc.clone();
-            }
-        }
-
-        // Legacy `CameraComp` mapped as priority-0 fallback when VirtualCameras exist
-        let mut legacy_cams: Vec<(u64, String, VirtualCameraComp)> = world
-            .ecs
-            .query::<(
-                &EntityId,
-                &EffectiveActive,
-                Option<&Name>,
-                &CameraComp,
-                Option<&VirtualCameraComp>,
-            )>()
-            .iter()
-            .filter_map(|(_, (&id, &eff, nm, cc, vc_opt))| {
-                if !eff.0 || vc_opt.is_some() {
-                    return None;
-                }
-                let name = nm
-                    .map(|n| n.0.clone())
-                    .unwrap_or_else(|| format!("LegacyCam_{}", id.0));
-                let mut vc = VirtualCameraComp::default();
-                vc.priority = 0;
-                vc.lens.projection = cc.projection;
-                vc.lens.fov_y_deg = cc.fov_y_deg;
-                vc.lens.ortho_half_height = cc.ortho_half_height;
-                vc.lens.near = cc.near;
-                vc.lens.far = cc.far;
-                vc.lens.pixel_snap = false;
-                Some((id.0, name, vc))
-            })
-            .collect();
-        legacy_cams.sort_unstable_by_key(|(id, _, _)| *id);
-        virtual_cameras.extend(legacy_cams);
-
-        // Populate ONLY transforms & splines actually referenced by active virtual cameras!
-        let mut entity_transforms: HashMap<u64, Mat4> =
-            HashMap::with_capacity(virtual_cameras.len() * 3);
-        let mut splines: HashMap<u64, (Mat4, ArcLengthLut)> = HashMap::new();
-
-        let lookup_transform = |eid: u64| -> Option<Mat4> {
-            let e = world.hecs_entity(EntityId(eid))?;
-            Some(
-                world
-                    .ecs
-                    .get::<&GlobalTransform>(e)
-                    .map(|gt| gt.0)
-                    .or_else(|_| world.ecs.get::<&Transform>(e).map(|t| t.to_mat4()))
-                    .unwrap_or(Mat4::IDENTITY),
-            )
-        };
-
-        for (cid, _, vc) in &virtual_cameras {
-            if !entity_transforms.contains_key(cid) {
-                if let Some(m) = lookup_transform(*cid) {
-                    entity_transforms.insert(*cid, m);
-                }
-            }
-            match vc.body {
-                CameraBodyMode::Fixed => {}
-                CameraBodyMode::FollowTarget { target_entity, .. } => {
-                    if !entity_transforms.contains_key(&target_entity) {
-                        if let Some(m) = lookup_transform(target_entity) {
-                            entity_transforms.insert(target_entity, m);
-                        }
-                    }
-                }
-                CameraBodyMode::DollyOnSpline {
-                    spline_entity,
-                    auto_dolly_target,
-                    ..
-                } => {
-                    if !entity_transforms.contains_key(&spline_entity) {
-                        if let Some(m) = lookup_transform(spline_entity) {
-                            entity_transforms.insert(spline_entity, m);
-                        }
-                    }
-                    if !splines.contains_key(&spline_entity)
-                        && world.is_effective_active(EntityId(spline_entity))
-                    {
-                        if let Some(se) = world.hecs_entity(EntityId(spline_entity)) {
-                            if let Ok(sp) = world.ecs.get::<&SplineComp>(se) {
-                                let sg = entity_transforms
-                                    .get(&spline_entity)
-                                    .copied()
-                                    .unwrap_or(Mat4::IDENTITY);
-                                splines.insert(spline_entity, (sg, (*sp.lut_readonly()).clone()));
-                            }
-                        }
-                    }
-                    if let Some(tid) = auto_dolly_target {
-                        if !entity_transforms.contains_key(&tid) {
-                            if let Some(m) = lookup_transform(tid) {
-                                entity_transforms.insert(tid, m);
-                            }
-                        }
-                    }
-                }
-            }
-            if let CameraAimMode::LookAtTarget { target_entity, .. } = vc.aim {
-                if !entity_transforms.contains_key(&target_entity) {
-                    if let Some(m) = lookup_transform(target_entity) {
-                        entity_transforms.insert(target_entity, m);
-                    }
-                }
-            }
-        }
-
-        // Build WorldSpatialCache lazily ONLY if a camera actually invokes the spring arm probe!
-        let spatial_cache: OnceCell<WorldSpatialCache> = OnceCell::new();
-        let spring_arm_probe = |origin: Vec3,
-                                dir: Vec3,
-                                max_dist: f32,
-                                probe_radius: f32,
-                                ignore_ent: Option<u64>|
-         -> Option<f32> {
-            let cache = spatial_cache.get_or_init(|| WorldSpatialCache::build(world));
-            let mut best = cache.raycast_solids_with_radius(
-                origin,
-                dir,
-                max_dist,
-                probe_radius,
-                ignore_ent.map(EntityId),
-            );
-            if let Some(thit) = cache.raycast_terrains(origin, dir, max_dist) {
-                best = Some(best.map(|b| b.min(thit)).unwrap_or(thit));
-            }
-            best
-        };
-
-        let input = CameraWorldInput {
-            entity_transforms: &entity_transforms,
-            splines: &splines,
-            virtual_cameras: &virtual_cameras,
-            spring_arm_probe: &spring_arm_probe,
-        };
-        brain.step(dt, &brain_cfg, &input)
+    /// Return the latest generic `CameraDebugTelemetry` recorded by `CameraBrainRuntime`.
+    pub fn active_camera_telemetry(&self) -> Option<CameraDebugTelemetry> {
+        self.camera_brain.last_telemetry.clone()
     }
 
     /// Non-destructive Edit-mode Sequencer scrub preview: clones `self.state.world` onto a transient
@@ -1268,12 +1111,6 @@ impl EngineHost {
                 }
 
                 let frame_events = self.cinematics_events[ev_start..].to_vec();
-                let pose_clip = self
-                    .camera_brain
-                    .current_pose
-                    .as_ref()
-                    .map(|p| p.spring_arm_clipped)
-                    .unwrap_or(false);
                 manifest_frames.push(SequenceManifestFrame {
                     frame: f + 1,
                     time: (f as f32) * dt,
@@ -1283,7 +1120,6 @@ impl EngineHost {
                     camera_target: eff_cam.target.to_array(),
                     fov_y_deg: eff_cam.fov_y_deg,
                     roll_deg: eff_cam.roll_rad.to_degrees(),
-                    spring_arm_clipped: pose_clip,
                     events: frame_events,
                 });
             }
@@ -1353,4 +1189,212 @@ impl EngineHost {
 
         Ok(manifest)
     }
+}
+
+fn eval_camera_brain_on_world(
+    brain: &mut CameraBrainRuntime,
+    world: &GameWorld,
+    dt: f32,
+    external_poses: &HashMap<u64, ExternalCameraPose>,
+) -> Option<ResolvedCameraPose> {
+    // O(1) immediate early-exit when no VirtualCameraComp exists in the scene!
+    if world.ecs.query::<&VirtualCameraComp>().iter().next().is_none() {
+        return None;
+    }
+
+    let mut virtual_cameras: Vec<(u64, String, VirtualCameraComp)> = world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, Option<&Name>, &VirtualCameraComp)>()
+        .iter()
+        .filter_map(|(_, (&id, &eff, nm, vc))| {
+            if !eff.0 {
+                return None;
+            }
+            let name = nm
+                .map(|n| n.0.clone())
+                .unwrap_or_else(|| format!("VCam_{}", id.0));
+            Some((id.0, name, vc.clone()))
+        })
+        .collect();
+    if virtual_cameras.is_empty() {
+        return None;
+    }
+    virtual_cameras.sort_unstable_by_key(|(id, _, _)| *id);
+
+    // Collect active CameraBrainComp (last by EntityId wins, matching entity_ids() order)
+    let mut brain_cfg = CameraBrainComp::default();
+    let mut best_brain_id: Option<u64> = None;
+    for (_, (&id, &eff, bc)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &CameraBrainComp)>()
+        .iter()
+    {
+        if eff.0 && best_brain_id.map(|b| id.0 >= b).unwrap_or(true) {
+            best_brain_id = Some(id.0);
+            brain_cfg = bc.clone();
+        }
+    }
+
+    // Legacy `CameraComp` mapped as priority-0 fallback when VirtualCameras exist
+    let mut legacy_cams: Vec<(u64, String, VirtualCameraComp)> = world
+        .ecs
+        .query::<(
+            &EntityId,
+            &EffectiveActive,
+            Option<&Name>,
+            &CameraComp,
+            Option<&VirtualCameraComp>,
+        )>()
+        .iter()
+        .filter_map(|(_, (&id, &eff, nm, cc, vc_opt))| {
+            if !eff.0 || vc_opt.is_some() {
+                return None;
+            }
+            let name = nm
+                .map(|n| n.0.clone())
+                .unwrap_or_else(|| format!("LegacyCam_{}", id.0));
+            let mut vc = VirtualCameraComp::default();
+            vc.priority = 0;
+            vc.lens.projection = cc.projection;
+            vc.lens.fov_y_deg = cc.fov_y_deg;
+            vc.lens.ortho_half_height = cc.ortho_half_height;
+            vc.lens.near = cc.near;
+            vc.lens.far = cc.far;
+            vc.lens.pixel_snap = false;
+            Some((id.0, name, vc))
+        })
+        .collect();
+    legacy_cams.sort_unstable_by_key(|(id, _, _)| *id);
+    virtual_cameras.extend(legacy_cams);
+
+    // Populate ONLY transforms, ECS generation tokens & splines actually referenced by active virtual cameras!
+    let mut entity_transforms: HashMap<u64, Mat4> =
+        HashMap::with_capacity(virtual_cameras.len() * 3);
+    let mut entity_generations: HashMap<u64, u64> =
+        HashMap::with_capacity(virtual_cameras.len() * 3);
+    let mut splines: HashMap<u64, (Mat4, ArcLengthLut)> = HashMap::new();
+
+    let lookup_entity = |eid: u64| -> Option<(Mat4, u64)> {
+        let e = world.hecs_entity(EntityId(eid))?;
+        let mat = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|gt| gt.0)
+            .or_else(|_| world.ecs.get::<&Transform>(e).map(|t| t.to_mat4()))
+            .unwrap_or(Mat4::IDENTITY);
+        Some((mat, e.to_bits().get()))
+    };
+
+    let mut insert_ref = |eid: u64| -> Option<Mat4> {
+        if let Some(&m) = entity_transforms.get(&eid) {
+            return Some(m);
+        }
+        let (m, generation) = lookup_entity(eid)?;
+        entity_transforms.insert(eid, m);
+        entity_generations.insert(eid, generation);
+        Some(m)
+    };
+
+    for (cid, _, vc) in &virtual_cameras {
+        insert_ref(*cid);
+        match vc.body {
+            CameraBodyMode::Fixed | CameraBodyMode::External => {}
+            CameraBodyMode::FollowTarget { target_entity, .. } => {
+                insert_ref(target_entity);
+            }
+            CameraBodyMode::DollyOnSpline {
+                spline_entity,
+                auto_dolly_target,
+                ..
+            } => {
+                let sg = insert_ref(spline_entity).unwrap_or(Mat4::IDENTITY);
+                if !splines.contains_key(&spline_entity)
+                    && world.is_effective_active(EntityId(spline_entity))
+                {
+                    if let Some(se) = world.hecs_entity(EntityId(spline_entity)) {
+                        if let Ok(sp) = world.ecs.get::<&SplineComp>(se) {
+                            splines.insert(spline_entity, (sg, (*sp.lut_readonly()).clone()));
+                        }
+                    }
+                }
+                if let Some(tid) = auto_dolly_target {
+                    insert_ref(tid);
+                }
+            }
+        }
+        if let CameraAimMode::LookAtTarget { target_entity, .. } = vc.aim {
+            insert_ref(target_entity);
+        }
+    }
+
+    let input = CameraWorldInput {
+        entity_transforms: &entity_transforms,
+        entity_generations: &entity_generations,
+        splines: &splines,
+        virtual_cameras: &virtual_cameras,
+        external_poses,
+    };
+    brain.step(dt, &brain_cfg, &input)
+}
+
+/// `WorldSpatialCache`-backed implementation of `SpatialQueryProvider` injected into `LuauRuntime`
+/// so logic-layer scripts (third-person cameras, AI sightlines, weapons) run exact SDF + Terrain
+/// raycasts & sphere-casts with subtree and tag exclusions without coupling `engine-script` to `engine-scene`.
+struct WorldSpatialQueryBridge {
+    cache: engine_scene::spatial::WorldSpatialCache,
+}
+
+impl crate::script_shim::SpatialQueryProvider for WorldSpatialQueryBridge {
+    fn raycast(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        filter: &crate::script_shim::SpatialCastFilter,
+    ) -> Option<crate::script_shim::SpatialCastHit> {
+        let ignore = self.cache.expand_exclusions(
+            &filter.ignore_entities,
+            &filter.ignore_subtrees,
+            &filter.ignore_tags,
+        );
+        self.cache
+            .sphere_cast_detailed(Vec3::from(origin), Vec3::from(dir), max_dist, 0.0, &ignore)
+            .map(|h| crate::script_shim::SpatialCastHit {
+                entity: Some(h.entity_id),
+                pos: h.pos.to_array(),
+                normal: h.normal.to_array(),
+                distance: h.distance,
+            })
+    }
+
+    fn sphere_cast(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        radius: f32,
+        filter: &crate::script_shim::SpatialCastFilter,
+    ) -> Option<crate::script_shim::SpatialCastHit> {
+        let ignore = self.cache.expand_exclusions(
+            &filter.ignore_entities,
+            &filter.ignore_subtrees,
+            &filter.ignore_tags,
+        );
+        self.cache
+            .sphere_cast_detailed(Vec3::from(origin), Vec3::from(dir), max_dist, radius, &ignore)
+            .map(|h| crate::script_shim::SpatialCastHit {
+                entity: Some(h.entity_id),
+                pos: h.pos.to_array(),
+                normal: h.normal.to_array(),
+                distance: h.distance,
+            })
+    }
+}
+
+pub(crate) fn make_world_spatial_query_factory() -> crate::script_shim::SpatialQueryFactory {
+    Arc::new(|world: &GameWorld| -> Arc<dyn crate::script_shim::SpatialQueryProvider> {
+        Arc::new(WorldSpatialQueryBridge {
+            cache: engine_scene::spatial::WorldSpatialCache::build(world),
+        })
+    })
 }

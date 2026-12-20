@@ -84,6 +84,8 @@ pub struct ScriptRuntimeSnapshot {
     pub mouse_wheel: f32,
     pub mouse_pressed: [bool; 3],
     pub mouse_just_pressed: [bool; 3],
+    #[serde(default)]
+    pub cursor_locked: bool,
     pub input_actions: InputActionMap,
     pub enhanced_input: EnhancedInputSnapshot,
     pub cvar_snapshot: HashMap<String, String>,
@@ -105,6 +107,7 @@ impl Default for ScriptRuntimeSnapshot {
             mouse_wheel: 0.0,
             mouse_pressed: [false; 3],
             mouse_just_pressed: [false; 3],
+            cursor_locked: false,
             input_actions: InputActionMap::default(),
             enhanced_input: EnhancedInputSnapshot::default(),
             cvar_snapshot: HashMap::new(),

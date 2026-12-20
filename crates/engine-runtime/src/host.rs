@@ -303,6 +303,16 @@ pub struct EngineHost {
     pub living_fx: crate::living_fx_bridge::LivingFxRuntime,
     /// Cinemachine-style Virtual Camera Stack Brain runtime.
     pub camera_brain: engine_cinematics::CameraBrainRuntime,
+    /// Per-VCam externally supplied poses (e.g. Luau `ctx.camera.set_virtual_pose`) for `CameraBodyMode::External`.
+    pub external_vcam_poses: HashMap<u64, engine_cinematics::ExternalCameraPose>,
+    /// Optional horizontal movement basis yaw override (degrees) pushed by logic-layer cameras (`ctx.camera.set_move_basis_yaw`)
+    /// so KCC WASD movement responds on the same frame as camera rotation with zero 1-frame lag.
+    pub move_basis_yaw_override: Option<f32>,
+    /// Frame `dt` queued by `tick_frame` for `on_late_frame` execution in `flush_pending_gpu_state`.
+    pending_late_frame_dt: Option<f32>,
+    /// Frame mouse delta/wheel latched before fixed-tick `clear_edge_triggers()` so `on_late_frame`-only scripts still receive them.
+    late_frame_mouse_delta: [f32; 2],
+    late_frame_mouse_wheel: f32,
     /// Recorded Level Sequencer impulse events (for manifest & inspection).
     pub cinematics_events: Vec<crate::cinematics_bridge::CinematicsEventRecord>,
     /// Transient Edit-mode Sequencer scrub preview camera & render settings (never mutates Edit world/Undo).
@@ -816,6 +826,11 @@ impl EngineHost {
             vfx_stats: crate::vfx_bridge::VfxDispatchStats::default(),
             living_fx: crate::living_fx_bridge::LivingFxRuntime::default(),
             camera_brain: engine_cinematics::CameraBrainRuntime::default(),
+            external_vcam_poses: HashMap::new(),
+            move_basis_yaw_override: None,
+            pending_late_frame_dt: None,
+            late_frame_mouse_delta: [0.0, 0.0],
+            late_frame_mouse_wheel: 0.0,
             cinematics_events: Vec::new(),
             edit_seq_preview_camera: None,
             edit_seq_preview_settings: None,
@@ -886,6 +901,8 @@ impl EngineHost {
             cvar_snapshot_dirty: true,
             cached_world_bounds: None,
         };
+        host.scripts
+            .set_spatial_query_factory(Some(crate::cinematics_bridge::make_world_spatial_query_factory()));
         host.load_project_vfx_assets();
         // Execute initial sync stages ONCE — zero double-baking!
         let _ = host.run_sync_schedule(device, queue, None);
@@ -3236,7 +3253,9 @@ impl EngineHost {
                 .unwrap()
                 .to_orbit_camera()
         } else if self.preview_game_camera {
-            if let Some((c, _)) = self.active_primary_camera() {
+            if let Some(pose) = self.evaluate_camera_brain_preview(&self.state.world) {
+                pose.to_orbit_camera()
+            } else if let Some((c, _)) = self.active_primary_camera() {
                 c
             } else {
                 self.play_fallback_camera
@@ -3279,6 +3298,11 @@ impl EngineHost {
         self.play_world = Some(pw);
         self.start_auto_play_sequencers();
         self.scripts.reset_for_play();
+        self.external_vcam_poses.clear();
+        self.move_basis_yaw_override = None;
+        self.pending_late_frame_dt = None;
+        self.late_frame_mouse_delta = [0.0, 0.0];
+        self.late_frame_mouse_wheel = 0.0;
         self.living_fx.reset();
         self.input.clear_all();
         self.enhanced_input.raw.clear_all();
@@ -3353,6 +3377,11 @@ impl EngineHost {
         self.audio.reset_play_session();
         self.script_playing_id_map.clear();
         self.scripts.reset_for_play();
+        self.external_vcam_poses.clear();
+        self.move_basis_yaw_override = None;
+        self.pending_late_frame_dt = None;
+        self.late_frame_mouse_delta = [0.0, 0.0];
+        self.late_frame_mouse_wheel = 0.0;
         self.living_fx.reset();
         self.input.clear_all();
         self.enhanced_input.raw.clear_all();
@@ -3365,6 +3394,11 @@ impl EngineHost {
         self.camera_shake = None;
         self.living_fx.reset();
         self.camera_brain.reset();
+        self.external_vcam_poses.clear();
+        self.move_basis_yaw_override = None;
+        self.pending_late_frame_dt = None;
+        self.late_frame_mouse_delta = [0.0, 0.0];
+        self.late_frame_mouse_wheel = 0.0;
         self.cinematics_events.clear();
         self.edit_seq_preview_camera = None;
         self.edit_seq_preview_settings = None;
@@ -4251,6 +4285,7 @@ impl EngineHost {
         // Always flush pending ECS/Render sync and `copy_rest_to_live` BEFORE running Luau so frame-0
         // `ctx.splat.update_range` patches are never overwritten by a deferred rest->live copy!
         if matches!(self.mode, EngineMode::Play { paused: false }) {
+            self.pending_late_frame_dt = Some(dt);
             if !self.state.dirty.is_empty()
                 || !self.state.pending_runtime_hooks.is_empty()
                 || self.pending_mpm_rest_instance_restore
@@ -4398,6 +4433,7 @@ impl EngineHost {
                     &self.project.manifest.input_actions,
                     &self.project.manifest.conventions,
                     &eff_cam,
+                    self.move_basis_yaw_override,
                     &mut self.char_move_holds,
                     tick_dt,
                     step_time,
@@ -4442,6 +4478,10 @@ impl EngineHost {
                 }
                 step_play_audio_tick(&mut pw, &mut self.audio, &eff_cam, tick_dt);
 
+                // Latch mouse delta/wheel for post-KCC `on_late_frame` before clearing edge triggers!
+                self.late_frame_mouse_delta[0] += self.input.mouse_delta[0];
+                self.late_frame_mouse_delta[1] += self.input.mouse_delta[1];
+                self.late_frame_mouse_wheel += self.input.mouse_wheel;
                 // Consume edge triggers AFTER both Script/GAS and Gameplay KCC jump have observed them!
                 self.input.clear_edge_triggers();
                 self.enhanced_input.clear_edge_triggers();
@@ -4457,6 +4497,67 @@ impl EngineHost {
         }
         self.apply_play_world_script_output(device, queue, &merged_out);
         true
+    }
+
+    /// Post-gameplay / post-animation, pre-`CameraBrain` late frame pass (`on_late_frame`).
+    /// Gives logic-layer cameras & attachments fresh post-KCC `GlobalTransform`s, exact `WorldSpatialCache`
+    /// sphere-casts, and latched frame mouse deltas with zero 1-frame lag before rendering.
+    pub(crate) fn run_late_frame_scripts(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dt: f32,
+    ) -> bool {
+        let latched_delta = std::mem::take(&mut self.late_frame_mouse_delta);
+        let latched_wheel = std::mem::take(&mut self.late_frame_mouse_wheel);
+        let has_scripts = self.play_world.as_ref().is_some_and(|pw| {
+            pw.ecs
+                .query::<&engine_ecs::components::ScriptComp>()
+                .iter()
+                .next()
+                .is_some()
+        }) || !self.project.manifest.scripts.autoloads.is_empty();
+        if !has_scripts {
+            return false;
+        }
+        let eff_cam = self.effective_camera();
+        let saved_delta = self.input.mouse_delta;
+        let saved_wheel = self.input.mouse_wheel;
+        if self.input.mouse_delta == [0.0, 0.0] && latched_delta != [0.0, 0.0] {
+            self.input.mouse_delta = latched_delta;
+        }
+        if self.input.mouse_wheel == 0.0 && latched_wheel != 0.0 {
+            self.input.mouse_wheel = latched_wheel;
+        }
+        let mut ran = false;
+        if let Some(mut pw) = self.play_world.take() {
+            self.push_script_runtime_snapshot(&eff_cam);
+            let late_out = self.scripts.step_late_frame(
+                &mut pw,
+                dt,
+                self.clock.sim_time,
+                &self.input.pressed,
+                &self.input.just_pressed,
+            );
+            self.play_world = Some(pw);
+            if !late_out.camera_actions.is_empty()
+                || !late_out.debug_actions.is_empty()
+                || !late_out.dirty_instances.is_empty()
+                || !late_out.logs.is_empty()
+                || late_out.cursor_locked.is_some()
+                || !late_out.sequence_actions.is_empty()
+                || !late_out.input_actions.is_empty()
+                || !late_out.audio_actions.is_empty()
+                || !late_out.vfx_actions.is_empty()
+                || late_out.structure_changed
+            {
+                self.apply_play_world_script_output(device, queue, &late_out);
+                ran = true;
+            }
+        }
+        self.input.mouse_delta = saved_delta;
+        self.input.mouse_wheel = saved_wheel;
+        ran
     }
 
     pub(crate) fn apply_play_world_script_output(
@@ -4538,6 +4639,12 @@ impl EngineHost {
         if !out.camera_actions.is_empty() || !out.sequence_actions.is_empty() {
             self.apply_script_camera_actions(&out.camera_actions);
             self.apply_script_cinematics_actions(&out.camera_actions, &out.sequence_actions);
+        }
+        if !out.input_actions.is_empty() {
+            self.apply_script_input_actions(&out.input_actions);
+        }
+        if !out.debug_actions.is_empty() {
+            self.apply_script_debug_actions(&out.debug_actions);
         }
         if !out.wind_actions.is_empty() {
             self.apply_script_wind_actions(&out.wind_actions);
@@ -4929,6 +5036,7 @@ impl EngineHost {
                 mouse_wheel: self.input.mouse_wheel,
                 mouse_pressed: self.input.mouse_pressed,
                 mouse_just_pressed: self.input.mouse_just_pressed,
+                cursor_locked: self.input.cursor_locked,
                 input_actions: self.project.manifest.input_actions.clone(),
                 enhanced_input: crate::script_shim::EnhancedInputSnapshot::from_engine(
                     &self.enhanced_input,
@@ -5190,6 +5298,18 @@ impl EngineHost {
                 "debug.draw" => {
                     self.debug_draw.enabled = self.debug_cvars.get_bool("debug.draw", true);
                 }
+                "debug.draw.camera" => {
+                    let show = self.debug_cvars.get_bool("debug.draw.camera", true);
+                    if show {
+                        self.debug_draw
+                            .disabled_categories
+                            .remove(&engine_debug::DebugDrawCategory::Camera);
+                    } else {
+                        self.debug_draw
+                            .disabled_categories
+                            .insert(engine_debug::DebugDrawCategory::Camera);
+                    }
+                }
                 "prof.enabled" => {
                     self.profiler.enabled = self.debug_cvars.get_bool("prof.enabled", true);
                 }
@@ -5416,7 +5536,9 @@ impl EngineHost {
                 ScriptCameraAction::SetVirtualPriority { .. }
                 | ScriptCameraAction::BlendTo { .. }
                 | ScriptCameraAction::AddTrauma { .. }
-                | ScriptCameraAction::SetDolly { .. } => {}
+                | ScriptCameraAction::SetDolly { .. }
+                | ScriptCameraAction::SetVirtualPose { .. }
+                | ScriptCameraAction::SetMoveBasisYaw { .. } => {}
             }
         }
     }
@@ -9172,6 +9294,7 @@ impl EngineHost {
                             &self.project.manifest.input_actions,
                             &self.project.manifest.conventions,
                             &eff_cam,
+                            self.move_basis_yaw_override,
                             &mut self.char_move_holds,
                             tick_dt,
                             step_time,
@@ -9214,6 +9337,9 @@ impl EngineHost {
                             out.cues.clear();
                         }
                         step_play_audio_tick(&mut pw, &mut self.audio, &eff_cam, tick_dt);
+                        self.late_frame_mouse_delta[0] += self.input.mouse_delta[0];
+                        self.late_frame_mouse_delta[1] += self.input.mouse_delta[1];
+                        self.late_frame_mouse_wheel += self.input.mouse_wheel;
                         self.input.clear_edge_triggers();
                         self.enhanced_input.clear_edge_triggers();
                         self.play_world = Some(pw);
@@ -9252,8 +9378,9 @@ impl EngineHost {
                         any_anim = true;
                     }
                 }
-                // Schedule order: Animation -> Sequencer -> CameraBrain -> VfxRuntime -> Render!
+                // Schedule order: Animation -> LateFrame (post-KCC/Anim cameras) -> Sequencer -> CameraBrain -> VfxRuntime -> Render!
                 if self.mode.is_playing() {
+                    self.run_late_frame_scripts(device, queue, tick_dt);
                     self.step_sequencers_and_camera_brain(device, queue, tick_dt);
                     self.step_vfx_and_upload_overlay(device, queue, tick_dt);
                 }
@@ -9375,6 +9502,7 @@ impl EngineHost {
                 #[cfg(not(target_arch = "wasm32"))]
                 device.poll(wgpu::Maintain::Wait);
             }
+            self.pending_late_frame_dt = None;
             return;
         }
 
@@ -9399,13 +9527,34 @@ impl EngineHost {
                     self.mode.is_playing() && self.mpm.particle_count() > 0;
             }
         }
+        let queued_late_dt = self.pending_late_frame_dt.take();
         if self.mode.is_playing() && (single_tick_ran || self.pending_vfx_ticks > 0) {
             let vticks = self.pending_vfx_ticks.max(1);
             self.pending_vfx_ticks = 0;
             let dt = self.pending_sim_dt;
-            for _ in 0..vticks {
+            for tick_idx in 0..vticks {
+                let late_dt = if tick_idx == 0 {
+                    queued_late_dt.unwrap_or(dt)
+                } else {
+                    dt
+                };
+                self.run_late_frame_scripts(device, queue, late_dt);
                 self.step_sequencers_and_camera_brain(device, queue, dt);
                 self.step_vfx_and_upload_overlay(device, queue, dt);
+            }
+        } else if matches!(self.mode, EngineMode::Play { paused: false }) {
+            // High-refresh intermediate render frame (`fixed_ticks == 0`): still run `on_late_frame`
+            // and `CameraBrain::step` at display refresh rate so free-look cameras stay 144Hz-smooth!
+            if let Some(late_dt) = queued_late_dt {
+                let ran_late = self.run_late_frame_scripts(device, queue, late_dt);
+                if ran_late || !self.external_vcam_poses.is_empty() {
+                    if let Some(pw) = self.play_world.take() {
+                        self.step_camera_brain_for_world(&pw, late_dt);
+                        self.play_world = Some(pw);
+                    }
+                }
+                self.input.mouse_delta = [0.0, 0.0];
+                self.input.mouse_wheel = 0.0;
             }
         }
         if self.pending_rest_to_live_copy {

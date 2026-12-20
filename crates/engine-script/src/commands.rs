@@ -63,6 +63,19 @@ pub enum ScriptCameraAction {
         entity: EntityId,
         path_t: f32,
     },
+    /// Supply an external pose (`eye`, `target`, optional FOV/roll) to a `CameraBodyMode::External` virtual camera.
+    SetVirtualPose {
+        entity: EntityId,
+        eye: [f32; 3],
+        target: [f32; 3],
+        fov_y_deg: Option<f32>,
+        roll_deg: Option<f32>,
+    },
+    /// Override horizontal movement basis yaw (degrees, `None` clears override back to rendered camera yaw)
+    /// so KCC WASD movement responds on the same frame as logic-layer camera rotation with zero 1-frame lag.
+    SetMoveBasisYaw {
+        yaw_deg: Option<f32>,
+    },
 }
 
 /// Level Sequencer playback action emitted by Luau `ctx.sequence.*` and executed by `EngineHost`.

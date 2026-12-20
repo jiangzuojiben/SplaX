@@ -1,4 +1,5 @@
 use crate::commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel};
+use crate::spatial::SpatialQueryProvider;
 use engine_anim::{
     AnimInspectSnapshot, AnimParamValue, AnimPlayerComp, BoneMask, LayerBlendMode, SkeletonComp,
 };
@@ -52,6 +53,7 @@ pub const BRIDGE_FEAT_INPUT: u32 = 1 << 15;
 pub const BRIDGE_FEAT_AUDIO: u32 = 1 << 16;
 pub const BRIDGE_FEAT_DEBUG: u32 = 1 << 17;
 pub const BRIDGE_FEAT_SCENE: u32 = 1 << 18;
+pub const BRIDGE_FEAT_SPATIAL: u32 = 1 << 19;
 pub const BRIDGE_FEAT_ALL: u32 = u32::MAX;
 
 /// Conservatively scan Luau module source ONCE at load time to detect which `FrameBridge`
@@ -70,8 +72,11 @@ pub fn scan_source_bridge_features(source: &str) -> u32 {
     if source.contains("anim") {
         f |= BRIDGE_FEAT_ANIM;
     }
-    if source.contains("terrain") || source.contains("raycast") {
+    if source.contains("terrain") || source.contains("raycast") || source.contains("sphere_cast") {
         f |= BRIDGE_FEAT_TERRAIN;
+    }
+    if source.contains("raycast") || source.contains("sphere_cast") {
+        f |= BRIDGE_FEAT_SPATIAL;
     }
     if source.contains("chem") {
         f |= BRIDGE_FEAT_CHEM;
@@ -167,6 +172,8 @@ pub struct FrameBridge {
     pub mouse_wheel: f32,
     pub mouse_pressed: [bool; 3],
     pub mouse_just_pressed: [bool; 3],
+    pub cursor_locked: bool,
+    pub spatial_query: Option<std::sync::Arc<dyn SpatialQueryProvider>>,
     pub input_actions: engine_vfs::InputActionMap,
     pub enhanced_input: EnhancedInputSnapshot,
     pub cvar_snapshot: HashMap<String, String>,
@@ -590,6 +597,8 @@ impl FrameBridge {
             mouse_wheel: 0.0,
             mouse_pressed: [false; 3],
             mouse_just_pressed: [false; 3],
+            cursor_locked: false,
+            spatial_query: None,
             input_actions: engine_vfs::InputActionMap::default(),
             enhanced_input: EnhancedInputSnapshot::default(),
             cvar_snapshot: HashMap::new(),
@@ -2305,6 +2314,27 @@ fn build_stateless_ctx_prototype(lua: &Lua) -> LuaResult<Table> {
             t.set("coyote_timer", snap.coyote_timer)?;
             t.set("jump_buffer_timer", snap.jump_buffer_timer)?;
             Ok(Value::Table(t))
+        })?,
+    )?;
+    char_api.set(
+        "is_grounded",
+        lua.create_function(|lua, eid: u64| -> LuaResult<bool> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().char_snapshots.get(&EntityId(eid)).map(|s| s.grounded))
+                .unwrap_or(false))
+        })?,
+    )?;
+    char_api.set(
+        "velocity",
+        lua.create_function(|lua, eid: u64| -> LuaResult<Value> {
+            let vel_opt = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().char_snapshots.get(&EntityId(eid)).map(|s| s.velocity));
+            match vel_opt {
+                Some(v) => Ok(Value::Table(vec3_to_table(lua, v)?)),
+                None => Ok(Value::Nil),
+            }
         })?,
     )?;
     ctx.set("char", char_api)?;

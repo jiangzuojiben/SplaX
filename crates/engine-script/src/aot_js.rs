@@ -1429,7 +1429,9 @@ pub fn transpile_project_scripts_to_static_js(
         }},
         camera: {{
           set_preset: function (idx) {{ if (hooks.onCameraPreset) hooks.onCameraPreset(Number(idx)); }},
-          shake: function (amp, dur) {{ if (hooks.onCameraShake) hooks.onCameraShake(Number(amp), Number(dur)); }}
+          shake: function (amp, dur) {{ if (hooks.onCameraShake) hooks.onCameraShake(Number(amp), Number(dur)); }},
+          set_virtual_pose: function (eid, eye, target, fov, roll) {{ if (hooks.onCameraSetVirtualPose) hooks.onCameraSetVirtualPose(Number(eid), eye, target, fov, roll); }},
+          set_move_basis_yaw: function (yaw) {{ if (hooks.onCameraSetMoveBasisYaw) hooks.onCameraSetMoveBasisYaw(yaw); }}
         }},
         storage: {{
           get: function (key) {{ return hooks.onStorageGet ? hooks.onStorageGet(String(key)) : undefined; }},
@@ -1437,11 +1439,15 @@ pub fn transpile_project_scripts_to_static_js(
         }},
         input: {{
           is_key_down: function (k) {{ return hooks.isKeyDown ? Boolean(hooks.isKeyDown(String(k))) : false; }},
-          was_key_just_pressed: function (k) {{ return hooks.wasKeyJustPressed ? Boolean(hooks.wasKeyJustPressed(String(k))) : false; }}
+          was_key_just_pressed: function (k) {{ return hooks.wasKeyJustPressed ? Boolean(hooks.wasKeyJustPressed(String(k))) : false; }},
+          is_cursor_locked: function () {{ return hooks.isCursorLocked ? Boolean(hooks.isCursorLocked()) : false; }},
+          set_cursor_locked: function (locked) {{ if (hooks.onSetCursorLocked) hooks.onSetCursorLocked(Boolean(locked)); }}
         }},
         world: {{
           translate: function (eid, d) {{ if (hooks.onWorldTranslate) hooks.onWorldTranslate(Number(eid), d); }},
-          set_rot: function (eid, r) {{ if (hooks.onWorldSetRot) hooks.onWorldSetRot(Number(eid), r); }}
+          set_rot: function (eid, r) {{ if (hooks.onWorldSetRot) hooks.onWorldSetRot(Number(eid), r); }},
+          raycast: function (o, d, maxD, opts) {{ return hooks.onWorldRaycast ? hooks.onWorldRaycast(o, d, maxD, opts) : undefined; }},
+          sphere_cast: function (o, d, maxD, r, opts) {{ return hooks.onWorldSphereCast ? hooks.onWorldSphereCast(o, d, maxD, r, opts) : undefined; }}
         }}
       }};
     }}
@@ -1473,6 +1479,7 @@ pub fn transpile_project_scripts_to_static_js(
           var m = loadModule(al[i]);
           if (m && typeof m.on_physics_tick === "function") m.on_physics_tick(makeCtx(0, al[i], dt), autoloadStates[al[i]], dt);
           if (m && typeof m.on_frame === "function") m.on_frame(makeCtx(0, al[i], dt), autoloadStates[al[i]], dt);
+          if (m && typeof m.on_late_frame === "function") m.on_late_frame(makeCtx(0, al[i], dt), autoloadStates[al[i]], dt);
         }}
         var es = entityScripts || [];
         for (var j = 0; j < es.length; j++) {{
@@ -1480,6 +1487,7 @@ pub fn transpile_project_scripts_to_static_js(
           var em = loadModule(item.module);
           if (em && typeof em.on_physics_tick === "function") em.on_physics_tick(makeCtx(item.id, item.module, dt), entityStates[item.id], dt);
           if (em && typeof em.on_frame === "function") em.on_frame(makeCtx(item.id, item.module, dt), entityStates[item.id], dt);
+          if (em && typeof em.on_late_frame === "function") em.on_late_frame(makeCtx(item.id, item.module, dt), entityStates[item.id], dt);
         }}
       }},
       emitBus: function (topic, payload) {{

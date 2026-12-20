@@ -1,11 +1,12 @@
 use crate::commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel, ScriptStepOutput};
 use crate::gas_bridge::{
     BRIDGE_FEAT_ALL, BRIDGE_FEAT_AUDIO, BRIDGE_FEAT_DEBUG, BRIDGE_FEAT_GAS, BRIDGE_FEAT_INPUT,
-    BRIDGE_FEAT_SCENE, BRIDGE_FEAT_UI, BRIDGE_FEAT_WORLD, FrameBridge, build_script_context,
-    scan_source_bridge_features,
+    BRIDGE_FEAT_SCENE, BRIDGE_FEAT_SPATIAL, BRIDGE_FEAT_UI, BRIDGE_FEAT_WORLD, FrameBridge,
+    build_script_context, scan_source_bridge_features,
 };
 use crate::reloader::ScriptHotReloader;
 pub use crate::snapshot::{ScriptBackendKind, ScriptRuntimeSnapshot, normalize_module_name};
+use crate::spatial::SpatialQueryFactory;
 use crate::tasks::{
     RunningAbilityTask, TASK_API_BOOTSTRAP_LUAU, TaskWaitCondition, parse_wait_condition,
 };
@@ -62,13 +63,15 @@ const HOOK_ON_EXIT_TREE: u32 = 1 << 15;
 const HOOK_ON_DESTROY: u32 = 1 << 16;
 const HOOK_ON_ACTIVATE: u32 = 1 << 17;
 const HOOK_ON_END: u32 = 1 << 18;
+const HOOK_ON_LATE_FRAME: u32 = 1 << 19;
 
 fn compute_module_hooks_mask(tbl: &Table) -> u32 {
-    const CHECKS: [(&str, u32); 19] = [
+    const CHECKS: [(&str, u32); 20] = [
         ("on_enter_tree", HOOK_ON_ENTER_TREE),
         ("on_ready", HOOK_ON_READY),
         ("on_init", HOOK_ON_INIT),
         ("on_frame", HOOK_ON_FRAME),
+        ("on_late_frame", HOOK_ON_LATE_FRAME),
         ("on_physics_tick", HOOK_ON_PHYSICS_TICK),
         ("on_tick", HOOK_ON_TICK),
         ("on_event", HOOK_ON_EVENT),
@@ -101,6 +104,7 @@ fn hook_name_to_bit(hook_name: &str) -> u32 {
         "on_ready" => HOOK_ON_READY,
         "on_init" => HOOK_ON_INIT,
         "on_frame" => HOOK_ON_FRAME,
+        "on_late_frame" => HOOK_ON_LATE_FRAME,
         "on_physics_tick" => HOOK_ON_PHYSICS_TICK,
         "on_tick" => HOOK_ON_TICK,
         "on_event" => HOOK_ON_EVENT,
@@ -249,6 +253,7 @@ pub struct LuauRuntime {
     next_bus_handle: u64,
     is_autoload_context: bool,
     runtime_snapshot: ScriptRuntimeSnapshot,
+    spatial_query_factory: Option<SpatialQueryFactory>,
     initialized_entities: HashSet<EntityId>,
     running_tasks: Vec<RunningAbilityTask>,
     pending_events: Vec<GameplayEvent>,
@@ -360,6 +365,7 @@ impl LuauRuntime {
             next_bus_handle: 1,
             is_autoload_context: false,
             runtime_snapshot: ScriptRuntimeSnapshot::default(),
+            spatial_query_factory: None,
             initialized_entities: HashSet::new(),
             running_tasks: Vec::new(),
             pending_events: Vec::new(),
@@ -574,6 +580,12 @@ impl LuauRuntime {
         bridge.mouse_wheel = self.runtime_snapshot.mouse_wheel;
         bridge.mouse_pressed = self.runtime_snapshot.mouse_pressed;
         bridge.mouse_just_pressed = self.runtime_snapshot.mouse_just_pressed;
+        bridge.cursor_locked = self.runtime_snapshot.cursor_locked;
+        if (features & BRIDGE_FEAT_SPATIAL) != 0 {
+            if let Some(ref factory) = self.spatial_query_factory {
+                bridge.spatial_query = Some((factory)(world));
+            }
+        }
         if (features & BRIDGE_FEAT_INPUT) != 0 {
             bridge.keys_just_released = self.runtime_snapshot.keys_just_released.clone();
             bridge.input_actions = self.runtime_snapshot.input_actions.clone();
@@ -604,6 +616,13 @@ impl LuauRuntime {
             }
         }
         bridge
+    }
+
+    /// Register an `engine-runtime`-provided spatial query factory (e.g. `WorldSpatialCache`)
+    /// so `ctx.world.raycast` and `ctx.world.sphere_cast` run analytic SDF + Terrain sweeps with
+    /// subtree & tag exclusions without coupling `engine-script` to `engine-scene`.
+    pub fn set_spatial_query_factory(&mut self, factory: Option<SpatialQueryFactory>) {
+        self.spatial_query_factory = factory;
     }
 
     pub fn set_interrupt_limit(&self, limit: u64) {
@@ -2405,7 +2424,10 @@ impl LuauRuntime {
                 func.call::<()>((ctx, ev.tag.0.as_str(), ev.magnitude, payload_val))?;
             } else if hook_name == "on_tick" {
                 func.call::<()>((ctx, dt))?;
-            } else if hook_name == "on_physics_tick" || hook_name == "on_frame" {
+            } else if hook_name == "on_physics_tick"
+                || hook_name == "on_frame"
+                || hook_name == "on_late_frame"
+            {
                 let st = self_tbl.unwrap_or(self.lua.create_table()?);
                 func.call::<()>((ctx, st, dt))?;
             } else {
@@ -4156,6 +4178,209 @@ impl LuauRuntime {
                 id,
                 &sc.script_path,
                 "on_frame",
+                &sc.params,
+                dt,
+                sim_time,
+                keys_pressed,
+                keys_just_pressed,
+                None,
+                &mut out,
+                &mut shared_bridge,
+                union_features,
+            );
+            if !cmds.is_empty() {
+                if commands_mutate_world(&cmds) {
+                    shared_bridge = None;
+                }
+                self.flush_commands(
+                    world,
+                    cmds,
+                    dt,
+                    sim_time,
+                    keys_pressed,
+                    keys_just_pressed,
+                    &mut out,
+                    0,
+                );
+            }
+        }
+        out
+    }
+
+    /// Run post-physics / post-animation, pre-render `on_late_frame(ctx, self, dt)` on active
+    /// `ScriptComp` entities (and autoloads). Ideal for logic-layer cameras reading final post-KCC
+    /// transforms, performing `ctx.world.sphere_cast`, and pushing `ctx.camera.set_virtual_pose`
+    /// with zero 1-frame lag before `CameraBrain::step` evaluates.
+    pub fn step_late_frame(
+        &mut self,
+        world: &mut GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+    ) -> ScriptStepOutput {
+        let mut out = ScriptStepOutput::default();
+        if !dt.is_finite() || dt < 0.0 {
+            return out;
+        }
+        let active_scripts = collect_active_script_entities(world);
+        if active_scripts.is_empty() && self.autoload_modules.is_empty() {
+            return out;
+        }
+        let mut late_runners: Vec<(EntityId, ScriptComp, u32)> = Vec::new();
+        let mut union_features = 0u32;
+        for (id, sc) in active_scripts {
+            match self.ensure_module_meta(&sc.script_path) {
+                Ok((hooks, feats)) => {
+                    if (hooks & HOOK_ON_LATE_FRAME) != 0 {
+                        union_features |= feats;
+                        late_runners.push((id, sc, hooks));
+                    }
+                }
+                Err(err) => {
+                    self.report_module_load_error_once(&sc.script_path, err, &mut out);
+                }
+            }
+        }
+        let mut late_autoloads: Vec<String> = Vec::new();
+        for m in self.autoload_modules.clone() {
+            if let Ok((hooks, feats)) = self.ensure_module_meta(&m) {
+                if (hooks & HOOK_ON_LATE_FRAME) != 0 {
+                    union_features |= feats;
+                    late_autoloads.push(m);
+                }
+            }
+        }
+        if late_runners.is_empty() && late_autoloads.is_empty() {
+            return out;
+        }
+
+        let mut shared_bridge: Option<FrameBridge> = None;
+
+        // 1. Autoload singletons implementing `on_late_frame`
+        let empty_params = BTreeMap::new();
+        for mod_name in late_autoloads {
+            let Ok((tbl, _, feats)) = self.load_module_meta(&mod_name) else {
+                continue;
+            };
+            let Ok(func) = tbl.get::<Function>("on_late_frame") else {
+                continue;
+            };
+            self.is_autoload_context = true;
+            let bridge = self.make_frame_bridge_filtered(
+                world,
+                dt,
+                sim_time,
+                keys_pressed,
+                keys_just_pressed,
+                feats,
+            );
+            self.lua.set_app_data(RefCell::new(bridge));
+            let self_tbl = self.ensure_autoload_state(&mod_name).ok();
+            let game_tbl = self.game_state_table().ok();
+            let call_res: mlua::Result<()> = (|| {
+                let ctx = build_script_context(
+                    &self.lua,
+                    EntityId(0),
+                    None,
+                    None,
+                    &mod_name,
+                    &empty_params,
+                    None,
+                )?;
+                if let Some(ref st) = self_tbl {
+                    let _ = ctx.set("self_state", st.clone());
+                }
+                if let Some(ref gs) = game_tbl {
+                    let _ = ctx.set("game_state", gs.clone());
+                }
+                let st = self_tbl.unwrap_or(self.lua.create_table()?);
+                self.reset_interrupt_budget();
+                func.call::<()>((ctx, st, dt))?;
+                Ok(())
+            })();
+            self.is_autoload_context = false;
+            let (cmds, logs) = self.take_bridge_outputs();
+            self.record_logs(&logs, &mut out);
+            if let Err(err) = call_res {
+                let msg = format!("Autoload {mod_name}.on_late_frame error: {err}");
+                self.push_log(ScriptLogLevel::Error, &mod_name, msg.clone());
+                out.logs.push(ScriptLogEntry {
+                    level: ScriptLogLevel::Error,
+                    source: mod_name.clone(),
+                    message: msg,
+                });
+            }
+            if !cmds.is_empty() {
+                if commands_mutate_world(&cmds) {
+                    shared_bridge = None;
+                }
+                self.flush_commands(
+                    world,
+                    cmds,
+                    dt,
+                    sim_time,
+                    keys_pressed,
+                    keys_just_pressed,
+                    &mut out,
+                    0,
+                );
+            }
+        }
+
+        // 2. Active entity scripts implementing `on_late_frame`
+        for (id, sc, hooks) in late_runners {
+            if shared_bridge.is_none() && !world.is_effective_active(id) {
+                continue;
+            }
+            // Ensure first-frame entities initialize cleanly even if `step_late_frame` fires before the first fixed tick.
+            if !self.initialized_entities.contains(&id) {
+                self.initialized_entities.insert(id);
+                for (init_bit, init_hook) in [
+                    (HOOK_ON_ENTER_TREE, "on_enter_tree"),
+                    (HOOK_ON_READY, "on_ready"),
+                    (HOOK_ON_INIT, "on_init"),
+                ] {
+                    if (hooks & init_bit) != 0 {
+                        let icmds = self.invoke_script_hook_with_bridge(
+                            world,
+                            id,
+                            &sc.script_path,
+                            init_hook,
+                            &sc.params,
+                            dt,
+                            sim_time,
+                            keys_pressed,
+                            keys_just_pressed,
+                            None,
+                            &mut out,
+                            &mut shared_bridge,
+                            union_features,
+                        );
+                        if !icmds.is_empty() {
+                            if commands_mutate_world(&icmds) {
+                                shared_bridge = None;
+                            }
+                            self.flush_commands(
+                                world,
+                                icmds,
+                                dt,
+                                sim_time,
+                                keys_pressed,
+                                keys_just_pressed,
+                                &mut out,
+                                0,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let cmds = self.invoke_script_hook_with_bridge(
+                world,
+                id,
+                &sc.script_path,
+                "on_late_frame",
                 &sc.params,
                 dt,
                 sim_time,

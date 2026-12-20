@@ -7,7 +7,7 @@ use engine_cinematics::{
     AudioImpulseEvent, CameraAimMode, CameraBlendDef, CameraBodyMode, CameraBrainComp,
     CameraCutSegment, CameraLensDef, CameraNoiseProfile, LightingStyleKey, SequenceAsset,
     SequenceEventMarker, SequenceLoopMode, SequenceTrack, SequencerComp, SkeletalAnimSegment,
-    SpringArmConfig, SubSequenceSegment, TrackBinding, TransformKey, VfxImpulseEvent,
+    SubSequenceSegment, TrackBinding, TransformKey, VfxImpulseEvent,
     VirtualCameraComp,
 };
 use engine_core::camera::ProjectionMode;
@@ -1508,7 +1508,6 @@ pub fn preset_cinematics_studio_lab() -> GameWorld {
                     soft_zone: [0.22, 0.22],
                     damping: 14.0,
                 },
-                spring_arm: None,
                 blend_in: CameraBlendDef {
                     duration: 0.45,
                     easing: Easing::EaseInOut,
@@ -1552,7 +1551,6 @@ pub fn preset_cinematics_studio_lab() -> GameWorld {
                     soft_zone: [0.20, 0.20],
                     damping: 16.0,
                 },
-                spring_arm: Some(SpringArmConfig::default()),
                 blend_in: CameraBlendDef {
                     duration: 0.45,
                     easing: Easing::EaseInOut,
@@ -1571,7 +1569,7 @@ pub fn preset_cinematics_studio_lab() -> GameWorld {
         &mut world,
         SampleBlueprint {
             name: "VCam_OverShoulder".into(),
-            tags: vec!["vcam".into(), "spring_arm".into()],
+            tags: vec!["vcam".into(), "over_shoulder".into()],
             transform: Transform {
                 pos: [4.6, 1.65, 4.2],
                 ..Default::default()
@@ -1599,13 +1597,6 @@ pub fn preset_cinematics_studio_lab() -> GameWorld {
                     soft_zone: [0.18, 0.18],
                     damping: 20.0,
                 },
-                spring_arm: Some(SpringArmConfig {
-                    enabled: true,
-                    probe_radius: 0.24,
-                    min_dist: 0.80,
-                    pull_in_speed: 48.0,
-                    return_speed: 8.0,
-                }),
                 blend_in: CameraBlendDef {
                     duration: 0.35,
                     easing: Easing::EaseInOut,

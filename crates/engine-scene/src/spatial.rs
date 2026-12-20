@@ -2,7 +2,7 @@ use crate::scene_doc::{collect_world_solids, resolve_entity_local_asset};
 use engine_assets::asset_server::AssetServer;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    Children, EffectiveActive, EntityId, GlobalTransform, Name, SplatAssetRefComp,
+    Children, EffectiveActive, EntityId, GlobalTransform, Name, SplatAssetRefComp, Tags,
 };
 use engine_ecs::world::GameWorld;
 use engine_splat::baker::{DEFAULT_SCENE_MIN_RES, MAX_SDF_BAKE_RES};
@@ -19,7 +19,7 @@ use engine_terrain::{HeightfieldGrid, TerrainComp};
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -524,7 +524,16 @@ impl CachedTerrainSpatial {
     }
 }
 
-/// Per-frame cached world SDF solids & terrains so VFX particle collision & SpringArm probes
+/// Detailed hit returned by `WorldSpatialCache::sphere_cast_detailed`.
+#[derive(Clone, Debug)]
+pub struct SpatialSweepHit {
+    pub entity_id: EntityId,
+    pub pos: Vec3,
+    pub normal: Vec3,
+    pub distance: f32,
+}
+
+/// Per-frame cached world SDF solids & terrains so VFX particle collision & spatial probes
 /// avoid redundant ECS traversal, `collect_world_solids`, terrain grid lookups, and per-probe allocations.
 pub struct WorldSpatialCache {
     pub solids: Vec<(EntityId, String, engine_splat::scene_script::SolidNode)>,
@@ -534,6 +543,10 @@ pub struct WorldSpatialCache {
     pub solids_union_aabb_max: Vec3,
     pub solids_max_scale_ratio: f32,
     pub terrains: Vec<CachedTerrainSpatial>,
+    /// Entity tags indexed by `EntityId` (used for tag-based spatial query exclusion).
+    pub entity_tags: HashMap<EntityId, Vec<String>>,
+    /// Active parent -> children adjacency (used for subtree-based spatial query exclusion).
+    pub children_map: HashMap<EntityId, Vec<EntityId>>,
 }
 
 impl WorldSpatialCache {
@@ -595,6 +608,20 @@ impl WorldSpatialCache {
             .collect();
         terrains.sort_unstable_by_key(|t| t.entity_id.0);
 
+        let mut entity_tags: HashMap<EntityId, Vec<String>> = HashMap::new();
+        for (_, (&id, tags)) in world.ecs.query::<(&EntityId, &Tags)>().iter() {
+            if !tags.0.is_empty() {
+                entity_tags.insert(id, tags.0.clone());
+            }
+        }
+        let mut children_map: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
+        for &id in world.entity_ids() {
+            let children = world.children_of(id);
+            if !children.is_empty() {
+                children_map.insert(id, children);
+            }
+        }
+
         Self {
             solids,
             solid_spatial,
@@ -603,6 +630,8 @@ impl WorldSpatialCache {
             solids_union_aabb_max: umax,
             solids_max_scale_ratio: max_ratio,
             terrains,
+            entity_tags,
+            children_map,
         }
     }
 
@@ -938,6 +967,211 @@ impl WorldSpatialCache {
             t += cleared.max(0.02);
         }
         None
+    }
+
+    /// Expand explicit entity IDs, recursive subtrees, and tag matches (plus tagged entities' subtrees)
+    /// into a cycle-safe exclusion set for spatial ray/sphere queries.
+    pub fn expand_exclusions(
+        &self,
+        ignore_entities: &[EntityId],
+        ignore_subtrees: &[EntityId],
+        ignore_tags: &[String],
+    ) -> HashSet<EntityId> {
+        let mut excluded = HashSet::new();
+        for &id in ignore_entities {
+            excluded.insert(id);
+        }
+        let mut stack: Vec<EntityId> = ignore_subtrees.to_vec();
+        if !ignore_tags.is_empty() {
+            for (&id, tags) in &self.entity_tags {
+                if tags.iter().any(|t| ignore_tags.iter().any(|q| q == t)) {
+                    stack.push(id);
+                }
+            }
+        }
+        while let Some(id) = stack.pop() {
+            if !excluded.insert(id) {
+                continue;
+            }
+            if let Some(children) = self.children_map.get(&id) {
+                for &child in children {
+                    if !excluded.contains(&child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        excluded
+    }
+
+    fn sphere_cast_solids_detailed(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        probe_radius: f32,
+        ignore: &HashSet<EntityId>,
+    ) -> Option<SpatialSweepHit> {
+        if self.solids.is_empty()
+            || !origin.is_finite()
+            || !dir.is_finite()
+            || !max_dist.is_finite()
+            || max_dist <= 0.0
+        {
+            return None;
+        }
+        let dir = dir.normalize_or_zero();
+        if dir.length_squared() < 0.5 {
+            return None;
+        }
+        let r = probe_radius.clamp(0.0, 2.0);
+        let mut t = if r > 1e-4 { 0.04f32 } else { 0.01f32 };
+        for _ in 0..128 {
+            if t > max_dist {
+                break;
+            }
+            let p = origin + dir * t;
+            let mut best_d = f32::INFINITY;
+            let mut best_idx: Option<usize> = None;
+            for (idx, ((eid, _, node), cs)) in
+                self.solids.iter().zip(self.solid_spatial.iter()).enumerate()
+            {
+                if ignore.contains(eid) {
+                    continue;
+                }
+                if matches!(node.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. }) {
+                    continue;
+                }
+                if best_d.is_finite() {
+                    let world_margin = best_d.max(0.0) * cs.scale_ratio;
+                    if aabb_distance_sq(p, cs.aabb_min, cs.aabb_max) > world_margin * world_margin {
+                        continue;
+                    }
+                }
+                let d = cs.eval_node(node, p);
+                if d < best_d {
+                    best_d = d;
+                    best_idx = Some(idx);
+                }
+            }
+            if !best_d.is_finite() {
+                return None;
+            }
+            let cleared = best_d - r;
+            if cleared < 0.004 {
+                let idx = best_idx?;
+                let (eid, _, node) = &self.solids[idx];
+                let cs = &self.solid_spatial[idx];
+                let eps = 0.005f32;
+                let gx = cs.eval_node(node, p + Vec3::X * eps)
+                    - cs.eval_node(node, p - Vec3::X * eps);
+                let gy = cs.eval_node(node, p + Vec3::Y * eps)
+                    - cs.eval_node(node, p - Vec3::Y * eps);
+                let gz = cs.eval_node(node, p + Vec3::Z * eps)
+                    - cs.eval_node(node, p - Vec3::Z * eps);
+                let mut normal = Vec3::new(gx, gy, gz).normalize_or_zero();
+                if !normal.is_finite() || normal.length_squared() < 0.25 {
+                    normal = -dir;
+                }
+                let contact_pos = if r > 1e-4 { p - normal * r } else { p };
+                return Some(SpatialSweepHit {
+                    entity_id: *eid,
+                    pos: contact_pos,
+                    normal,
+                    distance: t,
+                });
+            }
+            t += cleared.max(0.02);
+        }
+        None
+    }
+
+    /// Unified raycast (`probe_radius == 0`) or sphere-cast (`probe_radius > 0`) against cached SDF solids
+    /// and `TerrainComp` heightfields, skipping every entity in `ignore`.
+    pub fn sphere_cast_detailed(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        probe_radius: f32,
+        ignore: &HashSet<EntityId>,
+    ) -> Option<SpatialSweepHit> {
+        if !origin.is_finite()
+            || !dir.is_finite()
+            || !max_dist.is_finite()
+            || max_dist <= 0.0
+        {
+            return None;
+        }
+        let dir = dir.normalize_or_zero();
+        if dir.length_squared() < 0.5 {
+            return None;
+        }
+        let r = if probe_radius.is_finite() {
+            probe_radius.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        let mut best = self.sphere_cast_solids_detailed(origin, dir, max_dist, r, ignore);
+        let mut limit = best.as_ref().map(|h| h.distance).unwrap_or(max_dist);
+
+        for t_entry in &self.terrains {
+            if ignore.contains(&t_entry.entity_id) {
+                continue;
+            }
+            let pad = Vec3::splat(r + 0.05);
+            if ray_aabb_hit(origin, dir, t_entry.aabb_min - pad, t_entry.aabb_max + pad, limit)
+                .is_none()
+            {
+                continue;
+            }
+            if r <= 1e-4 {
+                if let Some(hit) =
+                    TerrainComp::raycast_with_grid(&t_entry.grid, t_entry.global, origin, dir, limit)
+                {
+                    limit = hit.distance;
+                    best = Some(SpatialSweepHit {
+                        entity_id: t_entry.entity_id,
+                        pos: Vec3::from(hit.position),
+                        normal: Vec3::from(hit.normal).normalize_or_zero(),
+                        distance: hit.distance,
+                    });
+                }
+            } else {
+                // Sphere-trace against terrain heightfield signed distance so grazing sweeps stay above ground.
+                let mut dist = 0.04f32;
+                for _ in 0..96 {
+                    if dist > limit {
+                        break;
+                    }
+                    let p = origin + dir * dist;
+                    if let Some((sd, n)) =
+                        t_entry.sample_signed_distance_and_normal(p, limit + r + 1.0)
+                    {
+                        let cleared = sd - r;
+                        if cleared < 0.004 {
+                            limit = dist;
+                            let normal = if n.is_finite() && n.length_squared() > 0.25 {
+                                n.normalize()
+                            } else {
+                                Vec3::Y
+                            };
+                            best = Some(SpatialSweepHit {
+                                entity_id: t_entry.entity_id,
+                                pos: p - normal * r,
+                                normal,
+                                distance: dist,
+                            });
+                            break;
+                        }
+                        dist += cleared.max(0.03);
+                    } else {
+                        dist += 0.25;
+                    }
+                }
+            }
+        }
+        best
     }
 }
 
@@ -2234,5 +2468,119 @@ mod tests {
             )
             .expect("DfsRange filter must hit back wall");
         assert!((hit_wall_dfs - hit_wall_set).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sphere_cast_ignores_subtree_and_tags_and_hits_wall_behind() {
+        use engine_ecs::components::Transform;
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_splat::sdf::SdfShape;
+
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+        let player_root = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "PlayerRoot".into(),
+                transform: Transform {
+                    pos: [0.0, 1.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.4 },
+                    ..Default::default()
+                },
+            ),
+        );
+        let player_pack = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "PlayerBackpack".into(),
+                parent: Some(player_root),
+                transform: Transform {
+                    pos: [0.0, 0.0, 0.7],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [0.3, 0.3, 0.3],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        let foliage_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "FoliageBush".into(),
+                tags: vec!["camera_ignore".into(), "foliage".into()],
+                transform: Transform {
+                    pos: [0.0, 1.0, 2.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.5 },
+                    ..Default::default()
+                },
+            ),
+        );
+        let wall_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "StoneWall".into(),
+                transform: Transform {
+                    pos: [0.0, 1.0, 4.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Box {
+                        half_extents: [2.0, 2.0, 0.5],
+                    },
+                    ..Default::default()
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        let sub = collect_entity_subtree_ids(&world, player_root);
+        assert!(sub.contains(&player_root));
+        assert!(sub.contains(&player_pack));
+        assert!(!sub.contains(&wall_id));
+
+        let cache = WorldSpatialCache::build(&world);
+        let ignore = cache.expand_exclusions(&[], &[player_root], &["camera_ignore".into()]);
+        assert!(ignore.contains(&player_root));
+        assert!(ignore.contains(&player_pack));
+        assert!(ignore.contains(&foliage_id));
+        assert!(!ignore.contains(&wall_id));
+
+        let hit = cache
+            .sphere_cast_detailed(
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::Z,
+                8.0,
+                0.25,
+                &ignore,
+            )
+            .expect("must hit StoneWall behind ignored subtree & foliage");
+        assert_eq!(hit.entity_id, wall_id);
+        assert!(
+            (hit.distance - 3.25).abs() < 0.08,
+            "expected sphere hit ~3.25, got {}",
+            hit.distance
+        );
+        assert!(hit.normal.z < -0.9, "wall normal must point -Z, got {:?}", hit.normal);
     }
 }

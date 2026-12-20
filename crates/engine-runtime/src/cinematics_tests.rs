@@ -2,7 +2,7 @@ use crate::cinematics_bridge::SequenceRenderOptions;
 use crate::host::EngineHost;
 use engine_cinematics::{
     CameraAimMode, CameraBlendDef, CameraBodyMode, CameraBrainComp, CameraLensDef, SequenceAsset,
-    SequencerComp, SpringArmConfig, VirtualCameraComp,
+    SequencerComp, VirtualCameraComp,
 };
 use engine_curve::{ControlPoint, CurveKind, Easing, Spline3D, SplineComp};
 use engine_ecs::components::{DirectionalLightComp, Transform};
@@ -244,7 +244,6 @@ fn cinematics_e2e_vcam_blend_spring_arm_nested_sequencer_and_offline_trailer_she
                     soft_zone: [0.25, 0.25],
                     damping: 14.0,
                 },
-                spring_arm: Some(SpringArmConfig::default()),
                 blend_in: CameraBlendDef {
                     duration: 0.5,
                     easing: Easing::EaseInOut,
@@ -282,7 +281,6 @@ fn cinematics_e2e_vcam_blend_spring_arm_nested_sequencer_and_offline_trailer_she
                     soft_zone: [0.15, 0.15],
                     damping: 18.0,
                 },
-                spring_arm: None,
                 blend_in: CameraBlendDef {
                     duration: 0.75,
                     easing: Easing::EaseInOut,
@@ -316,13 +314,6 @@ fn cinematics_e2e_vcam_blend_spring_arm_nested_sequencer_and_offline_trailer_she
                     soft_zone: [0.2, 0.2],
                     damping: 20.0,
                 },
-                spring_arm: Some(SpringArmConfig {
-                    enabled: true,
-                    probe_radius: 0.25,
-                    min_dist: 0.8,
-                    pull_in_speed: 45.0,
-                    return_speed: 8.0,
-                }),
                 ..Default::default()
             },
         ),
@@ -418,7 +409,7 @@ fn cinematics_e2e_vcam_blend_spring_arm_nested_sequencer_and_offline_trailer_she
         )
         .expect("engine.seq_stop");
 
-    // 4. Verify live SpringArm obstacle avoidance via `engine.cam_set_active` on `VCam_SpringArmProbe`!
+    // 4. Verify live virtual camera switching via `engine.cam_set_active`!
     let sa_res = host
         .handle_rpc(
             &gpu.device,
@@ -427,14 +418,9 @@ fn cinematics_e2e_vcam_blend_spring_arm_nested_sequencer_and_offline_trailer_she
             json!({ "entity": vcam_occluded.0 }),
         )
         .expect("engine.cam_set_active occluded");
-    assert_eq!(
-        sa_res["pose"]["spring_arm_clipped"].as_bool(),
-        Some(true),
-        "SpringArm behind SpringArmWall must clip cleanly: {sa_res}"
-    );
     assert!(
-        sa_res["pose"]["spring_arm_distance"].as_f64().unwrap() < 4.5,
-        "SpringArm must pull camera in front of wall: {sa_res}"
+        sa_res["pose"]["eye"].is_array(),
+        "cam_set_active must return resolved pose: {sa_res}"
     );
 
     // 5. Run full headless offline trailer exporter (`render_sequence_offline`):
@@ -816,5 +802,242 @@ return {
         );
     }
     host2.stop_play();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn third_person_orbit_external_vcam_late_frame_sphere_cast_and_stop_restore() {
+    use engine_ecs::components::{ScriptComp, ScriptValue};
+    use std::collections::BTreeMap;
+
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping third_person_orbit E2E test: no headless WebGPU adapter available");
+        return;
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splax_req06_tp_cam_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("scenes")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("scripts/camera")).unwrap();
+
+    let repo_script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/camera/third_person_orbit.luau");
+    let script_src = std::fs::read_to_string(&repo_script)
+        .expect("scripts/camera/third_person_orbit.luau must exist");
+    std::fs::write(tmp_dir.join("scripts/camera/third_person_orbit.luau"), script_src).unwrap();
+
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let mut world = GameWorld::new(SceneMeta::default());
+    let player_id = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "Player".into(),
+            tags: vec!["player".into()],
+            transform: Transform {
+                pos: [0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.4 },
+                op: CsgOp::Union,
+                res_override: Some(0.15),
+                ..ProceduralSdfComp::default()
+            },
+        ),
+    );
+    // Child attachment part of Player's subtree — must be ignored by `ignore_subtrees`
+    let _backpack_id = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "PlayerBackpack".into(),
+            parent: Some(player_id),
+            transform: Transform {
+                pos: [0.0, 1.0, 0.5],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Box {
+                    half_extents: [0.25, 0.25, 0.25],
+                },
+                op: CsgOp::Union,
+                res_override: Some(0.15),
+                ..ProceduralSdfComp::default()
+            },
+        ),
+    );
+    // Foliage tagged `camera_ignore` between Player and StoneWall — must be ignored by `ignore_tags`
+    let _foliage_id = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "Foliage".into(),
+            tags: vec!["camera_ignore".into(), "foliage".into()],
+            transform: Transform {
+                pos: [0.0, 1.2, 1.5],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.45 },
+                op: CsgOp::Union,
+                res_override: Some(0.15),
+                ..ProceduralSdfComp::default()
+            },
+        ),
+    );
+    // Solid StoneWall behind Player at Z = 3.5 (front face Z = 3.0) to trigger logic-layer SpringArm pull-in
+    let _wall_id = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "StoneWall".into(),
+            transform: Transform {
+                pos: [0.0, 2.0, 3.5],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Box {
+                    half_extents: [4.0, 3.0, 0.5],
+                },
+                op: CsgOp::Union,
+                res_override: Some(0.15),
+                ..ProceduralSdfComp::default()
+            },
+        ),
+    );
+
+    let mut params = BTreeMap::new();
+    params.insert("target_tag".into(), ScriptValue::String("player".into()));
+    params.insert("distance".into(), ScriptValue::Number(6.5));
+    params.insert("pitch_deg".into(), ScriptValue::Number(12.0));
+    params.insert("yaw_deg".into(), ScriptValue::Number(0.0));
+    params.insert("pivot_y".into(), ScriptValue::Number(1.15));
+    params.insert("probe_radius".into(), ScriptValue::Number(0.24));
+    params.insert("pull_in_speed".into(), ScriptValue::Number(80.0));
+    params.insert("debug_draw".into(), ScriptValue::Bool(true));
+
+    let _vcam_id = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "ThirdPersonCam".into(),
+            tags: vec!["camera".into(), "vcam".into()],
+            transform: Transform {
+                pos: [0.0, 3.5, 6.5],
+                rot_deg: [-12.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "virtual_camera",
+            &VirtualCameraComp {
+                priority: 20,
+                body: CameraBodyMode::External,
+                ..Default::default()
+            },
+        )
+        .with_comp(
+            "script",
+            &ScriptComp {
+                script_path: "camera/third_person_orbit.luau".into(),
+                enabled: true,
+                params,
+            },
+        ),
+    );
+    world.rebuild_children_and_transforms();
+
+    SceneDoc::from_world(&world)
+        .save_ron(&tmp_dir.join("scenes/tp_cam.ron"))
+        .unwrap();
+    let mut manifest = ProjectManifest::default();
+    manifest.name = "Req06ThirdPersonCamE2E".into();
+    manifest.startup_scene = "res://scenes/tp_cam.ron".into();
+    manifest.save_ron(&tmp_dir.join("splax.project.ron")).unwrap();
+
+    let proj = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        320,
+        180,
+        proj,
+        None,
+    );
+
+    // 1. Edit-mode read-only preview works without mutating live camera_brain state
+    let edit_cam_before = host.state.camera.clone();
+    assert!(
+        host.evaluate_camera_brain_preview(&host.state.world).is_some(),
+        "Edit-mode preview must resolve External VCam fallback cleanly"
+    );
+    assert!(host.camera_brain.current_pose.is_none());
+
+    // 2. Enter Play, feed locked mouse drag + wheel, tick & flush through full pipeline
+    host.enter_play();
+    host.input.cursor_locked = true;
+    host.input.add_mouse_delta(20.0, 5.0);
+    host.input.mouse_wheel = 0.5;
+    host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 320, 180);
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    // Run a few more ticks so pull-in converges cleanly
+    for _ in 0..5 {
+        host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 320, 180);
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    }
+
+    assert!(
+        host.move_basis_yaw_override.is_some(),
+        "on_frame must publish move_basis_yaw_override for 0-frame-lag KCC"
+    );
+    assert!(
+        !host.external_vcam_poses.is_empty(),
+        "on_late_frame must populate external_vcam_poses"
+    );
+    let pose = host
+        .camera_brain
+        .current_pose
+        .clone()
+        .expect("CameraBrain must resolve External VCam pose");
+    let arm_dist = glam::Vec3::from(pose.eye).distance(glam::Vec3::from(pose.target));
+    assert!(
+        arm_dist > 1.8 && arm_dist < 3.6,
+        "Logic-layer SpringArm via WorldSpatialCache sphere_cast must ignore Player+Backpack+Foliage and pull in front of StoneWall (front face ~3.0m), got arm_dist={arm_dist} eye={:?} target={:?}",
+        pose.eye,
+        pose.target
+    );
+    let telem = host
+        .active_camera_telemetry()
+        .expect("active_camera_telemetry must be populated");
+    assert_eq!(telem.active_vcam_name, "ThirdPersonCam");
+    assert!(
+        host.debug_draw.len() > 0,
+        "debug_draw=true in third_person_orbit.luau must push Camera debug primitives"
+    );
+
+    // 3. Stop Play restores Edit camera & clears all transient Play camera state
+    host.stop_play();
+    assert!(host.external_vcam_poses.is_empty());
+    assert!(host.move_basis_yaw_override.is_none());
+    assert!(host.camera_brain.current_pose.is_none());
+    assert!(host.camera_brain.last_telemetry.is_none());
+    assert_eq!(host.debug_draw.len(), 0);
+    assert!(
+        (host.state.camera.target - edit_cam_before.target).length() < 1e-5,
+        "stop_play must restore Edit camera"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

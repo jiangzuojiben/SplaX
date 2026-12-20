@@ -9570,43 +9570,246 @@ impl ComponentInspector for VirtualCameraInspector {
             ui.label("P#:");
             changed |= ui.add(egui::DragValue::new(&mut vc.player_index).range(0..=3)).changed();
         });
+
+        // Body Mode
+        let body_idx: usize = match vc.body {
+            engine_cinematics::CameraBodyMode::Fixed => 0,
+            engine_cinematics::CameraBodyMode::FollowTarget { .. } => 1,
+            engine_cinematics::CameraBodyMode::DollyOnSpline { .. } => 2,
+            engine_cinematics::CameraBodyMode::External => 3,
+        };
+        let body_labels = ["Fixed", "FollowTarget", "DollyOnSpline", "External (Script)"];
+        let mut next_body = body_idx;
+        egui::ComboBox::from_id_salt(("vcam_body", id.0))
+            .selected_text(body_labels[body_idx])
+            .show_ui(ui, |ui| {
+                for (i, lbl) in body_labels.iter().enumerate() {
+                    ui.selectable_value(&mut next_body, i, *lbl);
+                }
+            });
+        if next_body != body_idx {
+            vc.body = match next_body {
+                1 => engine_cinematics::CameraBodyMode::FollowTarget {
+                    target_entity: 0,
+                    offset: [0.0, 2.8, 5.5],
+                    damping: [8.0, 8.0, 8.0],
+                    world_space_offset: true,
+                },
+                2 => engine_cinematics::CameraBodyMode::DollyOnSpline {
+                    spline_entity: 0,
+                    path_t: 0.0,
+                    auto_dolly_target: None,
+                    damping: 6.0,
+                    apply_spline_bank: false,
+                },
+                3 => engine_cinematics::CameraBodyMode::External,
+                _ => engine_cinematics::CameraBodyMode::Fixed,
+            };
+            changed = true;
+        }
+        match &mut vc.body {
+            engine_cinematics::CameraBodyMode::Fixed => {}
+            engine_cinematics::CameraBodyMode::External => {
+                ui.weak("Pose driven externally via ctx.camera.set_virtual_pose() (Edit ScriptComp params below).");
+            }
+            engine_cinematics::CameraBodyMode::FollowTarget {
+                target_entity,
+                offset,
+                damping,
+                world_space_offset,
+            } => {
+                ui.horizontal(|ui| {
+                    ui.label("Target ID:");
+                    changed |= ui.add(egui::DragValue::new(target_entity)).changed();
+                    changed |= ui.checkbox(world_space_offset, "World Offset").changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Offset:");
+                    for c in offset.iter_mut() {
+                        changed |= ui.add(egui::DragValue::new(c).speed(0.1)).changed();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Damping:");
+                    for c in damping.iter_mut() {
+                        changed |= ui.add(egui::DragValue::new(c).speed(0.2).range(0.0..=60.0)).changed();
+                    }
+                });
+            }
+            engine_cinematics::CameraBodyMode::DollyOnSpline {
+                spline_entity,
+                path_t,
+                auto_dolly_target,
+                damping,
+                apply_spline_bank,
+            } => {
+                ui.horizontal(|ui| {
+                    ui.label("Spline ID:");
+                    changed |= ui.add(egui::DragValue::new(spline_entity)).changed();
+                    ui.label("t:");
+                    changed |= ui.add(egui::DragValue::new(path_t).speed(0.01).range(0.0..=1.0)).changed();
+                });
+                ui.horizontal(|ui| {
+                    let mut auto_on = auto_dolly_target.is_some();
+                    if ui.checkbox(&mut auto_on, "Auto Dolly").changed() {
+                        *auto_dolly_target = if auto_on { Some(0) } else { None };
+                        changed = true;
+                    }
+                    if let Some(tid) = auto_dolly_target {
+                        changed |= ui.add(egui::DragValue::new(tid)).changed();
+                    }
+                    ui.label("Damp:");
+                    changed |= ui.add(egui::DragValue::new(damping).speed(0.2).range(0.0..=60.0)).changed();
+                    changed |= ui.checkbox(apply_spline_bank, "Bank").changed();
+                });
+            }
+        }
+
+        // Aim Mode (not used when External pose supplies both eye & target, but kept editable for fallback)
+        let aim_idx: usize = match vc.aim {
+            engine_cinematics::CameraAimMode::SameAsTransform => 0,
+            engine_cinematics::CameraAimMode::LookAtTarget { .. } => 1,
+        };
+        let aim_labels = ["SameAsTransform", "LookAtTarget"];
+        let mut next_aim = aim_idx;
+        egui::ComboBox::from_id_salt(("vcam_aim", id.0))
+            .selected_text(aim_labels[aim_idx])
+            .show_ui(ui, |ui| {
+                for (i, lbl) in aim_labels.iter().enumerate() {
+                    ui.selectable_value(&mut next_aim, i, *lbl);
+                }
+            });
+        if next_aim != aim_idx {
+            vc.aim = match next_aim {
+                1 => engine_cinematics::CameraAimMode::LookAtTarget {
+                    target_entity: 0,
+                    offset: [0.0, 0.8, 0.0],
+                    dead_zone: [0.08, 0.08],
+                    soft_zone: [0.35, 0.35],
+                    damping: 10.0,
+                },
+                _ => engine_cinematics::CameraAimMode::SameAsTransform,
+            };
+            changed = true;
+        }
+        if let engine_cinematics::CameraAimMode::LookAtTarget {
+            target_entity,
+            offset,
+            dead_zone,
+            soft_zone,
+            damping,
+        } = &mut vc.aim
+        {
+            ui.horizontal(|ui| {
+                ui.label("LookAt ID:");
+                changed |= ui.add(egui::DragValue::new(target_entity)).changed();
+                ui.label("Damp:");
+                changed |= ui.add(egui::DragValue::new(damping).speed(0.2).range(0.0..=60.0)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Aim Off:");
+                for c in offset.iter_mut() {
+                    changed |= ui.add(egui::DragValue::new(c).speed(0.05)).changed();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Dead:");
+                changed |= ui.add(egui::DragValue::new(&mut dead_zone[0]).speed(0.01).range(0.0..=0.9)).changed();
+                changed |= ui.add(egui::DragValue::new(&mut dead_zone[1]).speed(0.01).range(0.0..=0.9)).changed();
+                ui.label("Soft:");
+                changed |= ui.add(egui::DragValue::new(&mut soft_zone[0]).speed(0.01).range(0.01..=1.0)).changed();
+                changed |= ui.add(egui::DragValue::new(&mut soft_zone[1]).speed(0.01).range(0.01..=1.0)).changed();
+            });
+        }
+
+        // Lens
         ui.horizontal(|ui| {
-            ui.label("FOV:");
-            changed |= ui
-                .add(egui::DragValue::new(&mut vc.lens.fov_y_deg).speed(0.5).range(10.0..=140.0))
-                .changed();
+            let mut is_ortho = vc.lens.projection == engine_core::camera::ProjectionMode::Orthographic;
+            if ui.checkbox(&mut is_ortho, "Ortho").changed() {
+                vc.lens.projection = if is_ortho {
+                    engine_core::camera::ProjectionMode::Orthographic
+                } else {
+                    engine_core::camera::ProjectionMode::Perspective
+                };
+                changed = true;
+            }
+            if is_ortho {
+                ui.label("Half-H:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut vc.lens.ortho_half_height).speed(0.1).range(0.25..=100.0))
+                    .changed();
+            } else {
+                ui.label("FOV:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut vc.lens.fov_y_deg).speed(0.5).range(10.0..=140.0))
+                    .changed();
+            }
             ui.label("Roll°:");
             changed |= ui
                 .add(egui::DragValue::new(&mut vc.lens.roll_deg).speed(0.5).range(-180.0..=180.0))
                 .changed();
         });
         ui.horizontal(|ui| {
+            ui.label("Near:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut vc.lens.near).speed(0.02).range(0.01..=50.0))
+                .changed();
+            ui.label("Far:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut vc.lens.far).speed(1.0).range(1.0..=2000.0))
+                .changed();
+            changed |= ui.checkbox(&mut vc.lens.pixel_snap, "Snap").changed();
+        });
+
+        // Blend In & Noise
+        ui.horizontal(|ui| {
             ui.label("Blend(s):");
             changed |= ui
-                .add(egui::DragValue::new(&mut vc.blend_in.duration).speed(0.05).range(0.0..=10.0))
+                .add(egui::DragValue::new(&mut vc.blend_in.duration).speed(0.05).range(0.0..=20.0))
                 .changed();
-            let mut has_sa = vc.spring_arm.is_some();
-            if ui.checkbox(&mut has_sa, "SpringArm").changed() {
-                vc.spring_arm = if has_sa {
-                    Some(engine_cinematics::SpringArmConfig::default())
+            let ease_variants = [
+                (engine_curve::Easing::Step, "Step"),
+                (engine_curve::Easing::Linear, "Linear"),
+                (engine_curve::Easing::EaseIn, "EaseIn"),
+                (engine_curve::Easing::EaseOut, "EaseOut"),
+                (engine_curve::Easing::EaseInOut, "EaseInOut"),
+            ];
+            let cur_lbl = ease_variants
+                .iter()
+                .find(|(e, _)| *e == vc.blend_in.easing)
+                .map(|(_, l)| *l)
+                .unwrap_or("EaseInOut");
+            egui::ComboBox::from_id_salt(("vcam_ease", id.0))
+                .selected_text(cur_lbl)
+                .show_ui(ui, |ui| {
+                    for (ev, lbl) in ease_variants {
+                        if ui.selectable_label(vc.blend_in.easing == ev, lbl).clicked() {
+                            vc.blend_in.easing = ev;
+                            changed = true;
+                        }
+                    }
+                });
+            let mut has_noise = vc.noise.is_some();
+            if ui.checkbox(&mut has_noise, "Noise").changed() {
+                vc.noise = if has_noise {
+                    Some(engine_cinematics::CameraNoiseProfile::default())
                 } else {
                     None
                 };
                 changed = true;
             }
         });
-        if let Some(ref mut sa) = vc.spring_arm {
+        if let Some(ref mut n) = vc.noise {
             ui.horizontal(|ui| {
-                ui.label("Probe R:");
-                changed |= ui
-                    .add(egui::DragValue::new(&mut sa.probe_radius).speed(0.02).range(0.05..=2.0))
-                    .changed();
-                ui.label("Min:");
-                changed |= ui
-                    .add(egui::DragValue::new(&mut sa.min_dist).speed(0.05).range(0.15..=20.0))
-                    .changed();
+                ui.label("Pos:");
+                changed |= ui.add(egui::DragValue::new(&mut n.amplitude_pos).speed(0.01).range(0.0..=2.0)).changed();
+                ui.label("Roll:");
+                changed |= ui.add(egui::DragValue::new(&mut n.amplitude_roll_deg).speed(0.1).range(0.0..=30.0)).changed();
+                ui.label("Hz:");
+                changed |= ui.add(egui::DragValue::new(&mut n.frequency_hz).speed(0.5).range(1.0..=60.0)).changed();
             });
         }
+
         if changed {
             vc.sanitize();
             ComponentEditOut {

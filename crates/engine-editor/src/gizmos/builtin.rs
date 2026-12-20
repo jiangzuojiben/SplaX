@@ -568,7 +568,12 @@ fn draw_virtual_camera(
     } else {
         165
     };
-    let frustum_col = egui::Color32::from_rgba_unmultiplied(92, 224, 255, alpha);
+    let frustum_col = match vc.body {
+        engine_cinematics::CameraBodyMode::External => {
+            egui::Color32::from_rgba_unmultiplied(110, 245, 210, alpha)
+        }
+        _ => egui::Color32::from_rgba_unmultiplied(92, 224, 255, alpha),
+    };
     let depth = 1.25f32;
     let half_h = match vc.lens.projection {
         ProjectionMode::Perspective => (vc.lens.fov_y_deg.to_radians() * 0.5).tan() * depth,
@@ -582,12 +587,47 @@ fn draw_virtual_camera(
         fc + right * half_w - up * half_h,
         fc - right * half_w - up * half_h,
     ];
+    let top_mid = (corners[0] + corners[1]) * 0.5;
+    let tip = top_mid + up * (half_h * 0.35);
+    let chev_l = top_mid - right * (half_w * 0.22);
+    let chev_r = top_mid + right * (half_w * 0.22);
     g.with_style(frustum_col, if selected { 1.9 } else { 1.2 }, |g| {
         for c in corners {
             g.draw_line(origin, c);
         }
         g.draw_line_strip(&corners, true);
+        // Up-direction chevron above top frustum edge so camera roll & orientation are clear
+        g.draw_line(chev_l, tip);
+        g.draw_line(tip, chev_r);
     });
+
+    // Body-mode indicators (FollowTarget tether, DollyOnSpline link, External marker)
+    match &vc.body {
+        engine_cinematics::CameraBodyMode::Fixed => {}
+        engine_cinematics::CameraBodyMode::FollowTarget { target_entity, .. } => {
+            if let Some(tpos) = entity_world_pos(world, EntityId(*target_entity)) {
+                let follow_col = egui::Color32::from_rgba_unmultiplied(255, 195, 85, alpha);
+                g.with_style(follow_col, 1.3, |g| g.draw_line(origin, tpos));
+            }
+        }
+        engine_cinematics::CameraBodyMode::DollyOnSpline { spline_entity, .. } => {
+            if let Some(spos) = entity_world_pos(world, EntityId(*spline_entity)) {
+                let rail_col = egui::Color32::from_rgba_unmultiplied(195, 130, 255, alpha);
+                g.with_style(rail_col, 1.3, |g| g.draw_line(origin, spos));
+            }
+        }
+        engine_cinematics::CameraBodyMode::External => {
+            if let Some(sp) = g.project(origin) {
+                g.painter().text(
+                    sp + egui::vec2(8.0, -14.0),
+                    egui::Align2::LEFT_CENTER,
+                    "EXT",
+                    egui::FontId::monospace(10.0),
+                    frustum_col,
+                );
+            }
+        }
+    }
 
     if let engine_cinematics::CameraAimMode::LookAtTarget {
         target_entity,
@@ -597,13 +637,14 @@ fn draw_virtual_camera(
     {
         if let Some(target_base) = entity_world_pos(world, EntityId(*target_entity)) {
             let target_pt = target_base + Vec3::from(*offset);
-            let arm_col = if vc.spring_arm.as_ref().map(|s| s.enabled).unwrap_or(false) {
-                egui::Color32::from_rgba_unmultiplied(255, 195, 85, alpha)
-            } else {
-                egui::Color32::from_rgba_unmultiplied(120, 240, 175, alpha)
-            };
-            g.with_style(arm_col, 1.3, |g| {
+            let aim_col = egui::Color32::from_rgba_unmultiplied(120, 240, 175, alpha);
+            let cross = 0.16f32;
+            g.with_style(aim_col, 1.3, |g| {
                 g.draw_line(origin, target_pt);
+            });
+            g.with_style(aim_col, 1.2, |g| {
+                g.draw_line(target_pt - Vec3::X * cross, target_pt + Vec3::X * cross);
+                g.draw_line(target_pt - Vec3::Y * cross, target_pt + Vec3::Y * cross);
             });
         }
     }

@@ -429,6 +429,7 @@ pub fn draw_profiler_debug_panel(
                     ("debug.draw.triggers", "Triggers"),
                     ("debug.draw.audio", "Audio"),
                     ("debug.draw.volumes", "Volumes"),
+                    ("debug.draw.camera", "Camera"),
                 ] {
                     let mut v = host.debug_cvars.get_bool(cvar, false);
                     if ui.checkbox(&mut v, label).changed() {

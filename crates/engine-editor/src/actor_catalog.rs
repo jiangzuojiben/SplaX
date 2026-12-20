@@ -1523,7 +1523,7 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
             label: "Virtual Camera Rig",
             category: ActorCategory::CinematicsAndVfx,
             icon: IconKind::Camera,
-            tooltip: "Cinemachine-style VirtualCameraComp with SpringArm & priority blending",
+            tooltip: "Cinemachine-style VirtualCameraComp with priority blending, Dolly & External pose",
             build: |n, _| {
                 EntityBlueprint {
                     name: format!("VCam_{}", n + 1),
@@ -1536,6 +1536,51 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
                     ..Default::default()
                 }
                 .with_comp("virtual_camera", &VirtualCameraComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "third_person_camera",
+            label: "Third-Person Camera Rig",
+            category: ActorCategory::CinematicsAndVfx,
+            icon: IconKind::Camera,
+            tooltip: "External VirtualCameraComp + hot-reloadable Luau third-person orbit controller",
+            build: |n, _| {
+                let mut params = std::collections::BTreeMap::new();
+                params.insert("target_tag".into(), engine_ecs::components::ScriptValue::String("player".into()));
+                params.insert("distance".into(), engine_ecs::components::ScriptValue::Number(6.5));
+                params.insert("min_distance".into(), engine_ecs::components::ScriptValue::Number(2.0));
+                params.insert("max_distance".into(), engine_ecs::components::ScriptValue::Number(14.0));
+                params.insert("pitch_deg".into(), engine_ecs::components::ScriptValue::Number(22.0));
+                params.insert("yaw_deg".into(), engine_ecs::components::ScriptValue::Number(0.0));
+                params.insert("pivot_y".into(), engine_ecs::components::ScriptValue::Number(1.15));
+                params.insert("probe_radius".into(), engine_ecs::components::ScriptValue::Number(0.24));
+                params.insert("debug_draw".into(), engine_ecs::components::ScriptValue::Bool(false));
+                EntityBlueprint {
+                    name: format!("ThirdPersonCam_{}", n + 1),
+                    tags: vec!["camera".into(), "vcam".into(), "third_person".into()],
+                    transform: Transform {
+                        pos: [0.0, 3.5, 6.5],
+                        rot_deg: [-22.0, 0.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "virtual_camera",
+                    &VirtualCameraComp {
+                        priority: 20,
+                        body: engine_cinematics::CameraBodyMode::External,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "script",
+                    &engine_ecs::components::ScriptComp {
+                        script_path: "camera/third_person_orbit.luau".into(),
+                        enabled: true,
+                        params,
+                    },
+                )
             },
         },
         ActorTemplate {
@@ -1679,5 +1724,18 @@ mod tests {
             let bp = (t.build)(1, None);
             assert!(!bp.name.trim().is_empty());
         }
+        let tp = cat
+            .iter()
+            .find(|t| t.id == "third_person_camera")
+            .expect("third_person_camera preset must exist in actor_catalog");
+        let bp = (tp.build)(0, None);
+        let vc: VirtualCameraComp = bp
+            .get_comp("virtual_camera")
+            .expect("third_person_camera must carry VirtualCameraComp");
+        assert_eq!(vc.body, engine_cinematics::CameraBodyMode::External);
+        let sc: engine_ecs::components::ScriptComp = bp
+            .get_comp("script")
+            .expect("third_person_camera must carry ScriptComp");
+        assert_eq!(sc.script_path, "camera/third_person_orbit.luau");
     }
 }

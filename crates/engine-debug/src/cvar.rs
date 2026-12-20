@@ -193,6 +193,7 @@ impl CVarRegistry {
         r.register("debug.draw.triggers", CVarValue::Bool(false), "Auto-draw TriggerVolume wireframes in Studio viewport", archive, None, None);
         r.register("debug.draw.audio", CVarValue::Bool(false), "Auto-draw AudioSource attenuation radii in Studio viewport", archive, None, None);
         r.register("debug.draw.volumes", CVarValue::Bool(false), "Auto-draw VolumeComp bounding boxes in Studio viewport", archive, None, None);
+        r.register("debug.draw.camera", CVarValue::Bool(true), "Show Camera-category 3D DebugDraw primitives in Studio viewport", archive, None, None);
 
         // Simulation / Time / Profiler CVars
         r.register("time.scale", CVarValue::Float(1.0), "Play-mode simulation time scale (0.05..=4.0, cheat)", cheat, Some(0.05), Some(4.0));
