@@ -12,6 +12,10 @@
 const __MRET = Symbol("luau_mret");
 const __HOOK_GEN = Symbol("luau_hook_gen");
 const __VAL_GEN = Symbol("luau_val_gen");
+const __TEMP_PAID = Symbol("luau_temp_paid");
+const __TEMP_PAID_GEN = Symbol("luau_temp_paid_gen");
+const __WRITTEN_KEYS = Symbol("luau_written_keys");
+const __WRITTEN_KEYS_GEN = Symbol("luau_written_keys_gen");
 const __PERSIST_REFS = Symbol("luau_persist_refs");
 const __UPVAL_CELL = Symbol("luau_upval_cell");
 const __SPLAX_ENV = Symbol("luau_closure_env");
@@ -68,7 +72,14 @@ function __tbl(arr, kv, allocFn, hookGen = __activeHookGen) {
       o[k] = v;
     }
   }
-  if (allocFn) allocFn(count * 64);
+  if (allocFn) {
+    const paid = count * 64;
+    allocFn(paid);
+    if (hookGen) {
+      o[__TEMP_PAID_GEN] = hookGen;
+      o[__TEMP_PAID] = paid;
+    }
+  }
   return o;
 }
 function __toSeqArray(val) {
@@ -179,15 +190,15 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, hooks) {
     insert: (t, posOrVal, valOpt) => {
       const n = __len(t);
       const inserted = valOpt === undefined ? posOrVal : valOpt;
+      const pos = valOpt === undefined ? n + 1 : Math.max(1, Math.min(n + 1, Number(posOrVal)));
       if (hooks?.onInsert) {
-        hooks.onInsert(t, inserted);
+        hooks.onInsert(t, inserted, pos, n);
       } else if (allocFn) {
         allocFn(64);
       }
       if (valOpt === undefined) {
         t[n + 1] = posOrVal;
       } else {
-        const pos = Math.max(1, Math.min(n + 1, Number(posOrVal)));
         for (let i = n; i >= pos; i--) t[i + 1] = t[i];
         t[pos] = valOpt;
       }
@@ -200,7 +211,7 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, hooks) {
       const removed = t[pos];
       for (let i = pos; i < n; i++) t[i] = t[i + 1];
       delete t[n];
-      if (hooks?.onRemove) hooks.onRemove(t, removed);
+      if (hooks?.onRemove) hooks.onRemove(t, removed, pos, n);
       return removed;
     },
     concat: (t, sep = "", i = 1, j = __len(t)) => {
@@ -221,9 +232,16 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, hooks) {
     clone: (t) => {
       if (t && typeof t === "object") {
         const keys = Object.keys(t);
-        if (allocFn) allocFn((keys.length + 1) * 64);
+        const paid = (keys.length + 1) * 64;
+        if (allocFn) allocFn(paid);
         const copy = { ...t };
-        if (__activeHookGen) copy[__HOOK_GEN] = __activeHookGen;
+        if (__activeHookGen) {
+          copy[__HOOK_GEN] = __activeHookGen;
+          if (allocFn) {
+            copy[__TEMP_PAID_GEN] = __activeHookGen;
+            copy[__TEMP_PAID] = paid;
+          }
+        }
         return copy;
       }
       return t;
@@ -336,7 +354,7 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, hooks) {
     setmetatable: (t) => t,
     getmetatable: () => undefined,
     require: (name) => moduleLoader(String(name)),
-    Vector3: { new: (x = 0, y = 0, z = 0) => __tbl([x, y, z]) },
+    Vector3: { new: (x = 0, y = 0, z = 0) => __tbl([x, y, z], null, allocFn) },
   };
 }
 
@@ -345,6 +363,13 @@ const LUAU_KEYWORDS = new Set([
   "and", "break", "do", "else", "elseif", "end", "false", "for", "function",
   "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true",
   "until", "while", "continue",
+]);
+const JS_RESERVED_WORDS = new Set([
+  "try", "catch", "finally", "throw", "class", "extends", "super", "this",
+  "new", "delete", "void", "typeof", "instanceof", "switch", "case", "default",
+  "const", "let", "var", "with", "debugger", "export", "import", "yield",
+  "await", "enum", "implements", "interface", "package", "private", "protected",
+  "public", "static", "eval", "arguments", "async", "of",
 ]);
 
 function tokenizeLuau(src) {
@@ -615,9 +640,9 @@ export function compileLuauToJs(source, chunkName = "chunk") {
   }
   function declareVar(name) {
     const sc = curScope();
-    // R6-06: Assign a unique JS identifier whenever a block/loop/function local shadows an
-    // outer (or earlier same-block) binding so `do local bag = bag end` never hits JS TDZ!
-    const jsName = hasVisibleBinding(name) ? fresh(`_${name}`) : name;
+    // R6-06 + R10: Assign a unique `$`-prefixed JS identifier whenever a binding shadows an
+    // outer/earlier binding OR uses a JS reserved word (e.g. `local function try()`)!
+    const jsName = hasVisibleBinding(name) || JS_RESERVED_WORDS.has(name) ? fresh(`_${name}`) : name;
     const binding = {
       name,
       jsName,
@@ -1372,6 +1397,58 @@ export class LuauWebRuntime {
     return true;
   }
 
+  _recordTempPaid(obj, bytes) {
+    if (!obj || typeof obj !== "object" || !this._hookGen || bytes <= 0) return;
+    const prev = obj[__TEMP_PAID_GEN] === this._hookGen ? (obj[__TEMP_PAID] || 0) : 0;
+    obj[__TEMP_PAID_GEN] = this._hookGen;
+    obj[__TEMP_PAID] = prev + bytes;
+  }
+
+  _recordWrittenKey(obj, keyStr) {
+    if (!obj || typeof obj !== "object" || !this._hookGen) return;
+    if (obj[__HOOK_GEN] === this._hookGen) return;
+    let ks = obj[__WRITTEN_KEYS_GEN] === this._hookGen ? obj[__WRITTEN_KEYS] : null;
+    if (!ks) {
+      ks = new Set();
+      obj[__WRITTEN_KEYS_GEN] = this._hookGen;
+      obj[__WRITTEN_KEYS] = ks;
+    }
+    ks.add(keyStr);
+  }
+
+  _deleteWrittenKey(obj, keyStr) {
+    if (!obj || typeof obj !== "object" || !this._hookGen) return;
+    if (obj[__WRITTEN_KEYS_GEN] === this._hookGen && obj[__WRITTEN_KEYS]) {
+      obj[__WRITTEN_KEYS].delete(keyStr);
+    }
+  }
+
+  _shiftWrittenKeys(obj, pos, delta, insertedIsStr = false) {
+    if (!obj || typeof obj !== "object" || !this._hookGen) return;
+    if (obj[__HOOK_GEN] === this._hookGen) return;
+    const hasSet = obj[__WRITTEN_KEYS_GEN] === this._hookGen && obj[__WRITTEN_KEYS];
+    if (!hasSet && !insertedIsStr) return;
+    const next = new Set();
+    if (hasSet) {
+      for (const k of obj[__WRITTEN_KEYS]) {
+        if (/^\d+$/.test(k)) {
+          const idx = Number(k);
+          if (delta > 0 && idx >= pos) next.add(String(idx + delta));
+          else if (delta < 0) {
+            if (idx === pos) continue;
+            if (idx > pos) next.add(String(idx + delta));
+            else next.add(k);
+          } else next.add(k);
+        } else {
+          next.add(k);
+        }
+      }
+    }
+    if (insertedIsStr) next.add(String(pos));
+    obj[__WRITTEN_KEYS_GEN] = this._hookGen;
+    obj[__WRITTEN_KEYS] = next;
+  }
+
   _endBudget(_threw = false) {
     const b = this._budget;
     this._budget = null;
@@ -1385,122 +1462,144 @@ export class LuauWebRuntime {
     return persistDelta;
   }
 
-  _promoteDry(rootVal) {
+  _promoteDryInto(rootVal, state) {
     const b = this._budget;
-    const undoMap = new Map();
-    const usedTempStrings = new Map();
-    let fromTempBytes = 0;
-    let newChargeBytes = 0;
+    const { undoMap, usedTempStrings } = state;
     const accountString = (str, allowTemp) => {
       const sBytes = str.length * 2 + 16;
       if (allowTemp && b && b.tempStrings) {
         const avail = (b.tempStrings.get(str) || 0) - (usedTempStrings.get(str) || 0);
         if (avail > 0) {
           usedTempStrings.set(str, (usedTempStrings.get(str) || 0) + 1);
-          fromTempBytes += sBytes;
+          state.fromTempBytes += sBytes;
           return;
         }
       }
-      newChargeBytes += sBytes;
+      state.newChargeBytes += sBytes;
     };
     const saveUndo = (obj) => {
       if (!undoMap.has(obj)) {
-        undoMap.set(obj, { prevGen: obj[__HOOK_GEN], prevRefs: obj[__PERSIST_REFS] });
+        undoMap.set(obj, {
+          prevGen: obj[__HOOK_GEN],
+          prevRefs: obj[__PERSIST_REFS],
+          prevPaid: obj[__TEMP_PAID],
+          prevPaidGen: obj[__TEMP_PAID_GEN],
+          prevWritten: obj[__WRITTEN_KEYS],
+          prevWrittenGen: obj[__WRITTEN_KEYS_GEN],
+        });
       }
     };
-    if (rootVal !== null && rootVal !== undefined) {
-      if (typeof rootVal === "string") {
-        // R9-02: Only deduct from `b.tempBytes` if this exact string was allocated
-        // into THIS hook's `b.tempStrings` (never deduct revived/literal strings!).
-        accountString(rootVal, true);
-      } else if (typeof rootVal === "object" || typeof rootVal === "function") {
-        const hookGen = this._hookGen;
-        const seen = new WeakSet();
-        const stack = [rootVal];
-        while (stack.length > 0) {
-          const cur = stack.pop();
-          if (cur === null || cur === undefined) continue;
-          const t = typeof cur;
-          if (t === "string") {
-            accountString(cur, false);
-            continue;
-          }
-          if (t === "function") {
-            if (typeof cur[__PERSIST_REFS] === "number" && cur[__PERSIST_REFS] > 0) {
-              saveUndo(cur);
-              cur[__PERSIST_REFS] += 1;
-              continue;
-            }
-            if (seen.has(cur)) continue;
-            seen.add(cur);
-            saveUndo(cur);
-            cur[__PERSIST_REFS] = 1;
-            const cells = cur[__SPLAX_ENV];
-            if (Array.isArray(cells)) {
-              for (let i = 0; i < cells.length; i++) stack.push(cells[i]);
-            }
-            continue;
-          }
-          if (t !== "object") continue;
-          if (cur[__UPVAL_CELL]) {
-            if (typeof cur[__PERSIST_REFS] === "number" && cur[__PERSIST_REFS] > 0) {
-              saveUndo(cur);
-              cur[__PERSIST_REFS] += 1;
-              continue;
-            }
-            if (seen.has(cur)) continue;
-            seen.add(cur);
-            const cellValFresh = cur[__HOOK_GEN] === hookGen || cur[__VAL_GEN] === hookGen;
-            saveUndo(cur);
-            cur[__HOOK_GEN] = 0;
-            cur[__PERSIST_REFS] = 1;
-            const cv = cur.v;
-            if (typeof cv === "string") {
-              // R9-02: A string held inside a revived closure's cell is ONLY eligible
-              // for temp deduction if the cell's value was assigned in THIS hook AND in `b.tempStrings`!
-              accountString(cv, cellValFresh);
-            } else if ((typeof cv === "object" && cv !== null) || typeof cv === "function") {
-              stack.push(cv);
-            }
-            continue;
-          }
-          const isFresh = cur[__HOOK_GEN] === hookGen;
-          if (!isFresh) {
-            if (typeof cur[__PERSIST_REFS] === "number") {
-              if (cur[__PERSIST_REFS] > 0) {
-                saveUndo(cur);
-                cur[__PERSIST_REFS] += 1;
-                continue;
-              }
-              // 0-ref old object being revived! Charge to `newChargeBytes`, NOT `fromTempBytes`!
-            } else {
-              continue;
-            }
-          }
-          if (seen.has(cur)) continue;
-          seen.add(cur);
+    if (rootVal === null || rootVal === undefined) return;
+    if (typeof rootVal === "string") {
+      // R9-02: Only deduct from `b.tempBytes` if this exact string was allocated
+      // into THIS hook's `b.tempStrings` (never deduct revived/literal strings!).
+      accountString(rootVal, true);
+      return;
+    }
+    if (typeof rootVal !== "object" && typeof rootVal !== "function") return;
+    const hookGen = this._hookGen;
+    const seen = new WeakSet();
+    const stack = [rootVal];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur === null || cur === undefined) continue;
+      const t = typeof cur;
+      if (t === "string") {
+        accountString(cur, false);
+        continue;
+      }
+      if (t === "function") {
+        if (typeof cur[__PERSIST_REFS] === "number" && cur[__PERSIST_REFS] > 0) {
           saveUndo(cur);
-          cur[__HOOK_GEN] = 0;
-          cur[__PERSIST_REFS] = 1;
-          const keys = Object.keys(cur);
-          const nodeBytes = 64 + keys.length * 64;
-          if (isFresh) fromTempBytes += nodeBytes;
-          else newChargeBytes += nodeBytes;
-          for (let i = 0; i < keys.length; i++) {
-            const val = cur[keys[i]];
-            if (val !== null && val !== undefined) {
-              const vt = typeof val;
-              if (vt === "string") {
-                accountString(val, isFresh);
-              } else if (vt === "object" || vt === "function") {
-                stack.push(val);
-              }
-            }
+          cur[__PERSIST_REFS] += 1;
+          continue;
+        }
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        saveUndo(cur);
+        cur[__PERSIST_REFS] = 1;
+        const cells = cur[__SPLAX_ENV];
+        if (Array.isArray(cells)) {
+          for (let i = 0; i < cells.length; i++) stack.push(cells[i]);
+        }
+        continue;
+      }
+      if (t !== "object") continue;
+      if (cur[__UPVAL_CELL]) {
+        if (typeof cur[__PERSIST_REFS] === "number" && cur[__PERSIST_REFS] > 0) {
+          saveUndo(cur);
+          cur[__PERSIST_REFS] += 1;
+          continue;
+        }
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        const cellValFresh = cur[__HOOK_GEN] === hookGen || cur[__VAL_GEN] === hookGen;
+        saveUndo(cur);
+        cur[__HOOK_GEN] = 0;
+        cur[__PERSIST_REFS] = 1;
+        const cv = cur.v;
+        if (typeof cv === "string") {
+          // R9-02: A string held inside a revived closure's cell is ONLY eligible
+          // for temp deduction if the cell's value was assigned in THIS hook AND in `b.tempStrings`!
+          accountString(cv, cellValFresh);
+        } else if ((typeof cv === "object" && cv !== null) || typeof cv === "function") {
+          stack.push(cv);
+        }
+        continue;
+      }
+      const isFresh = cur[__HOOK_GEN] === hookGen;
+      if (!isFresh) {
+        if (typeof cur[__PERSIST_REFS] === "number") {
+          if (cur[__PERSIST_REFS] > 0) {
+            saveUndo(cur);
+            cur[__PERSIST_REFS] += 1;
+            continue;
+          }
+          // 0-ref old object being revived!
+        } else {
+          continue;
+        }
+      }
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      // R10-01 + R10-03: Transfer ONLY the exact bytes ACTUALLY paid into THIS hook's
+      // `b.tempBytes` for `cur` (recorded via `[__TEMP_PAID]`), preventing unpaid bridge
+      // tables from wiping unrelated temp tables AND preventing detached-table new slots
+      // from being double-charged on reattach!
+      const paid = cur[__TEMP_PAID_GEN] === hookGen ? (cur[__TEMP_PAID] || 0) : 0;
+      const writtenKeys = !isFresh && cur[__WRITTEN_KEYS_GEN] === hookGen ? cur[__WRITTEN_KEYS] : null;
+      saveUndo(cur);
+      cur[__HOOK_GEN] = 0;
+      cur[__PERSIST_REFS] = 1;
+      cur[__TEMP_PAID] = 0;
+      cur[__TEMP_PAID_GEN] = 0;
+      cur[__WRITTEN_KEYS] = undefined;
+      cur[__WRITTEN_KEYS_GEN] = 0;
+      const keys = Object.keys(cur);
+      const nodeBytes = 64 + keys.length * 64;
+      const fromTempNode = Math.min(nodeBytes, paid);
+      state.fromTempBytes += fromTempNode;
+      state.newChargeBytes += nodeBytes - fromTempNode;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const val = cur[k];
+        if (val !== null && val !== undefined) {
+          const vt = typeof val;
+          if (vt === "string") {
+            const allowStrTemp = isFresh || (writtenKeys !== null && writtenKeys.has(k));
+            accountString(val, allowStrTemp);
+          } else if (vt === "object" || vt === "function") {
+            stack.push(val);
           }
         }
       }
     }
-    return { undoMap, usedTempStrings, fromTempBytes, newChargeBytes };
+  }
+
+  _promoteDry(rootVal) {
+    const state = { undoMap: new Map(), usedTempStrings: new Map(), fromTempBytes: 0, newChargeBytes: 0 };
+    this._promoteDryInto(rootVal, state);
+    return state;
   }
 
   _rollbackPromote(undoMap) {
@@ -1509,10 +1608,18 @@ export class LuauWebRuntime {
       else obj[__HOOK_GEN] = prev.prevGen;
       if (prev.prevRefs === undefined) delete obj[__PERSIST_REFS];
       else obj[__PERSIST_REFS] = prev.prevRefs;
+      if (prev.prevPaid === undefined) delete obj[__TEMP_PAID];
+      else obj[__TEMP_PAID] = prev.prevPaid;
+      if (prev.prevPaidGen === undefined) delete obj[__TEMP_PAID_GEN];
+      else obj[__TEMP_PAID_GEN] = prev.prevPaidGen;
+      if (prev.prevWritten === undefined) delete obj[__WRITTEN_KEYS];
+      else obj[__WRITTEN_KEYS] = prev.prevWritten;
+      if (prev.prevWrittenGen === undefined) delete obj[__WRITTEN_KEYS_GEN];
+      else obj[__WRITTEN_KEYS_GEN] = prev.prevWrittenGen;
     }
   }
 
-  _estimateLocalCycleCredit(rootObj, simRefs) {
+  _estimateLocalCycleCredit(rootObj, simRefs, replacedEdge = null) {
     const getRef = (x) => (simRefs.has(x) ? simRefs.get(x) : x[__PERSIST_REFS]);
     const sub = new Map();
     const queued = new Set([rootObj]);
@@ -1522,7 +1629,8 @@ export class LuauWebRuntime {
       if (sub.has(cur)) continue;
       if (sub.size >= 256) return { freed: 0, collected: false };
       const r = getRef(cur);
-      if (typeof r !== "number" || r <= 0) return { freed: 0, collected: false };
+      const isHostRoot = typeof r !== "number";
+      if (!isHostRoot && r <= 0) return { freed: 0, collected: false };
       const edges = [];
       if (typeof cur === "function") {
         const cells = cur[__SPLAX_ENV];
@@ -1533,16 +1641,24 @@ export class LuauWebRuntime {
           }
         }
       } else if (cur[__UPVAL_CELL]) {
-        const v = cur.v;
-        if ((typeof v === "object" && v !== null) || typeof v === "function") edges.push(v);
+        // R10-04: Omit the specific about-to-be-replaced upvalue cell edge during pre-commit estimation!
+        if (!(replacedEdge && replacedEdge.kind === "cell" && cur === replacedEdge.cell)) {
+          const v = cur.v;
+          if ((typeof v === "object" && v !== null) || typeof v === "function") edges.push(v);
+        }
       } else {
+        // R10-04: Omit ONLY the specific about-to-be-replaced property edge (`slot["side"]`),
+        // keeping all parallel alias keys and new-graph refcount bumps intact!
+        const skipKey = replacedEdge && replacedEdge.kind === "prop" && cur === replacedEdge.obj ? replacedEdge.key : null;
         const keys = Object.keys(cur);
         for (let i = 0; i < keys.length; i++) {
-          const v = cur[keys[i]];
+          const k = keys[i];
+          if (k === skipKey) continue;
+          const v = cur[k];
           if ((typeof v === "object" && v !== null) || typeof v === "function") edges.push(v);
         }
       }
-      sub.set(cur, { rem: r, edges });
+      sub.set(cur, { rem: isHostRoot ? Infinity : r, edges });
       for (let i = 0; i < edges.length; i++) {
         const dst = edges[i];
         if (!sub.has(dst) && !queued.has(dst)) {
@@ -1554,7 +1670,7 @@ export class LuauWebRuntime {
     for (const entry of sub.values()) {
       for (let i = 0; i < entry.edges.length; i++) {
         const target = sub.get(entry.edges[i]);
-        if (target) target.rem -= 1;
+        if (target && Number.isFinite(target.rem)) target.rem -= 1;
       }
     }
     const live = new Set();
@@ -1602,7 +1718,7 @@ export class LuauWebRuntime {
     return { freed, collected: true };
   }
 
-  _estimateDetachCredit(oldVal) {
+  _estimateDetachCredit(oldVal, replacedEdge = null) {
     if (oldVal === null || oldVal === undefined) return { freed: 0, mayShrink: false };
     if (typeof oldVal === "string") return { freed: oldVal.length * 2 + 16, mayShrink: false };
     if (typeof oldVal !== "object" && typeof oldVal !== "function") return { freed: 0, mayShrink: false };
@@ -1615,7 +1731,7 @@ export class LuauWebRuntime {
     const nextRootRef = initRef - 1;
     simRefs.set(oldVal, nextRootRef);
     if (nextRootRef > 0) {
-      const cyc = this._estimateLocalCycleCredit(oldVal, simRefs);
+      const cyc = this._estimateLocalCycleCredit(oldVal, simRefs, replacedEdge);
       if (cyc.collected) freed += cyc.freed;
       else mayShrink = true;
       return { freed, mayShrink };
@@ -1632,7 +1748,7 @@ export class LuauWebRuntime {
           simRefs.set(v, nr);
           if (nr === 0) stack.push(v);
           else {
-            const cyc = this._estimateLocalCycleCredit(v, simRefs);
+            const cyc = this._estimateLocalCycleCredit(v, simRefs, replacedEdge);
             if (cyc.collected) freed += cyc.freed;
             else mayShrink = true;
           }
@@ -1667,13 +1783,33 @@ export class LuauWebRuntime {
     return { freed, mayShrink };
   }
 
-  // R9-01 + R9-02 + R9-03: Two-phase atomic persistent graph transaction:
+  _commitDryBudget(dry, extraSlotBytes) {
+    const b = this._budget;
+    if (b) {
+      const tempDeduct = Math.min(b.tempBytes, dry.fromTempBytes);
+      if (tempDeduct > 0) b.tempBytes -= tempDeduct;
+      const totalPersistAdd = extraSlotBytes + dry.fromTempBytes + dry.newChargeBytes;
+      if (totalPersistAdd > 0) b.persistBytes += totalPersistAdd;
+      if (b.tempStrings && dry.usedTempStrings.size > 0) {
+        for (const [s, count] of dry.usedTempStrings.entries()) {
+          const rem = (b.tempStrings.get(s) || 0) - count;
+          if (rem > 0) b.tempStrings.set(s, rem);
+          else b.tempStrings.delete(s);
+        }
+      }
+    } else {
+      const totalPersistAdd = extraSlotBytes + dry.fromTempBytes + dry.newChargeBytes;
+      if (totalPersistAdd > 0) this.liveHeapBytes += totalPersistAdd;
+    }
+  }
+
+  // R9-01/02/03 + R10-01/03/04: Two-phase atomic persistent graph transaction:
   // 1) Dry-run promote `newVal` (reversibly bumping shared refcounts for R7-02 overlap safety).
-  // 2) If gross delta would exceed budget, compute read-only reclaimable bytes from `oldVal` (R9-03 net delta).
+  // 2) If gross delta would exceed budget, compute edge-aware read-only reclaimable bytes from `oldVal`.
   // 3) If still over budget (after optional bounded reconcile on pre-write roots), roll back ALL
   //    metadata changes and throw BEFORE mutating any JS root/cell/field (R9-01 atomicity!).
   // 4) Otherwise commit the write, update counters/tempStrings, and detach `oldVal`.
-  _transactPersistWrite(oldVal, newVal, extraSlotBytes, commitWriteFn) {
+  _transactPersistWrite(oldVal, newVal, extraSlotBytes, commitWriteFn, replacedEdge = null) {
     const b = this._budget;
     const limit = b ? b.memoryLimitBytes : this.memoryLimitBytes;
     const oldHeap = __isHeapVal(oldVal);
@@ -1688,7 +1824,7 @@ export class LuauWebRuntime {
     let simMayShrink = false;
     if (grossDelta > 0 && currentMem + grossDelta > limit) {
       if (oldHeap) {
-        const est = this._estimateDetachCredit(oldVal);
+        const est = this._estimateDetachCredit(oldVal, replacedEdge);
         netDelta = grossDelta - est.freed;
         simMayShrink = est.mayShrink;
       }
@@ -1715,24 +1851,50 @@ export class LuauWebRuntime {
     // Budget approved — commit write & accounting atomically!
     if (commitWriteFn) commitWriteFn();
     this._hookMutated = true;
-    if (b) {
-      if (tempDeduct > 0) b.tempBytes -= tempDeduct;
-      const totalPersistAdd = extraSlotBytes + dry.fromTempBytes + dry.newChargeBytes;
-      if (totalPersistAdd > 0) b.persistBytes += totalPersistAdd;
-      if (b.tempStrings && dry.usedTempStrings.size > 0) {
-        for (const [s, count] of dry.usedTempStrings.entries()) {
-          const rem = (b.tempStrings.get(s) || 0) - count;
-          if (rem > 0) b.tempStrings.set(s, rem);
-          else b.tempStrings.delete(s);
-        }
-      }
-    } else {
-      const totalPersistAdd = extraSlotBytes + dry.fromTempBytes + dry.newChargeBytes;
-      if (totalPersistAdd > 0) this.liveHeapBytes += totalPersistAdd;
-    }
+    this._commitDryBudget(dry, extraSlotBytes);
     if (oldHeap) {
       this._detachPersist(oldVal);
     }
+  }
+
+  // R10-02: Atomic multi-root batch promotion for module registration so a failure on ANY
+  // root rolls back ALL refcount increments made by earlier roots in the same module!
+  _transactPersistBatch(roots, commitWriteFn) {
+    const b = this._budget;
+    const limit = b ? b.memoryLimitBytes : this.memoryLimitBytes;
+    const dry = { undoMap: new Map(), usedTempStrings: new Map(), fromTempBytes: 0, newChargeBytes: 0 };
+    for (let i = 0; i < roots.length; i++) {
+      if (__isHeapVal(roots[i])) {
+        this._promoteDryInto(roots[i], dry);
+      }
+    }
+    const tempDeduct = b ? Math.min(b.tempBytes, dry.fromTempBytes) : 0;
+    const grossDelta = dry.newChargeBytes + (dry.fromTempBytes - tempDeduct);
+    const currentMem = b ? b.baseMem + b.persistBytes + b.tempBytes : this.liveHeapBytes;
+    if (grossDelta > 0 && currentMem + grossDelta > limit) {
+      let projected = currentMem + grossDelta;
+      if (projected > limit && b && !b.reconciled) {
+        const canReconcile = (this._heapMayShrink || this._stepPendingDelta > 0) && this._stepReconciles < 4;
+        if (b.tempBytes + grossDelta <= limit && canReconcile) {
+          b.reconciled = true;
+          this._stepReconciles += 1;
+          const exactLive = this._measureReachableHeap(limit + 1);
+          this.liveHeapBytes = exactLive;
+          this._stepPendingDelta = 0;
+          this._heapMayShrink = false;
+          b.baseMem = exactLive;
+          b.persistBytes = 0;
+          projected = b.baseMem + b.persistBytes + b.tempBytes + grossDelta;
+        }
+      }
+      if (projected > limit) {
+        this._rollbackPromote(dry.undoMap);
+        throw new Error(`Luau memory budget exceeded (${limit} bytes)`);
+      }
+    }
+    if (commitWriteFn) commitWriteFn();
+    this._hookMutated = true;
+    this._commitDryBudget(dry, 0);
   }
 
   _promoteToPersist(rootVal) {
@@ -1751,7 +1913,9 @@ export class LuauWebRuntime {
       const cur = queue.pop();
       if (sub.has(cur)) continue;
       if (sub.size >= 256) return false;
-      if (typeof cur[__PERSIST_REFS] !== "number" || cur[__PERSIST_REFS] <= 0) {
+      const r = cur[__PERSIST_REFS];
+      const isHostRoot = typeof r !== "number";
+      if (!isHostRoot && r <= 0) {
         return false;
       }
       const edges = [];
@@ -1773,7 +1937,7 @@ export class LuauWebRuntime {
           if ((typeof v === "object" && v !== null) || typeof v === "function") edges.push(v);
         }
       }
-      sub.set(cur, { rem: cur[__PERSIST_REFS], edges });
+      sub.set(cur, { rem: isHostRoot ? Infinity : r, edges });
       for (let i = 0; i < edges.length; i++) {
         const dst = edges[i];
         if (!sub.has(dst) && !queued.has(dst)) {
@@ -1786,7 +1950,7 @@ export class LuauWebRuntime {
     for (const entry of sub.values()) {
       for (let i = 0; i < entry.edges.length; i++) {
         const target = sub.get(entry.edges[i]);
-        if (target) target.rem -= 1;
+        if (target && Number.isFinite(target.rem)) target.rem -= 1;
       }
     }
     // Mark all nodes with remaining external refs (`rem > 0`) and anything reachable from them as live!
@@ -2055,21 +2219,25 @@ export class LuauWebRuntime {
       const allocTempFn = (bytes) => this._allocBudget(bytes, false);
       const tableHooks = {
         onAllocString: (s) => this._allocTempString(s),
-        onInsert: (t, insertedVal) => {
+        onInsert: (t, insertedVal, pos = 1) => {
           const isPersist = this._isPersistentTable(t);
           if (!isPersist) {
             this._allocBudget(64, false);
+            this._recordTempPaid(t, 64);
+            this._shiftWrittenKeys(t, pos, +1, typeof insertedVal === "string");
             return;
           }
           this._transactPersistWrite(undefined, insertedVal, 64, null);
         },
-        onRemove: (t, removedVal) => {
+        onRemove: (t, removedVal, pos = 1) => {
           if (this._isPersistentTable(t)) {
             this._creditPrimitiveSlotFreed();
             if (__isHeapVal(removedVal)) {
               this._hookMutated = true;
               this._detachPersist(removedVal);
             }
+          } else {
+            this._shiftWrittenKeys(t, pos, -1, false);
           }
         },
         onClear: (t, deletedCount, deletedVals) => {
@@ -2087,6 +2255,9 @@ export class LuauWebRuntime {
                 }
               }
             }
+          } else if (t && typeof t === "object") {
+            t[__WRITTEN_KEYS] = undefined;
+            t[__WRITTEN_KEYS_GEN] = 0;
           }
         },
       };
@@ -2113,9 +2284,15 @@ export class LuauWebRuntime {
           cell.v = newVal;
           return;
         }
-        this._transactPersistWrite(oldVal, newVal, 0, () => {
-          cell.v = newVal;
-        });
+        this._transactPersistWrite(
+          oldVal,
+          newVal,
+          0,
+          () => {
+            cell.v = newVal;
+          },
+          { kind: "cell", cell },
+        );
       };
       const env = __makeStdlib(logs, () => sourceTag.value, (reqName) => {
         const norm = reqName.replace(/^@game\//, "").replace(/\.luau$/, "");
@@ -2145,14 +2322,22 @@ export class LuauWebRuntime {
               this._hookMutated = true;
               this._detachPersist(prevVal);
             }
+          } else {
+            this._deleteWrittenKey(obj, String(key));
           }
           return;
         }
         if (!isPersist) {
           if (!hadKey) {
             this._allocBudget(64, false);
+            this._recordTempPaid(obj, 64);
           }
           obj[key] = val;
+          if (typeof val === "string") {
+            this._recordWrittenKey(obj, String(key));
+          } else {
+            this._deleteWrittenKey(obj, String(key));
+          }
           return;
         }
         const prevVal = hadKey ? obj[key] : undefined;
@@ -2172,24 +2357,28 @@ export class LuauWebRuntime {
           obj[key] = val;
           return;
         }
-        this._transactPersistWrite(prevVal, val, 0, () => {
-          obj[key] = val;
-        });
+        this._transactPersistWrite(
+          prevVal,
+          val,
+          0,
+          () => {
+            obj[key] = val;
+          },
+          { kind: "prop", obj, key: String(key) },
+        );
       };
       const concatFn = (a, b) => this._allocTempString(String(__first(a)) + String(__first(b)));
       const exported = fn(env, __mret, __first, __unpackMret, __truthy, __len, allocTbl, tickFn, enterFn, exitFn, setFn, concatFn, regRootFn, __bindEnv, rebindFn, __cell, setCellFn) || {};
-      this._promoteToPersist(exported);
+      const rootsToPromote = [exported];
       for (let i = 0; i < rootGetters.length; i++) {
-        let rootVal;
         try {
-          rootVal = rootGetters[i]();
-        } catch (_) {
-          continue;
-        }
-        this._promoteToPersist(rootVal);
+          rootsToPromote.push(rootGetters[i]());
+        } catch (_) {}
       }
-      this.loadedModules.set(name, exported);
-      this.moduleRoots.set(name, rootGetters);
+      this._transactPersistBatch(rootsToPromote, () => {
+        this.loadedModules.set(name, exported);
+        this.moduleRoots.set(name, rootGetters);
+      });
       return exported;
     } catch (err) {
       logs.push({ level: "error", source: name, message: `Luau web compile/load error: ${err?.message || err}` });
@@ -2504,7 +2693,7 @@ export class LuauWebRuntime {
         ["rumble", scaledRumble],
         ["gameplay_cue", r.gameplay_cue ?? undefined],
         ["has_contact_mark", Boolean(r.contact_mark)],
-        ["custom_params", r.custom_params ? { ...r.custom_params } : undefined],
+        ["custom_params", r.custom_params ? __tbl([], Object.entries(r.custom_params)) : undefined],
         ["tags", Array.isArray(r.tags) ? __tbl(r.tags) : undefined],
       ]);
     };
@@ -3052,10 +3241,11 @@ export class LuauWebRuntime {
             entity: entOpt !== undefined && entOpt !== null ? Number(entOpt) : null,
             fov_deg: Number(fovDeg),
           }),
-        get_basis_xz: () => ({
-          forward: __tbl(snap.camera_forward_xz || [0, -1]),
-          right: __tbl(snap.camera_right_xz || [1, 0]),
-        }),
+        get_basis_xz: () =>
+          __tbl([], [
+            ["forward", __tbl(snap.camera_forward_xz || [0, -1])],
+            ["right", __tbl(snap.camera_right_xz || [1, 0])],
+          ]),
         shake: (amplitude, duration, frequency) =>
           commands.push({
             op: "camera_shake",
@@ -3175,12 +3365,12 @@ export class LuauWebRuntime {
         return __tbl(v.map((el) => jsToLuaValue(el)));
       }
       if (typeof v === "object") {
-        const out = {};
+        const kv = [];
         for (const [k, val] of Object.entries(v)) {
           const conv = jsToLuaValue(val);
-          if (conv !== undefined) out[k] = conv;
+          if (conv !== undefined) kv.push([k, conv]);
         }
-        return out;
+        return __tbl([], kv);
       }
       return v;
     };

@@ -1254,6 +1254,168 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
   const a3 = JSON.parse(rtAtom.stepJson(reqAtom));
   assert.deepEqual(a3.logs.map((l) => l.message), ['cleared']);
   assert.ok(rtAtom._measureReachableHeap(10 * 1024 * 1024) < 2048);
+
+  // R10-01: Unpaid bridge tables (ctx.input.mouse_pos, ctx.camera.get_basis_xz) and Vector3.new
+  // MUST NEVER deduct unrelated `tempBytes` (table literal, Vector3.new, mouse_pos, get_basis_xz all reject!)
+  for (const [label, expr] of [
+    ['table', '{1, 2, 3}'],
+    ['vector', 'Vector3.new(1, 2, 3)'],
+    ['mouse', 'ctx.input.mouse_pos()'],
+    ['basis', 'ctx.camera.get_basis_xz()'],
+  ]) {
+    const rtVec = new LuauWebRuntime();
+    rtVec.registerModule(`r10_vec_${label}`, [
+      'local bag = {}',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  if not self.init then',
+      '    self.init = true',
+      '  else',
+      '    local v = {}',
+      '    for i = 1, 500 do v[i] = i end',
+      `    for i = 1, 150 do bag[i] = ${expr} end`,
+      '    ctx.log("leaked=" .. tostring(#v) .. ":" .. tostring(#bag))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'));
+    const reqVec = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0,
+      entities: [{ id: 1, active: true, script_path: `r10_vec_${label}` }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    assert.equal(JSON.parse(rtVec.stepJson(reqVec)).logs.length, 0);
+    const v2 = JSON.parse(rtVec.stepJson(reqVec));
+    assert.ok(
+      v2.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')),
+      `R10-01 ${label}: must NOT deduct unrelated tempBytes! logs=${JSON.stringify(v2.logs)}`,
+    );
+  }
+
+  // R10-02: Failed multi-root module load MUST roll back ALL earlier root refcounts so owner's net swap succeeds!
+  const rtMod = new LuauWebRuntime();
+  rtMod.registerModule('owner', [
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  if not M.data then',
+    '    M.data = {}',
+    '    for i = 1, 900 do M.data[i] = i end',
+    '  elseif self.swap then',
+    `    M.data = "${'y'.repeat(5000)}"`,
+    '    ctx.log("swapped=" .. tostring(#M.data))',
+    '  else',
+    '    self.swap = true',
+    '  end',
+    'end',
+    'return M',
+  ].join('\n'));
+  rtMod.registerModule('bad_mod', `local copy = require("owner").data\nlocal oversized = "${'x'.repeat(5000)}"\nreturn {}`);
+  const modStep = (withBad) => JSON.parse(rtMod.stepJson(JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0,
+    entities: withBad
+      ? [{ id: 1, active: true, script_path: 'owner' }, { id: 2, active: true, script_path: 'bad_mod' }]
+      : [{ id: 1, active: true, script_path: 'owner' }],
+    extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+  })));
+  assert.equal(modStep(false).logs.length, 0);
+  const badStep = modStep(true);
+  assert.ok(badStep.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')));
+  assert.equal(rtMod.loadedModules.has('bad_mod'), false);
+  const ownerStep = modStep(false);
+  assert.deepEqual(ownerStep.logs.map((l) => l.message), ['swapped=5000'], `R10-02: leaked refcount blocked owner swap: ${JSON.stringify(ownerStep.logs)}`);
+
+  // R10-03: Detached old table edited with fresh string.rep / 600 numeric keys / 600 table.insert
+  // MUST NOT double-charge paid temp bytes on reattach, while STILL preserving R9-02 against unrelated temp!
+  for (const [label, init, body, expected] of [
+    ['detach_str', 'local bag = {}', 'local t = bag; bag = nil; t.s = string.rep("x", 29000); bag = t; ctx.log("ok=" .. tostring(#bag.s))', 'ok=29000'],
+    ['detach_overwrite', 'local bag = { s = 0 }', 'local t = bag; bag = nil; t.s = string.rep("x", 29000); bag = t; ctx.log("ok=" .. tostring(#bag.s))', 'ok=29000'],
+    ['detach_numeric', 'local bag = {}', 'local t = bag; bag = nil; for i = 1, 600 do t[i] = i end; bag = t; ctx.log("ok=" .. tostring(#bag))', 'ok=600'],
+    ['detach_insert', 'local bag = {}', 'local t = bag; bag = nil; for i = 1, 600 do table.insert(t, i) end; bag = t; ctx.log("ok=" .. tostring(#bag))', 'ok=600'],
+  ]) {
+    const rtDet = new LuauWebRuntime();
+    rtDet.registerModule(`r10_${label}`, [
+      init,
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  if self.phase == nil then self.phase = 1',
+      `  elseif self.phase == 1 then self.phase = 2; ${body}`,
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'));
+    const reqDet = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0,
+      entities: [{ id: 1, active: true, script_path: `r10_${label}` }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    assert.equal(JSON.parse(rtDet.stepJson(reqDet)).logs.length, 0);
+    const d2 = JSON.parse(rtDet.stepJson(reqDet));
+    assert.deepEqual(d2.logs.map((l) => l.message), [expected], `R10-03 ${label} failed: ${JSON.stringify(d2.logs)}`);
+  }
+
+  // R10-04: Replacing a cyclic child with a back-pointer to parent (`slot` or `self`) or mutual cycle
+  // MUST estimate reclaimable bytes accurately while still rejecting external aliases and overlapping writes!
+  for (const [label, init, hold, repl, shouldPass] of [
+    ['loopBack', 'local slot = {}', 'slot.side = {}; slot.side.owner = slot; slot.side.loop = slot.side', 'slot.side = t', true],
+    ['loopSelf', 'local slot = {}', 'slot.side = {}; slot.side.owner = self; slot.side.loop = slot.side', 'slot.side = t', true],
+    ['mutualBack', 'local slot = {}', 'slot.side = {}; slot.side.owner = slot; slot.side.peer = { x = slot.side }', 'slot.side = t', true],
+    ['holdShared', 'local slot = {}; local peer = nil', 'slot.side = {}; slot.side.owner = slot; slot.side.loop = slot.side; peer = slot.side', 'slot.side = t', false],
+    ['overlapCycle', 'local slot = {}', 'slot.side = {}; slot.side.loop = slot.side', 'slot.side = { old = slot.side, rev = t }', false],
+  ]) {
+    const rtNet = new LuauWebRuntime();
+    rtNet.registerModule(`r10_net_${label}`, [
+      'local bag = {}',
+      init,
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  if not self.stage then',
+      '    self.stage = 1',
+      '    for i = 1, 900 do bag[i] = i end',
+      '  elseif self.stage == 1 then',
+      '    self.stage = 2',
+      '    local t = bag; bag = nil',
+      `    ${hold}`,
+      '    for i = 1, 200 do slot.side[i] = i end',
+      `    ${repl}`,
+      '    ctx.log("ok")',
+      '  else',
+      '    ctx.log("len=" .. tostring(#slot.side))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'));
+    const reqNet = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0,
+      entities: [{ id: 1, active: true, script_path: `r10_net_${label}` }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    assert.equal(JSON.parse(rtNet.stepJson(reqNet)).logs.length, 0);
+    const n2 = JSON.parse(rtNet.stepJson(reqNet));
+    const n3 = JSON.parse(rtNet.stepJson(reqNet));
+    if (shouldPass) {
+      assert.deepEqual(n2.logs.map((l) => l.message), ['ok'], `R10-04 ${label} must succeed: ${JSON.stringify(n2.logs)}`);
+      assert.deepEqual(n3.logs.map((l) => l.message), ['len=900']);
+    } else {
+      assert.ok(n2.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')), `R10-04 ${label} must reject`);
+      assert.deepEqual(n3.logs.map((l) => l.message), ['len=200']);
+    }
+  }
+
+  // Bonus JS reserved-word local identifier compatibility (`try`, `class`, `switch`)
+  const rtKw = new LuauWebRuntime();
+  rtKw.registerModule('js_reserved', [
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  local function try() local class = 40; local switch = 2; return class + switch end',
+    '  ctx.log("kw=" .. tostring(try()))',
+    'end',
+    'return M',
+  ].join('\n'));
+  const kwOut = JSON.parse(rtKw.stepJson(JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0,
+    entities: [{ id: 1, active: true, script_path: 'js_reserved' }],
+  })));
+  assert.deepEqual(kwOut.logs.map((l) => l.message), ['kw=42']);
 });
 
 test('H04 + N03 + F05: exact Native signatures and 1-based nested payload arrays for on_event, on_cue, and on_trigger_*', () => {
