@@ -944,6 +944,316 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
   assert.equal(out256.logs.some((l) => l.level === 'error'), false, `R8-03 errors: ${JSON.stringify(out256.logs.filter((l) => l.level === 'error').slice(0, 3))}`);
   assert.equal(out256.logs.filter((l) => l.message.startsWith('c256:')).length, 32, 'R8-03: all 32 entities must complete');
   assert.equal(rt256.heapScanCount - sc256, 1, `R8-03: 256-node cyclic alias must run 1 unified scan, got ${rt256.heapScanCount - sc256}`);
+
+  // R9-01: Rejected over-budget revival MUST roll back atomically across module var, existing self field,
+  // shared upvalue cell, and missing self field — next frame MUST read original value and liveHeap <= 65536!
+  for (const [kind, src, expectedRead] of [
+    ['modvar', [
+      'local bag = {}',
+      'local step_n = 0',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  step_n = step_n + 1',
+      '  if step_n == 1 then',
+      '    for i = 1, 900 do bag[i] = i end',
+      '  elseif step_n == 2 then',
+      '    local t = bag',
+      '    bag = nil',
+      '    self.side = {}',
+      '    for i = 1, 200 do self.side[i] = i end',
+      '    bag = t',
+      '  else',
+      '    ctx.log("read=" .. tostring(bag == nil and "nil" or #bag))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'), 'read=nil'],
+    ['existing_field', [
+      'local step_n = 0',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  step_n = step_n + 1',
+      '  if step_n == 1 then',
+      '    self.x = {}',
+      '    for i = 1, 900 do self.x[i] = i end',
+      '  elseif step_n == 2 then',
+      '    local t = self.x',
+      '    self.x = 1',
+      '    self.side = {}',
+      '    for i = 1, 200 do self.side[i] = i end',
+      '    self.x = t',
+      '  else',
+      '    ctx.log("read=" .. tostring(type(self.x) == "table" and #self.x or self.x))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'), 'read=1'],
+    ['shared_cell', [
+      'local function make_box()',
+      '  local holder = {}',
+      '  local function get() return holder end',
+      '  local function set(v) holder = v end',
+      '  return get, set',
+      'end',
+      'local get, set = make_box()',
+      'local step_n = 0',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  step_n = step_n + 1',
+      '  if step_n == 1 then',
+      '    local h = get()',
+      '    for i = 1, 900 do h[i] = i end',
+      '  elseif step_n == 2 then',
+      '    local t = get()',
+      '    set(nil)',
+      '    self.side = {}',
+      '    for i = 1, 200 do self.side[i] = i end',
+      '    set(t)',
+      '  else',
+      '    local cur = get()',
+      '    ctx.log("read=" .. tostring(cur == nil and "nil" or #cur))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'), 'read=nil'],
+    ['missing_field', [
+      'local bag = {}',
+      'local step_n = 0',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  step_n = step_n + 1',
+      '  if step_n == 1 then',
+      '    for i = 1, 900 do bag[i] = i end',
+      '  elseif step_n == 2 then',
+      '    local t = bag',
+      '    bag = nil',
+      '    self.side = {}',
+      '    for i = 1, 200 do self.side[i] = i end',
+      '    self.fresh_key = t',
+      '  else',
+      '    ctx.log("read=" .. tostring(self.fresh_key == nil and "nil" or #self.fresh_key))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'), 'read=nil'],
+  ]) {
+    const rtRej = new LuauWebRuntime();
+    rtRej.registerModule(`r9_rej_${kind}`, src);
+    const reqRej = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0,
+      entities: [{ id: 1, active: true, script_path: `r9_rej_${kind}` }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    const r1 = JSON.parse(rtRej.stepJson(reqRej));
+    assert.equal(r1.logs.some((l) => l.level === 'error'), false, `R9-01 ${kind} step 1 failed`);
+    const r2 = JSON.parse(rtRej.stepJson(reqRej));
+    assert.ok(
+      r2.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')),
+      `R9-01 ${kind} step 2 must reject over-budget revival`,
+    );
+    const fullHeap = rtRej._measureReachableHeap(10 * 1024 * 1024);
+    assert.ok(fullHeap <= 65536, `R9-01 ${kind}: rejected write must NOT leave over-budget heap (${fullHeap})`);
+    const r3 = JSON.parse(rtRej.stepJson(reqRej));
+    assert.equal(r3.logs.some((l) => l.level === 'error'), false, `R9-01 ${kind} step 3 failed: ${JSON.stringify(r3.logs)}`);
+    assert.ok(
+      r3.logs.some((l) => l.message === expectedRead),
+      `R9-01 ${kind}: step 3 must read original value '${expectedRead}', got ${JSON.stringify(r3.logs)}`,
+    );
+  }
+
+  // R9-02: Reviving old string via closure/cell, standalone closure, direct string, or table field
+  // MUST NOT deduct unrelated `tempBytes` (both orders reject), while fresh string.rep assignment still succeeds!
+  for (const [mode, tempFirst] of [
+    ['closure_in_table', true],
+    ['closure_in_table', false],
+    ['standalone_closure', true],
+    ['direct_string', true],
+    ['field_string', true],
+  ]) {
+    const rtStr = new LuauWebRuntime();
+    let initCode;
+    let bodySetup;
+    let reattachCode;
+    if (mode === 'closure_in_table') {
+      initCode = 'local s = string.rep("a", 29000); bag = { read = function() return s end }';
+      bodySetup = 'local t = bag; bag = nil';
+      reattachCode = 'bag = t';
+    } else if (mode === 'standalone_closure') {
+      initCode = 'local s = string.rep("a", 29000); bag = function() return s end';
+      bodySetup = 'local t = bag; bag = nil';
+      reattachCode = 'bag = t';
+    } else if (mode === 'direct_string') {
+      initCode = 'bag = string.rep("a", 29000)';
+      bodySetup = 'local t = bag; bag = nil';
+      reattachCode = 'bag = t';
+    } else {
+      initCode = 'bag = { s = string.rep("a", 29000) }';
+      bodySetup = 'local t = bag; bag = nil';
+      reattachCode = 'bag = t';
+    }
+    rtStr.registerModule(`r9_str_${mode}_${tempFirst}`, [
+      'local bag = nil',
+      'local step_n = 0',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  step_n = step_n + 1',
+      '  if step_n == 1 then',
+      `    ${initCode}`,
+      '  else',
+      `    ${bodySetup}`,
+      tempFirst
+        ? `    local tmp = {}\n    for i = 1, 100 do tmp[i] = i end\n    ${reattachCode}`
+        : `    ${reattachCode}\n    local tmp = {}\n    for i = 1, 100 do tmp[i] = i end`,
+      '    for i = 101, 160 do tmp[i] = i end',
+      '    ctx.log("leaked=" .. tostring(#tmp))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'));
+    const reqStr = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0,
+      entities: [{ id: 1, active: true, script_path: `r9_str_${mode}_${tempFirst}` }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    const s1 = JSON.parse(rtStr.stepJson(reqStr));
+    assert.equal(s1.logs.some((l) => l.level === 'error'), false, `R9-02 ${mode}(${tempFirst}) step 1 failed: ${JSON.stringify(s1.logs)}`);
+    const s2 = JSON.parse(rtStr.stepJson(reqStr));
+    assert.ok(
+      s2.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded')),
+      `R9-02 ${mode}(tempFirst=${tempFirst}): revived string must NOT wipe unrelated tempBytes! logs=${JSON.stringify(s2.logs)}`,
+    );
+  }
+
+  // R9-03: Direct replacement of 200-item persistent root/field/cell with revived 900-item table
+  // MUST settle on net delta (58192 <= 65536) and succeed identically to `root = nil; root = t`!
+  for (const [kind, src] of [
+    ['swap_modvar', [
+      'local bag = {}',
+      'local step_n = 0',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  step_n = step_n + 1',
+      '  if step_n == 1 then',
+      '    for i = 1, 900 do bag[i] = i end',
+      '  elseif step_n == 2 then',
+      '    local t = bag',
+      '    bag = {}',
+      '    for i = 1, 200 do bag[i] = i end',
+      '    bag = t',
+      '    ctx.log("swapped=" .. tostring(#bag))',
+      '  else',
+      '    ctx.log("next=" .. tostring(#bag))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n')],
+    ['swap_field', [
+      'local step_n = 0',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  step_n = step_n + 1',
+      '  if step_n == 1 then',
+      '    self.x = {}',
+      '    for i = 1, 900 do self.x[i] = i end',
+      '  elseif step_n == 2 then',
+      '    local t = self.x',
+      '    self.x = {}',
+      '    for i = 1, 200 do self.x[i] = i end',
+      '    self.x = t',
+      '    ctx.log("swapped=" .. tostring(#self.x))',
+      '  else',
+      '    ctx.log("next=" .. tostring(#self.x))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n')],
+    ['swap_cell', [
+      'local function make_box()',
+      '  local holder = {}',
+      '  return function() return holder end, function(v) holder = v end',
+      'end',
+      'local get, set = make_box()',
+      'local step_n = 0',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  step_n = step_n + 1',
+      '  if step_n == 1 then',
+      '    local h = get()',
+      '    for i = 1, 900 do h[i] = i end',
+      '  elseif step_n == 2 then',
+      '    local t = get()',
+      '    set({})',
+      '    local cur = get()',
+      '    for i = 1, 200 do cur[i] = i end',
+      '    set(t)',
+      '    ctx.log("swapped=" .. tostring(#get()))',
+      '  else',
+      '    ctx.log("next=" .. tostring(#get()))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n')],
+  ]) {
+    const rtSwap = new LuauWebRuntime();
+    rtSwap.registerModule(`r9_${kind}`, src);
+    const reqSwap = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0,
+      entities: [{ id: 1, active: true, script_path: `r9_${kind}` }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    const w1 = JSON.parse(rtSwap.stepJson(reqSwap));
+    assert.equal(w1.logs.some((l) => l.level === 'error'), false, `R9-03 ${kind} step 1 failed`);
+    const w2 = JSON.parse(rtSwap.stepJson(reqSwap));
+    assert.equal(w2.logs.some((l) => l.level === 'error'), false, `R9-03 ${kind} step 2 must succeed on net delta: ${JSON.stringify(w2.logs)}`);
+    assert.ok(w2.logs.some((l) => l.message === 'swapped=900'), `R9-03 ${kind} step 2 mismatch: ${JSON.stringify(w2.logs)}`);
+    const fullHeap = rtSwap._measureReachableHeap(10 * 1024 * 1024);
+    assert.ok(fullHeap <= 65536, `R9-03 ${kind}: final heap must be <= 65536, got ${fullHeap}`);
+    const w3 = JSON.parse(rtSwap.stepJson(reqSwap));
+    assert.ok(w3.logs.some((l) => l.message === 'next=900'), `R9-03 ${kind} step 3 mismatch: ${JSON.stringify(w3.logs)}`);
+  }
+
+  // R9-01/03 bonus: pcall rollback -> free -> retry, table.insert/ctx.bus.on rollback, and hybrid overlap+revival rollback!
+  const rtAtom = new LuauWebRuntime();
+  rtAtom.registerModule('r9_atom', [
+    'local bag = {}',
+    'local step_n = 0',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  step_n = step_n + 1',
+    '  if step_n == 1 then',
+    '    self.list = {}',
+    '    for i = 1, 900 do bag[i] = i end',
+    '  elseif step_n == 2 then',
+    '    local t = bag',
+    '    bag = nil',
+    '    self.side = {}',
+    '    for i = 1, 200 do self.side[i] = i end',
+    '    local ok1 = pcall(function() table.insert(self.list, t) end)',
+    '    local ok2 = pcall(function() ctx.bus.on("e", function() return #t end) end)',
+    '    local ok3 = pcall(function() self.side = { old = self.side, rev = t } end)',
+    '    self.side = nil',
+    '    bag = t',
+    '    ctx.log("atom=" .. tostring(ok1) .. ":" .. tostring(ok2) .. ":" .. tostring(ok3) .. ":" .. tostring(#self.list) .. ":" .. tostring(#bag))',
+    '  else',
+    '    bag = nil',
+    '    ctx.log("cleared")',
+    '  end',
+    'end',
+    'return M',
+  ].join('\n'));
+  const reqAtom = JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0,
+    entities: [{ id: 1, active: true, script_path: 'r9_atom' }],
+    extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+  });
+  assert.equal(JSON.parse(rtAtom.stepJson(reqAtom)).logs.length, 0);
+  const a2 = JSON.parse(rtAtom.stepJson(reqAtom));
+  assert.deepEqual(a2.logs.map((l) => l.message), ['atom=false:false:false:0:900']);
+  assert.equal(rtAtom.busListeners.length, 0);
+  assert.ok(rtAtom._measureReachableHeap(10 * 1024 * 1024) <= 65536);
+  const a3 = JSON.parse(rtAtom.stepJson(reqAtom));
+  assert.deepEqual(a3.logs.map((l) => l.message), ['cleared']);
+  assert.ok(rtAtom._measureReachableHeap(10 * 1024 * 1024) < 2048);
 });
 
 test('H04 + N03 + F05: exact Native signatures and 1-based nested payload arrays for on_event, on_cue, and on_trigger_*', () => {

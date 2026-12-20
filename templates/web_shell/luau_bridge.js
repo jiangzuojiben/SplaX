@@ -11,12 +11,15 @@
 
 const __MRET = Symbol("luau_mret");
 const __HOOK_GEN = Symbol("luau_hook_gen");
+const __VAL_GEN = Symbol("luau_val_gen");
 const __PERSIST_REFS = Symbol("luau_persist_refs");
 const __UPVAL_CELL = Symbol("luau_upval_cell");
 const __SPLAX_ENV = Symbol("luau_closure_env");
 let __activeHookGen = 0;
 function __cell(v) {
-  return { [__UPVAL_CELL]: true, v };
+  return __activeHookGen
+    ? { [__UPVAL_CELL]: true, [__HOOK_GEN]: __activeHookGen, [__VAL_GEN]: __activeHookGen, v }
+    : { [__UPVAL_CELL]: true, v };
 }
 function __bindEnv(fn, cells) {
   if (typeof fn === "function" && Array.isArray(cells) && cells.length > 0) {
@@ -204,6 +207,7 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, hooks) {
       const parts = [];
       for (let k = i; k <= j; k++) parts.push(String(t[k] ?? ""));
       const res = parts.join(sep);
+      if (hooks?.onAllocString) return hooks.onAllocString(res);
       if (allocFn) allocFn(res.length * 2 + 16);
       return res;
     },
@@ -277,8 +281,10 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, hooks) {
     rep: (s, n) => {
       const count = Math.max(0, n | 0);
       const str = String(s);
-      if (allocFn) allocFn(str.length * count * 2 + 16);
-      return str.repeat(count);
+      const res = str.repeat(count);
+      if (hooks?.onAllocString) return hooks.onAllocString(res);
+      if (allocFn) allocFn(res.length * 2 + 16);
+      return res;
     },
   };
   return {
@@ -734,7 +740,7 @@ export function compileLuauToJs(source, chunkName = "chunk") {
       if (activeFn > 0 && (!binding || binding.ownerFnId !== activeFn)) {
         const oVar = fresh("_o");
         const nVar = fresh("_n");
-        return c`{ const ${oVar} = typeof ${jsId} === "undefined" ? undefined : ${jsId}; const ${nVar} = ${valChunk}; ${jsId} = ${nVar}; __rebind(${oVar}, ${nVar}); }`;
+        return c`{ const ${oVar} = typeof ${jsId} === "undefined" ? undefined : ${jsId}; const ${nVar} = ${valChunk}; __rebind(${oVar}, ${nVar}); ${jsId} = ${nVar}; }`;
       }
       return c`${jsId} = ${valChunk};`;
     };
@@ -1340,12 +1346,30 @@ export class LuauWebRuntime {
       baseMem: this.liveHeapBytes + pendingDelta,
       tempBytes: 0,
       persistBytes: 0,
+      tempStrings: new Map(),
       reconciled: false,
       interruptLimit: this.interruptLimit,
       memoryLimitBytes: this.memoryLimitBytes,
       deadlineMs: now() + this.maxStepMs,
       now,
     };
+  }
+
+  _allocTempString(str) {
+    const s = String(str);
+    this._allocBudget(s.length * 2 + 16, false);
+    const b = this._budget;
+    if (b && b.tempStrings) {
+      b.tempStrings.set(s, (b.tempStrings.get(s) || 0) + 1);
+    }
+    return s;
+  }
+
+  _isPersistentTable(obj) {
+    if (!obj || typeof obj !== "object") return false;
+    if (obj[__HOOK_GEN] === this._hookGen) return false;
+    if (obj[__PERSIST_REFS] === 0) return false;
+    return true;
   }
 
   _endBudget(_threw = false) {
@@ -1361,101 +1385,360 @@ export class LuauWebRuntime {
     return persistDelta;
   }
 
-  _promoteToPersist(rootVal) {
+  _promoteDry(rootVal) {
     const b = this._budget;
-    if (!b || rootVal === null || rootVal === undefined) return;
-    if (typeof rootVal === "string") {
-      const sz = rootVal.length * 2 + 16;
-      const fromTemp = Math.min(b.tempBytes, sz);
-      b.tempBytes -= fromTemp;
-      b.persistBytes += sz;
-      return;
-    }
-    if (typeof rootVal !== "object" && typeof rootVal !== "function") return;
-    const hookGen = this._hookGen;
-    const seen = new WeakSet();
-    const stack = [rootVal];
-    // R8-02: Track bytes promoted from THIS hook's fresh temporaries separately from
-    // old 0-ref objects being revived so reviving an old table NEVER wipes unrelated `b.tempBytes`!
+    const undoMap = new Map();
+    const usedTempStrings = new Map();
     let fromTempBytes = 0;
-    let revivedBytes = 0;
-    while (stack.length > 0) {
-      const cur = stack.pop();
-      if (cur === null || cur === undefined) continue;
-      const t = typeof cur;
-      if (t === "string") {
-        fromTempBytes += cur.length * 2 + 16;
-        continue;
-      }
-      if (t === "function") {
-        if (typeof cur[__PERSIST_REFS] === "number" && cur[__PERSIST_REFS] > 0) {
-          cur[__PERSIST_REFS] += 1;
-          continue;
+    let newChargeBytes = 0;
+    const accountString = (str, allowTemp) => {
+      const sBytes = str.length * 2 + 16;
+      if (allowTemp && b && b.tempStrings) {
+        const avail = (b.tempStrings.get(str) || 0) - (usedTempStrings.get(str) || 0);
+        if (avail > 0) {
+          usedTempStrings.set(str, (usedTempStrings.get(str) || 0) + 1);
+          fromTempBytes += sBytes;
+          return;
         }
-        if (seen.has(cur)) continue;
-        seen.add(cur);
-        cur[__PERSIST_REFS] = 1;
-        const cells = cur[__SPLAX_ENV];
-        if (Array.isArray(cells)) {
-          for (let i = 0; i < cells.length; i++) stack.push(cells[i]);
-        }
-        continue;
       }
-      if (t !== "object") continue;
-      if (cur[__UPVAL_CELL]) {
-        // R8-01: Shared upvalue cell owns 1 ref to its `.v` regardless of how many closures share the cell!
-        if (typeof cur[__PERSIST_REFS] === "number" && cur[__PERSIST_REFS] > 0) {
-          cur[__PERSIST_REFS] += 1;
-          continue;
-        }
-        if (seen.has(cur)) continue;
-        seen.add(cur);
-        cur[__PERSIST_REFS] = 1;
-        stack.push(cur.v);
-        continue;
+      newChargeBytes += sBytes;
+    };
+    const saveUndo = (obj) => {
+      if (!undoMap.has(obj)) {
+        undoMap.set(obj, { prevGen: obj[__HOOK_GEN], prevRefs: obj[__PERSIST_REFS] });
       }
-      const isFresh = cur[__HOOK_GEN] === hookGen;
-      if (!isFresh) {
-        if (typeof cur[__PERSIST_REFS] === "number") {
-          if (cur[__PERSIST_REFS] > 0) {
-            cur[__PERSIST_REFS] += 1;
+    };
+    if (rootVal !== null && rootVal !== undefined) {
+      if (typeof rootVal === "string") {
+        // R9-02: Only deduct from `b.tempBytes` if this exact string was allocated
+        // into THIS hook's `b.tempStrings` (never deduct revived/literal strings!).
+        accountString(rootVal, true);
+      } else if (typeof rootVal === "object" || typeof rootVal === "function") {
+        const hookGen = this._hookGen;
+        const seen = new WeakSet();
+        const stack = [rootVal];
+        while (stack.length > 0) {
+          const cur = stack.pop();
+          if (cur === null || cur === undefined) continue;
+          const t = typeof cur;
+          if (t === "string") {
+            accountString(cur, false);
             continue;
           }
-          // 0-ref old object being revived! Charge to `revivedBytes`, NOT `fromTempBytes`!
-        } else {
-          continue;
-        }
-      }
-      if (seen.has(cur)) continue;
-      seen.add(cur);
-      cur[__HOOK_GEN] = 0;
-      cur[__PERSIST_REFS] = 1;
-      const keys = Object.keys(cur);
-      const nodeBytes = 64 + keys.length * 64;
-      if (isFresh) fromTempBytes += nodeBytes;
-      else revivedBytes += nodeBytes;
-      for (let i = 0; i < keys.length; i++) {
-        const val = cur[keys[i]];
-        if (val !== null && val !== undefined) {
-          const vt = typeof val;
-          if (vt === "string") {
-            const sBytes = val.length * 2 + 16;
-            if (isFresh) fromTempBytes += sBytes;
-            else revivedBytes += sBytes;
-          } else if (vt === "object" || vt === "function") {
-            stack.push(val);
+          if (t === "function") {
+            if (typeof cur[__PERSIST_REFS] === "number" && cur[__PERSIST_REFS] > 0) {
+              saveUndo(cur);
+              cur[__PERSIST_REFS] += 1;
+              continue;
+            }
+            if (seen.has(cur)) continue;
+            seen.add(cur);
+            saveUndo(cur);
+            cur[__PERSIST_REFS] = 1;
+            const cells = cur[__SPLAX_ENV];
+            if (Array.isArray(cells)) {
+              for (let i = 0; i < cells.length; i++) stack.push(cells[i]);
+            }
+            continue;
+          }
+          if (t !== "object") continue;
+          if (cur[__UPVAL_CELL]) {
+            if (typeof cur[__PERSIST_REFS] === "number" && cur[__PERSIST_REFS] > 0) {
+              saveUndo(cur);
+              cur[__PERSIST_REFS] += 1;
+              continue;
+            }
+            if (seen.has(cur)) continue;
+            seen.add(cur);
+            const cellValFresh = cur[__HOOK_GEN] === hookGen || cur[__VAL_GEN] === hookGen;
+            saveUndo(cur);
+            cur[__HOOK_GEN] = 0;
+            cur[__PERSIST_REFS] = 1;
+            const cv = cur.v;
+            if (typeof cv === "string") {
+              // R9-02: A string held inside a revived closure's cell is ONLY eligible
+              // for temp deduction if the cell's value was assigned in THIS hook AND in `b.tempStrings`!
+              accountString(cv, cellValFresh);
+            } else if ((typeof cv === "object" && cv !== null) || typeof cv === "function") {
+              stack.push(cv);
+            }
+            continue;
+          }
+          const isFresh = cur[__HOOK_GEN] === hookGen;
+          if (!isFresh) {
+            if (typeof cur[__PERSIST_REFS] === "number") {
+              if (cur[__PERSIST_REFS] > 0) {
+                saveUndo(cur);
+                cur[__PERSIST_REFS] += 1;
+                continue;
+              }
+              // 0-ref old object being revived! Charge to `newChargeBytes`, NOT `fromTempBytes`!
+            } else {
+              continue;
+            }
+          }
+          if (seen.has(cur)) continue;
+          seen.add(cur);
+          saveUndo(cur);
+          cur[__HOOK_GEN] = 0;
+          cur[__PERSIST_REFS] = 1;
+          const keys = Object.keys(cur);
+          const nodeBytes = 64 + keys.length * 64;
+          if (isFresh) fromTempBytes += nodeBytes;
+          else newChargeBytes += nodeBytes;
+          for (let i = 0; i < keys.length; i++) {
+            const val = cur[keys[i]];
+            if (val !== null && val !== undefined) {
+              const vt = typeof val;
+              if (vt === "string") {
+                accountString(val, isFresh);
+              } else if (vt === "object" || vt === "function") {
+                stack.push(val);
+              }
+            }
           }
         }
       }
     }
-    if (fromTempBytes > 0) {
-      const deduct = Math.min(b.tempBytes, fromTempBytes);
-      b.tempBytes -= deduct;
-      b.persistBytes += fromTempBytes;
+    return { undoMap, usedTempStrings, fromTempBytes, newChargeBytes };
+  }
+
+  _rollbackPromote(undoMap) {
+    for (const [obj, prev] of undoMap.entries()) {
+      if (prev.prevGen === undefined) delete obj[__HOOK_GEN];
+      else obj[__HOOK_GEN] = prev.prevGen;
+      if (prev.prevRefs === undefined) delete obj[__PERSIST_REFS];
+      else obj[__PERSIST_REFS] = prev.prevRefs;
     }
-    if (revivedBytes > 0) {
-      this._allocBudget(revivedBytes, true);
+  }
+
+  _estimateLocalCycleCredit(rootObj, simRefs) {
+    const getRef = (x) => (simRefs.has(x) ? simRefs.get(x) : x[__PERSIST_REFS]);
+    const sub = new Map();
+    const queued = new Set([rootObj]);
+    const queue = [rootObj];
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      if (sub.has(cur)) continue;
+      if (sub.size >= 256) return { freed: 0, collected: false };
+      const r = getRef(cur);
+      if (typeof r !== "number" || r <= 0) return { freed: 0, collected: false };
+      const edges = [];
+      if (typeof cur === "function") {
+        const cells = cur[__SPLAX_ENV];
+        if (Array.isArray(cells)) {
+          for (let i = 0; i < cells.length; i++) {
+            const v = cells[i];
+            if ((typeof v === "object" && v !== null) || typeof v === "function") edges.push(v);
+          }
+        }
+      } else if (cur[__UPVAL_CELL]) {
+        const v = cur.v;
+        if ((typeof v === "object" && v !== null) || typeof v === "function") edges.push(v);
+      } else {
+        const keys = Object.keys(cur);
+        for (let i = 0; i < keys.length; i++) {
+          const v = cur[keys[i]];
+          if ((typeof v === "object" && v !== null) || typeof v === "function") edges.push(v);
+        }
+      }
+      sub.set(cur, { rem: r, edges });
+      for (let i = 0; i < edges.length; i++) {
+        const dst = edges[i];
+        if (!sub.has(dst) && !queued.has(dst)) {
+          queued.add(dst);
+          queue.push(dst);
+        }
+      }
     }
+    for (const entry of sub.values()) {
+      for (let i = 0; i < entry.edges.length; i++) {
+        const target = sub.get(entry.edges[i]);
+        if (target) target.rem -= 1;
+      }
+    }
+    const live = new Set();
+    const liveQueue = [];
+    for (const [node, entry] of sub.entries()) {
+      if (entry.rem > 0) {
+        live.add(node);
+        liveQueue.push(node);
+      }
+    }
+    while (liveQueue.length > 0) {
+      const n = liveQueue.pop();
+      const entry = sub.get(n);
+      for (let i = 0; i < entry.edges.length; i++) {
+        const dst = entry.edges[i];
+        if (sub.has(dst) && !live.has(dst)) {
+          live.add(dst);
+          liveQueue.push(dst);
+        }
+      }
+    }
+    if (live.size === sub.size) return { freed: 0, collected: false };
+    let freed = 0;
+    for (const [node, entry] of sub.entries()) {
+      if (live.has(node)) continue;
+      for (let i = 0; i < entry.edges.length; i++) {
+        const dst = entry.edges[i];
+        if (live.has(dst)) {
+          const dr = getRef(dst);
+          if (typeof dr === "number" && dr > 0) simRefs.set(dst, dr - 1);
+        }
+      }
+      simRefs.set(node, 0);
+      if (typeof node === "object" && !node[__UPVAL_CELL]) {
+        const keys = Object.keys(node);
+        freed += 64 + keys.length * 64;
+        for (let i = 0; i < keys.length; i++) {
+          const v = node[keys[i]];
+          if (typeof v === "string") freed += v.length * 2 + 16;
+        }
+      } else if (typeof node === "object" && node[__UPVAL_CELL]) {
+        if (typeof node.v === "string") freed += node.v.length * 2 + 16;
+      }
+    }
+    return { freed, collected: true };
+  }
+
+  _estimateDetachCredit(oldVal) {
+    if (oldVal === null || oldVal === undefined) return { freed: 0, mayShrink: false };
+    if (typeof oldVal === "string") return { freed: oldVal.length * 2 + 16, mayShrink: false };
+    if (typeof oldVal !== "object" && typeof oldVal !== "function") return { freed: 0, mayShrink: false };
+    const initRef = oldVal[__PERSIST_REFS];
+    if (typeof initRef !== "number" || initRef <= 0) return { freed: 0, mayShrink: true };
+    const simRefs = new Map();
+    const getRef = (x) => (simRefs.has(x) ? simRefs.get(x) : x[__PERSIST_REFS]);
+    let freed = 0;
+    let mayShrink = false;
+    const nextRootRef = initRef - 1;
+    simRefs.set(oldVal, nextRootRef);
+    if (nextRootRef > 0) {
+      const cyc = this._estimateLocalCycleCredit(oldVal, simRefs);
+      if (cyc.collected) freed += cyc.freed;
+      else mayShrink = true;
+      return { freed, mayShrink };
+    }
+    const seen = new WeakSet();
+    const stack = [oldVal];
+    const decChild = (v) => {
+      if (typeof v === "string") {
+        freed += v.length * 2 + 16;
+      } else if ((typeof v === "object" && v !== null) || typeof v === "function") {
+        const r = getRef(v);
+        if (typeof r === "number" && r > 0) {
+          const nr = r - 1;
+          simRefs.set(v, nr);
+          if (nr === 0) stack.push(v);
+          else {
+            const cyc = this._estimateLocalCycleCredit(v, simRefs);
+            if (cyc.collected) freed += cyc.freed;
+            else mayShrink = true;
+          }
+        } else {
+          mayShrink = true;
+        }
+      }
+    };
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur === null || cur === undefined || seen.has(cur)) continue;
+      const t = typeof cur;
+      if (t !== "object" && t !== "function") continue;
+      seen.add(cur);
+      if (t === "function") {
+        const cells = cur[__SPLAX_ENV];
+        if (Array.isArray(cells)) {
+          for (let i = 0; i < cells.length; i++) decChild(cells[i]);
+        }
+        continue;
+      }
+      if (cur[__UPVAL_CELL]) {
+        decChild(cur.v);
+        continue;
+      }
+      const keys = Object.keys(cur);
+      freed += 64 + keys.length * 64;
+      for (let i = 0; i < keys.length; i++) {
+        decChild(cur[keys[i]]);
+      }
+    }
+    return { freed, mayShrink };
+  }
+
+  // R9-01 + R9-02 + R9-03: Two-phase atomic persistent graph transaction:
+  // 1) Dry-run promote `newVal` (reversibly bumping shared refcounts for R7-02 overlap safety).
+  // 2) If gross delta would exceed budget, compute read-only reclaimable bytes from `oldVal` (R9-03 net delta).
+  // 3) If still over budget (after optional bounded reconcile on pre-write roots), roll back ALL
+  //    metadata changes and throw BEFORE mutating any JS root/cell/field (R9-01 atomicity!).
+  // 4) Otherwise commit the write, update counters/tempStrings, and detach `oldVal`.
+  _transactPersistWrite(oldVal, newVal, extraSlotBytes, commitWriteFn) {
+    const b = this._budget;
+    const limit = b ? b.memoryLimitBytes : this.memoryLimitBytes;
+    const oldHeap = __isHeapVal(oldVal);
+    const newHeap = __isHeapVal(newVal);
+    const dry = newHeap
+      ? this._promoteDry(newVal)
+      : { undoMap: new Map(), usedTempStrings: new Map(), fromTempBytes: 0, newChargeBytes: 0 };
+    const tempDeduct = b ? Math.min(b.tempBytes, dry.fromTempBytes) : 0;
+    const grossDelta = extraSlotBytes + dry.newChargeBytes + (dry.fromTempBytes - tempDeduct);
+    const currentMem = b ? b.baseMem + b.persistBytes + b.tempBytes : this.liveHeapBytes;
+    let netDelta = grossDelta;
+    let simMayShrink = false;
+    if (grossDelta > 0 && currentMem + grossDelta > limit) {
+      if (oldHeap) {
+        const est = this._estimateDetachCredit(oldVal);
+        netDelta = grossDelta - est.freed;
+        simMayShrink = est.mayShrink;
+      }
+      let projected = currentMem + netDelta;
+      if (projected > limit && b && !b.reconciled) {
+        const canReconcile = (this._heapMayShrink || this._stepPendingDelta > 0 || simMayShrink) && this._stepReconciles < 4;
+        if (b.tempBytes + netDelta <= limit && canReconcile) {
+          b.reconciled = true;
+          this._stepReconciles += 1;
+          const exactLive = this._measureReachableHeap(limit + 1);
+          this.liveHeapBytes = exactLive;
+          this._stepPendingDelta = 0;
+          this._heapMayShrink = false;
+          b.baseMem = exactLive;
+          b.persistBytes = 0;
+          projected = b.baseMem + b.persistBytes + b.tempBytes + netDelta;
+        }
+      }
+      if (projected > limit) {
+        this._rollbackPromote(dry.undoMap);
+        throw new Error(`Luau memory budget exceeded (${limit} bytes)`);
+      }
+    }
+    // Budget approved — commit write & accounting atomically!
+    if (commitWriteFn) commitWriteFn();
+    this._hookMutated = true;
+    if (b) {
+      if (tempDeduct > 0) b.tempBytes -= tempDeduct;
+      const totalPersistAdd = extraSlotBytes + dry.fromTempBytes + dry.newChargeBytes;
+      if (totalPersistAdd > 0) b.persistBytes += totalPersistAdd;
+      if (b.tempStrings && dry.usedTempStrings.size > 0) {
+        for (const [s, count] of dry.usedTempStrings.entries()) {
+          const rem = (b.tempStrings.get(s) || 0) - count;
+          if (rem > 0) b.tempStrings.set(s, rem);
+          else b.tempStrings.delete(s);
+        }
+      }
+    } else {
+      const totalPersistAdd = extraSlotBytes + dry.fromTempBytes + dry.newChargeBytes;
+      if (totalPersistAdd > 0) this.liveHeapBytes += totalPersistAdd;
+    }
+    if (oldHeap) {
+      this._detachPersist(oldVal);
+    }
+  }
+
+  _promoteToPersist(rootVal) {
+    if (rootVal === null || rootVal === undefined) return;
+    if (!__isHeapVal(rootVal)) return;
+    this._transactPersistWrite(undefined, rootVal, 0, null);
   }
 
   _tryCollectLocalCycle(rootObj) {
@@ -1771,16 +2054,17 @@ export class LuauWebRuntime {
       };
       const allocTempFn = (bytes) => this._allocBudget(bytes, false);
       const tableHooks = {
+        onAllocString: (s) => this._allocTempString(s),
         onInsert: (t, insertedVal) => {
-          const isPersist = !t || typeof t !== "object" || t[__HOOK_GEN] !== this._hookGen;
-          this._allocBudget(64, isPersist);
-          if (isPersist) {
-            this._hookMutated = true;
-            this._promoteToPersist(insertedVal);
+          const isPersist = this._isPersistentTable(t);
+          if (!isPersist) {
+            this._allocBudget(64, false);
+            return;
           }
+          this._transactPersistWrite(undefined, insertedVal, 64, null);
         },
         onRemove: (t, removedVal) => {
-          if (!t || typeof t !== "object" || t[__HOOK_GEN] !== this._hookGen) {
+          if (this._isPersistentTable(t)) {
             this._creditPrimitiveSlotFreed();
             if (__isHeapVal(removedVal)) {
               this._hookMutated = true;
@@ -1789,7 +2073,7 @@ export class LuauWebRuntime {
           }
         },
         onClear: (t, deletedCount, deletedVals) => {
-          if (!t || typeof t !== "object" || t[__HOOK_GEN] !== this._hookGen) {
+          if (this._isPersistentTable(t)) {
             this._hookMutated = true;
             // R7-03: Credit exact removed slot & value bytes locally on `table.clear(t)`
             // so 128 entities repeatedly clearing & refilling never exhaust reconcile budget!
@@ -1812,24 +2096,26 @@ export class LuauWebRuntime {
         const oldHeap = __isHeapVal(oldVal);
         const newHeap = __isHeapVal(newVal);
         if (!oldHeap && !newHeap) return;
-        this._hookMutated = true;
-        // R7-02: ALWAYS promote NEW graph BEFORE detaching OLD graph so overlapping
-        // replacements (`bag = { inner = bag }` or `bag = bag.child`) keep live refs >= 1!
-        if (newHeap) this._promoteToPersist(newVal);
-        if (oldHeap) this._detachPersist(oldVal);
+        this._transactPersistWrite(oldVal, newVal, 0, null);
       };
       const setCellFn = (cell, newVal) => {
         const oldVal = cell.v;
         if (oldVal === newVal) return;
-        cell.v = newVal;
         const isPersist = typeof cell[__PERSIST_REFS] === "number" && cell[__PERSIST_REFS] > 0;
-        if (!isPersist) return;
+        if (!isPersist) {
+          cell.v = newVal;
+          if (this._hookGen) cell[__VAL_GEN] = this._hookGen;
+          return;
+        }
         const oldHeap = __isHeapVal(oldVal);
         const newHeap = __isHeapVal(newVal);
-        if (!oldHeap && !newHeap) return;
-        this._hookMutated = true;
-        if (newHeap) this._promoteToPersist(newVal);
-        if (oldHeap) this._detachPersist(oldVal);
+        if (!oldHeap && !newHeap) {
+          cell.v = newVal;
+          return;
+        }
+        this._transactPersistWrite(oldVal, newVal, 0, () => {
+          cell.v = newVal;
+        });
       };
       const env = __makeStdlib(logs, () => sourceTag.value, (reqName) => {
         const norm = reqName.replace(/^@game\//, "").replace(/\.luau$/, "");
@@ -1844,7 +2130,7 @@ export class LuauWebRuntime {
           obj[key] = val;
           return;
         }
-        const isPersist = obj[__HOOK_GEN] !== this._hookGen;
+        const isPersist = this._isPersistentTable(obj);
         const hadKey = Object.prototype.hasOwnProperty.call(obj, key);
         const isNil = val === undefined || val === null;
         // R6-02: In Luau, assigning `nil` deletes the key from the table (`delete obj[key]`).
@@ -1873,39 +2159,37 @@ export class LuauWebRuntime {
         const prevHeap = __isHeapVal(prevVal);
         const valHeap = __isHeapVal(val);
         if (!hadKey) {
-          this._allocBudget(64, true);
-          this._hookMutated = true;
-          if (valHeap) this._promoteToPersist(val);
-          obj[key] = val;
+          this._transactPersistWrite(undefined, val, 64, () => {
+            obj[key] = val;
+          });
           return;
         }
         // Existing key overwritten with non-nil value:
         if (prevVal === val) return;
-        obj[key] = val;
         if (!prevHeap && !valHeap) {
           // R5-02/R5-05: Primitive-to-primitive overwrite on existing key (`self.i = self.i + 1`)
           // changes zero reachable bytes — no persistent mutation or heap scan needed!
+          obj[key] = val;
           return;
         }
-        this._hookMutated = true;
-        // R7-02: Promote NEW before detaching OLD on overlapping field replacements!
-        if (valHeap) this._promoteToPersist(val);
-        if (prevHeap) this._detachPersist(prevVal);
+        this._transactPersistWrite(prevVal, val, 0, () => {
+          obj[key] = val;
+        });
       };
-      const concatFn = (a, b) => {
-        const res = String(__first(a)) + String(__first(b));
-        this._allocBudget(res.length * 2 + 16, false);
-        return res;
-      };
+      const concatFn = (a, b) => this._allocTempString(String(__first(a)) + String(__first(b)));
       const exported = fn(env, __mret, __first, __unpackMret, __truthy, __len, allocTbl, tickFn, enterFn, exitFn, setFn, concatFn, regRootFn, __bindEnv, rebindFn, __cell, setCellFn) || {};
-      this.loadedModules.set(name, exported);
-      this.moduleRoots.set(name, rootGetters);
       this._promoteToPersist(exported);
       for (let i = 0; i < rootGetters.length; i++) {
+        let rootVal;
         try {
-          this._promoteToPersist(rootGetters[i]());
-        } catch (_) {}
+          rootVal = rootGetters[i]();
+        } catch (_) {
+          continue;
+        }
+        this._promoteToPersist(rootVal);
       }
+      this.loadedModules.set(name, exported);
+      this.moduleRoots.set(name, rootGetters);
       return exported;
     } catch (err) {
       logs.push({ level: "error", source: name, message: `Luau web compile/load error: ${err?.message || err}` });
@@ -2486,11 +2770,14 @@ export class LuauWebRuntime {
       },
       bus: {
         on: (topic, fn) => {
-          this.busListeners.push({ topic: String(topic), fn, persistent: persistentBus });
+          const entry = { topic: String(topic), fn, persistent: persistentBus };
           if (typeof fn === "function") {
-            this._hookMutated = true;
-            stepMutated = true;
-            this._promoteToPersist(fn);
+            this._transactPersistWrite(undefined, fn, 0, () => {
+              this.busListeners.push(entry);
+              stepMutated = true;
+            });
+          } else {
+            this.busListeners.push(entry);
           }
         },
         emit: (topic, payload) => {
