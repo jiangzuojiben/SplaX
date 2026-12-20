@@ -439,13 +439,13 @@ pub fn pack_directory_with_options(
                         ProjectManifest::from_str_auto(&txt, Path::new(PROJECT_MANIFEST_FILENAME))
                     {
                         manifest.shipping.ipc_enabled = overrides.ipc_enabled;
+                        manifest.shipping.hot_reload = overrides.hot_reload;
                         manifest.debug.allow_cheats_in_shipping = overrides.allow_cheats;
                         if let Some(ltf) = overrides.log_to_file {
                             manifest.debug.log_to_file = ltf;
                         }
-                        if let Ok(cooked) = manifest.to_ron_string() {
-                            raw = cooked.into_bytes();
-                        }
+                        let cooked = manifest.to_ron_string()?;
+                        raw = cooked.into_bytes();
                     }
                 }
             }

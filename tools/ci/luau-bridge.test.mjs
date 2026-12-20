@@ -130,6 +130,63 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
     }
   }
   assert.ok(hitPersistentBudget, 'Cross-step retained allocations must eventually exceed persistent memory_limit_bytes');
+
+  // R3-02: Module-level closure-captured local table (`local secret = {}`) MUST also be counted
+  // across frames and hit 65536 bytes (not drop to 400 bytes!)
+  const rtClosure = new LuauWebRuntime();
+  rtClosure.registerModule('closure_leak', [
+    'local secret = {}',
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  local base = #secret',
+    '  for i = 1, 100 do secret[base + i] = i end',
+    'end',
+    'return M',
+  ].join('\n'));
+  let hitClosureBudget = false;
+  for (let step = 0; step < 20; step++) {
+    const out = JSON.parse(rtClosure.stepJson(JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: step * 0.016,
+      entities: [{ id: 1, active: true, script_path: 'closure_leak' }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    })));
+    if (out.logs.some((l) => l.level === 'error' && l.message.includes('memory budget exceeded'))) {
+      hitClosureBudget = true;
+      break;
+    }
+  }
+  assert.ok(hitClosureBudget, 'R3-02: module-level closure-retained table must exceed memory_limit_bytes');
+
+  // R3-05: 512 active entities allocating ONLY temporary vectors must execute ZERO full-heap scans
+  // per steady-state frame (O(N), NOT O(N^2)!)
+  const rtMany = new LuauWebRuntime();
+  rtMany.registerModule('many_tmp', [
+    'local M = {}',
+    'function M.on_frame(ctx, self, dt)',
+    '  local v = {1, 2, 3}',
+    'end',
+    'return M',
+  ].join('\n'));
+  const manyEntities = Array.from({ length: 512 }, (_, i) => ({ id: i + 1, active: true, script_path: 'many_tmp' }));
+  const manyReq = JSON.stringify({
+    phase: 'frame', dt: 0.016, sim_time: 0,
+    entities: manyEntities,
+  });
+  // Warmup step initializes entities & compiles module
+  rtMany.stepJson(manyReq);
+  const scansBefore = rtMany.heapScanCount;
+  const t0 = performance.now();
+  for (let f = 0; f < 5; f++) {
+    const out = JSON.parse(rtMany.stepJson(manyReq));
+    assert.equal(out.logs.some((l) => l.level === 'error'), false);
+  }
+  const avgMs = (performance.now() - t0) / 5;
+  assert.equal(
+    rtMany.heapScanCount - scansBefore,
+    0,
+    `R3-05: steady-state 512-entity temporary-only frames must perform 0 full-heap scans, got ${rtMany.heapScanCount - scansBefore}`,
+  );
+  assert.ok(avgMs < 20, `R3-05: 512-entity steady-state step should stay fast (got ${avgMs.toFixed(2)}ms)`);
 });
 
 test('H04 + N03 + F05: exact Native signatures and 1-based nested payload arrays for on_event, on_cue, and on_trigger_*', () => {

@@ -1409,10 +1409,11 @@ fn req04_audit_r2_manifest_roundtrip_and_legacy_kcc_migration() {
         engine_render_config::render_settings::CustomLutDomain::LinearWorking
     );
 
-    // F01: Shipping `.splaxpak` override cooking MUST preserve `render_defaults` (both SrgbDisplay & LinearWorking)!
-    for (tag, dom) in [
-        ("lin", engine_render_config::render_settings::CustomLutDomain::LinearWorking),
-        ("srgb", engine_render_config::render_settings::CustomLutDomain::SrgbDisplay),
+    // F01 + R3-03: Shipping `.splaxpak` override cooking MUST preserve `render_defaults` (both SrgbDisplay & LinearWorking)
+    // AND apply `shipping_overrides.hot_reload` bidirectionally (false->true AND true->false)!
+    for (tag, dom, init_hot_reload, override_hot_reload) in [
+        ("lin", engine_render_config::render_settings::CustomLutDomain::LinearWorking, false, true),
+        ("srgb", engine_render_config::render_settings::CustomLutDomain::SrgbDisplay, true, false),
     ] {
         let proj_dir = tmp_dir.join(format!("pak_proj_{tag}"));
         std::fs::create_dir_all(&proj_dir).unwrap();
@@ -1422,7 +1423,9 @@ fn req04_audit_r2_manifest_roundtrip_and_legacy_kcc_migration() {
         let case_payload = ron::to_string(&rs_case).unwrap();
         std::fs::write(
             proj_dir.join("splax.project.ron"),
-            format!("(name: \"PakTest_{tag}\", render_defaults: Some({case_payload}))"),
+            format!(
+                "(name: \"PakTest_{tag}\", shipping: (ipc_enabled: false, hot_reload: {init_hot_reload}), render_defaults: Some({case_payload} // trailing line comment\n,))"
+            ),
         )
         .unwrap();
         let pak_path = tmp_dir.join(format!("out_{tag}.splaxpak"));
@@ -1430,11 +1433,11 @@ fn req04_audit_r2_manifest_roundtrip_and_legacy_kcc_migration() {
         pack_opts.shipping_overrides = Some(engine_vfs::export::ShippingOverrides {
             ipc_enabled: false,
             allow_cheats: false,
-            hot_reload: false,
+            hot_reload: override_hot_reload,
             log_to_file: Some(false),
         });
         engine_vfs::pak::pack_directory_with_options(&proj_dir, &pak_path, &pack_opts)
-            .expect("F01: pack_directory_with_options with shipping_overrides");
+            .expect("F01/R3-01: pack_directory_with_options with shipping_overrides");
         let archive = engine_vfs::pak::SplaxPakArchive::open_file(&pak_path)
             .expect("F01: open cooked splaxpak");
         let cooked_bytes = archive
@@ -1445,28 +1448,47 @@ fn req04_audit_r2_manifest_roundtrip_and_legacy_kcc_migration() {
             cooked_str,
             std::path::Path::new("splax.project.ron"),
         )
-        .expect("F01: parse cooked splax.project.ron");
+        .expect("F01/R3-01: parse cooked splax.project.ron");
         assert!(!cooked_man.shipping.ipc_enabled);
+        assert_eq!(
+            cooked_man.shipping.hot_reload, override_hot_reload,
+            "R3-03: shipping_overrides.hot_reload must override manifest bidirectionally"
+        );
         let cooked_rs = crate::host::parse_manifest_render_defaults(&cooked_man)
             .expect("F01: shipping override cook must NOT drop render_defaults!");
         assert_eq!(cooked_rs.pixel_scale, 9);
         assert_eq!(cooked_rs.color.custom_lut_domain, dom);
     }
 
-    // F04: Valid RON comments adjacent to `Some(...)` MUST NOT break `render_defaults` extraction!
-    for comment_variant in [
+    // F04 + R3-01 + R3-04: Valid RON comments (line + block), trailing comma in `Some(expr,)`,
+    // and raw strings (`r#"A")B"#`) before `render_defaults` MUST survive load + save_ron + reload!
+    for (idx, comment_variant) in [
         format!("(render_defaults:Some({payload}) /*notes*/,)"),
         format!("(render_defaults:Some /*notes*/ ({payload}),)"),
         format!("(render_defaults: /*lead*/ Some /*mid*/ ( /*in*/ {payload} /*in2*/ ) /*tail*/,)"),
-    ] {
+        format!("(render_defaults:Some({payload} // notes\n),)"),
+        format!("(name: r#\"A\")B\"#, render_defaults: Some({payload},))"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let cman = ProjectManifest::from_str_auto(
             &comment_variant,
             std::path::Path::new("comment.project.ron"),
         )
-        .expect("F04: parse RON with comments around Some");
+        .expect("F04/R3-01/R3-04: parse RON with comments/raw-strings/trailing-comma");
         let crs = crate::host::parse_manifest_render_defaults(&cman)
-            .expect("F04: commented Some(...) must decode cleanly into RenderSettings");
+            .expect("F04/R3-01/R3-04: extracted render_defaults must decode cleanly");
         assert_eq!(crs.pixel_scale, 9);
+        // R3-01: save_ron -> load_from_path must also succeed cleanly!
+        let rt_path = tmp_dir.join(format!("comment_rt_{idx}.project.ron"));
+        cman.save_ron(&rt_path)
+            .expect("R3-01: save_ron after commented/raw-string manifest must emit valid RON");
+        let reloaded_cman = ProjectManifest::load_from_path(&rt_path)
+            .expect("R3-01: reload saved RON must succeed without Unexpected end of RON");
+        let reloaded_crs = crate::host::parse_manifest_render_defaults(&reloaded_cman)
+            .expect("R3-01: reloaded render_defaults must decode cleanly");
+        assert_eq!(reloaded_crs.pixel_scale, 9);
     }
 
     // F08: `WorldSurfaceSnapshot` priority must match Native (`SurfaceMaterialComp > solid DestructibleVoxelComp > PixelMaterialComp`)!

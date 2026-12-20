@@ -116,7 +116,7 @@ function __vecToLua(arr) {
   return __tbl([Number(arr[0] ?? 0), Number(arr[1] ?? 0), Number(arr[2] ?? 0)]);
 }
 
-function __makeStdlib(logs, sourceName, moduleLoader, allocFn) {
+function __makeStdlib(logs, sourceName, moduleLoader, allocFn, mutFn) {
   const mathLib = {
     abs: Math.abs,
     acos: Math.acos,
@@ -158,6 +158,7 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn) {
     insert: (t, posOrVal, valOpt) => {
       const n = __len(t);
       if (allocFn) allocFn(64);
+      if (mutFn) mutFn();
       if (valOpt === undefined) {
         t[n + 1] = posOrVal;
       } else {
@@ -169,6 +170,7 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn) {
     remove: (t, posOpt) => {
       const n = __len(t);
       if (n === 0) return undefined;
+      if (mutFn) mutFn();
       const pos = posOpt === undefined ? n : Number(posOpt);
       if (pos < 1 || pos > n) return undefined;
       const removed = t[pos];
@@ -519,10 +521,14 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     return params;
   }
 
+  let fnDepth = 0;
+
   function parseFuncBody(prependSelf = false) {
     const params = parseParams();
     if (prependSelf && params[0] !== "self") params.unshift("self");
+    fnDepth += 1;
     const body = parseBlock(["end"]);
+    fnDepth -= 1;
     expect("kw", "end");
     return `function(${params.join(", ")}) {\n__enter(); try {\n${body}\n} finally { __exit(); }\n}`;
   }
@@ -537,21 +543,25 @@ export function compileLuauToJs(source, chunkName = "chunk") {
     if (eat("kw", "local")) {
       if (eat("kw", "function")) {
         const name = expect("id").v;
-        return `let ${name} = ${parseFuncBody(false)};`;
+        const decl = `let ${name} = ${parseFuncBody(false)};`;
+        return fnDepth === 0 ? `${decl} __regRoot(() => ${name});` : decl;
       }
       const names = [];
       do {
         names.push(expect("id").v);
         if (eat("op", ":")) skipTypeAnnotation();
       } while (eat("op", ","));
+      const regSuffix = fnDepth === 0
+        ? " " + names.map((n) => `__regRoot(() => ${n});`).join(" ")
+        : "";
       if (eat("op", "=")) {
         const exprs = parseExprList();
         if (names.length === 1 && exprs.length === 1) {
-          return `let ${names[0]} = __first(${exprs[0]});`;
+          return `let ${names[0]} = __first(${exprs[0]});${regSuffix}`;
         }
-        return compileMultiAssign(names, exprs, true);
+        return compileMultiAssign(names, exprs, true) + regSuffix;
       }
-      return names.map((n) => `let ${n} = undefined;`).join(" ");
+      return names.map((n) => `let ${n} = undefined;`).join(" ") + regSuffix;
     }
     if (eat("kw", "function")) {
       let target = expect("id").v;
@@ -929,6 +939,7 @@ export class LuauWebRuntime {
     this.modules = new Map();
     this.compiled = new Map();
     this.loadedModules = new Map();
+    this.moduleRoots = new Map();
     this.gameState = {};
     this.entityStates = new Map();
     this.autoloadStates = new Map();
@@ -941,16 +952,29 @@ export class LuauWebRuntime {
     this.memoryLimitBytes = 64 * 1024 * 1024;
     this.maxStepMs = 50;
     this.liveHeapBytes = 0;
+    this.heapScanCount = 0;
+    this._hookMutated = false;
+    this._stepPendingDelta = 0;
     this._budget = null;
     this.mode = "web_luau_transpiler_vm";
   }
 
   _measureReachableHeap(cap = this.memoryLimitBytes + 1) {
+    this.heapScanCount += 1;
     const seen = new WeakSet();
     const stack = [this.gameState];
     for (const v of this.entityStates.values()) stack.push(v);
     for (const v of this.autoloadStates.values()) stack.push(v);
     for (const v of this.loadedModules.values()) stack.push(v);
+    // R3-02: Include every top-level module local variable getter so closure-captured
+    // module tables (`local secret = {}`) are accounted for identically to `self.*`!
+    for (const getters of this.moduleRoots.values()) {
+      for (let i = 0; i < getters.length; i++) {
+        try {
+          stack.push(getters[i]());
+        } catch (_) {}
+      }
+    }
     let total = 0;
     while (stack.length > 0 && total <= cap) {
       const cur = stack.pop();
@@ -1012,6 +1036,7 @@ export class LuauWebRuntime {
         "__exit",
         "__set",
         "__concat",
+        "__regRoot",
         `with (env) {\n${jsBody}\n}`,
       );
       return "";
@@ -1020,15 +1045,18 @@ export class LuauWebRuntime {
     }
   }
 
-  _beginBudget() {
+  _beginBudget(pendingDelta = 0) {
     const now = typeof performance !== "undefined" && typeof performance.now === "function"
       ? () => performance.now()
       : () => Date.now();
+    const startMem = this.liveHeapBytes + pendingDelta;
+    this._hookMutated = false;
     this._budget = {
       ticks: 0,
       depth: 0,
       maxDepth: 128,
-      memBytes: this.liveHeapBytes,
+      startMem,
+      memBytes: startMem,
       interruptLimit: this.interruptLimit,
       memoryLimitBytes: this.memoryLimitBytes,
       deadlineMs: now() + this.maxStepMs,
@@ -1036,9 +1064,23 @@ export class LuauWebRuntime {
     };
   }
 
-  _endBudget() {
+  _endBudget(forceScan = false) {
+    const b = this._budget;
+    const allocDelta = b ? Math.max(0, b.memBytes - b.startMem) : 0;
     this._budget = null;
-    this.liveHeapBytes = this._measureReachableHeap(this.memoryLimitBytes + 1);
+    if (forceScan) {
+      this.liveHeapBytes = this._measureReachableHeap(this.memoryLimitBytes + 1);
+      this._stepPendingDelta = 0;
+      return allocDelta;
+    }
+    if (this._hookMutated) {
+      this._stepPendingDelta += allocDelta;
+      if (this.liveHeapBytes + this._stepPendingDelta > this.memoryLimitBytes) {
+        this.liveHeapBytes = this._measureReachableHeap(this.memoryLimitBytes + 1);
+        this._stepPendingDelta = 0;
+      }
+    }
+    return allocDelta;
   }
 
   _tickBudget() {
@@ -1057,7 +1099,17 @@ export class LuauWebRuntime {
     if (!Number.isFinite(bytes) || bytes <= 0) return;
     const b = this._budget;
     const limit = b ? b.memoryLimitBytes : this.memoryLimitBytes;
-    const next = (b ? b.memBytes : this.liveHeapBytes) + bytes;
+    let next = (b ? b.memBytes : this.liveHeapBytes) + bytes;
+    if (next > limit && this._stepPendingDelta > 0 && b) {
+      // Reconcile pending delta against true reachable heap before rejecting to avoid false positives!
+      const exactLive = this._measureReachableHeap(limit + 1);
+      const hookLocalAlloc = Math.max(0, b.memBytes - b.startMem);
+      this.liveHeapBytes = exactLive;
+      this._stepPendingDelta = 0;
+      b.startMem = exactLive;
+      b.memBytes = exactLive + hookLocalAlloc;
+      next = b.memBytes + bytes;
+    }
     if (next > limit) {
       throw new Error(`Luau memory budget exceeded (${limit} bytes)`);
     }
@@ -1088,16 +1140,19 @@ export class LuauWebRuntime {
     this.modules.set(key, String(source || ""));
     this.compiled.delete(key);
     this.loadedModules.delete(key);
+    this.moduleRoots.delete(key);
   }
 
   reset(keepAutoloads, _seed) {
     this.entityStates.clear();
     this.initializedEntities.clear();
+    this._stepPendingDelta = 0;
     if (!keepAutoloads) {
       this.gameState = {};
       this.autoloadStates.clear();
       this.initializedAutoloads.clear();
       this.loadedModules.clear();
+      this.moduleRoots.clear();
       this.busListeners = [];
       this.liveHeapBytes = 0;
     } else {
@@ -1127,15 +1182,23 @@ export class LuauWebRuntime {
           "__exit",
           "__set",
           "__concat",
+          "__regRoot",
           `with (env) {\n${jsBody}\n}`,
         );
         this.compiled.set(name, fn);
       }
+      const rootGetters = [];
+      const regRootFn = (getter) => {
+        if (typeof getter === "function") rootGetters.push(getter);
+      };
       const allocFn = (bytes) => this._allocBudget(bytes);
+      const mutFn = () => {
+        this._hookMutated = true;
+      };
       const env = __makeStdlib(logs, () => sourceTag.value, (reqName) => {
         const norm = reqName.replace(/^@game\//, "").replace(/\.luau$/, "");
         return this._compileModule(norm, logs, sourceTag) || {};
-      }, allocFn);
+      }, allocFn, mutFn);
       const allocTbl = (arr, kv) => __tbl(arr, kv, allocFn);
       const tickFn = () => this._tickBudget();
       const enterFn = () => this._enterBudget();
@@ -1144,6 +1207,7 @@ export class LuauWebRuntime {
         if (obj && typeof obj === "object" && !(key in obj) && val !== undefined) {
           this._allocBudget(64);
         }
+        this._hookMutated = true;
         obj[key] = val;
       };
       const concatFn = (a, b) => {
@@ -1151,8 +1215,9 @@ export class LuauWebRuntime {
         this._allocBudget(res.length * 2 + 16);
         return res;
       };
-      const exported = fn(env, __mret, __first, __unpackMret, __truthy, __len, allocTbl, tickFn, enterFn, exitFn, setFn, concatFn) || {};
+      const exported = fn(env, __mret, __first, __unpackMret, __truthy, __len, allocTbl, tickFn, enterFn, exitFn, setFn, concatFn, regRootFn) || {};
       this.loadedModules.set(name, exported);
+      this.moduleRoots.set(name, rootGetters);
       return exported;
     } catch (err) {
       logs.push({ level: "error", source: name, message: `Luau web compile/load error: ${err?.message || err}` });
@@ -1174,12 +1239,16 @@ export class LuauWebRuntime {
     const entitiesById = new Map((req.entities || []).map((e) => [Number(e.id), e]));
     const destroyedThisStep = new Set();
     // M07: Prune state belonging to entities removed/despawned from the world (safe for ID reuse).
+    let prunedAnyEntity = false;
     for (const prevId of Array.from(this.initializedEntities)) {
       if (!entitiesById.has(Number(prevId))) {
         this.initializedEntities.delete(prevId);
         this.entityStates.delete(prevId);
+        prunedAnyEntity = true;
       }
     }
+    this._stepPendingDelta = 0;
+    let stepMutated = false;
     if (req.extra && req.extra.limits) {
       this.setLimits(req.extra.limits);
     }
@@ -2133,16 +2202,38 @@ export class LuauWebRuntime {
       return v;
     };
 
+    // R3-05: Fast-path cached module lookup (zero budget/heap scan overhead on cache hits!)
+    const getMod = (modName) => {
+      const cached = this.loadedModules.get(modName);
+      if (cached) return cached;
+      this._beginBudget(this._stepPendingDelta);
+      const loaded = this._compileModule(modName, logs, sourceTag);
+      this._endBudget(true);
+      if (loaded) stepMutated = true;
+      return loaded;
+    };
+
+    const finishStep = () => {
+      if (stepMutated || prunedAnyEntity) {
+        this.liveHeapBytes = this._measureReachableHeap(this.memoryLimitBytes + 1);
+      }
+      this._stepPendingDelta = 0;
+      return JSON.stringify({ logs, commands });
+    };
+
     // Invoke a hook with `(ctx, self, ...extra)` (on_ready, on_physics_tick, on_frame, on_late_frame, on_scene_loaded)
     const invokeHook = (mod, ctx, selfTbl, fnName, extraArgs) => {
       if (!mod || typeof mod[fnName] !== "function") return;
-      this._beginBudget();
+      this._beginBudget(this._stepPendingDelta);
+      let threw = false;
       try {
         mod[fnName](ctx, selfTbl, ...(extraArgs || []));
       } catch (err) {
+        threw = true;
         logs.push({ level: "error", source: sourceTag.value, message: `${fnName}: ${err?.message || err}` });
       } finally {
-        this._endBudget();
+        if (this._hookMutated) stepMutated = true;
+        this._endBudget(threw && this._hookMutated);
       }
     };
 
@@ -2150,13 +2241,16 @@ export class LuauWebRuntime {
     // (matches `vm.rs` for `on_event`, `on_cue`, `on_trigger_enter`, `on_trigger_stay`, `on_trigger_exit`!)
     const invokeDirectHook = (mod, ctx, fnName, args) => {
       if (!mod || typeof mod[fnName] !== "function") return;
-      this._beginBudget();
+      this._beginBudget(this._stepPendingDelta);
+      let threw = false;
       try {
         mod[fnName](ctx, ...(args || []));
       } catch (err) {
+        threw = true;
         logs.push({ level: "error", source: sourceTag.value, message: `${fnName}: ${err?.message || err}` });
       } finally {
-        this._endBudget();
+        if (this._hookMutated) stepMutated = true;
+        this._endBudget(threw && this._hookMutated);
       }
     };
 
@@ -2179,9 +2273,7 @@ export class LuauWebRuntime {
         };
         for (const modName of req.extra?.cue_handlers || []) {
           sourceTag.value = modName;
-          this._beginBudget();
-          const mod = this._compileModule(modName, logs, sourceTag);
-          this._endBudget();
+          const mod = getMod(modName);
           if (!mod) continue;
           const st = this.autoloadStates.get(modName) || {};
           const ctx = makeCtx(normCue.source_entity, modName, true, {}, st);
@@ -2189,7 +2281,7 @@ export class LuauWebRuntime {
           invokeDirectHook(mod, ctx, "on_cue", [normCue]);
         }
       }
-      return JSON.stringify({ logs, commands });
+      return finishStep();
     }
 
     // N03: Exact Native dual-sided `on_trigger_enter/stay/exit(ctx, counterparty_id, trigger_id[, stay_dt])` protocol!
@@ -2210,9 +2302,7 @@ export class LuauWebRuntime {
           if (!allowInactive && ent.active === false) continue;
           if (!ent.script_path || !this.modules.has(ent.script_path)) continue;
           sourceTag.value = ent.script_path;
-          this._beginBudget();
-          const mod = this._compileModule(ent.script_path, logs, sourceTag);
-          this._endBudget();
+          const mod = getMod(ent.script_path);
           if (!mod) continue;
           const paramsObj = ent.params && typeof ent.params === "object" ? ent.params : {};
           if (ent.active !== false && !this.initializedEntities.has(ent.id)) {
@@ -2220,6 +2310,7 @@ export class LuauWebRuntime {
             const st = { id: Number(ent.id), name: ent.name || "" };
             Object.assign(st, paramsObj);
             this.entityStates.set(ent.id, st);
+            stepMutated = true;
             const readyCtx = makeCtx(ownerId, ent.script_path, false, paramsObj, st);
             invokeHook(mod, readyCtx, st, "on_ready", []);
             if (destroyedThisStep.has(ownerId)) continue;
@@ -2233,7 +2324,7 @@ export class LuauWebRuntime {
           invokeDirectHook(mod, ctx, hookName, args);
         }
       }
-      return JSON.stringify({ logs, commands });
+      return finishStep();
     }
 
     // H04: Exact Native targeted `on_event(ctx, tag, magnitude, payload)` dispatch (ONLY to active `ev.target` entity!)
@@ -2244,9 +2335,7 @@ export class LuauWebRuntime {
         if (!ent || ent.active === false || destroyedThisStep.has(targetId)) continue;
         if (!ent.script_path || !this.modules.has(ent.script_path)) continue;
         sourceTag.value = ent.script_path;
-        this._beginBudget();
-        const mod = this._compileModule(ent.script_path, logs, sourceTag);
-        this._endBudget();
+        const mod = getMod(ent.script_path);
         if (!mod) continue;
         const paramsObj = ent.params && typeof ent.params === "object" ? ent.params : {};
         if (!this.initializedEntities.has(ent.id)) {
@@ -2254,6 +2343,7 @@ export class LuauWebRuntime {
           const st = { id: targetId, name: ent.name || "" };
           Object.assign(st, paramsObj);
           this.entityStates.set(ent.id, st);
+          stepMutated = true;
           const readyCtx = makeCtx(targetId, ent.script_path, false, paramsObj, st);
           invokeHook(mod, readyCtx, st, "on_ready", []);
           if (destroyedThisStep.has(targetId)) continue;
@@ -2267,14 +2357,13 @@ export class LuauWebRuntime {
 
     for (const modName of req.autoloads || []) {
       sourceTag.value = modName;
-      this._beginBudget();
-      const mod = this._compileModule(modName, logs, sourceTag);
-      this._endBudget();
+      const mod = getMod(modName);
       if (!mod) continue;
       if (!this.initializedAutoloads.has(modName)) {
         this.initializedAutoloads.add(modName);
         const st = {};
         this.autoloadStates.set(modName, st);
+        stepMutated = true;
         const ctx = makeCtx(0, modName, true, {}, st);
         invokeHook(mod, ctx, st, "on_ready", []);
       }
@@ -2293,9 +2382,7 @@ export class LuauWebRuntime {
       if (ent.active === false || destroyedThisStep.has(Number(ent.id))) continue;
       if (!ent.script_path || !this.modules.has(ent.script_path)) continue;
       sourceTag.value = ent.script_path;
-      this._beginBudget();
-      const mod = this._compileModule(ent.script_path, logs, sourceTag);
-      this._endBudget();
+      const mod = getMod(ent.script_path);
       if (!mod) continue;
       const paramsObj = ent.params && typeof ent.params === "object" ? ent.params : {};
       if (!this.initializedEntities.has(ent.id)) {
@@ -2303,6 +2390,7 @@ export class LuauWebRuntime {
         const st = { id: Number(ent.id), name: ent.name || "" };
         Object.assign(st, paramsObj);
         this.entityStates.set(ent.id, st);
+        stepMutated = true;
         const ctx = makeCtx(ent.id, ent.script_path, false, paramsObj, st);
         invokeHook(mod, ctx, st, "on_ready", []);
       }
@@ -2321,7 +2409,7 @@ export class LuauWebRuntime {
       }
     }
 
-    return JSON.stringify({ logs, commands });
+    return finishStep();
   }
 }
 

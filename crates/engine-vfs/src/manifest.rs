@@ -642,7 +642,10 @@ impl ProjectManifest {
     pub fn to_ron_string(&self) -> Result<String, String> {
         let base = ron::to_string(self)
             .map_err(|e| format!("Failed to serialize splax.project.ron: {e}"))?;
-        Ok(self.splice_render_defaults_ron(base, false))
+        let text = self.splice_render_defaults_ron(base, false);
+        ron::from_str::<serde::de::IgnoredAny>(&text)
+            .map_err(|e| format!("Serialized compact splax.project.ron failed RON validation: {e}"))?;
+        Ok(text)
     }
 
     /// Serialize to pretty-printed RON while preserving `render_defaults` losslessly.
@@ -653,15 +656,18 @@ impl ProjectManifest {
             .enumerate_arrays(false);
         let base = ron::ser::to_string_pretty(self, pretty)
             .map_err(|e| format!("Failed to serialize splax.project.ron: {e}"))?;
-        Ok(self.splice_render_defaults_ron(base, true))
+        let text = self.splice_render_defaults_ron(base, true);
+        ron::from_str::<serde::de::IgnoredAny>(&text)
+            .map_err(|e| format!("Serialized splax.project.ron failed RON validation: {e}"))?;
+        Ok(text)
     }
 
     fn splice_render_defaults_ron(&self, mut text: String, pretty: bool) -> String {
         if let Some(ref rd) = self.render_defaults {
             let raw_expr = match rd {
                 RawRenderDefaults::Ron(s) => {
-                    let t = s.trim();
-                    (!t.is_empty()).then(|| t.to_string())
+                    let clean = sanitize_extracted_ron_expr(s);
+                    (!clean.is_empty()).then_some(clean)
                 }
                 // F03: Preserve JSON render_defaults losslessly across JSON -> save_ron -> load_from_path
                 // by storing the compact JSON text inside a RON string literal (`Some("...")`), which
@@ -715,10 +721,149 @@ impl ProjectManifest {
     }
 }
 
+/// Scan a RON string literal (`"..."`, `b"..."`, `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`)
+/// starting at `pos`, returning `Some(end_pos)` if a string literal starts there.
+fn scan_ron_string_or_raw(bytes: &[u8], pos: usize) -> Option<usize> {
+    let n = bytes.len();
+    if pos >= n {
+        return None;
+    }
+    // Standard `"..."`
+    if bytes[pos] == b'"' {
+        let mut p = pos + 1;
+        while p < n {
+            if bytes[p] == b'\\' {
+                p = (p + 2).min(n);
+            } else if bytes[p] == b'"' {
+                return Some(p + 1);
+            } else {
+                p += 1;
+            }
+        }
+        return Some(n);
+    }
+    // Byte string `b"..."`
+    if bytes[pos] == b'b' && pos + 1 < n && bytes[pos + 1] == b'"' {
+        return scan_ron_string_or_raw(bytes, pos + 1);
+    }
+    // Raw string `r#*"..."#*` or raw byte string `br#*"..."#*`
+    let r_pos = if bytes[pos] == b'r' {
+        Some(pos)
+    } else if bytes[pos] == b'b' && pos + 1 < n && bytes[pos + 1] == b'r' {
+        Some(pos + 1)
+    } else {
+        None
+    };
+    if let Some(rp) = r_pos {
+        let mut p = rp + 1;
+        let mut hashes = 0usize;
+        while p < n && bytes[p] == b'#' {
+            hashes += 1;
+            p += 1;
+        }
+        if p < n && bytes[p] == b'"' {
+            p += 1;
+            while p < n {
+                if bytes[p] == b'"' {
+                    let mut h = 0usize;
+                    let mut q = p + 1;
+                    while h < hashes && q < n && bytes[q] == b'#' {
+                        h += 1;
+                        q += 1;
+                    }
+                    if h == hashes {
+                        return Some(q);
+                    }
+                }
+                p += 1;
+            }
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn scan_ron_char(bytes: &[u8], pos: usize) -> usize {
+    let n = bytes.len();
+    if pos < n && bytes[pos] == b'\'' {
+        let mut p = pos + 1;
+        while p < n {
+            if bytes[p] == b'\\' {
+                p = (p + 2).min(n);
+            } else if bytes[p] == b'\'' {
+                return p + 1;
+            } else {
+                p += 1;
+            }
+        }
+        return n;
+    }
+    pos
+}
+
+/// Strip RON `//...` line comments and nested `/* ... */` block comments (respecting normal,
+/// byte, raw, and char literals) and strip a single trailing comma at depth 0 (from `Some(expr,)`).
+/// Guarantees the returned expression can be safely spliced into `Some({expr})` on a single line!
+fn sanitize_extracted_ron_expr(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if let Some(end) = scan_ron_string_or_raw(bytes, i) {
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            let end = scan_ron_char(bytes, i);
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut cdepth = 1usize;
+            while i + 1 < n && cdepth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    cdepth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    cdepth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        // Copy exact UTF-8 char
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    let trimmed = out.trim();
+    // Handle `Some(<expr>,)` trailing comma at top level inside `Some(...)`
+    if let Some(without_comma) = trimmed.strip_suffix(',') {
+        without_comma.trim_end().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Extract the exact verbatim RON inner expression of a top-level `Option<T>` struct field
-/// (e.g. `render_defaults: Some((...))`, `render_defaults: Some /*note*/ ((...)) /*note*/`,
+/// (e.g. `render_defaults: Some((...))`, `render_defaults: Some /*note*/ ((...) // line\n ,) /*note*/`,
 /// or `render_defaults: (...)`), preserving every enum variant and nested structure with
-/// zero type erasure and full RON whitespace/comment tolerance!
+/// zero type erasure and full RON raw-string / char / comment / trailing-comma tolerance!
 fn extract_ron_option_field(src: &str, field_name: &str) -> Option<String> {
     let bytes = src.as_bytes();
     let n = bytes.len();
@@ -758,46 +903,20 @@ fn extract_ron_option_field(src: &str, field_name: &str) -> Option<String> {
         pos
     };
 
-    let scan_string = |mut pos: usize| -> usize {
-        if pos < n && bytes[pos] == b'"' {
-            pos += 1;
-            while pos < n {
-                if bytes[pos] == b'\\' {
-                    pos = (pos + 2).min(n);
-                } else if bytes[pos] == b'"' {
-                    return pos + 1;
-                } else {
-                    pos += 1;
-                }
-            }
-        }
-        pos
-    };
-
-    let scan_char = |mut pos: usize| -> usize {
-        if pos < n && bytes[pos] == b'\'' {
-            pos += 1;
-            while pos < n {
-                if bytes[pos] == b'\\' {
-                    pos = (pos + 2).min(n);
-                } else if bytes[pos] == b'\'' {
-                    return pos + 1;
-                } else {
-                    pos += 1;
-                }
-            }
-        }
-        pos
-    };
-
     while i < n {
         i = skip_ws_and_comments(i);
         if i >= n {
             break;
         }
+        if let Some(end) = scan_ron_string_or_raw(bytes, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            i = scan_ron_char(bytes, i);
+            continue;
+        }
         match bytes[i] {
-            b'"' => i = scan_string(i),
-            b'\'' => i = scan_char(i),
             b'(' | b'[' | b'{' => {
                 depth += 1;
                 i += 1;
@@ -819,7 +938,9 @@ fn extract_ron_option_field(src: &str, field_name: &str) -> Option<String> {
                         return None;
                     }
                     // Check for leading `None` or `Some` identifier using true token boundaries
-                    if bytes[val_start].is_ascii_alphabetic() || bytes[val_start] == b'_' {
+                    if (bytes[val_start].is_ascii_alphabetic() || bytes[val_start] == b'_')
+                        && scan_ron_string_or_raw(bytes, val_start).is_none()
+                    {
                         let mut id_end = val_start;
                         while id_end < n
                             && (bytes[id_end].is_ascii_alphanumeric() || bytes[id_end] == b'_')
@@ -841,9 +962,15 @@ fn extract_ron_option_field(src: &str, field_name: &str) -> Option<String> {
                                     if j >= n {
                                         break;
                                     }
+                                    if let Some(end) = scan_ron_string_or_raw(bytes, j) {
+                                        j = end;
+                                        continue;
+                                    }
+                                    if bytes[j] == b'\'' {
+                                        j = scan_ron_char(bytes, j);
+                                        continue;
+                                    }
                                     match bytes[j] {
-                                        b'"' => j = scan_string(j),
-                                        b'\'' => j = scan_char(j),
                                         b'(' | b'[' | b'{' => {
                                             pdepth += 1;
                                             j += 1;
@@ -851,8 +978,8 @@ fn extract_ron_option_field(src: &str, field_name: &str) -> Option<String> {
                                         b')' | b']' | b'}' => {
                                             pdepth -= 1;
                                             if pdepth == 0 {
-                                                let inner = src[inner_start..j].trim();
-                                                return (!inner.is_empty()).then(|| inner.to_string());
+                                                let clean = sanitize_extracted_ron_expr(&src[inner_start..j]);
+                                                return (!clean.is_empty()).then_some(clean);
                                             }
                                             j += 1;
                                         }
@@ -873,15 +1000,17 @@ fn extract_ron_option_field(src: &str, field_name: &str) -> Option<String> {
                         if next >= n {
                             break;
                         }
+                        if let Some(end) = scan_ron_string_or_raw(bytes, next) {
+                            j = end;
+                            last_token_end = j;
+                            continue;
+                        }
+                        if bytes[next] == b'\'' {
+                            j = scan_ron_char(bytes, next);
+                            last_token_end = j;
+                            continue;
+                        }
                         match bytes[next] {
-                            b'"' => {
-                                j = scan_string(next);
-                                last_token_end = j;
-                            }
-                            b'\'' => {
-                                j = scan_char(next);
-                                last_token_end = j;
-                            }
                             b'(' | b'[' | b'{' => {
                                 vdepth += 1;
                                 j = next + 1;
@@ -902,11 +1031,11 @@ fn extract_ron_option_field(src: &str, field_name: &str) -> Option<String> {
                             }
                         }
                     }
-                    let raw = src[val_start..last_token_end].trim();
-                    if raw.is_empty() || raw == "None" {
+                    let clean = sanitize_extracted_ron_expr(&src[val_start..last_token_end]);
+                    if clean.is_empty() || clean == "None" {
                         return None;
                     }
-                    return Some(raw.to_string());
+                    return Some(clean);
                 }
             }
             _ => i += 1,
