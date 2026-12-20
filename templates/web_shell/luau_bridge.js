@@ -224,17 +224,29 @@ function __makeStdlib(logs, sourceName, moduleLoader, allocFn, hooks) {
     },
     sort: (t, cmp) => {
       const n = __len(t);
+      if (n <= 1) return;
       const arr = [];
-      for (let i = 1; i <= n; i++) arr.push(t[i]);
-      arr.sort(cmp ? (a, b) => (__truthy(cmp(a, b)) ? -1 : __truthy(cmp(b, a)) ? 1 : 0) : (a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      for (let i = 0; i < n; i++) t[i + 1] = arr[i];
+      for (let i = 1; i <= n; i++) arr.push({ v: t[i], origIdx: i });
+      arr.sort(
+        cmp
+          ? (a, b) => (__truthy(cmp(a.v, b.v)) ? -1 : __truthy(cmp(b.v, a.v)) ? 1 : 0)
+          : (a, b) => (a.v < b.v ? -1 : a.v > b.v ? 1 : 0),
+      );
+      for (let i = 0; i < n; i++) t[i + 1] = arr[i].v;
+      if (hooks?.onSort) hooks.onSort(t, arr, n);
     },
     clone: (t) => {
       if (t && typeof t === "object") {
         const keys = Object.keys(t);
         const paid = (keys.length + 1) * 64;
         if (allocFn) allocFn(paid);
-        const copy = { ...t };
+        // R11-02: Copy ONLY script-visible enumerable string keys — never copy internal Symbol
+        // metadata (`__PERSIST_REFS`, `__WRITTEN_KEYS`, `__TEMP_PAID`, etc.) via `{ ...t }`!
+        const copy = {};
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          copy[k] = t[k];
+        }
         if (__activeHookGen) {
           copy[__HOOK_GEN] = __activeHookGen;
           if (allocFn) {
@@ -365,7 +377,7 @@ const LUAU_KEYWORDS = new Set([
   "until", "while", "continue",
 ]);
 const JS_RESERVED_WORDS = new Set([
-  "try", "catch", "finally", "throw", "class", "extends", "super", "this",
+  "null", "undefined", "try", "catch", "finally", "throw", "class", "extends", "super", "this",
   "new", "delete", "void", "typeof", "instanceof", "switch", "case", "default",
   "const", "let", "var", "with", "debugger", "export", "import", "yield",
   "await", "enum", "implements", "interface", "package", "private", "protected",
@@ -2259,6 +2271,29 @@ export class LuauWebRuntime {
             t[__WRITTEN_KEYS] = undefined;
             t[__WRITTEN_KEYS_GEN] = 0;
           }
+        },
+        onSort: (t, sortedEntries, n) => {
+          // R11-01: Remap `[__WRITTEN_KEYS]` for indices `1..n` to follow sorted elements,
+          // preserving non-array hash keys and indices `> n`!
+          if (!t || typeof t !== "object" || this._isPersistentTable(t)) return;
+          if (!this._hookGen || t[__HOOK_GEN] === this._hookGen) return;
+          if (t[__WRITTEN_KEYS_GEN] !== this._hookGen || !t[__WRITTEN_KEYS]) return;
+          const prev = t[__WRITTEN_KEYS];
+          const next = new Set();
+          for (const k of prev) {
+            if (/^\d+$/.test(k)) {
+              const idx = Number(k);
+              if (idx < 1 || idx > n) next.add(k);
+            } else {
+              next.add(k);
+            }
+          }
+          for (let i = 0; i < n; i++) {
+            if (prev.has(String(sortedEntries[i].origIdx))) {
+              next.add(String(i + 1));
+            }
+          }
+          t[__WRITTEN_KEYS] = next;
         },
       };
       const rebindFn = (oldVal, newVal) => {

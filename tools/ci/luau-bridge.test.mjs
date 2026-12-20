@@ -1401,13 +1401,93 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
     }
   }
 
-  // Bonus JS reserved-word local identifier compatibility (`try`, `class`, `switch`)
+  // R11-01: table.sort on detached old table MUST move written-key markers with sorted elements
+  // (ascending, descending, duplicates) without double-charging fresh strings or forgiving old strings!
+  for (const [label, sortLine, expectedNext] of [
+    ['asc', 'table.sort(t)', '29000/1'],
+    ['desc', 'table.sort(t, function(a, b) return a > b end)', '1/29000'],
+    ['dup', 't[3] = "z"; table.sort(t)', '29000/1'],
+  ]) {
+    const rtSort = new LuauWebRuntime();
+    rtSort.registerModule(`r11_sort_${label}`, [
+      'local keep = {"z"}',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  if self.phase == nil then',
+      '    self.phase = 1',
+      '  elseif self.phase == 1 then',
+      '    self.phase = 2',
+      '    local t = keep; keep = nil',
+      '    t[2] = string.rep("a", 29000)',
+      `    ${sortLine}`,
+      '    keep = t',
+      '    ctx.log("attached")',
+      '  else',
+      '    ctx.log(tostring(#keep[1]) .. "/" .. tostring(#keep[2]))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'));
+    const reqSort = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0,
+      entities: [{ id: 1, active: true, script_path: `r11_sort_${label}` }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    assert.equal(JSON.parse(rtSort.stepJson(reqSort)).logs.length, 0);
+    const s2 = JSON.parse(rtSort.stepJson(reqSort));
+    assert.deepEqual(s2.logs.map((l) => l.message), ['attached'], `R11-01 ${label} failed: ${JSON.stringify(s2.logs)}`);
+    const s3 = JSON.parse(rtSort.stepJson(reqSort));
+    assert.deepEqual(s3.logs.map((l) => l.message), [expectedNext]);
+  }
+
+  // R11-02: table.clone MUST NOT share internal Symbol metadata with source table — mutating/deleting
+  // keys on the clone MUST NOT affect the original detached table's written-key accounting!
+  for (const [label, cloneMut] of [
+    ['del2', 'local c = table.clone(t); c[2] = nil'],
+    ['overwrite2', 'local c = table.clone(t); c[2] = 10'],
+  ]) {
+    const rtClone = new LuauWebRuntime();
+    rtClone.registerModule(`r11_clone_${label}`, [
+      'local keep = {"z"}',
+      'local M = {}',
+      'function M.on_frame(ctx, self, dt)',
+      '  if self.phase == nil then',
+      '    self.phase = 1',
+      '  elseif self.phase == 1 then',
+      '    self.phase = 2',
+      '    local t = keep; keep = nil',
+      '    t[2] = string.rep("a", 29000)',
+      `    ${cloneMut}`,
+      '    keep = t',
+      '    ctx.log("attached")',
+      '  else',
+      '    ctx.log(tostring(#keep[1]) .. "/" .. tostring(#keep[2]))',
+      '  end',
+      'end',
+      'return M',
+    ].join('\n'));
+    const reqClone = JSON.stringify({
+      phase: 'frame', dt: 0.016, sim_time: 0,
+      entities: [{ id: 1, active: true, script_path: `r11_clone_${label}` }],
+      extra: { limits: { interrupt_limit: 500000, memory_limit_bytes: 65536, max_step_ms: 200 } },
+    });
+    assert.equal(JSON.parse(rtClone.stepJson(reqClone)).logs.length, 0);
+    const c2 = JSON.parse(rtClone.stepJson(reqClone));
+    assert.deepEqual(c2.logs.map((l) => l.message), ['attached'], `R11-02 ${label} failed: ${JSON.stringify(c2.logs)}`);
+    const c3 = JSON.parse(rtClone.stepJson(reqClone));
+    assert.deepEqual(c3.logs.map((l) => l.message), ['1/29000']);
+  }
+
+  // R11-03 + R10 bonus: JS reserved words (`try`, `class`, `switch`, `null`, `undefined`) as Luau identifiers
   const rtKw = new LuauWebRuntime();
   rtKw.registerModule('js_reserved', [
     'local M = {}',
     'function M.on_frame(ctx, self, dt)',
     '  local function try() local class = 40; local switch = 2; return class + switch end',
-    '  ctx.log("kw=" .. tostring(try()))',
+    '  local function null() local undefined = 10; local x = nil; return undefined + (x == nil and 32 or 0) end',
+    '  local null_val = nil',
+    '  do local null = 7; null_val = null end',
+    '  ctx.log("kw=" .. tostring(try()) .. ":" .. tostring(null()) .. ":" .. tostring(null_val))',
     'end',
     'return M',
   ].join('\n'));
@@ -1415,7 +1495,7 @@ test('H05: checkSyntax, interrupt cap, dynamic table growth (self.a[i]=i), and c
     phase: 'frame', dt: 0.016, sim_time: 0,
     entities: [{ id: 1, active: true, script_path: 'js_reserved' }],
   })));
-  assert.deepEqual(kwOut.logs.map((l) => l.message), ['kw=42']);
+  assert.deepEqual(kwOut.logs.map((l) => l.message), ['kw=42:42:7']);
 });
 
 test('H04 + N03 + F05: exact Native signatures and 1-based nested payload arrays for on_event, on_cue, and on_trigger_*', () => {
