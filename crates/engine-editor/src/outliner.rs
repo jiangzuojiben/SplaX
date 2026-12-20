@@ -6,6 +6,8 @@
 
 use crate::actor_catalog::{ActorCategory, actor_catalog};
 use crate::icons::{IconKind, draw_inline_icon, paint_icon, small_icon_button};
+use crate::scene_list::{PendingSceneTransition, SceneListActions, SceneListUiState};
+use crate::scene_workspace::OpenSceneSummary;
 use crate::theme;
 use egui::{Color32, CornerRadius, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
@@ -114,6 +116,8 @@ pub struct OutlinerUiState {
     pub multi_selected: Vec<EntityId>,
     /// Entity currently being dragged in the Outliner for drag-reparenting.
     pub dragged_entity: Option<EntityId>,
+    /// Whether the active scene's entity hierarchy is collapsed under its Outliner scene card.
+    pub active_scene_collapsed: bool,
     /// Cached visible flattened tree rows for O(visible) virtualized rendering via `show_rows`.
     cached_key: Option<OutlinerCacheKey>,
     cached_rows: Vec<OutlinerRow>,
@@ -132,11 +136,24 @@ impl Default for OutlinerUiState {
             quick_add_search: String::new(),
             multi_selected: Vec::new(),
             dragged_entity: None,
+            active_scene_collapsed: false,
             cached_key: None,
             cached_rows: Vec::new(),
             last_play_rebuild: None,
             force_rebuild: true,
         }
+    }
+}
+
+impl OutlinerUiState {
+    /// Clear all entity-specific transient references after switching, loading, or closing a scene.
+    pub fn reset_transient_state(&mut self) {
+        self.renaming = None;
+        self.multi_selected.clear();
+        self.dragged_entity = None;
+        self.cached_key = None;
+        self.cached_rows.clear();
+        self.force_rebuild = true;
     }
 }
 
@@ -148,6 +165,7 @@ pub struct OutlinerActions {
     pub attach_script_uri: Option<(EntityId, String)>,
     pub create_csg_group: Option<(Vec<EntityId>, engine_splat::sdf::CsgOp)>,
     pub freeze_to_spxg2: Option<EntityId>,
+    pub open_scene_list: bool,
 }
 
 /// Classify an entity for its primary Outliner icon, accent color, and short badge.
@@ -546,7 +564,504 @@ fn rebuild_outliner_rows(
     }
 }
 
-/// Draw the pure UE5-style World Outliner panel.
+#[allow(clippy::too_many_arguments)]
+fn paint_compact_card_button(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    label: &str,
+    font_size: f32,
+    hovered: bool,
+    enabled: bool,
+    danger: bool,
+    primary: bool,
+) {
+    let fill = if !enabled {
+        Color32::from_rgb(30, 34, 42)
+    } else if hovered && danger {
+        Color32::from_rgb(156, 48, 56)
+    } else if hovered && primary {
+        theme::ACCENT_BLUE
+    } else if hovered {
+        Color32::from_rgb(56, 66, 84)
+    } else if primary {
+        theme::ACCENT_BLUE_DIM
+    } else {
+        Color32::from_rgb(38, 44, 56)
+    };
+    let border = if !enabled {
+        theme::BORDER_SUBTLE
+    } else if hovered && danger {
+        Color32::from_rgb(232, 92, 102)
+    } else if primary || hovered {
+        theme::ACCENT_BLUE
+    } else {
+        theme::BORDER_STRONG
+    };
+    let text_col = if !enabled {
+        theme::TEXT_MUTED
+    } else if hovered || primary {
+        Color32::WHITE
+    } else {
+        theme::TEXT_PRIMARY
+    };
+    painter.rect(
+        rect,
+        CornerRadius::same(3),
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(font_size),
+        text_col,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_outliner_background_scene_bar(
+    ui: &mut Ui,
+    slot: &OpenSceneSummary,
+    is_playing: bool,
+    open_count: usize,
+    scene_list_state: &mut SceneListUiState,
+    scene_list_actions: &mut SceneListActions,
+) {
+    let emerald = Color32::from_rgb(58, 204, 146);
+    let avail_w = ui.available_width().max(160.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, 24.0), Sense::click());
+    let ptr = ui.input(|i| i.pointer.hover_pos());
+    let hovered = resp.hovered();
+
+    let bg = if hovered {
+        Color32::from_rgb(35, 42, 54)
+    } else {
+        Color32::from_rgb(26, 30, 39)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(rect.min, pos2(rect.left() + 2.5, rect.bottom())),
+        CornerRadius::ZERO,
+        emerald,
+    );
+
+    let close_rect = egui::Rect::from_center_size(
+        pos2(rect.right() - 13.0, rect.center().y),
+        vec2(18.0, 18.0),
+    );
+    let close_hovered = !is_playing && hovered && ptr.is_some_and(|p| close_rect.contains(p));
+    paint_compact_card_button(
+        ui.painter(),
+        close_rect,
+        "×",
+        12.5,
+        close_hovered,
+        !is_playing,
+        true,
+        false,
+    );
+
+    let mut right_cursor = close_rect.left() - 6.0;
+    let count_galley = ui.painter().layout_no_wrap(
+        format!("({})", slot.entity_count),
+        egui::FontId::proportional(10.0),
+        theme::TEXT_MUTED,
+    );
+    let count_w = count_galley.size().x;
+    ui.painter().galley(
+        pos2(
+            right_cursor - count_w,
+            rect.center().y - count_galley.size().y * 0.5,
+        ),
+        count_galley,
+        theme::TEXT_MUTED,
+    );
+    right_cursor -= count_w + 6.0;
+
+    if slot.dirty {
+        let unsaved_galley = ui.painter().layout_no_wrap(
+            "Unsaved".to_string(),
+            egui::FontId::proportional(9.5),
+            theme::PAUSE_AMBER,
+        );
+        let uw = unsaved_galley.size().x;
+        ui.painter().galley(
+            pos2(
+                right_cursor - uw,
+                rect.center().y - unsaved_galley.size().y * 0.5,
+            ),
+            unsaved_galley,
+            theme::PAUSE_AMBER,
+        );
+        right_cursor -= uw + 6.0;
+    }
+
+    let tri_rect = egui::Rect::from_center_size(
+        pos2(rect.left() + 12.0, rect.center().y),
+        vec2(9.0, 9.0),
+    );
+    paint_icon(
+        ui.painter(),
+        tri_rect,
+        IconKind::TriangleRight,
+        theme::TEXT_MUTED,
+    );
+    let icon_rect = egui::Rect::from_center_size(
+        pos2(rect.left() + 26.0, rect.center().y),
+        vec2(12.5, 12.5),
+    );
+    paint_icon(ui.painter(), icon_rect, IconKind::Scene, emerald);
+
+    let title_left = icon_rect.right() + 5.0;
+    let title_rect = egui::Rect::from_min_max(
+        pos2(title_left, rect.top() + 2.0),
+        pos2(right_cursor.max(title_left + 20.0), rect.bottom() - 2.0),
+    );
+    let title = if slot.dirty {
+        format!("{} *", slot.name)
+    } else {
+        slot.name.clone()
+    };
+    let title_col = if hovered && !close_hovered {
+        Color32::WHITE
+    } else {
+        theme::TEXT_PRIMARY
+    };
+    let title_galley =
+        ui.painter()
+            .layout_no_wrap(title, egui::FontId::proportional(11.5), title_col);
+    ui.painter().with_clip_rect(title_rect).galley(
+        pos2(
+            title_rect.left(),
+            title_rect.center().y - title_galley.size().y * 0.5,
+        ),
+        title_galley,
+        title_col,
+    );
+
+    if !is_playing && resp.clicked() {
+        let click_pos = resp.interact_pointer_pos().or(ptr);
+        if click_pos.is_some_and(|p| close_rect.contains(p)) {
+            if slot.dirty {
+                scene_list_state.pending_confirm = Some(PendingSceneTransition::CloseOpenScene {
+                    id: slot.id,
+                    name: slot.name.clone(),
+                });
+            } else {
+                scene_list_actions.close_open_scene = Some(slot.id);
+            }
+        } else {
+            scene_list_actions.switch_open_scene = Some(slot.id);
+        }
+    }
+
+    let tip = if close_hovered {
+        "Close scene"
+    } else {
+        "Click to switch to this scene (unsaved edits preserved)"
+    };
+    resp.on_hover_text(tip).context_menu(|ui| {
+        ui.label(egui::RichText::new(&slot.name).strong());
+        ui.separator();
+        if !is_playing && ui.button("Switch to Scene").clicked() {
+            scene_list_actions.switch_open_scene = Some(slot.id);
+            ui.close_menu();
+        }
+        if !is_playing && ui.button("Close").clicked() {
+            if slot.dirty {
+                scene_list_state.pending_confirm = Some(PendingSceneTransition::CloseOpenScene {
+                    id: slot.id,
+                    name: slot.name.clone(),
+                });
+            } else {
+                scene_list_actions.close_open_scene = Some(slot.id);
+            }
+            ui.close_menu();
+        }
+        if !is_playing && open_count > 1 && ui.button("Close Other Open Scenes").clicked() {
+            scene_list_actions.close_other_open_scenes = Some(slot.id);
+            ui.close_menu();
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_outliner_active_scene_card(
+    ui: &mut Ui,
+    host: &EngineHost,
+    slot: &OpenSceneSummary,
+    open_count: usize,
+    is_playing: bool,
+    active_collapsed: &mut bool,
+    scene_list_state: &mut SceneListUiState,
+    scene_list_actions: &mut SceneListActions,
+) {
+    let project_root = host.project.vfs.project_root().map(std::path::Path::to_path_buf);
+    let subtitle = slot.display_subtitle(project_root.as_deref());
+
+    let avail_w = ui.available_width().max(160.0);
+    let (card_rect, card_resp) = ui.allocate_exact_size(vec2(avail_w, 26.0), Sense::click());
+    let ptr = ui.input(|i| i.pointer.hover_pos());
+    let hovered = card_resp.hovered();
+
+    ui.painter().rect_filled(
+        card_rect,
+        CornerRadius::same(4),
+        Color32::from_rgb(31, 36, 46),
+    );
+    ui.painter().rect_stroke(
+        card_rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, theme::ACCENT_BLUE.gamma_multiply(0.55)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(
+            pos2(card_rect.left(), card_rect.top() + 2.0),
+            pos2(card_rect.left() + 3.0, card_rect.bottom() - 2.0),
+        ),
+        CornerRadius::same(1),
+        theme::ACCENT_BLUE,
+    );
+
+    let mut right_cursor = card_rect.right() - 5.0;
+    let btn_h = 18.0_f32;
+    let cy = card_rect.center().y;
+
+    // 1. Close button
+    let close_label = if *active_collapsed { "×" } else { "Close" };
+    let close_w = if *active_collapsed {
+        18.0_f32
+    } else {
+        (ui.painter()
+            .layout_no_wrap(
+                close_label.to_string(),
+                egui::FontId::proportional(10.5),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+            + 10.0)
+            .max(36.0)
+    };
+    let btn_close_rect = egui::Rect::from_min_size(
+        pos2(right_cursor - close_w, cy - btn_h * 0.5),
+        vec2(close_w, btn_h),
+    );
+    right_cursor = btn_close_rect.left() - 4.0;
+
+    // 2. Save As button
+    let save_as_label = "Save As";
+    let save_as_w = (ui
+        .painter()
+        .layout_no_wrap(
+            save_as_label.to_string(),
+            egui::FontId::proportional(10.5),
+            Color32::WHITE,
+        )
+        .size()
+        .x
+        + 10.0)
+        .max(46.0);
+    let btn_save_as_rect = egui::Rect::from_min_size(
+        pos2(right_cursor - save_as_w, cy - btn_h * 0.5),
+        vec2(save_as_w, btn_h),
+    );
+    right_cursor = btn_save_as_rect.left() - 4.0;
+
+    // 3. Save button
+    let save_label = "Save";
+    let save_w = (ui
+        .painter()
+        .layout_no_wrap(
+            save_label.to_string(),
+            egui::FontId::proportional(10.5),
+            Color32::WHITE,
+        )
+        .size()
+        .x
+        + 10.0)
+        .max(34.0);
+    let btn_save_rect = egui::Rect::from_min_size(
+        pos2(right_cursor - save_w, cy - btn_h * 0.5),
+        vec2(save_w, btn_h),
+    );
+    right_cursor = btn_save_rect.left() - 6.0;
+
+    let close_hov = !is_playing && hovered && ptr.is_some_and(|p| btn_close_rect.contains(p));
+    let save_as_hov = hovered && ptr.is_some_and(|p| btn_save_as_rect.contains(p));
+    let save_hov = hovered && ptr.is_some_and(|p| btn_save_rect.contains(p));
+
+    paint_compact_card_button(
+        ui.painter(),
+        btn_close_rect,
+        close_label,
+        if *active_collapsed { 12.5 } else { 10.5 },
+        close_hov,
+        !is_playing,
+        true,
+        false,
+    );
+    paint_compact_card_button(
+        ui.painter(),
+        btn_save_as_rect,
+        save_as_label,
+        10.5,
+        save_as_hov,
+        true,
+        false,
+        false,
+    );
+    paint_compact_card_button(
+        ui.painter(),
+        btn_save_rect,
+        save_label,
+        10.5,
+        save_hov,
+        true,
+        false,
+        slot.dirty,
+    );
+
+    // Left: collapse triangle + scene icon + scene title
+    let tri_rect = egui::Rect::from_center_size(
+        pos2(card_rect.left() + 13.0, cy),
+        vec2(9.0, 9.0),
+    );
+    paint_icon(
+        ui.painter(),
+        tri_rect,
+        if *active_collapsed {
+            IconKind::TriangleRight
+        } else {
+            IconKind::TriangleDown
+        },
+        theme::TEXT_SECONDARY,
+    );
+    let icon_rect = egui::Rect::from_center_size(
+        pos2(card_rect.left() + 27.0, cy),
+        vec2(13.0, 13.0),
+    );
+    paint_icon(ui.painter(), icon_rect, IconKind::Scene, theme::ACCENT_BLUE);
+
+    let title_left = icon_rect.right() + 5.0;
+    let title_rect = egui::Rect::from_min_max(
+        pos2(title_left, card_rect.top() + 2.0),
+        pos2(right_cursor.max(title_left + 20.0), card_rect.bottom() - 2.0),
+    );
+    let title = if slot.dirty {
+        format!("{} *", slot.name)
+    } else {
+        slot.name.clone()
+    };
+    let title_col = if slot.dirty {
+        theme::PAUSE_AMBER
+    } else {
+        Color32::WHITE
+    };
+    let title_g = ui
+        .painter()
+        .layout_no_wrap(title, egui::FontId::proportional(11.5), title_col);
+    ui.painter().with_clip_rect(title_rect).galley(
+        pos2(title_rect.left(), cy - title_g.size().y * 0.5),
+        title_g,
+        title_col,
+    );
+
+    if card_resp.clicked() {
+        let click_pos = card_resp.interact_pointer_pos().or(ptr);
+        if click_pos.is_some_and(|p| btn_close_rect.contains(p)) && !is_playing {
+            if slot.dirty {
+                scene_list_state.pending_confirm = Some(PendingSceneTransition::CloseOpenScene {
+                    id: slot.id,
+                    name: slot.name.clone(),
+                });
+            } else {
+                scene_list_actions.close_open_scene = Some(slot.id);
+            }
+        } else if click_pos.is_some_and(|p| btn_save_as_rect.contains(p)) {
+            if let Some(p) = rfd::FileDialog::new()
+                .set_file_name(format!("{}.ron", crate::scene_list::sanitize_scene_file_stem(&slot.name)))
+                .add_filter("RON Scene", &["ron"])
+                .save_file()
+            {
+                scene_list_actions.save_scene_as_ron = Some(p);
+            }
+        } else if click_pos.is_some_and(|p| btn_save_rect.contains(p)) {
+            scene_list_actions.save_current_scene = true;
+        } else {
+            *active_collapsed = !*active_collapsed;
+        }
+    }
+
+    let hover_tip = if close_hov {
+        "Close active scene".to_string()
+    } else if save_as_hov {
+        "Save active scene as .ron...".to_string()
+    } else if save_hov {
+        "Save active scene (Ctrl+S)".to_string()
+    } else {
+        format!("{subtitle}\nClick card header to collapse/expand entity tree")
+    };
+
+    card_resp.on_hover_text(hover_tip).context_menu(|ui| {
+        ui.label(egui::RichText::new(&slot.name).strong());
+        ui.label(
+            egui::RichText::new(&subtitle)
+                .size(10.0)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.separator();
+        if ui.button("Save Scene   (Ctrl+S)").clicked() {
+            scene_list_actions.save_current_scene = true;
+            ui.close_menu();
+        }
+        if ui.button("Save Scene As .ron...").clicked() {
+            if let Some(p) = rfd::FileDialog::new()
+                .set_file_name(format!("{}.ron", crate::scene_list::sanitize_scene_file_stem(&slot.name)))
+                .add_filter("RON Scene", &["ron"])
+                .save_file()
+            {
+                scene_list_actions.save_scene_as_ron = Some(p);
+            }
+            ui.close_menu();
+        }
+        if !is_playing && slot.path.is_some() && ui.button("Revert Scene from Disk").clicked() {
+            if slot.dirty {
+                scene_list_state.pending_confirm = Some(PendingSceneTransition::RevertScene);
+            } else {
+                scene_list_actions.revert_current_scene = true;
+            }
+            ui.close_menu();
+        }
+        ui.separator();
+        if !is_playing && ui.button("Close Scene").clicked() {
+            if slot.dirty {
+                scene_list_state.pending_confirm = Some(PendingSceneTransition::CloseOpenScene {
+                    id: slot.id,
+                    name: slot.name.clone(),
+                });
+            } else {
+                scene_list_actions.close_open_scene = Some(slot.id);
+            }
+            ui.close_menu();
+        }
+        if !is_playing && open_count > 1 && ui.button("Close Other Open Scenes").clicked() {
+            scene_list_actions.close_other_open_scenes = Some(slot.id);
+            ui.close_menu();
+        }
+    });
+}
+
+/// Draw the pure UE5-style World Outliner panel with multi-scene cards.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_world_outliner(
     ui: &mut Ui,
@@ -554,11 +1069,45 @@ pub fn draw_world_outliner(
     selected_entity: &mut Option<EntityId>,
     collapsed_nodes: &mut HashSet<EntityId>,
     state: &mut OutlinerUiState,
+    open_scenes: &[OpenSceneSummary],
+    scene_closed: bool,
+    scene_list_state: &mut SceneListUiState,
+    scene_list_actions: &mut SceneListActions,
     dragged_asset_uri: Option<&str>,
     commands_out: &mut Vec<(EngineCommand, Option<String>)>,
 ) -> OutlinerActions {
     let mut actions = OutlinerActions::default();
     let is_playing = host.mode.is_playing();
+
+    if scene_closed || open_scenes.is_empty() {
+        ui.vertical_centered(|ui| {
+            ui.add_space(28.0);
+            draw_inline_icon(ui, 24.0, IconKind::Scene, theme::TEXT_MUTED);
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("No Scene Open")
+                    .strong()
+                    .size(13.0)
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.label(
+                egui::RichText::new("Create a new scene or open one from Scene List.")
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("+ New Scene...").clicked() {
+                    scene_list_state.open_new_scene_dialog();
+                }
+                if ui.button("Open Scene List").clicked() {
+                    actions.open_scene_list = true;
+                }
+            });
+        });
+        return actions;
+    }
+
     let world = host.active_world();
     let entity_count = world.entity_count();
 
@@ -597,8 +1146,52 @@ pub fn draw_world_outliner(
         });
     });
 
+    // ── Multi-Scene Card Stack ──
+    let active_idx = open_scenes.iter().position(|s| s.is_active).unwrap_or(0);
+    let leading_scenes = &open_scenes[..active_idx];
+    let active_scene = &open_scenes[active_idx];
+    let trailing_scenes = &open_scenes[active_idx + 1..];
+
+    if open_scenes.len() > 1 {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{} Open Scenes", open_scenes.len()))
+                    .size(10.0)
+                    .strong()
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+    }
+
+    for bg_slot in leading_scenes {
+        draw_outliner_background_scene_bar(
+            ui,
+            bg_slot,
+            is_playing,
+            open_scenes.len(),
+            scene_list_state,
+            scene_list_actions,
+        );
+        ui.add_space(2.0);
+    }
+
+    draw_outliner_active_scene_card(
+        ui,
+        host,
+        active_scene,
+        open_scenes.len(),
+        is_playing,
+        &mut state.active_scene_collapsed,
+        scene_list_state,
+        scene_list_actions,
+    );
+    ui.add_space(2.0);
+
     // Keep multi_selected pruned to live entities in O(|multi_selected|) with ZERO HashSet allocation!
-    state.multi_selected.retain(|&id| world.hecs_entity(id).is_some());
+    state
+        .multi_selected
+        .retain(|&id| world.hecs_entity(id).is_some());
     if let Some(sel) = *selected_entity {
         if state.multi_selected.is_empty() && world.hecs_entity(sel).is_some() {
             state.multi_selected.push(sel);
@@ -607,119 +1200,139 @@ pub fn draw_world_outliner(
         state.multi_selected.clear();
     }
 
-    // Multi-Select Boolean CSG Group Toolbar (appears when 2+ entities are selected via Ctrl/Shift+Click)
-    if state.multi_selected.len() >= 2 && !is_playing {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(format!("{} selected:", state.multi_selected.len()))
-                    .size(11.0)
-                    .strong()
-                    .color(theme::ACCENT_BLUE),
-            );
-            if ui
-                .small_button("⊕ CSG Union")
-                .on_hover_text("Group selected SDF entities into a 1-click CSG Union container")
-                .clicked()
-            {
-                actions.create_csg_group =
-                    Some((state.multi_selected.clone(), engine_splat::sdf::CsgOp::Union));
-            }
-            if ui
-                .small_button("⊖ CSG Sub")
-                .on_hover_text("Group selected entities with second+ subtracting from first")
-                .clicked()
-            {
-                actions.create_csg_group =
-                    Some((state.multi_selected.clone(), engine_splat::sdf::CsgOp::Subtract));
-            }
-            if ui
-                .small_button("⊗ CSG Intersect")
-                .on_hover_text("Group selected entities with CSG Intersection")
-                .clicked()
-            {
-                actions.create_csg_group =
-                    Some((state.multi_selected.clone(), engine_splat::sdf::CsgOp::Intersect));
-            }
-            if ui.small_button("×").on_hover_text("Clear multi-selection").clicked() {
-                state.multi_selected.clear();
-                if let Some(sel) = *selected_entity {
-                    state.multi_selected.push(sel);
-                }
-            }
-        });
-    }
-
     // Clear stale drag if pointer released anywhere
     if ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
         state.dragged_entity = None;
     }
 
-    // Subtle column header bar (like UE5 Outliner: Item Label | Type)
-    let hdr_rect = ui.allocate_space(vec2(ui.available_width(), 18.0)).1;
-    ui.painter().rect_filled(hdr_rect, CornerRadius::same(2), theme::BG_WINDOW);
-    ui.painter().text(
-        pos2(hdr_rect.left() + 8.0, hdr_rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        format!("Item Label ({entity_count})"),
-        egui::FontId::proportional(11.0),
-        theme::TEXT_MUTED,
-    );
-    ui.painter().text(
-        pos2(hdr_rect.right() - 28.0, hdr_rect.center().y),
-        egui::Align2::RIGHT_CENTER,
-        "Type",
-        egui::FontId::proportional(11.0),
-        theme::TEXT_MUTED,
-    );
-
-    // Rebuild cached flattened rows ONLY when scene structure (`metadata_version`), search/filter,
-    // or collapse state changes. Zero `list_entities(None)` JSON and zero Play-mode periodic churn!
-    let entity_ids = world.entity_ids();
-    let recent_log = host.bus.recent_log();
-    let cache_key = OutlinerCacheKey {
-        is_playing,
-        metadata_version: world.metadata_version(),
-        entity_count,
-        first_id: entity_ids.first().map(|id| id.0).unwrap_or(0),
-        last_id: entity_ids.last().map(|id| id.0).unwrap_or(0),
-        last_cmd_id: recent_log.last().map(|e| e.id).unwrap_or(0),
-        cmd_log_len: recent_log.len(),
-        can_undo: host.bus.can_undo(),
-        can_redo: host.bus.can_redo(),
-        filter: state.filter,
-        search_hash: hash_str(state.search.trim()),
-        collapsed_hash: hash_entity_set(collapsed_nodes),
-    };
-    if state.force_rebuild || state.cached_key.as_ref() != Some(&cache_key)
-    {
-        let needle = state.search.trim().to_ascii_lowercase();
-        rebuild_outliner_rows(
-            world,
-            collapsed_nodes,
-            &needle,
-            state.filter,
-            &mut state.cached_rows,
-        );
-        state.cached_key = Some(cache_key);
-        state.force_rebuild = false;
-        if is_playing {
-            state.last_play_rebuild = Some(Instant::now());
+    if !state.active_scene_collapsed {
+        // Multi-Select Boolean CSG Group Toolbar (appears when 2+ entities are selected via Ctrl/Shift+Click)
+        if state.multi_selected.len() >= 2 && !is_playing {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} selected:", state.multi_selected.len()))
+                        .size(11.0)
+                        .strong()
+                        .color(theme::ACCENT_BLUE),
+                );
+                if ui
+                    .small_button("⊕ CSG Union")
+                    .on_hover_text("Group selected SDF entities into a 1-click CSG Union container")
+                    .clicked()
+                {
+                    actions.create_csg_group =
+                        Some((state.multi_selected.clone(), engine_splat::sdf::CsgOp::Union));
+                }
+                if ui
+                    .small_button("⊖ CSG Sub")
+                    .on_hover_text("Group selected entities with second+ subtracting from first")
+                    .clicked()
+                {
+                    actions.create_csg_group = Some((
+                        state.multi_selected.clone(),
+                        engine_splat::sdf::CsgOp::Subtract,
+                    ));
+                }
+                if ui
+                    .small_button("⊗ CSG Intersect")
+                    .on_hover_text("Group selected entities with CSG Intersection")
+                    .clicked()
+                {
+                    actions.create_csg_group = Some((
+                        state.multi_selected.clone(),
+                        engine_splat::sdf::CsgOp::Intersect,
+                    ));
+                }
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Clear multi-selection")
+                    .clicked()
+                {
+                    state.multi_selected.clear();
+                    if let Some(sel) = *selected_entity {
+                        state.multi_selected.push(sel);
+                    }
+                }
+            });
         }
-    }
 
-    let filtering = !state.search.trim().is_empty() || state.filter != OutlinerTypeFilter::All;
-    let dragging_script = dragged_asset_uri
-        .map(|u| u.to_ascii_lowercase().ends_with(".luau") || u.to_ascii_lowercase().ends_with(".lua"))
-        .unwrap_or(false);
-    let row_h = 22.0;
-    let total_rows = state.cached_rows.len();
+        // Subtle column header bar (like UE5 Outliner: Item Label | Type)
+        let hdr_rect = ui.allocate_space(vec2(ui.available_width(), 18.0)).1;
+        ui.painter()
+            .rect_filled(hdr_rect, CornerRadius::same(2), theme::BG_WINDOW);
+        ui.painter().text(
+            pos2(hdr_rect.left() + 8.0, hdr_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            format!("Item Label ({entity_count})"),
+            egui::FontId::proportional(11.0),
+            theme::TEXT_MUTED,
+        );
+        ui.painter().text(
+            pos2(hdr_rect.right() - 28.0, hdr_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "Type",
+            egui::FontId::proportional(11.0),
+            theme::TEXT_MUTED,
+        );
 
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        egui::ScrollArea::vertical()
-            .id_salt("ue5_outliner_scroll")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, total_rows, |ui, row_range| {
+        // Rebuild cached flattened rows ONLY when scene structure (`metadata_version`), search/filter,
+        // or collapse state changes. Zero `list_entities(None)` JSON and zero Play-mode periodic churn!
+        let entity_ids = world.entity_ids();
+        let recent_log = host.bus.recent_log();
+        let cache_key = OutlinerCacheKey {
+            is_playing,
+            metadata_version: world.metadata_version(),
+            entity_count,
+            first_id: entity_ids.first().map(|id| id.0).unwrap_or(0),
+            last_id: entity_ids.last().map(|id| id.0).unwrap_or(0),
+            last_cmd_id: recent_log.last().map(|e| e.id).unwrap_or(0),
+            cmd_log_len: recent_log.len(),
+            can_undo: host.bus.can_undo(),
+            can_redo: host.bus.can_redo(),
+            filter: state.filter,
+            search_hash: hash_str(state.search.trim()),
+            collapsed_hash: hash_entity_set(collapsed_nodes),
+        };
+        if state.force_rebuild || state.cached_key.as_ref() != Some(&cache_key) {
+            let needle = state.search.trim().to_ascii_lowercase();
+            rebuild_outliner_rows(
+                world,
+                collapsed_nodes,
+                &needle,
+                state.filter,
+                &mut state.cached_rows,
+            );
+            state.cached_key = Some(cache_key);
+            state.force_rebuild = false;
+            if is_playing {
+                state.last_play_rebuild = Some(Instant::now());
+            }
+        }
+
+        let filtering = !state.search.trim().is_empty() || state.filter != OutlinerTypeFilter::All;
+        let dragging_script = dragged_asset_uri
+            .map(|u| {
+                u.to_ascii_lowercase().ends_with(".luau")
+                    || u.to_ascii_lowercase().ends_with(".lua")
+            })
+            .unwrap_or(false);
+        let row_h = 22.0;
+        let total_rows = state.cached_rows.len();
+        let trailing_reserve = if trailing_scenes.is_empty() {
+            0.0
+        } else {
+            (trailing_scenes.len() as f32) * 28.0 + 6.0
+        };
+
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt("ue5_outliner_scroll")
+                .auto_shrink([false, false]);
+            if trailing_reserve > 0.0 {
+                scroll = scroll.max_height((ui.available_height() - trailing_reserve).max(96.0));
+            }
+            scroll.show_rows(ui, row_h, total_rows, |ui, row_range| {
                 for row_idx in row_range {
                     let row = state.cached_rows[row_idx];
                     draw_outliner_row(
@@ -741,7 +1354,23 @@ pub fn draw_world_outliner(
                     );
                 }
             });
-    });
+        });
+    }
+
+    if !trailing_scenes.is_empty() {
+        ui.add_space(4.0);
+        for bg_slot in trailing_scenes {
+            draw_outliner_background_scene_bar(
+                ui,
+                bg_slot,
+                is_playing,
+                open_scenes.len(),
+                scene_list_state,
+                scene_list_actions,
+            );
+            ui.add_space(2.0);
+        }
+    }
 
     actions
 }

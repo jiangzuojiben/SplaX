@@ -16,6 +16,7 @@ pub enum EditorTab {
     Runtime,
     #[serde(alias = "Outliner")]
     Hierarchy,
+    SceneList,
     #[serde(alias = "Details")]
     Inspector,
     PlaceActors,
@@ -44,6 +45,7 @@ impl EditorTab {
         EditorTab::Runtime,
         EditorTab::AssetViewer,
         EditorTab::Hierarchy,
+        EditorTab::SceneList,
         EditorTab::Inspector,
         EditorTab::PlaceActors,
         EditorTab::ContentBrowser,
@@ -76,6 +78,7 @@ impl EditorTab {
             EditorTab::Runtime => "RunTime",
             EditorTab::AssetViewer => "Asset Viewer",
             EditorTab::Hierarchy => "Outliner",
+            EditorTab::SceneList => "Scene List",
             EditorTab::Inspector => "Details",
             EditorTab::PlaceActors => "Place Actors",
             EditorTab::StyleAndPalette => "Style & Palette",
@@ -105,6 +108,7 @@ impl EditorTab {
             | EditorTab::Runtime
             | EditorTab::AssetViewer
             | EditorTab::Hierarchy
+            | EditorTab::SceneList
             | EditorTab::Inspector
             | EditorTab::PlaceActors
             | EditorTab::ContentBrowser => "Core Level Editor",
@@ -182,8 +186,12 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
     let s = dock.main_surface_mut();
     match preset {
         WorkspacePreset::DefaultUe5 => {
-            // Pure UE5 1A+2A: 73% Viewport, Right column split 38% Outliner / 62% Details+World+Style
-            let [_vp, right] = s.split_right(NodeIndex::root(), 0.73, vec![EditorTab::Hierarchy]);
+            // Pure UE5 1A+2A: 73% Viewport, Right column split 38% Outliner+SceneList / 62% Details+World+Style
+            let [_vp, right] = s.split_right(
+                NodeIndex::root(),
+                0.73,
+                vec![EditorTab::Hierarchy, EditorTab::SceneList],
+            );
             let [_, _details] = s.split_below(
                 right,
                 0.38,
@@ -210,8 +218,11 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
                     EditorTab::GraphicsSettings,
                 ],
             );
-            let [center_left, _left] =
-                s.split_left(NodeIndex::root(), 0.21, vec![EditorTab::Hierarchy]);
+            let [center_left, _left] = s.split_left(
+                NodeIndex::root(),
+                0.21,
+                vec![EditorTab::Hierarchy, EditorTab::SceneList],
+            );
             let [_, _bottom] = s.split_below(
                 center_left,
                 0.74,
@@ -316,8 +327,9 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
             EditorTab::RenderDebugger,
             EditorTab::AgentPipeline,
         ],
-        EditorTab::Hierarchy => &[EditorTab::PlaceActors],
-        EditorTab::PlaceActors => &[EditorTab::Hierarchy],
+        EditorTab::Hierarchy => &[EditorTab::SceneList, EditorTab::PlaceActors],
+        EditorTab::SceneList => &[EditorTab::Hierarchy, EditorTab::PlaceActors],
+        EditorTab::PlaceActors => &[EditorTab::Hierarchy, EditorTab::SceneList],
         EditorTab::ContentBrowser
         | EditorTab::ConsoleAndHistory
         | EditorTab::Profiler
@@ -357,6 +369,7 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
             surface.split_left(anchor, 0.22, vec![tab]);
         }
         EditorTab::Hierarchy
+        | EditorTab::SceneList
         | EditorTab::Inspector
         | EditorTab::WorldSettings
         | EditorTab::EnvironmentLighting
@@ -599,6 +612,15 @@ pub fn load_layout_ron(path: &Path) -> Option<DockState<EditorTab>> {
             parsed.dock_state.set_active_tab((surf, node, vp_tab_idx));
         }
     }
+    // Auto-inject `SceneList` next to `Hierarchy` for legacy `.splax/studio_layout.ron` files
+    // while preserving `Hierarchy` as the active tab so the user's current view does not jump.
+    if parsed.dock_state.find_tab(&EditorTab::SceneList).is_none() {
+        if let Some((surf, node, hier_idx)) = parsed.dock_state.find_tab(&EditorTab::Hierarchy) {
+            parsed.dock_state.set_focused_node_and_surface((surf, node));
+            parsed.dock_state.push_to_focused_leaf(EditorTab::SceneList);
+            parsed.dock_state.set_active_tab((surf, node, hier_idx));
+        }
+    }
     Some(parsed.dock_state)
 }
 
@@ -688,13 +710,19 @@ mod tests {
         assert!(is_tab_open(&loaded, EditorTab::GraphicsSettings));
         assert!(!EditorTab::ALL.contains(&EditorTab::AgentPipeline));
 
-        // Legacy layout containing embedded `AgentPipeline` must load cleanly and strip it
+        // Legacy layout containing embedded `AgentPipeline` and missing `SceneList` must load
+        // cleanly, strip `AgentPipeline`, and auto-inject `SceneList` next to `Hierarchy`.
         let mut legacy_dock = build_preset_dock(WorkspacePreset::DefaultUe5);
+        if let Some(sl_loc) = legacy_dock.find_tab(&EditorTab::SceneList) {
+            legacy_dock.remove_tab(sl_loc);
+        }
+        assert!(!is_tab_open(&legacy_dock, EditorTab::SceneList));
         focus_or_open_tab(&mut legacy_dock, EditorTab::AgentPipeline);
         assert!(is_tab_open(&legacy_dock, EditorTab::AgentPipeline));
         save_layout_ron(&legacy_dock, &tmp).expect("save legacy");
         let stripped = load_layout_ron(&tmp).expect("load legacy stripped");
         assert!(is_tab_open(&stripped, EditorTab::Viewport));
+        assert!(is_tab_open(&stripped, EditorTab::SceneList));
         assert!(!is_tab_open(&stripped, EditorTab::AgentPipeline));
 
         // Schema v2 layout with RunTime intentionally closed must keep it closed on reload!

@@ -134,7 +134,10 @@ pub const MODULE_LAB_GROUPS: &[(&str, &[(&str, LabTarget)])] = &[
 pub struct MenuBarActions {
     pub commands: Vec<(EngineCommand, Option<String>)>,
     pub quick_save_scene: bool,
+    pub new_scene_dialog: bool,
     pub new_empty_scene: bool,
+    pub revert_scene: bool,
+    pub close_scene: bool,
     pub open_file: Option<PathBuf>,
     pub import_3d_asset: Option<PathBuf>,
     pub export_3d_asset: Option<(PathBuf, Option<EntityId>, Option<AssetFormat>, GltfExportMode)>,
@@ -173,6 +176,14 @@ pub struct MenuBarActions {
     pub status_message: Option<String>,
 }
 
+/// Read-only active scene metadata shown in the File menu (dirty indicator, revert/close eligibility).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ActiveSceneMenuInfo {
+    pub dirty: bool,
+    pub has_disk_path: bool,
+    pub scene_closed: bool,
+}
+
 /// Draw the UE5-style Top Menu Bar (`File | Edit | Window | Tools | Build & Export | Labs | Help`).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_menu_bar(
@@ -180,6 +191,7 @@ pub fn draw_menu_bar(
     host: &EngineHost,
     dock_state: &DockState<EditorTab>,
     selected_entity: Option<EntityId>,
+    active_scene_info: ActiveSceneMenuInfo,
     project_ui: &mut ProjectUiState,
     layout_ui: &mut LayoutMenuState,
     export_gltf_mode: &mut GltfExportMode,
@@ -208,12 +220,16 @@ pub fn draw_menu_bar(
 
         // ── FILE ──
         ui.menu_button("File", |ui| {
-            ui.set_min_width(220.0);
+            ui.set_min_width(235.0);
             if ui
-                .add_enabled(!is_playing, egui::Button::new("New Empty Scene"))
+                .add_enabled(!is_playing, egui::Button::new("New Scene..."))
                 .clicked()
             {
-                out.new_empty_scene = true;
+                out.new_scene_dialog = true;
+                ui.close_menu();
+            }
+            if ui.button("Open Scene List").clicked() {
+                out.focus_tab = Some(EditorTab::SceneList);
                 ui.close_menu();
             }
             if ui.button("Open Project (splax.project.ron)...").clicked() {
@@ -243,11 +259,25 @@ pub fn draw_menu_bar(
 
             ui.separator();
 
-            if ui.button("Save Scene   (Ctrl+S)").clicked() {
+            let save_label = if active_scene_info.dirty {
+                "Save Scene *   (Ctrl+S)"
+            } else {
+                "Save Scene   (Ctrl+S)"
+            };
+            if ui
+                .add_enabled(!active_scene_info.scene_closed, egui::Button::new(save_label))
+                .clicked()
+            {
                 out.quick_save_scene = true;
                 ui.close_menu();
             }
-            if ui.button("Save Scene As .ron...").clicked() {
+            if ui
+                .add_enabled(
+                    !active_scene_info.scene_closed,
+                    egui::Button::new("Save Scene As .ron..."),
+                )
+                .clicked()
+            {
                 ui.close_menu();
                 if let Some(p) = rfd::FileDialog::new()
                     .set_file_name("scene.ron")
@@ -257,7 +287,13 @@ pub fn draw_menu_bar(
                     out.save_ron = Some(p);
                 }
             }
-            if ui.button("Save Scene As .json...").clicked() {
+            if ui
+                .add_enabled(
+                    !active_scene_info.scene_closed,
+                    egui::Button::new("Save Scene As .json..."),
+                )
+                .clicked()
+            {
                 ui.close_menu();
                 if let Some(p) = rfd::FileDialog::new()
                     .set_file_name("scene.json")
@@ -266,6 +302,26 @@ pub fn draw_menu_bar(
                 {
                     out.save_json = Some(p);
                 }
+            }
+            if ui
+                .add_enabled(
+                    !is_playing && !active_scene_info.scene_closed && active_scene_info.has_disk_path,
+                    egui::Button::new("Revert Scene from Disk"),
+                )
+                .clicked()
+            {
+                out.revert_scene = true;
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    !is_playing && !active_scene_info.scene_closed,
+                    egui::Button::new("Close Scene"),
+                )
+                .clicked()
+            {
+                out.close_scene = true;
+                ui.close_menu();
             }
 
             ui.separator();

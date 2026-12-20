@@ -22,6 +22,8 @@ pub mod post_process_panel;
 pub mod profile_canvas;
 pub mod project_panel;
 pub mod render_debug_panel;
+pub mod scene_list;
+pub mod scene_workspace;
 pub mod sequencer_panel;
 pub mod shell;
 pub mod style_panel;

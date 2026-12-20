@@ -26,8 +26,8 @@ use crate::living_world_tools::{
     has_active_destructible_entity, interact_and_draw_chem_brush, interact_and_draw_destruct_tool,
 };
 use crate::menubar::{
-    MenuBarActions, draw_command_palette, draw_main_toolbar, draw_menu_bar, draw_shortcuts_modal,
-    spawn_background_splax_build,
+    ActiveSceneMenuInfo, MenuBarActions, draw_command_palette, draw_main_toolbar, draw_menu_bar,
+    draw_shortcuts_modal, spawn_background_splax_build,
 };
 use crate::outliner::{
     OutlinerUiState, draw_place_actors_panel, draw_world_outliner, make_attach_script_patch,
@@ -43,6 +43,15 @@ use crate::project_panel::{
 use crate::render_debug_panel::{
     draw_render_debugger_panel, draw_viewport_debug_overlays, draw_viewport_view_mode_menu,
     handle_view_mode_shortcuts,
+};
+use crate::scene_list::{
+    NewSceneTemplate, PendingSceneTransition, SceneIndexEntry, SceneListActions, SceneListUiState,
+    build_new_scene_world, draw_scene_lifecycle_modals, draw_scene_list_panel,
+    sanitize_scene_file_stem,
+};
+use crate::scene_workspace::{
+    OpenSceneSummary, SaveOutcome, SceneWorkspaceManager, new_studio_command_bus, path_to_res_uri,
+    resolve_res_uri_to_path,
 };
 use crate::sequencer_panel::{SequencerUiState, draw_sequencer_panel};
 use crate::style_panel::draw_style_panel;
@@ -67,7 +76,7 @@ use engine_render_config::render_settings::FootprintShape;
 use engine_ecs::components::{
     EntityId, GlobalTransform, MpmBodyComp, MpmMaterialKind, Transform,
 };
-use engine_ecs::world::{EntityBlueprint, GameWorld};
+use engine_ecs::world::EntityBlueprint;
 use engine_runtime::host::EngineHost;
 use engine_scene::scene_doc::{SceneDoc, resolve_picked_entity};
 use engine_script::{
@@ -230,6 +239,7 @@ pub struct EditorFrameOutput {
     pub live_paint_preview_dabs: Vec<(EntityId, PaintDab, PaintStrokeStyle)>,
     pub cancel_paint_preview: bool,
     pub launch_external_harness: bool,
+    pub scene_list_actions: SceneListActions,
 }
 
 pub struct EditorShell {
@@ -245,6 +255,8 @@ pub struct EditorShell {
     pub destruct_tool: DestructToolState,
     pub inspector_ui: InspectorUiState,
     pub outliner_ui: OutlinerUiState,
+    pub scene_workspace: SceneWorkspaceManager,
+    pub scene_list_ui: SceneListUiState,
     pub content_browser: ContentBrowserState,
     pub asset_preview: AssetPreviewCache,
     pub editor_scripts: EditorScriptHost,
@@ -289,6 +301,8 @@ impl EditorShell {
             destruct_tool: DestructToolState::default(),
             inspector_ui: InspectorUiState::default(),
             outliner_ui: OutlinerUiState::default(),
+            scene_workspace: SceneWorkspaceManager::new(),
+            scene_list_ui: SceneListUiState::default(),
             content_browser: ContentBrowserState::default(),
             asset_preview: AssetPreviewCache::default(),
             editor_scripts: EditorScriptHost::new(),
@@ -742,6 +756,28 @@ impl EditorShell {
             host.enhanced_input.raw.clear_all();
         }
 
+        // Ensure the active scene is tracked in the multi-scene workspace
+        self.scene_list_ui.ensure_scanned(host);
+        let active_name_override = self
+            .scene_list_ui
+            .display_name_override_for_uri(&host.current_scene_uri)
+            .map(str::to_string);
+        self.scene_workspace
+            .ensure_active_tracked(host, active_name_override.as_deref());
+        let open_scenes = self.scene_workspace.open_summaries(host);
+        let active_dirty = self.scene_workspace.is_active_dirty(&host.bus);
+        let scene_closed = self.scene_workspace.is_scene_closed();
+        let active_scene_has_path = self
+            .scene_workspace
+            .active_slot()
+            .and_then(|s| s.path.as_ref())
+            .is_some();
+        let active_scene_info = ActiveSceneMenuInfo {
+            dirty: active_dirty,
+            has_disk_path: active_scene_has_path,
+            scene_closed,
+        };
+
         // ── 1. UE5 Top Menu Bar ──
         let mut menu_actions = MenuBarActions::default();
         egui::TopBottomPanel::top("ue5_menu_bar")
@@ -757,6 +793,7 @@ impl EditorShell {
                     host,
                     &self.dock_state,
                     self.selected_entity,
+                    active_scene_info,
                     &mut self.project_ui,
                     &mut self.layout_ui,
                     &mut self.export_gltf_mode,
@@ -846,10 +883,33 @@ impl EditorShell {
 
                     ui.separator();
 
+                    let scene_status_text = if scene_closed {
+                        "Scene: No Scene Open".to_string()
+                    } else if active_dirty {
+                        format!(
+                            "Scene: {} *",
+                            self.scene_workspace
+                                .active_slot()
+                                .map(|s| s.name.as_str())
+                                .unwrap_or(host.state.world.meta.name.as_str())
+                        )
+                    } else {
+                        format!(
+                            "Scene: {}",
+                            self.scene_workspace
+                                .active_slot()
+                                .map(|s| s.name.as_str())
+                                .unwrap_or(host.state.world.meta.name.as_str())
+                        )
+                    };
                     ui.label(
-                        egui::RichText::new(format!("Scene: {}", host.state.world.meta.name))
+                        egui::RichText::new(scene_status_text)
                             .size(11.0)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(if active_dirty {
+                                theme::PAUSE_AMBER
+                            } else {
+                                theme::TEXT_SECONDARY
+                            }),
                     );
                     for link in &status_related_links {
                         let target_kind = crate::content_browser::classify_asset_path(&link.path);
@@ -908,6 +968,10 @@ impl EditorShell {
             destruct_tool: &mut self.destruct_tool,
             inspector_ui: &mut self.inspector_ui,
             outliner_ui: &mut self.outliner_ui,
+            scene_list_ui: &mut self.scene_list_ui,
+            open_scenes: &open_scenes,
+            active_dirty,
+            scene_closed,
             content_browser: &mut self.content_browser,
             asset_preview: &mut self.asset_preview,
             related_for_content_selected: &content_selected_related,
@@ -1088,6 +1152,12 @@ impl EditorShell {
         );
         draw_shortcuts_modal(ctx, &mut self.show_shortcuts_modal);
         draw_project_settings_modal(ctx, host, &mut self.project_ui);
+        draw_scene_lifecycle_modals(
+            ctx,
+            host,
+            &mut self.scene_list_ui,
+            &mut out.scene_list_actions,
+        );
 
         // ── 8. Apply MenuBar / Toolbar / Command Palette Actions ──
         handle_view_mode_shortcuts(ctx, &host.state.settings, &mut out.commands);
@@ -1095,13 +1165,35 @@ impl EditorShell {
         if menu_actions.quick_save_scene {
             out.quick_save_scene = true;
         }
+        if menu_actions.new_scene_dialog {
+            self.scene_list_ui.open_new_scene_dialog();
+        }
+        if menu_actions.revert_scene {
+            if active_dirty {
+                self.scene_list_ui.pending_confirm = Some(PendingSceneTransition::RevertScene);
+            } else {
+                out.scene_list_actions.revert_current_scene = true;
+            }
+        }
+        if menu_actions.close_scene {
+            if let Some(slot) = self.scene_workspace.active_slot() {
+                if active_dirty {
+                    self.scene_list_ui.pending_confirm =
+                        Some(PendingSceneTransition::CloseOpenScene {
+                            id: slot.id,
+                            name: slot.name.clone(),
+                        });
+                } else {
+                    out.scene_list_actions.close_open_scene = Some(slot.id);
+                }
+            }
+        }
         if menu_actions.new_empty_scene {
-            out.commands.push((
-                EngineCommand::LoadSceneDoc {
-                    doc: SceneDoc::from_world(&GameWorld::new(engine_ecs::world::SceneMeta::default())),
-                    reframe: true,
-                },
+            out.scene_list_actions.create_new_scene = Some((
+                "Untitled".to_string(),
+                NewSceneTemplate::Empty,
                 None,
+                crate::scene_list::GROUP_ID_DEFAULT.to_string(),
             ));
         }
         if let Some(p) = menu_actions.open_file {
@@ -1365,6 +1457,8 @@ impl EditorShell {
     /// Reset transient editor selection / timeline / viewport tool state after loading a new scene.
     pub fn reset_scene_state(&mut self) {
         self.selected_entity = None;
+        self.outliner_ui.reset_transient_state();
+        self.collapsed_nodes.clear();
         self.viewport_tool_tab = ViewportToolTab::SelectGizmo;
         self.timeline_ui = TimelineUiState::default();
         self.sequencer_ui = SequencerUiState::default();
@@ -1372,6 +1466,793 @@ impl EditorShell {
         self.terrain_brush = TerrainBrushUiState::default();
         self.chem_brush = ChemBrushState::default();
         self.destruct_tool = DestructToolState::default();
+    }
+
+    fn save_active_scene_to_path(
+        &mut self,
+        host: &mut EngineHost,
+        path: &Path,
+        is_json: bool,
+    ) -> SaveOutcome {
+        let doc = SceneDoc::from_world_with_settings(
+            &host.state.world,
+            Some(host.state.settings.clone()),
+            Some(host.state.camera.clone()),
+        );
+        let res = if is_json {
+            doc.save_json(path)
+        } else {
+            doc.save_ron(path)
+        };
+        match res {
+            Ok(()) => {
+                host.reloader.watch(path.to_path_buf());
+                let uri = path_to_res_uri(host.project.vfs.project_root(), path);
+                if !uri.is_empty() {
+                    host.current_scene_uri = uri.clone();
+                }
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string());
+                self.scene_workspace.mark_active_saved(
+                    &host.bus,
+                    Some(path.to_path_buf()),
+                    if uri.is_empty() { None } else { Some(uri) },
+                    name,
+                );
+                self.content_browser.dirty_rescan = true;
+                self.scene_list_ui.dirty_rescan = true;
+                self.scene_list_ui.record_recent(path);
+                host.status_message = format!("Saved & watching {}", path.display());
+                SaveOutcome::Saved(path.to_path_buf())
+            }
+            Err(e) => {
+                host.status_message = e.clone();
+                SaveOutcome::Failed(e)
+            }
+        }
+    }
+
+    fn quick_save_active_scene(&mut self, host: &mut EngineHost) -> SaveOutcome {
+        if self.scene_workspace.is_scene_closed() {
+            return SaveOutcome::Cancelled;
+        }
+        if let Some(existing_path) = self
+            .scene_workspace
+            .active_slot()
+            .and_then(|s| s.path.clone())
+        {
+            let is_json = existing_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("json"))
+                .unwrap_or(false);
+            return self.save_active_scene_to_path(host, &existing_path, is_json);
+        }
+
+        let safe_name = sanitize_scene_file_stem(&host.state.world.meta.name).to_ascii_lowercase();
+        let mut dialog = rfd::FileDialog::new()
+            .set_file_name(format!("{safe_name}.ron"))
+            .add_filter("RON Scene", &["ron"])
+            .add_filter("JSON Scene", &["json"]);
+        if let Some(root) = host.project.vfs.project_root() {
+            let scenes_dir = root.join(&host.project.manifest.paths.scenes);
+            let _ = std::fs::create_dir_all(&scenes_dir);
+            dialog = dialog.set_directory(scenes_dir);
+        }
+        let Some(chosen) = dialog.save_file() else {
+            host.status_message = "Save cancelled".to_string();
+            return SaveOutcome::Cancelled;
+        };
+        let is_json = chosen
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+        self.save_active_scene_to_path(host, &chosen, is_json)
+    }
+
+    fn save_open_scene_by_id(&mut self, host: &mut EngineHost, slot_id: u64) -> SaveOutcome {
+        let is_active = self
+            .scene_workspace
+            .active_slot()
+            .map(|s| s.id == slot_id)
+            .unwrap_or(false);
+        if is_active {
+            return self.quick_save_active_scene(host);
+        }
+        let Some(slot_meta) = self
+            .scene_workspace
+            .slot_by_id(slot_id)
+            .map(|s| (s.name.clone(), s.path.clone()))
+        else {
+            return SaveOutcome::Failed(format!("Scene slot #{slot_id} not found"));
+        };
+        let Some(doc) = self.scene_workspace.build_save_doc_for_slot(slot_id, host) else {
+            return SaveOutcome::Failed(format!("Scene '{}' has no snapshot to save", slot_meta.0));
+        };
+        let target_path = if let Some(p) = slot_meta.1 {
+            p
+        } else {
+            let safe_name = sanitize_scene_file_stem(&slot_meta.0).to_ascii_lowercase();
+            let mut dialog = rfd::FileDialog::new()
+                .set_file_name(format!("{safe_name}.ron"))
+                .add_filter("RON Scene", &["ron"])
+                .add_filter("JSON Scene", &["json"]);
+            if let Some(root) = host.project.vfs.project_root() {
+                let scenes_dir = root.join(&host.project.manifest.paths.scenes);
+                let _ = std::fs::create_dir_all(&scenes_dir);
+                dialog = dialog.set_directory(scenes_dir);
+            }
+            let Some(chosen) = dialog.save_file() else {
+                host.status_message = "Save cancelled".to_string();
+                return SaveOutcome::Cancelled;
+            };
+            chosen
+        };
+        let is_json = target_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+        let res = if is_json {
+            doc.save_json(&target_path)
+        } else {
+            doc.save_ron(&target_path)
+        };
+        match res {
+            Ok(()) => {
+                let uri = path_to_res_uri(host.project.vfs.project_root(), &target_path);
+                let name = target_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&slot_meta.0)
+                    .to_string();
+                self.scene_workspace
+                    .mark_slot_saved(slot_id, &host.bus, target_path.clone(), uri, name);
+                self.scene_list_ui.dirty_rescan = true;
+                self.content_browser.dirty_rescan = true;
+                self.scene_list_ui.record_recent(&target_path);
+                host.status_message = format!("Saved background scene -> {}", target_path.display());
+                SaveOutcome::Saved(target_path)
+            }
+            Err(e) => {
+                host.status_message = e.clone();
+                SaveOutcome::Failed(e)
+            }
+        }
+    }
+
+    fn open_scene_from_path(
+        &mut self,
+        path: &Path,
+        replace: bool,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        host: &mut EngineHost,
+    ) {
+        if !replace {
+            if let Some(existing_idx) = self.scene_workspace.find_by_path(path) {
+                match self
+                    .scene_workspace
+                    .activate_index(existing_idx, device, queue, host)
+                {
+                    Ok(name) => {
+                        self.reset_scene_state();
+                        host.status_message = format!("Switched to open scene '{name}'");
+                    }
+                    Err(e) => host.status_message = e,
+                }
+                return;
+            }
+        }
+
+        if host.mode.is_playing() {
+            host.stop_play();
+        }
+        let had_open_active = !self.scene_workspace.is_scene_closed()
+            && self.scene_workspace.active_slot().is_some();
+        if !replace && had_open_active {
+            self.scene_workspace
+                .park_active_scene_cpu(&host.state, &mut host.bus);
+        }
+
+        match host.load_file(device, queue, path) {
+            Ok(()) => {
+                let uri = host.current_scene_uri.clone();
+                let name = self
+                    .scene_list_ui
+                    .display_name_override_for_uri(&uri)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        let meta_name = host.state.world.meta.name.trim();
+                        if !meta_name.is_empty() {
+                            meta_name.to_string()
+                        } else {
+                            path.file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("Scene")
+                                .to_string()
+                        }
+                    });
+                self.scene_workspace.register_loaded_active_slot(
+                    &host.state,
+                    &mut host.bus,
+                    name,
+                    Some(path.to_path_buf()),
+                    uri,
+                    None,
+                    false,
+                    replace,
+                );
+                self.reset_scene_state();
+                self.scene_list_ui.record_recent(path);
+                self.scene_list_ui.dirty_rescan = true;
+            }
+            Err(err) => {
+                // Restore previously parked active scene so a failed disk load never loses edits!
+                if !replace && had_open_active {
+                    self.scene_workspace
+                        .unpark_active_scene_cpu(&mut host.state, &mut host.bus);
+                }
+                host.status_message = err;
+            }
+        }
+    }
+
+    fn open_scene_from_preset(
+        &mut self,
+        preset_id: &str,
+        replace: bool,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        host: &mut EngineHost,
+    ) {
+        if !replace {
+            if let Some(existing_idx) = self.scene_workspace.find_by_preset(preset_id) {
+                match self
+                    .scene_workspace
+                    .activate_index(existing_idx, device, queue, host)
+                {
+                    Ok(name) => {
+                        self.reset_scene_state();
+                        host.status_message = format!("Switched to open scene '{name}'");
+                    }
+                    Err(e) => host.status_message = e,
+                }
+                return;
+            }
+        }
+
+        if host.mode.is_playing() {
+            host.stop_play();
+        }
+        let had_open_active = !self.scene_workspace.is_scene_closed()
+            && self.scene_workspace.active_slot().is_some();
+        if !replace && had_open_active {
+            self.scene_workspace
+                .park_active_scene_cpu(&host.state, &mut host.bus);
+        }
+
+        // Load preset on a clean bus so it does not pollute any scene's Undo stack
+        host.bus = new_studio_command_bus();
+        match host.execute_command(
+            device,
+            queue,
+            CommandSource::Ui,
+            EngineCommand::LoadPreset {
+                name: preset_id.to_string(),
+            },
+            None,
+        ) {
+            Ok(_) => {
+                let uri = host.current_scene_uri.clone();
+                let disk_path =
+                    resolve_res_uri_to_path(host.project.vfs.project_root(), &uri).filter(|p| p.exists());
+                if let Some(ref p) = disk_path {
+                    host.reloader.watch(p.clone());
+                } else {
+                    host.reloader.clear();
+                }
+                let name = self
+                    .scene_list_ui
+                    .display_name_override_for_uri(&uri)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        let meta_name = host.state.world.meta.name.trim();
+                        if !meta_name.is_empty() {
+                            meta_name.to_string()
+                        } else {
+                            preset_id.to_string()
+                        }
+                    });
+                self.scene_workspace.register_loaded_active_slot(
+                    &host.state,
+                    &mut host.bus,
+                    name,
+                    disk_path,
+                    uri,
+                    Some(preset_id.to_string()),
+                    false,
+                    replace,
+                );
+                self.reset_scene_state();
+            }
+            Err(err) => {
+                if !replace && had_open_active {
+                    self.scene_workspace
+                        .unpark_active_scene_cpu(&mut host.state, &mut host.bus);
+                }
+                host.status_message = err;
+            }
+        }
+    }
+
+    fn open_scene_from_uri(
+        &mut self,
+        uri: &str,
+        replace: bool,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        host: &mut EngineHost,
+    ) {
+        if let Some(preset_id) = uri.strip_prefix("preset://") {
+            self.open_scene_from_preset(preset_id, replace, device, queue, host);
+            return;
+        }
+        if let Some(path) = resolve_res_uri_to_path(host.project.vfs.project_root(), uri) {
+            if path.exists() {
+                self.open_scene_from_path(&path, replace, device, queue, host);
+                return;
+            }
+        }
+        if !replace {
+            if let Some(existing_idx) = self.scene_workspace.find_by_uri(uri) {
+                if let Ok(name) = self
+                    .scene_workspace
+                    .activate_index(existing_idx, device, queue, host)
+                {
+                    self.reset_scene_state();
+                    host.status_message = format!("Switched to open scene '{name}'");
+                    return;
+                }
+            }
+        }
+        // Fallback: delegate to project_panel's VFS loader and track slot
+        if host.mode.is_playing() {
+            host.stop_play();
+        }
+        let had_open_active = !self.scene_workspace.is_scene_closed()
+            && self.scene_workspace.active_slot().is_some();
+        if !replace && had_open_active {
+            self.scene_workspace
+                .park_active_scene_cpu(&host.state, &mut host.bus);
+        }
+        self.project_ui.pending_load_scene_uri = Some(uri.to_string());
+        if apply_project_actions(device, queue, host, &mut self.project_ui) {
+            let name = host.state.world.meta.name.clone();
+            self.scene_workspace.register_loaded_active_slot(
+                &host.state,
+                &mut host.bus,
+                name,
+                host.reloader.path.clone(),
+                host.current_scene_uri.clone(),
+                None,
+                false,
+                replace,
+            );
+            self.reset_scene_state();
+        } else if !replace && had_open_active {
+            self.scene_workspace
+                .unpark_active_scene_cpu(&mut host.state, &mut host.bus);
+        }
+    }
+
+    fn create_new_scene(
+        &mut self,
+        name: String,
+        template: NewSceneTemplate,
+        save_path: Option<PathBuf>,
+        target_group: String,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        host: &mut EngineHost,
+    ) {
+        if host.mode.is_playing() {
+            host.stop_play();
+        }
+        let had_open_active = !self.scene_workspace.is_scene_closed()
+            && self.scene_workspace.active_slot().is_some();
+        if had_open_active {
+            self.scene_workspace
+                .park_active_scene_cpu(&host.state, &mut host.bus);
+        }
+
+        let world = build_new_scene_world(&name, template);
+        host.state.world = world;
+        host.state.settings = engine_render_config::render_settings::RenderSettings::default();
+        host.state.settings.background_srgb = host.state.world.meta.background;
+        host.state.bake_resolution = host.state.world.meta.default_res;
+        host.state.baked_world_stale = true;
+        host.renderer.clear_transient_dynamic_textures();
+        host.renderer.reset_painterly_history();
+        host.renderer.reset_temporal_history();
+        let _ = host.reconcile_dirty(
+            device,
+            queue,
+            engine_core::dirty::DirtyFlags::REBAKE_SDF
+                | engine_core::dirty::DirtyFlags::UPDATE_PALETTE
+                | engine_core::dirty::DirtyFlags::FRAME_CAMERA,
+        );
+
+        let mut saved_path: Option<PathBuf> = None;
+        let mut uri = String::new();
+        let mut base_dirty = true;
+        if let Some(ref p) = save_path {
+            let doc = SceneDoc::from_world_with_settings(
+                &host.state.world,
+                Some(host.state.settings.clone()),
+                Some(host.state.camera.clone()),
+            );
+            match doc.save_ron(p) {
+                Ok(()) => {
+                    host.reloader.watch(p.clone());
+                    uri = path_to_res_uri(host.project.vfs.project_root(), p);
+                    host.current_scene_uri = uri.clone();
+                    saved_path = Some(p.clone());
+                    base_dirty = false;
+                    self.scene_list_ui.record_recent(p);
+                    if !uri.is_empty() {
+                        self.scene_list_ui
+                            .groups
+                            .assign_scene_to_group(&uri, &target_group);
+                        self.scene_list_ui
+                            .save_groups(host.project.vfs.project_root());
+                    }
+                    self.scene_list_ui.dirty_rescan = true;
+                    self.content_browser.dirty_rescan = true;
+                    host.status_message = format!("Created & saved new scene -> {}", p.display());
+                }
+                Err(e) => {
+                    host.reloader.clear();
+                    host.current_scene_uri.clear();
+                    host.status_message =
+                        format!("Created unsaved scene '{name}' (save failed: {e})");
+                }
+            }
+        } else {
+            host.reloader.clear();
+            host.current_scene_uri.clear();
+            host.status_message = format!("Created new unsaved scene '{name}'");
+        }
+
+        self.scene_workspace.register_loaded_active_slot(
+            &host.state,
+            &mut host.bus,
+            name,
+            saved_path,
+            uri,
+            None,
+            base_dirty,
+            false,
+        );
+        self.reset_scene_state();
+    }
+
+    fn revert_active_scene_from_disk(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        host: &mut EngineHost,
+    ) {
+        let Some(path) = self
+            .scene_workspace
+            .active_slot()
+            .and_then(|s| s.path.clone())
+        else {
+            host.status_message = "Active scene has no disk file to revert from".to_string();
+            return;
+        };
+        self.open_scene_from_path(&path, true, device, queue, host);
+    }
+
+    fn execute_scene_transition(
+        &mut self,
+        transition: PendingSceneTransition,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        host: &mut EngineHost,
+    ) {
+        match transition {
+            PendingSceneTransition::OpenNewSceneDialog => {
+                self.scene_list_ui.open_new_scene_dialog();
+            }
+            PendingSceneTransition::OpenPath { path, replace } => {
+                self.open_scene_from_path(&path, replace, device, queue, host);
+            }
+            PendingSceneTransition::OpenUri { uri, replace } => {
+                self.open_scene_from_uri(&uri, replace, device, queue, host);
+            }
+            PendingSceneTransition::LoadPreset { preset_id, replace } => {
+                self.open_scene_from_preset(&preset_id, replace, device, queue, host);
+            }
+            PendingSceneTransition::CloseScene => {
+                if let Some(id) = self.scene_workspace.active_slot().map(|s| s.id) {
+                    match self
+                        .scene_workspace
+                        .close_slot_by_id(id, device, queue, host)
+                    {
+                        Ok(changed) => {
+                            if changed {
+                                self.reset_scene_state();
+                            }
+                            host.status_message = "Closed scene".to_string();
+                        }
+                        Err(e) => host.status_message = e,
+                    }
+                }
+            }
+            PendingSceneTransition::CloseOpenScene { id, .. } => {
+                match self
+                    .scene_workspace
+                    .close_slot_by_id(id, device, queue, host)
+                {
+                    Ok(changed) => {
+                        if changed {
+                            self.reset_scene_state();
+                        }
+                        host.status_message = "Closed scene".to_string();
+                    }
+                    Err(e) => host.status_message = e,
+                }
+            }
+            PendingSceneTransition::CloseOtherOpenScenes {
+                keep_id, dirty_id, ..
+            } => {
+                if let Ok(changed) = self
+                    .scene_workspace
+                    .close_slot_by_id(dirty_id, device, queue, host)
+                {
+                    if changed {
+                        self.reset_scene_state();
+                    }
+                }
+                // Check if another dirty scene still needs confirmation; otherwise close remaining clean ones
+                if let Some((next_id, next_name)) =
+                    self.scene_workspace
+                        .first_dirty_other_slot(keep_id, &host.bus)
+                {
+                    self.scene_list_ui.pending_confirm =
+                        Some(PendingSceneTransition::CloseOtherOpenScenes {
+                            keep_id,
+                            dirty_id: next_id,
+                            dirty_name: next_name,
+                        });
+                } else if let Ok(changed) = self
+                    .scene_workspace
+                    .close_other_slots(keep_id, device, queue, host)
+                {
+                    if changed {
+                        self.reset_scene_state();
+                    }
+                    host.status_message = "Closed other open scenes".to_string();
+                }
+            }
+            PendingSceneTransition::RevertScene => {
+                self.revert_active_scene_from_disk(device, queue, host);
+            }
+        }
+    }
+
+    fn handle_rename_scene_entry(
+        &mut self,
+        entry: SceneIndexEntry,
+        new_name: String,
+        host: &mut EngineHost,
+    ) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut new_path: Option<PathBuf> = None;
+        let mut new_uri: Option<String> = None;
+
+        // For non-builtin project scenes on disk, rename the file and update meta.name if safe
+        if !entry.is_builtin {
+            if let Some(ref old_path) = entry.abs_path {
+                let stem = sanitize_scene_file_stem(trimmed);
+                let ext = old_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("ron");
+                let candidate = old_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(format!("{stem}.{ext}"));
+                if candidate != *old_path && !candidate.exists() {
+                    if std::fs::rename(old_path, &candidate).is_ok() {
+                        let uri = path_to_res_uri(host.project.vfs.project_root(), &candidate);
+                        let old_key = entry.scene_key();
+                        if !uri.is_empty() {
+                            self.scene_list_ui.groups.migrate_scene_key(&old_key, &uri);
+                            self.scene_list_ui.groups.rename_scene(&uri, trimmed);
+                            self.scene_list_ui
+                                .save_groups(host.project.vfs.project_root());
+                            new_uri = Some(uri);
+                        }
+                        new_path = Some(candidate);
+                        self.scene_list_ui.dirty_rescan = true;
+                        self.content_browser.dirty_rescan = true;
+                    }
+                }
+            }
+        }
+
+        let active_renamed = self.scene_workspace.rename_matching_open_slot(
+            &entry.res_uri,
+            entry.abs_path.as_deref(),
+            trimmed,
+            new_path.clone(),
+            new_uri.clone(),
+        );
+        if active_renamed {
+            host.state.world.meta.name = trimmed.to_string();
+            if let Some(ref np) = new_path {
+                host.reloader.watch(np.clone());
+            }
+            if let Some(ref nu) = new_uri {
+                host.current_scene_uri = nu.clone();
+            }
+        }
+        host.status_message = format!("Renamed scene to '{trimmed}'");
+    }
+
+    fn handle_scene_list_actions(
+        &mut self,
+        actions: SceneListActions,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        host: &mut EngineHost,
+    ) {
+        if let Some(msg) = actions.status_message {
+            host.status_message = msg;
+        }
+        if let Some(deleted_path) = actions.deleted_scene_path {
+            if let Some(idx) = self.scene_workspace.find_by_path(&deleted_path) {
+                let slot_id = self.scene_workspace.open_scenes[idx].id;
+                if let Ok(changed) = self
+                    .scene_workspace
+                    .close_slot_by_id(slot_id, device, queue, host)
+                {
+                    if changed {
+                        self.reset_scene_state();
+                    }
+                }
+            }
+            self.content_browser.dirty_rescan = true;
+        }
+        if let Some((entry, new_name)) = actions.rename_scene_entry {
+            self.handle_rename_scene_entry(entry, new_name, host);
+        }
+        if let Some(uri) = actions.set_startup_scene_uri {
+            host.project.manifest.startup_scene = uri.clone();
+            if let Some(root) = host.project.vfs.project_root() {
+                let _ = host
+                    .project
+                    .manifest
+                    .save_ron(&root.join(engine_vfs::PROJECT_MANIFEST_FILENAME));
+            }
+            host.status_message = format!("Startup scene set to {uri}");
+        }
+        if let Some(transition) = actions.save_and_continue {
+            let outcome = match &transition {
+                PendingSceneTransition::CloseOpenScene { id, .. } => {
+                    self.save_open_scene_by_id(host, *id)
+                }
+                PendingSceneTransition::CloseOtherOpenScenes { dirty_id, .. } => {
+                    self.save_open_scene_by_id(host, *dirty_id)
+                }
+                _ => self.quick_save_active_scene(host),
+            };
+            if outcome.is_saved() {
+                self.execute_scene_transition(transition, device, queue, host);
+            }
+        }
+        if let Some(transition) = actions.discard_and_continue {
+            self.execute_scene_transition(transition, device, queue, host);
+        }
+        if let Some((name, tpl, save_path, target_group)) = actions.create_new_scene {
+            self.create_new_scene(name, tpl, save_path, target_group, device, queue, host);
+        }
+        if let Some(slot_id) = actions.switch_open_scene {
+            if let Some(idx) = self.scene_workspace.find_by_id(slot_id) {
+                match self
+                    .scene_workspace
+                    .activate_index(idx, device, queue, host)
+                {
+                    Ok(name) => {
+                        self.reset_scene_state();
+                        host.status_message = format!("Switched to scene '{name}'");
+                    }
+                    Err(e) => host.status_message = e,
+                }
+            }
+        }
+        if let Some(slot_id) = actions.close_open_scene {
+            match self
+                .scene_workspace
+                .close_slot_by_id(slot_id, device, queue, host)
+            {
+                Ok(changed) => {
+                    if changed {
+                        self.reset_scene_state();
+                    }
+                    host.status_message = "Closed scene".to_string();
+                }
+                Err(e) => host.status_message = e,
+            }
+        }
+        if let Some(keep_id) = actions.close_other_open_scenes {
+            if let Some((dirty_id, dirty_name)) = self
+                .scene_workspace
+                .first_dirty_other_slot(keep_id, &host.bus)
+            {
+                self.scene_list_ui.pending_confirm =
+                    Some(PendingSceneTransition::CloseOtherOpenScenes {
+                        keep_id,
+                        dirty_id,
+                        dirty_name,
+                    });
+            } else {
+                match self
+                    .scene_workspace
+                    .close_other_slots(keep_id, device, queue, host)
+                {
+                    Ok(changed) => {
+                        if changed {
+                            self.reset_scene_state();
+                        }
+                        host.status_message = "Closed other open scenes".to_string();
+                    }
+                    Err(e) => host.status_message = e,
+                }
+            }
+        }
+        if let Some(path) = actions.open_scene_path {
+            self.open_scene_from_path(&path, actions.open_scene_replace, device, queue, host);
+        }
+        if let Some(uri) = actions.open_scene_uri {
+            self.open_scene_from_uri(&uri, actions.open_scene_replace, device, queue, host);
+        }
+        if let Some(preset_id) = actions.load_preset {
+            self.open_scene_from_preset(&preset_id, actions.open_scene_replace, device, queue, host);
+        }
+        if actions.save_current_scene {
+            let _ = self.quick_save_active_scene(host);
+        }
+        if let Some(path) = actions.save_scene_as_ron {
+            let _ = self.save_active_scene_to_path(host, &path, false);
+        }
+        if actions.revert_current_scene {
+            self.revert_active_scene_from_disk(device, queue, host);
+        }
+        if actions.close_current_scene {
+            if let Some(id) = self.scene_workspace.active_slot().map(|s| s.id) {
+                match self
+                    .scene_workspace
+                    .close_slot_by_id(id, device, queue, host)
+                {
+                    Ok(changed) => {
+                        if changed {
+                            self.reset_scene_state();
+                        }
+                        host.status_message = "Closed scene".to_string();
+                    }
+                    Err(e) => host.status_message = e,
+                }
+            }
+        }
     }
 
     pub fn apply_output(
@@ -1383,6 +2264,10 @@ impl EditorShell {
     ) {
         let mut had_paint_commit = false;
         for (cmd, coalesce) in out.commands {
+            if let EngineCommand::LoadPreset { ref name } = cmd {
+                self.open_scene_from_preset(name, false, device, queue, host);
+                continue;
+            }
             let auto_select = matches!(cmd, EngineCommand::SpawnEntity { .. });
             let resets_scene = matches!(
                 cmd,
@@ -1546,11 +2431,7 @@ impl EditorShell {
         }
 
         if let Some(path) = out.open_file {
-            if let Err(err) = host.load_file(device, queue, &path) {
-                host.status_message = err;
-            } else {
-                self.reset_scene_state();
-            }
+            self.open_scene_from_path(&path, false, device, queue, host);
         }
         if let Some(confirmed) = out.confirmed_import {
             let mut import_path = confirmed.path.clone();
@@ -1641,24 +2522,10 @@ impl EditorShell {
             host.status_message = msg;
         }
         if let Some(path) = out.save_ron {
-            let doc = SceneDoc::from_world(&host.state.world);
-            match doc.save_ron(&path) {
-                Ok(()) => {
-                    host.reloader.watch(path.clone());
-                    host.status_message = format!("Saved & watching {}", path.display());
-                }
-                Err(e) => host.status_message = e,
-            }
+            let _ = self.save_active_scene_to_path(host, &path, false);
         }
         if let Some(path) = out.save_json {
-            let doc = SceneDoc::from_world(&host.state.world);
-            match doc.save_json(&path) {
-                Ok(()) => {
-                    host.reloader.watch(path.clone());
-                    host.status_message = format!("Saved & watching {}", path.display());
-                }
-                Err(e) => host.status_message = e,
-            }
+            let _ = self.save_active_scene_to_path(host, &path, true);
         }
         if let Some(path) = out.export_png_native {
             match host.renderer.export_png(device, queue, &path, 1) {
@@ -1731,47 +2598,9 @@ impl EditorShell {
             }
         }
         if out.quick_save_scene {
-            let scene_name = host
-                .state
-                .world
-                .meta
-                .name
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-                .collect::<String>();
-            let safe_name = if scene_name.is_empty() {
-                "scene".to_string()
-            } else {
-                scene_name.to_ascii_lowercase()
-            };
-            if let Some(root) = host.project.vfs.project_root() {
-                let scenes_dir = root.join(&host.project.manifest.paths.scenes);
-                let _ = std::fs::create_dir_all(&scenes_dir);
-                let save_path = scenes_dir.join(format!("{safe_name}.ron"));
-                let doc = SceneDoc::from_world(&host.state.world);
-                match doc.save_ron(&save_path) {
-                    Ok(()) => {
-                        host.reloader.watch(save_path.clone());
-                        self.content_browser.dirty_rescan = true;
-                        host.status_message = format!("Saved scene -> {}", save_path.display());
-                    }
-                    Err(e) => host.status_message = e,
-                }
-            } else if let Some(p) = rfd::FileDialog::new()
-                .set_file_name(format!("{safe_name}.ron"))
-                .add_filter("RON Scene", &["ron"])
-                .save_file()
-            {
-                let doc = SceneDoc::from_world(&host.state.world);
-                match doc.save_ron(&p) {
-                    Ok(()) => {
-                        host.reloader.watch(p.clone());
-                        host.status_message = format!("Saved & watching {}", p.display());
-                    }
-                    Err(e) => host.status_message = e,
-                }
-            }
+            let _ = self.quick_save_active_scene(host);
         }
+        self.handle_scene_list_actions(out.scene_list_actions, device, queue, host);
         if let Some((eid, out_path)) = out.save_prefab {
             if let Some(bp) = host.state.world.export_blueprint(eid) {
                 match save_entity_as_prefab(&bp, &out_path) {
@@ -2279,7 +3108,15 @@ impl EditorShell {
             host.status_message = msg;
         }
 
+        if let Some(uri) = self.project_ui.pending_load_scene_uri.take() {
+            self.open_scene_from_uri(&uri, false, device, queue, host);
+        }
+        let switching_project = self.project_ui.pending_open_project.is_some();
         if apply_project_actions(device, queue, host, &mut self.project_ui) {
+            if switching_project {
+                self.scene_workspace = SceneWorkspaceManager::new();
+                self.scene_list_ui.dirty_rescan = true;
+            }
             self.reset_scene_state();
             self.content_browser.dirty_rescan = true;
             self.layout_ui.invalidate_for_project_switch();
@@ -2362,6 +3199,10 @@ struct StudioTabViewer<'a> {
     destruct_tool: &'a mut DestructToolState,
     inspector_ui: &'a mut InspectorUiState,
     outliner_ui: &'a mut OutlinerUiState,
+    scene_list_ui: &'a mut SceneListUiState,
+    open_scenes: &'a [OpenSceneSummary],
+    active_dirty: bool,
+    scene_closed: bool,
     content_browser: &'a mut ContentBrowserState,
     asset_preview: &'a mut AssetPreviewCache,
     related_for_content_selected: &'a [RelatedAssetLink],
@@ -2394,6 +3235,16 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::Runtime => self.ui_runtime(ui),
             EditorTab::AssetViewer => self.ui_asset_viewer(ui),
             EditorTab::Hierarchy => self.ui_hierarchy(ui),
+            EditorTab::SceneList => {
+                draw_scene_list_panel(
+                    ui,
+                    self.host,
+                    self.open_scenes,
+                    self.active_dirty,
+                    self.scene_list_ui,
+                    &mut self.out.scene_list_actions,
+                );
+            }
             EditorTab::PlaceActors => self.ui_place_actors(ui),
             EditorTab::Inspector => self.ui_inspector(ui),
             EditorTab::StyleAndPalette => {
@@ -3584,9 +4435,16 @@ transform: Transform {
             self.selected_entity,
             self.collapsed_nodes,
             self.outliner_ui,
+            self.open_scenes,
+            self.scene_closed,
+            self.scene_list_ui,
+            &mut self.out.scene_list_actions,
             dragged,
             &mut self.out.commands,
         );
+        if actions.open_scene_list {
+            self.out.focus_tab = Some(EditorTab::SceneList);
+        }
         if actions.focus_selected {
             self.out.commands.push((EngineCommand::FrameCamera, None));
         }
@@ -3942,5 +4800,25 @@ mod tests {
             .expect("script component patch must be present");
         assert_eq!(val["script_path"], "behaviors/patrol");
         assert_eq!(val["enabled"], true);
+    }
+
+    #[test]
+    fn reset_scene_state_clears_all_dangling_entity_ids() {
+        use super::*;
+        let mut shell = EditorShell::new("http://127.0.0.1:0");
+        let stale = EntityId(42);
+        shell.selected_entity = Some(stale);
+        shell.outliner_ui.multi_selected.push(stale);
+        shell.outliner_ui.renaming = Some((stale, "OldName".into()));
+        shell.outliner_ui.dragged_entity = Some(stale);
+        shell.collapsed_nodes.insert(stale);
+
+        shell.reset_scene_state();
+
+        assert!(shell.selected_entity.is_none());
+        assert!(shell.outliner_ui.multi_selected.is_empty());
+        assert!(shell.outliner_ui.renaming.is_none());
+        assert!(shell.outliner_ui.dragged_entity.is_none());
+        assert!(shell.collapsed_nodes.is_empty());
     }
 }
