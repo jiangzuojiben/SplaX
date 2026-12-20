@@ -35,6 +35,7 @@ pub enum EditorTab {
     Sequencer,
     AudioMixer,
     InputDebugger,
+    Character3CTool,
     ContentBrowser,
     AssetViewer,
 }
@@ -61,6 +62,7 @@ impl EditorTab {
         EditorTab::Sequencer,
         EditorTab::AudioMixer,
         EditorTab::InputDebugger,
+        EditorTab::Character3CTool,
     ];
 
     pub const MENU_GROUPS: &'static [&'static str] = &[
@@ -94,6 +96,7 @@ impl EditorTab {
             EditorTab::Sequencer => "Sequencer",
             EditorTab::AudioMixer => "Audio Mixer",
             EditorTab::InputDebugger => "Enhanced Input",
+            EditorTab::Character3CTool => "Character 3C Tool",
             EditorTab::ContentBrowser => "Content Browser",
         }
     }
@@ -122,6 +125,7 @@ impl EditorTab {
             EditorTab::ConsoleAndHistory
             | EditorTab::Profiler
             | EditorTab::RenderDebugger
+            | EditorTab::Character3CTool
             | EditorTab::AgentPipeline => {
                 "Developer & Diagnostics"
             }
@@ -280,6 +284,7 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
                     EditorTab::ConsoleAndHistory,
                     EditorTab::Profiler,
                     EditorTab::InputDebugger,
+                    EditorTab::Character3CTool,
                     EditorTab::ContentBrowser,
                 ],
             );
@@ -317,6 +322,7 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
         | EditorTab::StyleAndPalette
         | EditorTab::GraphicsSettings
         | EditorTab::RenderDebugger
+        | EditorTab::Character3CTool
         | EditorTab::AgentPipeline => &[
             EditorTab::Inspector,
             EditorTab::WorldSettings,
@@ -325,6 +331,7 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
             EditorTab::StyleAndPalette,
             EditorTab::GraphicsSettings,
             EditorTab::RenderDebugger,
+            EditorTab::Character3CTool,
             EditorTab::AgentPipeline,
         ],
         EditorTab::Hierarchy => &[EditorTab::SceneList, EditorTab::PlaceActors],
@@ -377,6 +384,7 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
         | EditorTab::StyleAndPalette
         | EditorTab::GraphicsSettings
         | EditorTab::RenderDebugger
+        | EditorTab::Character3CTool
         | EditorTab::AgentPipeline => {
             surface.split_right(anchor, 0.74, vec![tab]);
         }
@@ -709,6 +717,18 @@ mod tests {
         assert!(is_tab_open(&loaded, EditorTab::PostProcess));
         assert!(is_tab_open(&loaded, EditorTab::GraphicsSettings));
         assert!(!EditorTab::ALL.contains(&EditorTab::AgentPipeline));
+        assert!(EditorTab::ALL.contains(&EditorTab::Character3CTool));
+
+        // Character 3C Tool tab docks cleanly and round-trips through studio_layout.ron
+        let mut c3_dock = build_preset_dock(WorkspacePreset::ScriptingAndDebug);
+        assert!(is_tab_open(&c3_dock, EditorTab::Character3CTool));
+        toggle_tab(&mut c3_dock, EditorTab::Character3CTool);
+        assert!(!is_tab_open(&c3_dock, EditorTab::Character3CTool));
+        focus_or_open_tab(&mut c3_dock, EditorTab::Character3CTool);
+        assert!(is_tab_open(&c3_dock, EditorTab::Character3CTool));
+        save_layout_ron(&c3_dock, &tmp).expect("save c3 layout");
+        let loaded_c3 = load_layout_ron(&tmp).expect("load c3 layout");
+        assert!(is_tab_open(&loaded_c3, EditorTab::Character3CTool));
 
         // Legacy layout containing embedded `AgentPipeline` and missing `SceneList` must load
         // cleanly, strip `AgentPipeline`, and auto-inject `SceneList` next to `Hierarchy`.

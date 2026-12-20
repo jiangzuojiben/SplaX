@@ -2,6 +2,10 @@ use crate::asset_preview::{
     ActiveAudition, AssetPreviewActions, AssetPreviewCache, draw_asset_preview,
 };
 use crate::audio_panel::{AudioMixerUiState, draw_audio_mixer_panel};
+use crate::character_3c_panel::{
+    Character3CActions, Character3CPanelState, dispatch_character_3c_actions,
+    draw_character_3c_panel,
+};
 use crate::content_browser::{
     ContentBrowserActions, ContentBrowserState, draw_content_browser, save_entity_as_prefab,
 };
@@ -40,6 +44,7 @@ use crate::paint_tool::{
     interact_and_draw_splat_paint,
 };
 use crate::post_process_panel::{PostProcessPanelState, draw_post_process_panel};
+use crate::project_3c_config::Project3CConfigStore;
 use crate::project_panel::{
     ProjectUiState, apply_project_actions, draw_project_settings_modal,
 };
@@ -245,6 +250,7 @@ pub struct EditorFrameOutput {
     pub scene_list_actions: SceneListActions,
     pub gm_actions: GmDeferredActions,
     pub gm_overlay_drawn: bool,
+    pub character_3c_actions: Character3CActions,
 }
 
 pub struct EditorShell {
@@ -273,6 +279,8 @@ pub struct EditorShell {
     pub sequencer_ui: SequencerUiState,
     pub audio_mixer_ui: AudioMixerUiState,
     pub input_panel_ui: InputPanelUiState,
+    pub character_3c: Character3CPanelState,
+    pub project_3c_config: Project3CConfigStore,
     pub debug_panel_ui: DebugPanelUiState,
     pub env_panel_ui: EnvironmentPanelState,
     pub post_panel_ui: PostProcessPanelState,
@@ -321,6 +329,8 @@ impl EditorShell {
             sequencer_ui: SequencerUiState::default(),
             audio_mixer_ui: AudioMixerUiState::default(),
             input_panel_ui: InputPanelUiState::default(),
+            character_3c: Character3CPanelState::default(),
+            project_3c_config: Project3CConfigStore::default(),
             debug_panel_ui: DebugPanelUiState::default(),
             env_panel_ui: EnvironmentPanelState::default(),
             post_panel_ui: PostProcessPanelState::default(),
@@ -728,6 +738,12 @@ impl EditorShell {
         let mut out = EditorFrameOutput::default();
         self.asset_preview.begin_frame();
         self.sync_editor_scene_hooks(host);
+        let frame_dt_sec = if host.frame_ms.is_finite() && host.frame_ms > 0.0 {
+            host.frame_ms * 0.001
+        } else {
+            ctx.input(|i| i.unstable_dt)
+        };
+        self.character_3c.telemetry.sample_from_host(host, frame_dt_sec);
         if let Some(remote_eid) = host.pending_editor_select_entity.take() {
             self.selected_entity = Some(remote_eid);
             out.focus_tab = Some(EditorTab::Inspector);
@@ -1017,6 +1033,8 @@ impl EditorShell {
             sequencer_ui: &mut self.sequencer_ui,
             audio_mixer_ui: &mut self.audio_mixer_ui,
             input_panel_ui: &mut self.input_panel_ui,
+            character_3c: &mut self.character_3c,
+            project_3c_config: &mut self.project_3c_config,
             debug_panel_ui: &mut self.debug_panel_ui,
             env_panel_ui: &mut self.env_panel_ui,
             post_panel_ui: &mut self.post_panel_ui,
@@ -1513,6 +1531,7 @@ impl EditorShell {
         self.chem_brush = ChemBrushState::default();
         self.destruct_tool = DestructToolState::default();
         self.gm_console.on_exit_play();
+        self.character_3c.reset_for_scene_change();
     }
 
     fn save_active_scene_to_path(
@@ -3175,11 +3194,21 @@ impl EditorShell {
                 self.scene_list_ui.dirty_rescan = true;
             }
             self.reset_scene_state();
+            self.project_3c_config.invalidate();
             self.content_browser.dirty_rescan = true;
             self.layout_ui.invalidate_for_project_switch();
             self.load_project_layout(host.project.vfs.project_root());
             self.asset_preview.invalidate_all();
         }
+        dispatch_character_3c_actions(
+            out.character_3c_actions,
+            host,
+            device,
+            queue,
+            &mut self.character_3c,
+            &mut self.project_3c_config,
+            &mut self.selected_entity,
+        );
         if self.sequencer_ui.pending_reset_preview {
             self.sequencer_ui.pending_reset_preview = false;
             host.clear_edit_seq_preview(queue);
@@ -3271,6 +3300,8 @@ struct StudioTabViewer<'a> {
     sequencer_ui: &'a mut SequencerUiState,
     audio_mixer_ui: &'a mut AudioMixerUiState,
     input_panel_ui: &'a mut InputPanelUiState,
+    character_3c: &'a mut Character3CPanelState,
+    project_3c_config: &'a mut Project3CConfigStore,
     debug_panel_ui: &'a mut DebugPanelUiState,
     env_panel_ui: &'a mut EnvironmentPanelState,
     post_panel_ui: &'a mut PostProcessPanelState,
@@ -3376,6 +3407,16 @@ impl TabViewer for StudioTabViewer<'_> {
             }
             EditorTab::InputDebugger => {
                 draw_input_panel(ui, self.host, self.input_panel_ui);
+            }
+            EditorTab::Character3CTool => {
+                draw_character_3c_panel(
+                    ui,
+                    self.host,
+                    self.character_3c,
+                    self.project_3c_config,
+                    *self.selected_entity,
+                    &mut self.out.character_3c_actions,
+                );
             }
             EditorTab::ContentBrowser => self.ui_content_browser(ui),
         }
