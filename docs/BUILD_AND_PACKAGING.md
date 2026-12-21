@@ -139,16 +139,42 @@ xcodebuild -project <Game>.xcodeproj -scheme <Game> -sdk iphonesimulator CODE_SI
 
 ## 5. Device-Free Multi-Platform CI & Verification
 
-When developing on a single Windows workstation without physical Linux, macOS, Android, or iOS hardware, trigger the GitHub Actions workflow `.github/workflows/multiplatform-build-verify.yml` manually (`workflow_dispatch`) or via a `v*` tag push:
+In **Actions → Multi-Platform Build & Verify → Run workflow**, choose one platform.
+The default is `linux`. Other choices are `windows`, `webgpu`, `android`, `macos` and `ios`.
+Manual runs for different platforms can run concurrently. Set `source_ref` to a commit SHA to test
+that source with the workflow from the selected branch.
+
+```bash
+gh workflow run multiplatform-build-verify.yml -f platform=android
+gh workflow run multiplatform-build-verify.yml -f platform=ios -f run_emulators=false
+```
+
+Android, iOS and WebGPU run their smoke checks by default. Clear `run_emulators` to skip
+the emulator, simulator or browser job. Android then assembles an arm64 APK instead of
+the x86_64 emulator APK. Desktop checks still run when their platform is selected.
+
+Only pushing a stable release tag such as `v0.7.8` (numeric `vMAJOR.MINOR.PATCH`) runs all
+six platforms and all smoke checks. Branch pushes and prerelease tags such as `v0.8.0-rc.1`
+do not trigger this workflow. Pull requests use the separate PR checks workflow.
+
+### Retry a smoke check
+
+If the build passed, use **Re-run failed jobs** or `gh run rerun RUN_ID --failed` within
+seven days. The smoke job downloads its `android-smoke-inputs`, `ios-smoke-inputs` or
+`webgpu-smoke-inputs` archive from the same run. Each contains the APK, simulator app
+or Web exports plus the matching verification scripts. A smoke retry skips compilation.
+For changed code or expired inputs, start a new run for that platform.
+
+### Platform checks and outputs
 
 - **Windows (`windows-latest`)**: Builds `windows-x86_64` template and verifies both folder & single-EXE exports.
 - **Linux** builds the x86_64 player and renders a 320×200 floating island with Lavapipe.
 - **WebGPU** builds WASM and the Luau sidecar. Playwright uses SwiftShader for both the WebGPU device and Chromium compositor. The verifier waits for GPU completion and checks the scene image. Separate checks cover Xiaohongshu, Bilibili Mini Game and the Bilibili H5 fallback.
 - **Android** builds the arm64-v8a template and a separate x86_64 debug APK. The API 34 AOSP emulator uses KVM and Lavapipe Vulkan. It must report readiness and five presented frames, remain alive and show the scene without an app ANR. The exported Gradle project uses Kotlin BOM 1.8.22 and GameActivity 4.4.0 to match the native glue in android-activity 0.6.1.
 - **macOS and iOS** verify the .app layout and build a dual-slice XCFramework and simulator app. The simulator uses Metal with CPU sorting and direct draws because indirect execution is unavailable. This profile uses sky lighting, disables edge supersampling and substitutes pixel shading for impasto. Physical iOS builds keep the GPU-driven renderer. The simulator must report a presented frame and show the scene.
-- **Unified templates** are in the `splax-templates-all` artifact. Extract it into `dist/`, run `(cd dist/templates && sha256sum -c ../SHA256SUMS.txt)`, then run `cargo run --release -p xtask -- verify-templates --dir dist/templates`.
+- **Unified templates** are published after all release checks pass in the `splax-templates-all` artifact. Extract it into `dist/`, run `(cd dist/templates && sha256sum -c ../SHA256SUMS.txt)`, then run `cargo run --release -p xtask -- verify-templates --dir dist/templates`.
 
-Tag pushes run the emulator checks automatically. For manual release verification, keep `run_emulators` enabled. The Android, iOS and WebGPU checks use `tools/ci/verify_scene.py` with Pillow 12.1 or later to check for the blank project's cyan hero and ground. Inspect the PNGs as well. These checks do not measure frame rate or validate safe areas on physical devices.
+The Android, iOS and WebGPU checks use `tools/ci/verify_scene.py` with Pillow 12.1 or later to check for the blank project's cyan hero and ground. Inspect the PNGs as well. These checks do not measure frame rate or validate safe areas on physical devices.
 
 Before store submission, you can optionally upload CI-built APKs to Firebase Test Lab or signed iOS archives to TestFlight for physical-GPU sign-off.
 
