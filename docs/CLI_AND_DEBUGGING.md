@@ -33,8 +33,9 @@ splax --attach auto lighting rig list
 # Quantitative PNG Regression Diff (RMSE, PSNR, changed pixel %, bounding box)
 splax --json render diff baseline.png candidate.png --out-diff diff.png --max-rmse 0.01
 
-# Asset Conversion, PBR/GStex Baking, Dirty-Mesh Repair, RGB-D & MagicaVoxel Import (v0.6.1–v0.7.0)
+# Asset Conversion, PBR/GStex Baking, Dirty-Mesh Repair, .skp Whitebox, RGB-D & MagicaVoxel Import (v0.6.1–v0.7.6)
 splax asset convert scene.gltf --out scene_gstex.spxg2 --oct12-normals --bake-gstex --gstex-dim 512
+splax asset convert blockout.skp --out blockout.spz
 splax asset convert dirty_mesh.glb --out clean.spxg2 --fix-winding --recompute-normals
 splax asset depth-to-splat --rgb photo.png --depth depth.png --normal-map normals.png --semantic-mask mask.png --out diorama.spz
 splax --scene my_scene.ron --in-place asset import castle.vox --as-destructible --link-vox
@@ -60,9 +61,9 @@ splax --json --attach auto render record clip --play --fps 24 --frames 72 --audi
 
 ---
 
-## 2. 42 Categorized Render Debug Views
+## 2. 47 Categorized Render Debug Views
 
-All 42 `DebugView` modes are accessible via:
+All 47 `DebugView` modes are accessible via:
 - **Studio Viewport**: UE5-style 6-category **`View Mode ▾`** menu + hotkeys (`Alt+1` Final, `Alt+2` BaseColor, `Alt+3` DirectLighting, `Alt+4` IndirectLighting, `Alt+5` LightingOnly, `Alt+6` Normals)
 - **Studio `Render Debugger` Panel**: `Window → Render Debugger`
 - **CVar**: `r.debug_view <name>` (accepts canonical names & aliases such as `direct`, `indirect`, `unlit`, `vct`, `ev`, `nan`)
@@ -75,7 +76,7 @@ All 42 `DebugView` modes are accessible via:
 | **Indirect & GI** | `IndirectLighting(23)`, `IndirectGi(9)`, `Reflections(10)`, `SkyIbl(24)`, `SurfelVct(25)` *(v0.7.5: `NEAR GI (SSIL)`)*, `WorldRc(42)` *(4-level sparse Clipmap World RC, aliases `ssrc`/`ssgi`)*, `Ssr(27)`, `Ao(8)` *(2DGS SSILVB)*, `BentNormals(28)` | `Ao`/`BentNormals` cull Froxel, Direct PBR, GI/SSR |
 | **Lookdev** | `Clay(17)`, `LightingOnly(29)`, `DetailLighting(30)` | Neutral lighting & normal-detail verification |
 | **G-Buffer & Material** | `BaseColor(31)`, `Normals(2)`, `Roughness(32)`, `Metallic(33)`, `MaterialAo(34)`, `Emissive(35)`, `ShadingModel(36)`, `PbrValidator(37)`, `Depth(3)`, `KindId(4)` | **Auto-culls all 5 lighting/AO/GI passes** (except `Emissive`) |
-| **Diagnostics & Volume** | `FalseColorExposure(40)`, `NanInfDetector(41)`, `MpmVelocity(5)`, `MpmStress(6)`, `VolumeSegments(11)`..`VolSplatOverdraw(16)` | 6-stop EV meter (`ev_bias`), NaN/Inf magenta alert, MPM & volumetric overlays |
+| **Diagnostics & Volume** | `FalseColorExposure(40)`, `NanInfDetector(41)`, `MpmVelocity(5)`, `MpmStress(6)`, `VolumeSegments(11)`..`VolSplatOverdraw(16)`, `WaterDepth(43)`..`WaterReflection(46)`, `ChemistryField(47)` | 6-stop EV meter (`ev_bias`), NaN/Inf magenta alert, MPM, volumetric, water & 8-state chemistry overlays |
 
 ---
 

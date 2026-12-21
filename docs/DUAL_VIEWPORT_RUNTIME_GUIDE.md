@@ -39,7 +39,7 @@ SplaX Studio supports simultaneous, independent **Scene (`Viewport`)** and **Run
 - **`RunTime` (`ViewportId::Runtime`) → `EngineHost::play_camera()`**:
   - Resolution priority:
     1. Edit Sequencer scrub preview camera (when scrubbing a `SequencerComp`).
-    2. Live `CameraBrainRuntime::current_pose` in Play, or read-only `evaluate_camera_brain_preview` in Edit (supporting `Fixed`, `FollowTarget`, `DollyOnSpline`, `LookAtTarget`, and `SpringArm` without mutating runtime brain state).
+    2. Live `CameraBrainRuntime::current_pose` in Play, or read-only `evaluate_camera_brain_preview` in Edit (supporting `Fixed`, `FollowTarget`, `DollyOnSpline`, `LookAtTarget`, and `External` without mutating runtime brain state).
     3. Active primary `CameraComp` entity.
     4. Isolated `play_fallback_camera` (written by script fallback camera actions and Play `ctx.scene.load` transitions without mutating `state.camera`), falling back to `state.camera`.
 - **Standalone Players (`splax-player`, `splax-player-web`)**: Continue calling `encode_render_to_view` + `effective_camera()`, preserving free-orbit camera control even when a scene contains a static primary `CameraComp`.

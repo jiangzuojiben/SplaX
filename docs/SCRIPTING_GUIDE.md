@@ -21,7 +21,11 @@ function M.on_physics_tick(ctx, dt)
 end
 
 function M.on_frame(ctx, dt)
-    -- Variable render-frame hook (visual polish / camera / HUD)
+    -- Variable render-frame hook (visual polish / HUD)
+end
+
+function M.on_late_frame(ctx, dt)
+    -- Post-physics/post-KCC hook ideal for zero-lag Luau third-person cameras
 end
 
 function M.on_trigger_enter(ctx, other_id, trigger_id) end
@@ -48,14 +52,15 @@ The complete strict type definition file lives at [scripts/types/splax.d.luau](.
 
 | Namespace | Key Capabilities |
 | :--- | :--- |
-| `ctx.world` | Transform (`get_pos`, `set_pos`, `translate`, `set_rot`, `set_scale`), hierarchy (`get_parent`, `get_children`, `set_parent`), tags, active & batch group toggling (`set_active`, `set_group_active`), custom data, spatial queries (`raycast`, `query_radius`, `overlap_sphere`), runtime color/emissive/light overrides, `spawn_prefab`, `spawn_entity`, `despawn` |
-| `ctx.input` | Enhanced Input `action_state(name)`, `is_action_triggered(name)`, `action_axis2d(name)`, `add_context` / `remove_context`, `begin_rebind` / `save_overrides` / `reset_overrides`, `play_rumble`, plus raw key/mouse polling |
+| `ctx.world` | Transform (`get_pos`, `set_pos`, `translate`, `set_rot`, `set_scale`), hierarchy (`get_parent`, `get_children`, `set_parent`), tags, active & batch group toggling (`set_active`, `set_group_active`), custom data, spatial queries (`raycast`, `sphere_cast`, `probe_spring_arm`, `query_radius`, `overlap_sphere`), runtime color/emissive/light overrides, `spawn_prefab`, `spawn_entity`, `despawn` |
+| `ctx.input` | Enhanced Input `action_state(name)`, `is_action_triggered(name)`, `action_axis2d(name)`, `add_context` / `remove_context`, `begin_rebind` / `save_overrides` / `reset_overrides`, `play_rumble`, high-refresh cursor capture (`set_cursor_locked`, `is_cursor_locked`, `arm_cursor_capture_on_next_click`, `was_cursor_capture_clicked`), plus raw key/mouse polling |
 | `ctx.gas` | `apply_effect`, `activate_ability`, `cancel_abilities_with_tags`, `get_attribute`, `has_tag`, `send_event`, `cue` |
 | `ctx.physics` | MLS-MPM radial/directional impulses (`apply_impulse`, `apply_fluid_impulse`) |
-| `ctx.anim` | `set_float`, `set_bool`, `set_trigger`, `play_montage`, `set_ik_target` |
+| `ctx.anim` | `set_float`, `set_bool`, `set_trigger`, `play_montage`, `set_ik_target`, `set_aim_target`, `set_bone_pose` / `clear_bone_pose`, bone world-space queries |
+| `ctx.contact` | L1 Material Contact Matrix (`emit`, `preview`, `resolve_surface`, `mount_matrix`, `unmount_matrix`, `set_rule`, `set_surface_parent`, Play-scoped with deterministic `Stop` rollback) |
 | `ctx.terrain` / `ctx.chem` / `ctx.destruct` | Terrain height sampling, craters, trails; 5-element chemistry injection (`fire`, `water`, `oil`, `frost`, `electricity`); demolition blasts, `probe_material` & `probe_material_info` (255-slot `DestructMaterialInfo` palette/physics query) |
-| `ctx.vfx` / `ctx.wind` / `ctx.paint` | Spawn/stop VFX recipes, toggle ribbon trails, emit material contact events; wind global velocity/guiding/impulses; runtime splat decal stamping |
-| `ctx.camera` / `ctx.sequence` | Virtual camera priority/blend/shake/trauma/dolly; Level Sequencer `play`, `pause`, `stop`, `seek` |
+| `ctx.vfx` / `ctx.wind` / `ctx.paint` | Spawn/stop VFX recipes, toggle ribbon trails; wind global velocity/guiding/impulses; runtime splat decal stamping |
+| `ctx.camera` / `ctx.sequence` | Virtual camera priority/blend/shake/trauma/dolly, `set_virtual_pose` (`CameraBodyMode::External`) & `set_move_basis_yaw`; Level Sequencer `play`, `pause`, `stop`, `seek` |
 | `ctx.audio` | Wwise-semantic `post_event`, `play_file`, `stop_playing`, `set_rtpc`, `set_switch`, `set_state`, `post_trigger`, `load_bank`, `set_bus`, live bus peak telemetry |
 | `ctx.ui` / `ctx.scene` / `ctx.bus` / `ctx.storage` | Retained pixel UI text/progress/visibility updates & click polling; runtime scene transitions; decoupled topic pub/sub bus (bridged to C-ABI native plugins); `user://` JSON save/load |
 | `ctx.render` | Declarative custom RenderGraph control (`load_graph`, `set_enabled`, `set_param`) over Splat-First `.rgraph.ron` passes, plus zero-rebake `apply_lighting_preset(uri_or_table)` (`LightingAtmospherePreset` supporting `lighting` PCSS/cookies, `volumetric_fog.start_distance`, `post.upscaler_mode` / TAA / FSR 1.0 & 2 / `post.dof` PhysicalLens & TiltShift) |
@@ -71,7 +76,7 @@ The complete strict type definition file lives at [scripts/types/splax.d.luau](.
 | :--- | :--- | :--- |
 | Desktop Studio / Player / CLI | `engine-runtime` default (`scripting`, `mlua-native`) | Vendored C++20 Luau VM (`mlua 0.10`) with memory & instruction-count sandbox |
 | Android / iOS Mobile Player | `mlua-native` | Vendored C++20 Luau VM compiled via NDK / Xcode C++ |
-| WebGPU Browser Player (`wasm32`) | `web-luau-sidecar` | Browser `luau_vm.wasm` sidecar via `templates/web_shell/luau_bridge.js` JSON snapshot bridge |
+| WebGPU Browser Player (`wasm32`) | `web-luau-sidecar` | Browser `luau_vm.wasm` sidecar or hardened ES transpiler VM via `templates/web_shell/luau_bridge.js` JSON snapshot bridge (atomic heap budgeting, shared upvalue cells & local cycle collection) |
 | Pure Script-Free Rust Runtime | `engine-runtime --no-default-features` | Zero `engine-script`, zero `mlua` in Cargo dependency graph (`crate::script_shim` null backend) |
 
 ---

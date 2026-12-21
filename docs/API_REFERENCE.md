@@ -1,8 +1,8 @@
-# SplaX Engine v0.7.5 接口参考文档 (API Reference)
+# SplaX Engine v0.7.6 接口参考文档 (API Reference)
 
-> **适用版本**：SplaX Engine `v0.7.5`（涵盖 `v0.4.0`–`v0.7.5` 全部公开接口演进）  
-> **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。  
-> **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
+> **适用版本**：SplaX Engine `v0.7.6`（涵盖 `v0.4.0`–`v0.7.6` 全部公开接口演进）
+> **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。
+> **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [DUAL_VIEWPORT_RUNTIME_GUIDE.md](./DUAL_VIEWPORT_RUNTIME_GUIDE.md) · [I18N_GUIDE.md](./I18N_GUIDE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
 
 ---
 
@@ -11,7 +11,7 @@
 1. [概览与接口分层](#1-概览与接口分层)
 2. [Luau 脚本 SDK (`ctx.*`)](#2-luau-脚本-sdk-ctx)
 3. [声明式 RenderGraph (`.rgraph.ron`) 与渲染设置接口](#3-声明式-rendergraph-rgraphron-与渲染设置接口)
-4. [ECS 场景 Schema v1 与 62 个注册组件](#4-ecs-场景-schema-v1-与-62-个注册组件)
+4. [ECS 场景 Schema v1 与 64 个注册组件](#4-ecs-场景-schema-v1-与-64-个注册组件)
 5. [JSON-RPC 2.0 / OpenRPC 1.3.2 实时控制接口](#5-json-rpc-20--openrpc-132-实时控制接口)
 6. [类型化命令与查询总线 (`engine-command`)](#6-类型化命令与查询总线-engine-command)
 7. [`splax` CLI 与 `cargo xtask` 命令接口](#7-splax-cli-与-cargo-xtask-命令接口)
@@ -27,8 +27,8 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 | 接口层 | 目标使用者 | 载体 / 协议 | 权威源码位置 |
 | --- | --- | --- | --- |
 | **Luau 脚本 SDK** | 游戏逻辑、UI、粒子/着色控制、编辑器扩展 | 沙箱 Luau VM (`ctx.*` / 32 个命名空间) | [`scripts/types/splax.d.luau`](../scripts/types/splax.d.luau) |
-| **声明式 RenderGraph & 渲染配置** | 后处理、风格化扩展、物理光照与 GI 调优 | `.rgraph.ron` / `RenderSettings` / WGSL | [`crates/engine-core/src/render_settings.rs`](../crates/engine-core/src/render_settings.rs) · [`render_ext.rs`](../crates/engine-core/src/render_ext.rs) |
-| **ECS 场景 Schema v1** | 场景编辑、Prefab 复用、离线烘焙 | `.ron` / `.json` (`SceneDoc`, `PrefabBundle`, 62 组件) | [`crates/engine-ecs/src/registry.rs`](../crates/engine-ecs/src/registry.rs) · [`engine-scene/src/plugins.rs`](../crates/engine-scene/src/plugins.rs) |
+| **声明式 RenderGraph & 渲染配置** | 后处理、风格化扩展、物理光照与 GI 调优 | `.rgraph.ron` / `RenderSettings` / WGSL | [`crates/engine-render-config/src/render_settings.rs`](../crates/engine-render-config/src/render_settings.rs) · [`render_ext.rs`](../crates/engine-render-config/src/render_ext.rs) |
+| **ECS 场景 Schema v1** | 场景编辑、Prefab 复用、离线烘焙 | `.ron` / `.json` (`SceneDoc`, `PrefabBundle`, 64 组件) | [`crates/engine-ecs/src/registry.rs`](../crates/engine-ecs/src/registry.rs) · [`engine-scene/src/plugins.rs`](../crates/engine-scene/src/plugins.rs) |
 | **JSON-RPC 2.0 / OpenRPC 1.3.2** | 编辑器外挂、独立 Harness、Coding Agent | `http://127.0.0.1:<port>/rpc` + Bearer Token (105 方法) | [`crates/engine-runtime/src/rpc.rs`](../crates/engine-runtime/src/rpc.rs) |
 | **命令与查询总线** | Studio UI、CLI、PTC、Replay 共享语义层 | `EngineCommand` / `EngineQuery` / `ToolRegistry` (Serde JSON) | [`crates/engine-command/src/command.rs`](../crates/engine-command/src/command.rs) · [`tool_registry.rs`](../crates/engine-command/src/tool_registry.rs) |
 | **双模 CLI & 构建编排** | CI/CD、离线资产烘焙、发布打包 | `splax` (56 个子命令) + `cargo xtask` (4 个子命令) | [`apps/cli/src/main.rs`](../apps/cli/src/main.rs) · [`agent_cmds.rs`](../apps/cli/src/agent_cmds.rs) |
@@ -36,7 +36,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 | **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
 
 > [!NOTE]
-> **v0.4.0 → v0.7.5 主要接口演进速览**：
+> **v0.4.0 → v0.7.6 主要接口演进速览**：
 > - **全局光照与阴影**：以 **World-Space 3D Radiance Cascades + 4 级 Surfel Clipmap 全场景远景 GI** 替代旧版 2.5D SSRC / SSGI（`GiTier::WorldRcVctSsr`、`DebugView::WorldRc`、`RenderShowFlags.world_rc`）；以确定性 **Voxel Cone AO (VCAO)** 与 **Soft Vogel PCF / PCSS + 方向光 Cookie** 替代 Contact Shadow & Bitmask GTAO，并支持阴影动静分离缓存。
 > - **GPU-Driven 3DGS 与超分/景深**：新增 O(W×H) 5×5 屏幕空间联合双边法线滤波（v0.7.2 移除旧版 `ObjectEwa` 成为唯一默认法线滤波）、`EdgeSupersampleMode`（边缘 2×2 超采样）、`UpscalerMode`（TAA / FSR 1.0 / FSR 2）、`DepthOfFieldSettings`（物理薄透镜 + 移轴）、`VolumetricFogSettings.start_distance`、`sh_max_degree`/`sh_strength`（SH 1-3 阶球谐）以及 254 色 `32³` Oklab Shortlist LUT 调色板。
 > - **多材质、程序化建模与流式容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）、4 个程序化建模组件（`VegetationComp` / `GeoFormComp` / `ArchBuildComp` / `CableAndClothComp`）；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1 / v2**（分层粗到细流式块）容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
@@ -77,6 +77,12 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 >     - *Phase 3 & 4 Tier 1/2 4 级稀疏滚动 Clipmap World RC + 下游迁移*：65,536 持久探针池 + 2 级 LRU 环形滚动 + Chebyshev 深度矩 + 零 `raw_splats` `BucketSurfel8B` 探针离散光追（`C0–C1 surf8` + `C2–C3/Far Field mac64`）与 `wrc_clipmap_sh` 3D 图集；`vol_splat_shade` 将 14 槽 `vol_shadow_slots` 迁入 Uniform 释放 SB 给 `bvh_nodes`，`volfog_inject`、`volume_raymarch`、`rt_glossy_trace` 全量迁移至 `wrc_clipmap_sh` / `sub_surfel_cards`，彻底删除 `surfel_gi.wgsl`、`common/surfel_clipmap.wgsl`、`hybrid_ao.wgsl`，`gi_ssr_composite` 纹理槽降至 **`14/16 Tex`**。
 >   - **Painterly 4.0 多媒介 3DGS 笔触引擎**：新增零资产程序化 `brush_atlas`（`128×128×32`, 5 mips）与周期 `paper_atlas`（`256×256×4`, 5 mips），将 `painterly_{bg,splat,resolve}` 拆分为 4 条 WebGPU-Core 媒介专用管线（`Oil`/`Impasto`/`Watercolor`/`AnimeCel`），`PainterlyUniform` 扩至 `384 B` 并前置到 FullRes FFT Bloom 之前。
 >   - **Chemistry & Destruct Lab 交互升级**：新增 `chemistry_destruct_lab` 交互式 Luau 行为脚本与 `out.wind_actions` 接入。
+> - **v0.7.6 补丁更新（41-Crate 解耦升级 + 双视口 RunTime + 独立 L1 `engine-contact` + DQS 程序化骨骼 + 双语 i18n + 关卡白盒工具集 + 加固 Web Luau 沙箱）**：
+>   - **架构解耦与边界门禁**：拆分 L0.5 `engine-render-config` 与独立零 ECS L1 `engine-contact`（工作区扩至 41 成员）；`workspace_engine_script_boundary_and_stub_sync_gate` 升级至全 41 成员 `cargo tree --target all` + 4 个 Player 发行目标依赖闭包检查 + `cargo metadata` i18n 门禁 + 强制 `luau_bridge.js` ES 语法与行为单测门禁。
+>   - **3DGS 资产、空间查询与骨骼/接触系统**：新增 SketchUp `.skp` 白盒编解码与导入管线（`engine-assets`）；新增大尺度自适应相机裁剪平面与 `CommandBus::document_revision`；新增子树 AABB / 排除列表射线与 `0.005 m` 精细自适应 SDF 烘焙；升级 `engine-anim` 三阶段程序化姿态管线与 224B `SkinBonePairGpu` DQS/LBS 蒙皮（输出渲染提交态 `motion_delta`）；新增 `ctx.contact.*` 跨端接触矩阵 API（`BRIDGE_FEAT_CONTACT = 1 << 21`，Play/Stop 确定性回滚默认接触层）。
+>   - **双视口 RunTime 与解耦第三人称 3C**：实现 `Device → World → Viewport` 三层多视口架构与 Studio 独立 `RunTime` 窗口（`editor_camera` / `play_camera` 严格分离，见 [DUAL_VIEWPORT_RUNTIME_GUIDE.md](./DUAL_VIEWPORT_RUNTIME_GUIDE.md)）；移除旧内置 `SpringArmConfig`，通过 `CameraBodyMode::External` + `ctx.camera.set_virtual_pose` / `set_move_basis_yaw` + 高刷自由鼠标环视（`set_cursor_locked` / `arm_cursor_capture_on_next_click`）+ 多射线 `ctx.world.probe_spring_arm` + `on_late_frame` 实现纯 Luau 第三人称相机，配套可停靠 `Character 3C Tuner` 面板与共享工程 3C 预设配置。
+>   - **全量双语 UI 与关卡白盒工作台**：落地 L0/L4 表驱动 `zh_cn`（默认）/ `en_us` 双语 UI（5 模块 3,734 对称键，覆盖 `splax-studio`、`engine-editor` 与独立 `splax-harness`，含 CJK 字体回退与 `syn 2` AST 门禁，见 [I18N_GUIDE.md](./I18N_GUIDE.md)）；新增极简启动闪屏与发行版控制台隐藏、19 个关卡矢量图标与 `.splax/layouts/*.ron` 命名布局管理、多场景 `Scene List` 与防未保存丢失守卫、可折叠 `Place Actors`（含 11 个参数化白盒模板）、视口关卡工具轨 + `Shift+WASD` 漫游 + RayStamp 笔刷放置、以及运行时 `GM Console` 与模块化 Gizmos/Handles。
+>   - **Web Luau 沙箱与 `splaxpak` 加固**：修复 `luau_bridge.js` 全链路沙箱边界（二阶段原子持久事务与失败回滚、共享 Upvalue Cell 引用计数守恒、字符串与桥表按对象实付临时额度溯源、替换边感知的 256 节点 Bacon-Rajan 局部环试删、规范 `1..n` 数组下标同步及 JS 保留字转义），同步补全 RON 注释/原始字符串解析与 `shipping_overrides.hot_reload` 双向打包支持。
 
 ---
 
@@ -575,13 +581,13 @@ export type WindSample = {
 
 ---
 
-## 4. ECS 场景 Schema v1 与 62 个注册组件
+## 4. ECS 场景 Schema v1 与 64 个注册组件
 
 ### 4.1 场景、Prefab 与 3DGS 容器格式
 
 - **`SceneDoc`** (`SCENE_SCHEMA_VERSION = 1`)：字段包括 `schema_version`、`engine_version`、`meta: SceneMeta`、`render_settings: Option<RenderSettings>`、`editor_camera: Option<OrbitCamera>`、`volumetric_fog: Option<VolumetricFogSettings>`、`entities: Vec<EntityBlueprint>`。
 - **`PrefabBundle`** (`.prefab.ron` / `.prefab.json`)：支持单实体 `EntityBlueprint` 或多实体 `{ entities: Vec<EntityBlueprint> }`。通过 `PrefabRefComp` 实例化时，引擎会自动递归展开子实体并标记内置标签 `TRANSIENT_PREFAB_CHILD_TAG = "__splax_prefab_child"`；保存场景时自动过滤瞬态子实体，保持场景文件精简且支持 Prefab 联动更新。
-- **支持的 3D / 3DGS 资产格式 (`AssetFormat`)**：`.ply`、`.compressed.ply`、`.spz` (Niantic SPZ v2/v3)、`.splat` (32B 标准高斯)、`.bin`/`.f32`/`.ink`/`.raw`（64B `SplatGpu` 原始格式，以及 **SPXG v1 / v2** 二进制容器）、`.glb`、`.gltf`、`.obj`、`.vox` (MagicaVoxel)。导入硬上限由 5M 提升至 **`MAX_IMPORT_SPLATS = 10_000_000`**。
+- **支持的 3D / 3DGS 资产格式 (`AssetFormat`)**：`.ply`、`.compressed.ply`、`.spz` (Niantic SPZ v2/v3)、`.splat` (32B 标准高斯)、`.bin`/`.f32`/`.ink`/`.raw`（64B `SplatGpu` 原始格式，以及 **SPXG v1 / v2** 二进制容器）、`.glb`、`.gltf`、`.obj`、`.vox` (MagicaVoxel)、`.skp` (SketchUp 白盒几何，v0.7.6 新增)。导入硬上限由 5M 提升至 **`MAX_IMPORT_SPLATS = 10_000_000`**。
 - **SPXG v1 / v2 容器、3DGS 法线规范化、脏网格修复与体素编解码** *(v0.5.0–v0.6.1 持续增强)*：
   - **SPXG v1 / v2**（Magic `"SPXG"`，支持明文与 gzip 压缩 `.bin` / `.spxg2`，512 MB 解压安全上限）：v1 封装完整 `WorldBuffer`（Morton Z-order、最高 `4096` 个材质表 `MaterialGpu`、SH 0–3 阶）；v2 进一步支持分层粗到细（Coarse-First）分块流式加载与树状 LOD 渐进细化。
   - **glTF/GLB 烘焙、脏网格修复与 3DGS 法线朝向** *(v0.6.1 新增)*：支持 **DDS 纹理原生解码**（含 BCn）、`max_texture_dim` (`64..=4096`, 默认 `1024`)、`adaptive_detail` (`0.0..=8.0`, 默认 `1.0`)、`bake_double_sided`（默认 `true`）与 `material_outline_groups`；导出 3DGS 时规范化最短局部轴 `+Z` 对齐 `+n_out`，解码 `.spz`/`.ply`/`.compressed.ply`/glTF 高斯时执行两阶段 `O(N)` 空间哈希法线朝向传播与平坦度去噪；修复镜像变换 glTF 绕序，新增脏网格预处理（`--fix-winding`、`--recompute-normals`、`--ignore-normal-map`）与有损格式导出告警。
@@ -609,7 +615,7 @@ export type WindSample = {
 | `prefab_ref` | `PrefabRefComp` | Scene | 引用外部 `.prefab.ron`，展开带 `__splax_prefab_child` |
 | `collider_layer` | `ColliderLayerComp` | Physics | 物理碰撞层与过滤掩码 |
 
-### 4.3 领域插件组件（16 个内置插件，共 45 个）
+### 4.3 领域插件组件（17 个内置插件，共 47 个）
 
 | 插件名 | Schema Key (`type_id`) | 组件类型 | 核心职责 |
 | --- | --- | --- | --- |
@@ -641,6 +647,8 @@ export type WindSample = {
 | | `anim_player` | `AnimPlayerComp` | 分层动画播放器、状态机与 IK |
 | | `bone_socket` | `BoneSocketComp` | 骨骼挂点插槽 |
 | `terrain` (1) | `terrain` | `TerrainComp` | 分块 2.5D 高度场地形、生态群落与轨迹 |
+| `water` (2) | `water_body` | `WaterBodyComp` | *(v0.7.0 新增)* Splat 原生 3 级海洋 FFT、MPM 瀑布、湿润岸线与水下折射/苛性 |
+| | `buoyancy` | `BuoyancyComp` | *(v0.7.0 新增)* 阿基米德浮力刚体/船只物理响应 |
 | `pcg` (1) | `pcg_world` | `PcgWorldComp` | 确定性 Whittaker PCG 世界生成器 |
 | `chemistry` (1) | `environment_field` | `EnvironmentFieldComp` | 2D/3D 元素化学传播反应场（火/水/冰/电等） |
 | `wind` (3) | `wind_field` | `WindFieldComp` | 全局 3D 物理风场网格 |
@@ -672,7 +680,7 @@ export type WindSample = {
 
 ### 5.2 全量 105 个 OpenRPC 方法目录
 
-按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.5`）：
+按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.6`）：
 
 | 子系统 | 方法名 (`method`) |
 | --- | --- |
