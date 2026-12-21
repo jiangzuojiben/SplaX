@@ -271,27 +271,30 @@ jobs:
             APP_ID=$(grep -oP 'applicationId\s*=\s*"\K[^"]+' dist/smoke/android/app/build.gradle.kts)
             adb logcat -c
             adb install -r "$APK_PATH"
+            adb logcat -s SplaXMobile:* AndroidRuntime:E DEBUG:* libc:F ActivityManager:W > dist/smoke/android_logcat.txt &
+            LOG_PID=$!
+            trap 'kill "$LOG_PID" 2>/dev/null || true' EXIT
             adb shell am start -n "${APP_ID}/${APP_ID}.SplaXGameActivity"
             echo "Waiting for $APP_ID to present five frames"
             # Boot alone does not prove that a frame was presented.
             FOUND=0
             for i in $(seq 1 90); do
-              if adb logcat -d -s SplaXMobile:* | grep -q "SPLAX_MOBILE_FRAME_OK frames=5 "; then
+              if grep -q "SPLAX_MOBILE_FRAME_OK frames=5 " dist/smoke/android_logcat.txt; then
                 FOUND=1
                 break
               fi
               sleep 1
             done
             sleep 3
-            adb exec-out screencap -p > dist/smoke/android_emulator_smoke.png || true
-            adb logcat -d -s SplaXMobile:* AndroidRuntime:E DEBUG:* libc:F ActivityManager:W > dist/smoke/android_logcat.txt
             cat dist/smoke/android_logcat.txt
+            timeout 45s adb exec-out screencap -p > dist/smoke/android_emulator_smoke.png
             if [ "$FOUND" -ne 1 ]; then
               echo "ERROR: fifth SPLAX_MOBILE_FRAME_OK not observed in adb logcat"
               exit 1
             fi
-            grep -q 'SPLAX_MOBILE_READY' dist/smoke/android_logcat.txt
-            adb shell pidof "$APP_ID"
+            grep -q 'SPLAX_MOBILE_READY platform=Android backend=Vulkan' dist/smoke/android_logcat.txt
+            timeout 15s adb shell pidof "$APP_ID"
+            timeout 15s adb shell am force-stop "$APP_ID"
             PYTHONPATH="$RUNNER_TEMP/scene" python3 tools/ci/verify_scene.py dist/smoke/android_emulator_smoke.png
           SMOKE
 
@@ -304,7 +307,8 @@ jobs:
           target: google_apis
           arch: x86_64
           profile: pixel_6
-          emulator-options: -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim -no-snapshot
+          ram-size: 4096M
+          emulator-options: -no-window -gpu swiftshader -no-audio -no-boot-anim -no-snapshot
           script: bash "$RUNNER_TEMP/smoke-android.sh"
 
       - uses: actions/upload-artifact@v4
@@ -376,6 +380,7 @@ jobs:
         if: env.RUN_EMULATORS == 'true'
         run: |
           set -e
+          python3 -m pip install --target "$RUNNER_TEMP/scene" "Pillow>=12.1"
           APP_BUNDLE=$(find dist/smoke/ios/build/Build/Products/Debug-iphonesimulator -maxdepth 1 -name "*.app" | head -n 1)
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_BUNDLE/Info.plist")
           SIM_UDID=$(xcrun simctl list devices available | grep -m1 -E "iPhone (16|15|14)" | grep -oE "[0-9A-F-]{36}")
@@ -408,9 +413,9 @@ jobs:
           sleep 3
           xcrun simctl io "$SIM_UDID" screenshot dist/smoke/ios_simulator_smoke.png
           grep -q 'SPLAX_MOBILE_FRAME_OK' "$LOG"
-          grep -q 'SPLAX_MOBILE_READY' "$LOG"
+          grep -q 'SPLAX_MOBILE_READY platform=Ios backend=Metal' "$LOG"
           kill -0 "$LAUNCH_PID"
-          python3 -m pip install --target "$RUNNER_TEMP/scene" "Pillow>=12.1"
+          xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID"
           PYTHONPATH="$RUNNER_TEMP/scene" python3 tools/ci/verify_scene.py dist/smoke/ios_simulator_smoke.png
 
       - uses: actions/upload-artifact@v4

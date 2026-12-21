@@ -72,6 +72,7 @@ struct MobilePlayerApp {
     host: Option<EngineHost>,
     last_frame: Instant,
     rendered_frames: u64,
+    software_vulkan: bool,
 }
 
 impl MobilePlayerApp {
@@ -85,6 +86,7 @@ impl MobilePlayerApp {
             host: None,
             last_frame: Instant::now(),
             rendered_frames: 0,
+            software_vulkan: false,
         }
     }
 
@@ -121,7 +123,14 @@ impl MobilePlayerApp {
                 label: Some("splax_mobile_frame_encoder"),
             });
         host.encode_render_to_view(&gpu.device, &gpu.queue, &mut encoder, &view);
-        gpu.queue.submit(Some(encoder.finish()));
+        let submission = gpu.queue.submit(Some(encoder.finish()));
+        // A software Vulkan device can take seconds to JIT the first frame.
+        // Don't hand the emulator compositor an unsignaled release fence while
+        // it is still compiling. Hardware devices keep asynchronous present.
+        if self.software_vulkan {
+            gpu.device
+                .poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+        }
         frame.present();
 
         self.rendered_frames = self.rendered_frames.saturating_add(1);
@@ -209,10 +218,13 @@ impl ApplicationHandler for MobilePlayerApp {
         host.adopt_primary_camera();
         host.enter_play();
 
+        let adapter_info = gpu.adapter.get_info();
+        self.software_vulkan = adapter_info.backend == wgpu::Backend::Vulkan
+            && adapter_info.device_type == wgpu::DeviceType::Cpu;
         log::info!(
             "SPLAX_MOBILE_READY platform={:?} backend={:?} size={}x{} splats={} scene={}",
             PlatformKind::current(),
-            gpu.adapter.get_info().backend,
+            adapter_info.backend,
             cfg.width,
             cfg.height,
             host.pool.splat_count,
