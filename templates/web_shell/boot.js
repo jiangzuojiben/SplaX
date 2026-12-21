@@ -118,7 +118,7 @@ async function boot() {
   const cfg = window.__SPLAX_BOOT_CONFIG || {};
   const pakName = cfg.pak_name || "game.splaxpak";
 
-  if (!("gpu" in navigator)) {
+  if (typeof navigator.gpu?.requestAdapter !== "function") {
     if (tryActivateLiteFallback(cfg, "navigator.gpu unavailable")) {
       return;
     }

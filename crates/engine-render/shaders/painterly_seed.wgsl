@@ -93,7 +93,7 @@ struct StrokeDrawBuffer {
 @group(0) @binding(16) var direct_hdr: texture_2d<f32>;
 
 fn hash_splat_3d(splat_idx: u32, seed_byte: u32) -> u32 {
-    var h = splat_idx * 0x9E3779B1u ^ (seed_byte * 0x85EBCA77u + 0x27D4EB2Du);
+    var h = (splat_idx * 0x9E3779B1u) ^ (seed_byte * 0x85EBCA77u + 0x27D4EB2Du);
     h = (h ^ (h >> 16u)) * 0x7FEB352Du;
     h = (h ^ (h >> 15u)) * 0x846CA68Bu;
     h = h ^ (h >> 16u);

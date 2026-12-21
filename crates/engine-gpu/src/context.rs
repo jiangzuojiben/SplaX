@@ -1,5 +1,13 @@
 use std::sync::Arc;
 
+/// The iOS Simulator Metal profile rejects INDIRECT even on buffers that
+/// are only bound as storage. Physical iOS devices keep the GPU-driven path.
+pub const INDIRECT_USAGE: wgpu::BufferUsages = if cfg!(all(target_os = "ios", target_abi = "sim")) {
+    wgpu::BufferUsages::empty()
+} else {
+    wgpu::BufferUsages::INDIRECT
+};
+
 /// Shared WebGPU device & queue wrapper supporting headless (CLI / tests),
 /// desktop windowed (Studio / Player), mobile (Android Vulkan / iOS Metal),
 /// and browser WebGPU (`wasm32-unknown-unknown` via `new_windowed_async`).

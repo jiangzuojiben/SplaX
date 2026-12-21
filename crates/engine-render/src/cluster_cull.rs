@@ -585,7 +585,7 @@ impl GpuClusterCuller {
             label: Some("cluster_cull_meta_dispatch"),
             size: 64,
             usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
+                | engine_gpu::context::INDIRECT_USAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,

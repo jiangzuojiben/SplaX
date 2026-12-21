@@ -22,10 +22,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    buildFeatures {
-        prefab = true
-    }
-
     packaging {
         jniLibs {
             useLegacyPackaging = false
@@ -34,5 +30,12 @@ android {
 }
 
 dependencies {
-    implementation("androidx.games:games-activity:3.0.5")
+    // Align the legacy JDK7/8 artifacts with the merged Kotlin stdlib.
+    implementation(platform("org.jetbrains.kotlin:kotlin-bom:1.8.22"))
+    // GameActivity extends AppCompatActivity and implements OnApplyWindowInsetsListener.
+    // Its published AAR does not declare these dependencies.
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.core:core:1.13.1")
+    // Match android-activity 0.6.1, which supplies the native GameActivity glue.
+    implementation("androidx.games:games-activity:4.4.0")
 }

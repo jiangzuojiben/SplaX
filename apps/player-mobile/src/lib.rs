@@ -72,6 +72,7 @@ struct MobilePlayerApp {
     host: Option<EngineHost>,
     last_frame: Instant,
     rendered_frames: u64,
+    software_vulkan: bool,
 }
 
 impl MobilePlayerApp {
@@ -85,6 +86,7 @@ impl MobilePlayerApp {
             host: None,
             last_frame: Instant::now(),
             rendered_frames: 0,
+            software_vulkan: false,
         }
     }
 
@@ -121,7 +123,14 @@ impl MobilePlayerApp {
                 label: Some("splax_mobile_frame_encoder"),
             });
         host.encode_render_to_view(&gpu.device, &gpu.queue, &mut encoder, &view);
-        gpu.queue.submit(Some(encoder.finish()));
+        let submission = gpu.queue.submit(Some(encoder.finish()));
+        // A software Vulkan device can take seconds to JIT the first frame.
+        // Don't hand the emulator compositor an unsignaled release fence while
+        // it is still compiling. Hardware devices keep asynchronous present.
+        if self.software_vulkan {
+            gpu.device
+                .poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+        }
         frame.present();
 
         self.rendered_frames = self.rendered_frames.saturating_add(1);
@@ -138,14 +147,8 @@ impl MobilePlayerApp {
     }
 }
 
-impl ApplicationHandler for MobilePlayerApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let attrs = Window::default_attributes().with_title("SplaX Mobile");
-        let Ok(win) = event_loop.create_window(attrs) else {
-            log::error!("Mobile create_window failed");
-            return;
-        };
-        let window = Arc::new(win);
+impl MobilePlayerApp {
+    fn attach_window(&mut self, window: Arc<Window>) {
         let size = window.inner_size();
         let scale_factor = window.scale_factor() as f32;
 
@@ -209,10 +212,13 @@ impl ApplicationHandler for MobilePlayerApp {
         host.adopt_primary_camera();
         host.enter_play();
 
+        let adapter_info = gpu.adapter.get_info();
+        self.software_vulkan = adapter_info.backend == wgpu::Backend::Vulkan
+            && adapter_info.device_type == wgpu::DeviceType::Cpu;
         log::info!(
             "SPLAX_MOBILE_READY platform={:?} backend={:?} size={}x{} splats={} scene={}",
             PlatformKind::current(),
-            gpu.adapter.get_info().backend,
+            adapter_info.backend,
             cfg.width,
             cfg.height,
             host.pool.splat_count,
@@ -225,6 +231,24 @@ impl ApplicationHandler for MobilePlayerApp {
         self.surface_config = Some(cfg);
         self.host = Some(host);
         self.last_frame = Instant::now();
+    }
+}
+
+impl ApplicationHandler for MobilePlayerApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        let attrs = Window::default_attributes().with_title("SplaX Mobile");
+        let Ok(win) = event_loop.create_window(attrs) else {
+            log::error!("Mobile create_window failed");
+            return;
+        };
+        let window = Arc::new(win);
+        // Let GameActivity finish creating its surface and process initial focus
+        // before cold shader compilation can block the Android looper.
+        if cfg!(target_os = "android") && self.launch.is_some() && !window.has_focus() {
+            self.window = Some(window);
+            return;
+        }
+        self.attach_window(window);
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -240,6 +264,11 @@ impl ApplicationHandler for MobilePlayerApp {
         event: WindowEvent,
     ) {
         match event {
+            WindowEvent::Focused(true) if self.launch.is_some() => {
+                if let Some(window) = self.window.take() {
+                    self.attach_window(window);
+                }
+            }
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
@@ -368,6 +397,7 @@ pub extern "C" fn splax_ios_start(
     user_dir_utf8: *const std::ffi::c_char,
 ) -> i32 {
     init_mobile_logger();
+    log::info!("SplaX iOS starting with {pak_len} bytes");
     if pak_ptr.is_null() || pak_len == 0 {
         log::error!("SPLAX_MOBILE_ERROR null or empty .splaxpak passed to splax_ios_start");
         return -1;
@@ -387,5 +417,11 @@ pub extern "C" fn splax_ios_start(
         safe_area: SafeAreaInsets::default(),
         quality_tier: RenderQualityTier::Mobile,
     };
-    if run_mobile_player(cfg).is_ok() { 0 } else { -2 }
+    match run_mobile_player(cfg) {
+        Ok(()) => 0,
+        Err(err) => {
+            log::error!("SPLAX_MOBILE_ERROR iOS player failed: {err}");
+            -2
+        }
+    }
 }

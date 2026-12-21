@@ -3,6 +3,10 @@ name: Multi-Platform Build & Verify
 on:
   workflow_dispatch:
     inputs:
+      source_ref:
+        description: "Optional source commit to verify with this workflow revision"
+        required: false
+        type: string
       profile:
         description: "Cargo build profile for native/mobile templates (release or shipping)"
         required: false
@@ -26,14 +30,14 @@ on:
       - "v*"
 
 concurrency:
-  group: multiplatform-${{ github.ref }}
+  group: multiplatform-${{ github.ref }}-${{ inputs.source_ref || 'current' }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   SPLAX_PROFILE: ${{ inputs.profile || 'release' }}
   LUAU_TAG: ${{ inputs.luau_tag || '0.653' }}
-  RUN_EMULATORS: ${{ inputs.run_emulators != false && 'true' || 'false' }}
+  RUN_EMULATORS: ${{ (github.event_name == 'push' || inputs.run_emulators) && 'true' || 'false' }}
 
 jobs:
   windows-x64:
@@ -41,6 +45,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -69,6 +76,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -93,8 +103,11 @@ jobs:
           PLAYER_BIN=$(find dist/smoke/linux -maxdepth 1 -type f ! -name "*.splaxpak" | head -n 1)
           test -x "$PLAYER_BIN"
           # Verify offline CLI Lavapipe headless render works on Linux
-          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
-            ./target/release/splax --preset floating_island render snapshot --out dist/smoke/linux_smoke.png || true
+          LVP_ICD=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -f "$LVP_ICD"
+          VK_ICD_FILENAMES="$LVP_ICD" \
+            ./target/release/splax --preset floating_island render shot --width 320 --height 200 --scale 1 --out dist/smoke/linux_smoke.png
+          test -s dist/smoke/linux_smoke.png
 
       - uses: actions/upload-artifact@v4
         with:
@@ -113,6 +126,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -124,8 +140,9 @@ jobs:
       - name: Install wasm-bindgen-cli & Binaryen (wasm-opt)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binaryen
-          cargo install wasm-bindgen-cli --locked
+          sudo apt-get install -y --no-install-recommends binaryen libasound2-dev libwayland-dev libxkbcommon-dev pkg-config
+          BINDGEN=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')
+          cargo install wasm-bindgen-cli --version "=$BINDGEN" --locked
 
       - name: Clone Pinned Roblox Luau & Build luau_vm.wasm Sidecar
         run: |
@@ -147,13 +164,16 @@ jobs:
           ./target/release/splax --project dist/smoke_project build --target bilibili-minigame --out-dir dist/smoke/bili-mini
           ./target/release/splax --project dist/smoke_project build --target bilibili-h5 --templates-dir dist/templates --out-dir dist/smoke/bili-h5
           npm install --no-save playwright
+          python3 -m pip install --target "$RUNNER_TEMP/scene" "Pillow>=12.1"
+          export PYTHONPATH="$RUNNER_TEMP/scene"
           npx playwright install chromium --with-deps
-          node tools/ci/verify_webgpu.mjs \
+          DEBUG=pw:browser timeout 180s node tools/ci/verify_webgpu.mjs \
             --dir dist/smoke/web \
             --screenshot dist/smoke/webgpu_smoke.png \
             --software \
+            --check-scene --require-luau \
             --min-frames 3 \
-            --timeout-ms 60000
+            --timeout-ms 120000
           node tools/ci/verify_platforms_web.mjs \
             --xhs dist/smoke/xhs \
             --bili-mini dist/smoke/bili-mini \
@@ -182,21 +202,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.7"
+          gradle-version: "8.9"
 
       - name: Install Android NDK & cargo-ndk
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends acl libasound2-dev libwayland-dev libxkbcommon-dev pkg-config
           sdkmanager "ndk;26.3.11579264" "platforms;android-35" "build-tools;35.0.0"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/26.3.11579264" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked
@@ -231,39 +260,68 @@ jobs:
           gradle assembleDebug --no-daemon
           ls -lh app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Enable KVM & Boot Android Emulator (SwiftShader Vulkan Smoke)
+      - name: Prepare Android smoke script for a single shell
         if: env.RUN_EMULATORS == 'true'
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
-          emulator-options: -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim -no-snapshot
-          script: |
+        run: |
+          sudo setfacl -m u:"$USER":rw /dev/kvm
+          python3 -m pip install --target "$RUNNER_TEMP/scene" "Pillow>=12.1"
+          cat > "$RUNNER_TEMP/smoke-android.sh" <<'SMOKE'
             set -e
             APK_PATH="dist/smoke/android/app/build/outputs/apk/debug/app-debug.apk"
             APP_ID=$(grep -oP 'applicationId\s*=\s*"\K[^"]+' dist/smoke/android/app/build.gradle.kts)
+            # Complete the emulator's initial rotation before GameActivity
+            # acquires its native window. The smoke project is landscape.
+            adb shell wm user-rotation lock 1
+            adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME
+            adb shell am wait-for-broadcast-idle
             adb logcat -c
             adb install -r "$APK_PATH"
+            adb logcat -s SplaXMobile:* AndroidRuntime:E DEBUG:* libc:F ActivityManager:W ActivityTaskManager:I > dist/smoke/android_logcat.txt &
+            LOG_PID=$!
+            trap 'kill "$LOG_PID" 2>/dev/null || true' EXIT
             adb shell am start -n "${APP_ID}/${APP_ID}.SplaXGameActivity"
-            # Wait up to 45s for SplaXMobile telemetry logs
+            echo "Waiting for $APP_ID to present five frames"
+            # Boot alone does not prove that a frame was presented.
             FOUND=0
-            for i in $(seq 1 45); do
-              if adb logcat -d -s SplaXMobile:* | grep -q "SPLAX_MOBILE_READY"; then
+            for i in $(seq 1 90); do
+              if grep -qE 'after GameActivity was destroyed|SPLAX_MOBILE_ERROR|ANR in com.splax.splaxsmoke' dist/smoke/android_logcat.txt; then
+                break
+              fi
+              if grep -q "SPLAX_MOBILE_FRAME_OK frames=5 " dist/smoke/android_logcat.txt; then
                 FOUND=1
                 break
               fi
               sleep 1
             done
             sleep 3
-            adb exec-out screencap -p > dist/smoke/android_emulator_smoke.png || true
-            adb logcat -d -s SplaXMobile:* AndroidRuntime:E > dist/smoke/android_logcat.txt || true
-            cat dist/smoke/android_logcat.txt
+            tail -n 100 dist/smoke/android_logcat.txt
+            timeout 45s adb exec-out screencap -p > dist/smoke/android_emulator_smoke.png
             if [ "$FOUND" -ne 1 ]; then
-              echo "ERROR: SPLAX_MOBILE_READY not observed in adb logcat"
+              echo "ERROR: fifth SPLAX_MOBILE_FRAME_OK not observed in adb logcat"
               exit 1
             fi
+            grep -q 'SPLAX_MOBILE_READY platform=Android backend=Vulkan' dist/smoke/android_logcat.txt
+            timeout 15s adb shell pidof "$APP_ID"
+            if grep -Fq "ANR in $APP_ID" dist/smoke/android_logcat.txt; then
+              echo "ERROR: app unresponsive during startup"
+              exit 1
+            fi
+            timeout 15s adb shell am force-stop "$APP_ID"
+            PYTHONPATH="$RUNNER_TEMP/scene" python3 tools/ci/verify_scene.py dist/smoke/android_emulator_smoke.png
+          SMOKE
+
+      - name: Enable KVM & Boot Android Emulator (Lavapipe Vulkan Smoke)
+        timeout-minutes: 15
+        if: env.RUN_EMULATORS == 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 4096M
+          emulator-options: -no-window -gpu lavapipe -no-audio -no-boot-anim -no-snapshot
+          script: bash "$RUNNER_TEMP/smoke-android.sh"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -285,10 +343,15 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -321,25 +384,63 @@ jobs:
             -sdk iphonesimulator \
             -arch arm64 \
             -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- ENABLE_DEBUG_DYLIB=NO \
             build
 
       - name: Boot iOS Simulator (Metal) & Capture Smoke Screenshot
+        timeout-minutes: 15
         if: env.RUN_EMULATORS == 'true'
         run: |
           set -e
+          python3 -m pip install --target "$RUNNER_TEMP/scene" "Pillow>=12.1"
           APP_BUNDLE=$(find dist/smoke/ios/build/Build/Products/Debug-iphonesimulator -maxdepth 1 -name "*.app" | head -n 1)
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_BUNDLE/Info.plist")
           SIM_UDID=$(xcrun simctl list devices available | grep -m1 -E "iPhone (16|15|14)" | grep -oE "[0-9A-F-]{36}")
           xcrun simctl boot "$SIM_UDID" || true
           xcrun simctl bootstatus "$SIM_UDID" -b
           xcrun simctl install "$SIM_UDID" "$APP_BUNDLE"
-          xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
-          sleep 6
-          xcrun simctl io "$SIM_UDID" screenshot dist/smoke/ios_simulator_smoke.png || true
-          xcrun simctl spawn "$SIM_UDID" log show --last 30s --predicate 'eventMessage CONTAINS "SPLAX_MOBILE"' > dist/smoke/ios_sim_log.txt || true
-          cat dist/smoke/ios_sim_log.txt || true
-          xcrun simctl shutdown "$SIM_UDID" || true
+          collect_diagnostics() {
+            if [ "$?" -ne 0 ]; then
+              xcrun simctl spawn "$SIM_UDID" log show --last 3m --style compact \
+                --predicate 'process == "SplaXSmoke" OR eventMessage CONTAINS[c] "splaxsmoke"' \
+                > dist/smoke/ios_system.txt 2>&1 || true
+              find "$HOME/Library/Logs/DiagnosticReports" -name 'SplaXSmoke*.ips' -exec cp {} dist/smoke/ \; || true
+            fi
+            xcrun simctl shutdown "$SIM_UDID" || true
+          }
+          trap collect_diagnostics EXIT
+          # The Rust logger writes to stderr. simctl launch alone can succeed even
+          # if the app exits before presenting its first frame.
+          LOG=dist/smoke/ios_sim_log.txt
+          echo "Launching $BUNDLE_ID on $SIM_UDID"
+          for attempt in 1 2 3; do
+            SIMCTL_CHILD_RUST_BACKTRACE=1 xcrun simctl launch --console "$SIM_UDID" "$BUNDLE_ID" > "$LOG" 2>&1 &
+            LAUNCH_PID=$!
+            for i in $(seq 1 90); do
+              if grep -q 'SPLAX_MOBILE_FRAME_OK' "$LOG" || ! kill -0 "$LAUNCH_PID" 2>/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            cat "$LOG"
+            # Retry only a dead CoreSimulator IPC endpoint, never a started
+            # player, missing frame or crash.
+            if [ "$attempt" -lt 3 ] && ! kill -0 "$LAUNCH_PID" 2>/dev/null &&
+               grep -q 'NSMachErrorDomain, code=-308' "$LOG" &&
+               ! grep -Eq 'SplaX|splaxsmoke: [0-9]' "$LOG"; then
+              sleep 10
+              xcrun simctl bootstatus "$SIM_UDID" -b
+              continue
+            fi
+            break
+          done
+          sleep 3
+          xcrun simctl io "$SIM_UDID" screenshot dist/smoke/ios_simulator_smoke.png
+          grep -q 'SPLAX_MOBILE_FRAME_OK' "$LOG"
+          grep -q 'SPLAX_MOBILE_READY platform=Ios backend=Metal' "$LOG"
+          kill -0 "$LAUNCH_PID"
+          xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID"
+          PYTHONPATH="$RUNNER_TEMP/scene" python3 tools/ci/verify_scene.py dist/smoke/ios_simulator_smoke.png
 
       - uses: actions/upload-artifact@v4
         with:
@@ -358,6 +459,8 @@ jobs:
           path: |
             dist/smoke/ios_simulator_smoke.png
             dist/smoke/ios_sim_log.txt
+            dist/smoke/ios_system.txt
+            dist/smoke/SplaXSmoke*.ips
           if-no-files-found: ignore
 
   bundle-all-templates:
@@ -366,6 +469,9 @@ jobs:
     needs: [windows-x64, linux-x64, web-webgpu, android-arm64, macos-and-ios]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: staged-templates

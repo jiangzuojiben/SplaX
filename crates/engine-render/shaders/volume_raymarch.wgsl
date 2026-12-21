@@ -83,7 +83,6 @@ struct LightingUniform {
 // 4x4 Adaptive Sampling Groups LDS (4 sub-groups inside the 8x8 workgroup)
 var<workgroup> wg_light_cache: array<vec4<f32>, 64>;
 var<workgroup> wg_group_max_t: array<atomic<u32>, 4>;
-var<workgroup> wg_seg_depths: array<f32, 8>;
 
 fn compute_camera_ray(uv: vec2<f32>) -> array<vec3<f32>, 2> {
     let vw = cam.viewport_focal.x;
@@ -539,12 +538,6 @@ fn cs_volume_raymarch(
     let tile_idx = wid.y * tiles_x + wid.x;
     let tile = tile_segments[tile_idx];
 
-    if (lidx < 4u) {
-        let pair = unpack2x16float(tile.seg_depths[lidx]);
-        wg_seg_depths[lidx * 2u] = pair.x;
-        wg_seg_depths[lidx * 2u + 1u] = pair.y;
-        atomicStore(&wg_group_max_t[lidx], bitcast<u32>(1.0));
-    }
     wg_light_cache[lidx] = vec4<f32>(0.0);
     workgroupBarrier();
 
@@ -614,8 +607,9 @@ fn cs_volume_raymarch(
         if (active_mask == 0u) {
             continue;
         }
-        let seg_t0 = wg_seg_depths[s];
-        let seg_t1 = wg_seg_depths[s + 1u];
+        // Read the per-tile depths directly so the loop bounds are workgroup-uniform.
+        let seg_t0 = unpack2x16float(tile.seg_depths[s / 2u])[s & 1u];
+        let seg_t1 = unpack2x16float(tile.seg_depths[(s + 1u) / 2u])[(s + 1u) & 1u];
         if (seg_t1 <= seg_t0 + 1e-4) {
             continue;
         }
@@ -640,7 +634,7 @@ fn cs_volume_raymarch(
             workgroupBarrier();
 
             let grp_max_t = bitcast<f32>(atomicLoad(&wg_group_max_t[grp_id]));
-            if (grp_max_t < 0.012 || total_steps_taken >= max_steps) {
+            if (total_steps_taken >= max_steps) {
                 break;
             }
 
@@ -656,7 +650,8 @@ fn cs_volume_raymarch(
             max_rate_level = max(max_rate_level, rate);
 
             let t_cur = seg_t0 + (f32(step_i) + jitter) * actual_dt;
-            let active_pixel = in_bounds && (t_cur < pix_max_t) && (total_trans > 0.01);
+            // A single 4x4 group cannot exit while its 8x8 workgroup still uses barriers.
+            let active_pixel = grp_max_t >= 0.012 && in_bounds && (t_cur < pix_max_t) && (total_trans > 0.01);
 
             var d_total = 0.0;
             var albedo_acc = vec3<f32>(0.0);
