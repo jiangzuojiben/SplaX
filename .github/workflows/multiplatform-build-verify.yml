@@ -368,12 +368,22 @@ jobs:
           xcrun simctl boot "$SIM_UDID" || true
           xcrun simctl bootstatus "$SIM_UDID" -b
           xcrun simctl install "$SIM_UDID" "$APP_BUNDLE"
-          xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
-          sleep 6
-          xcrun simctl io "$SIM_UDID" screenshot dist/smoke/ios_simulator_smoke.png || true
-          xcrun simctl spawn "$SIM_UDID" log show --last 30s --predicate 'eventMessage CONTAINS "SPLAX_MOBILE"' > dist/smoke/ios_sim_log.txt || true
-          cat dist/smoke/ios_sim_log.txt || true
-          xcrun simctl shutdown "$SIM_UDID" || true
+          trap 'xcrun simctl shutdown "$SIM_UDID" || true' EXIT
+          # The Rust logger writes to stderr. simctl launch alone can succeed even
+          # if the app exits before presenting its first frame.
+          LOG=dist/smoke/ios_sim_log.txt
+          xcrun simctl launch --console "$SIM_UDID" "$BUNDLE_ID" > "$LOG" 2>&1 &
+          LAUNCH_PID=$!
+          for i in $(seq 1 90); do
+            if grep -q 'SPLAX_MOBILE_FRAME_OK' "$LOG" || ! kill -0 "$LAUNCH_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          cat "$LOG"
+          xcrun simctl io "$SIM_UDID" screenshot dist/smoke/ios_simulator_smoke.png
+          grep -q 'SPLAX_MOBILE_FRAME_OK' "$LOG"
+          kill -0 "$LAUNCH_PID"
 
       - uses: actions/upload-artifact@v4
         with:
