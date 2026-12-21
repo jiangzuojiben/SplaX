@@ -1,6 +1,6 @@
-# SplaX Engine v0.7.6 接口参考文档 (API Reference)
+# SplaX Engine v0.7.7 接口参考文档 (API Reference)
 
-> **适用版本**：SplaX Engine `v0.7.6`（涵盖 `v0.4.0`–`v0.7.6` 全部公开接口演进）
+> **适用版本**：SplaX Engine `v0.7.7`（涵盖 `v0.4.0`–`v0.7.7` 全部公开接口演进）
 > **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。
 > **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [DUAL_VIEWPORT_RUNTIME_GUIDE.md](./DUAL_VIEWPORT_RUNTIME_GUIDE.md) · [I18N_GUIDE.md](./I18N_GUIDE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
 
@@ -36,7 +36,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 | **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
 
 > [!NOTE]
-> **v0.4.0 → v0.7.6 主要接口演进速览**：
+> **v0.4.0 → v0.7.7 主要接口演进速览**：
 > - **全局光照与阴影**：以 **World-Space 3D Radiance Cascades + 4 级 Surfel Clipmap 全场景远景 GI** 替代旧版 2.5D SSRC / SSGI（`GiTier::WorldRcVctSsr`、`DebugView::WorldRc`、`RenderShowFlags.world_rc`）；以确定性 **Voxel Cone AO (VCAO)** 与 **Soft Vogel PCF / PCSS + 方向光 Cookie** 替代 Contact Shadow & Bitmask GTAO，并支持阴影动静分离缓存。
 > - **GPU-Driven 3DGS 与超分/景深**：新增 O(W×H) 5×5 屏幕空间联合双边法线滤波（v0.7.2 移除旧版 `ObjectEwa` 成为唯一默认法线滤波）、`EdgeSupersampleMode`（边缘 2×2 超采样）、`UpscalerMode`（TAA / FSR 1.0 / FSR 2）、`DepthOfFieldSettings`（物理薄透镜 + 移轴）、`VolumetricFogSettings.start_distance`、`sh_max_degree`/`sh_strength`（SH 1-3 阶球谐）以及 254 色 `32³` Oklab Shortlist LUT 调色板。
 > - **多材质、程序化建模与流式容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）、4 个程序化建模组件（`VegetationComp` / `GeoFormComp` / `ArchBuildComp` / `CableAndClothComp`）；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1 / v2**（分层粗到细流式块）容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
@@ -83,6 +83,8 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 >   - **双视口 RunTime 与解耦第三人称 3C**：实现 `Device → World → Viewport` 三层多视口架构与 Studio 独立 `RunTime` 窗口（`editor_camera` / `play_camera` 严格分离，见 [DUAL_VIEWPORT_RUNTIME_GUIDE.md](./DUAL_VIEWPORT_RUNTIME_GUIDE.md)）；移除旧内置 `SpringArmConfig`，通过 `CameraBodyMode::External` + `ctx.camera.set_virtual_pose` / `set_move_basis_yaw` + 高刷自由鼠标环视（`set_cursor_locked` / `arm_cursor_capture_on_next_click`）+ 多射线 `ctx.world.probe_spring_arm` + `on_late_frame` 实现纯 Luau 第三人称相机，配套可停靠 `Character 3C Tuner` 面板与共享工程 3C 预设配置。
 >   - **全量双语 UI 与关卡白盒工作台**：落地 L0/L4 表驱动 `zh_cn`（默认）/ `en_us` 双语 UI（5 模块 3,734 对称键，覆盖 `splax-studio`、`engine-editor` 与独立 `splax-harness`，含 CJK 字体回退与 `syn 2` AST 门禁，见 [I18N_GUIDE.md](./I18N_GUIDE.md)）；新增极简启动闪屏与发行版控制台隐藏、19 个关卡矢量图标与 `.splax/layouts/*.ron` 命名布局管理、多场景 `Scene List` 与防未保存丢失守卫、可折叠 `Place Actors`（含 11 个参数化白盒模板）、视口关卡工具轨 + `Shift+WASD` 漫游 + RayStamp 笔刷放置、以及运行时 `GM Console` 与模块化 Gizmos/Handles。
 >   - **Web Luau 沙箱与 `splaxpak` 加固**：修复 `luau_bridge.js` 全链路沙箱边界（二阶段原子持久事务与失败回滚、共享 Upvalue Cell 引用计数守恒、字符串与桥表按对象实付临时额度溯源、替换边感知的 256 节点 Bacon-Rajan 局部环试删、规范 `1..n` 数组下标同步及 JS 保留字转义），同步补全 RON 注释/原始字符串解析与 `shipping_overrides.hot_reload` 双向打包支持。
+
+> - **[v0.7.7 补丁](CHANGELOG.md)** 更新了原生粒子爆发、角色移动和角色状态的类型声明，兼容旧简写，并修复了 Play 模式下非 MPM 池重建导致动态 Splat 消失的问题。
 
 ---
 
@@ -229,7 +231,8 @@ export type WindSample = {
 - `spawn_prefab(uri: string, overrides: { pos: Vec3?, rot_deg: Vec3?, scale: Vec3?, name: string?, ttl: number? }?)`
 - `spawn_entity(blueprint: { [string]: any }, ttl: number?)`
 - `spawn_vfx_sphere(pos: Vec3, radius: number, color: ColorRgb, ttl: number?)`
-- `spawn_particle_burst(pos: Vec3, color: ColorRgb, count: number?, ttl: number?)`
+- `spawn_particle_burst(name: string, pos: Vec3, color: ColorRgb, count: number?, radius: number?, ttl: number?) -> ()`。原生桥排队生成带 `cue_vfx` 标签的实体。粒子数默认 64，限制为 4–1024。半径默认 0.6，限制为 0.1–8。指定的存活时间限制为 0.02–60 秒。
+  - 兼容 `spawn_particle_burst(pos, color, count?, ttl?)`，默认名称为 `ParticleBurst`，第四个参数为存活时间。Web 侧桥未提供该接口。
 - `despawn(entity: EntityId)`
 
 #### 2) `ctx.input` (`InputApi` & `EnhancedInputPlayerApi`) — 键鼠与增强输入系统
@@ -333,7 +336,9 @@ export type WindSample = {
 - `attach_to_socket(entity: EntityId, target_skeleton: EntityId, socket_name: string)` / `detach_socket(entity: EntityId)`
 
 #### 14) `ctx.char` (`CharApi`) — 运动学角色控制器
-- `move(entity: EntityId, wish_xz: Vec2, jump: boolean?, sprint: boolean?)`
+- `move(entity: EntityId, dx: number, dz: number, jump: boolean?, sprint: boolean?) -> ()`。两个输入轴分别限制在 [-1, 1]，跳跃与冲刺默认均为 `false`。原生桥兼容 `move(entity, {dx, dz}, jump?, sprint?)`。
+- `state(entity: EntityId) -> CharacterState?` 读取本帧角色快照，无快照时返回 `nil`。同一回调中刚提交的移动命令不会立即改变快照。Web 侧桥未提供 `ctx.char`。
+  - `CharacterState` 包含 `grounded: boolean`、速度分量 `vx, vy, vz: number`、水平速率 `speed: number`、脚下实体 `ground_entity: EntityId?` 和计时器 `coyote_timer, jump_buffer_timer: number`。
 - `teleport(entity: EntityId, pos: Vec3)`
 - `is_grounded(entity: EntityId) -> boolean` / `velocity(entity: EntityId) -> Vec3?`
 
@@ -419,6 +424,8 @@ export type WindSample = {
 #### 31) `ctx.splat` (`SplatApi`) — 动态 Splat 增量写回
 - `update_range(entity: EntityId, offset: number, points: { DynamicSplatPoint })`
 - `set_active_count(entity: EntityId, count: number)` *(v0.3.0 新增：O(1) 切换动态 Splat 池的激活绘制点数，避免频繁增删或整批重传)*
+
+Play 模式下，粒子生成或到期触发非 MPM 池重建时，仍有 `DynamicSplatComp` 绑定的实体按新容量保留已激活的点和数量。同帧先完成待处理的静态池到实时池复制，再应用脚本写入。切换场景清空旧绑定，Stop 恢复 Edit 状态。
 
 #### 32) `ctx.debug` (`DebugApi`) — 3D 调试绘制、CVar、性能探针与断言
 - `draw_line(start: Vec3, end_pos: Vec3, color: ColorRgba?, duration: number?)`
@@ -680,7 +687,7 @@ export type WindSample = {
 
 ### 5.2 全量 105 个 OpenRPC 方法目录
 
-按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.6`）：
+按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.7`）：
 
 | 子系统 | 方法名 (`method`) |
 | --- | --- |

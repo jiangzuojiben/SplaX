@@ -17,6 +17,9 @@ run_exact() {
 
 runtime=()
 if [[ $CORE == true ]]; then
+  # The boundary gate runs offline cargo metadata for all targets. Host builds
+  # alone leave dependencies for platforms such as Android out of a cold cache.
+  cargo fetch --locked
   runtime+=(scene_matrix_tests::workspace_engine_script_boundary_and_stub_sync_gate)
   node --test tools/ci/luau-bridge.test.mjs
 fi

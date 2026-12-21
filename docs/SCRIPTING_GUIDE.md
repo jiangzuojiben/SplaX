@@ -1,6 +1,6 @@
 # SplaX Luau Scripting & SDK Guide
 
-SplaX separates all game-specific behavior into sandboxed **Luau** scripts (`res://scripts/**/*.luau`) executing over a strict deferred-command bridge (`engine-script`). Core engine systems never depend on scripts, and the exact same Luau modules run across **Desktop/Mobile (`mlua-native`)** and **WebGPU browsers (`web-luau-sidecar`)**.
+SplaX runs sandboxed **Luau** scripts (`res://scripts/**/*.luau`) through a deferred-command bridge (`engine-script`). Core engine systems never depend on scripts. Scripts shared by **Desktop/Mobile (`mlua-native`)** and **WebGPU browsers (`web-luau-sidecar`)** must use APIs available on both bridges.
 
 ---
 
@@ -52,7 +52,8 @@ The complete strict type definition file lives at [scripts/types/splax.d.luau](.
 
 | Namespace | Key Capabilities |
 | :--- | :--- |
-| `ctx.world` | Transform (`get_pos`, `set_pos`, `translate`, `set_rot`, `set_scale`), hierarchy (`get_parent`, `get_children`, `set_parent`), tags, active & batch group toggling (`set_active`, `set_group_active`), custom data, spatial queries (`raycast`, `sphere_cast`, `probe_spring_arm`, `query_radius`, `overlap_sphere`), runtime color/emissive/light overrides, `spawn_prefab`, `spawn_entity`, `despawn` |
+| `ctx.world` | Transform (`get_pos`, `set_pos`, `translate`, `set_rot`, `set_scale`), hierarchy (`get_parent`, `get_children`, `set_parent`), tags, active & batch group toggling (`set_active`, `set_group_active`), custom data, spatial queries (`raycast`, `sphere_cast`, `probe_spring_arm`, `query_radius`, `overlap_sphere`), runtime color/emissive/light overrides, `spawn_prefab`, `spawn_entity`, `spawn_particle_burst` (native), `despawn` |
+| `ctx.char` (native) | Queue `move` or `teleport`, read the controller snapshot with `state`, `is_grounded` or `velocity` |
 | `ctx.input` | Enhanced Input `action_state(name)`, `is_action_triggered(name)`, `action_axis2d(name)`, `add_context` / `remove_context`, `begin_rebind` / `save_overrides` / `reset_overrides`, `play_rumble`, high-refresh cursor capture (`set_cursor_locked`, `is_cursor_locked`, `arm_cursor_capture_on_next_click`, `was_cursor_capture_clicked`), plus raw key/mouse polling |
 | `ctx.gas` | `apply_effect`, `activate_ability`, `cancel_abilities_with_tags`, `get_attribute`, `has_tag`, `send_event`, `cue` |
 | `ctx.physics` | MLS-MPM radial/directional impulses (`apply_impulse`, `apply_fluid_impulse`) |
@@ -67,6 +68,30 @@ The complete strict type definition file lives at [scripts/types/splax.d.luau](.
 | `ctx.texture` | Runtime `DynamicTexturePool` slot authoring (`create`, `upload_rgba8`, `draw_text_grid`) for directional & `SpotLightComp` Gobo/cookie projections, textured/video LTC Area Lights (`RectLightComp.texture_uri` via `LightTextureArray`), native `GlyphAscii` custom atlases, & custom WGSL bindings (`dyn://<slot>`, per-frame `upload_rgba8` budget warns `>256×256` and rejects `>512×512` pixels) |
 | `ctx.splat` | Frame-0 deterministic GPU splat patching (`update_range` up to `16,384` points/frame with anisotropic quaternion `rot`, `footprint`, `outline_group_id`, `ramp_id`, and `mat_slot` indexing `MaterialPaletteComp`, plus `set_active_count(entity, count)`) with `Stop` rollback; offline `splax scene bake-splats` and `.spz`/`.ply` preserve multi-material `.matslot.bin` palettes and SH1–3 coefficients |
 | `ctx.debug` | 3D debug draw (`line`, `sphere`, `box`, `arrow`, `text`), CVar get/set, console command dispatch, scoped profiler markers |
+
+---
+
+### Native particle bursts and character movement in v0.7.7
+
+Refresh the generated declarations with `splax script types --project <project>`. Use these forms for typed scripts. The Web sidecar does not expose `ctx.char` or `ctx.world.spawn_particle_burst`.
+
+```luau
+-- Inside a native gameplay callback, on a jump request
+local state = ctx.char.state(ctx.owner)
+if state and state.grounded then
+    ctx.char.move(ctx.owner, 0.5, -0.25, true, false)
+    local pos = ctx.world.get_pos(ctx.owner)
+    if pos then
+        ctx.world.spawn_particle_burst("JumpDust", pos, {255, 180, 90}, 16, 0.5, 0.25)
+    end
+end
+```
+
+- `ctx.char.state(entity) -> CharacterState?` returns `nil` without a controller snapshot. Read `grounded`, `ground_entity`, `vx`, `vy`, `vz`, horizontal `speed`, `coyote_timer` and `jump_buffer_timer` from the snapshot. A queued move takes effect after the callback.
+- `ctx.char.move(entity, dx, dz, jump?, sprint?)` clamps each axis to [-1, 1]. Both flags default to false. The old `move(entity, {dx, dz}, jump?, sprint?)` still works at runtime.
+- `ctx.world.spawn_particle_burst(name, pos, color, count?, radius?, ttl?)` takes a lifetime in seconds. The old `spawn_particle_burst(pos, color, count?, ttl?)` uses the name `ParticleBurst` and radius 0.6. Its fourth argument is still the lifetime.
+
+When painting with `ctx.splat.update_range`, set the active prefix with `ctx.splat.set_active_count`. A particle spawn or expiry can rebuild the non-MPM Play pool. Surviving entities retain their active points up to the new capacity, including writes made on the spawn frame. Stop restores the Edit scene.
 
 ---
 
