@@ -269,9 +269,14 @@ jobs:
             set -e
             APK_PATH="dist/smoke/android/app/build/outputs/apk/debug/app-debug.apk"
             APP_ID=$(grep -oP 'applicationId\s*=\s*"\K[^"]+' dist/smoke/android/app/build.gradle.kts)
+            # Complete the emulator's initial rotation before GameActivity
+            # acquires its native window. The smoke project is landscape.
+            adb shell wm user-rotation lock 1
+            adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME
+            adb shell am wait-for-broadcast-idle
             adb logcat -c
             adb install -r "$APK_PATH"
-            adb logcat -s SplaXMobile:* AndroidRuntime:E DEBUG:* libc:F ActivityManager:W > dist/smoke/android_logcat.txt &
+            adb logcat -s SplaXMobile:* AndroidRuntime:E DEBUG:* libc:F ActivityManager:W ActivityTaskManager:I > dist/smoke/android_logcat.txt &
             LOG_PID=$!
             trap 'kill "$LOG_PID" 2>/dev/null || true' EXIT
             adb shell am start -n "${APP_ID}/${APP_ID}.SplaXGameActivity"
@@ -279,6 +284,9 @@ jobs:
             # Boot alone does not prove that a frame was presented.
             FOUND=0
             for i in $(seq 1 90); do
+              if grep -qE 'after GameActivity was destroyed|SPLAX_MOBILE_ERROR|ANR in com.splax.splaxsmoke' dist/smoke/android_logcat.txt; then
+                break
+              fi
               if grep -q "SPLAX_MOBILE_FRAME_OK frames=5 " dist/smoke/android_logcat.txt; then
                 FOUND=1
                 break
@@ -286,7 +294,7 @@ jobs:
               sleep 1
             done
             sleep 3
-            cat dist/smoke/android_logcat.txt
+            tail -n 100 dist/smoke/android_logcat.txt
             timeout 45s adb exec-out screencap -p > dist/smoke/android_emulator_smoke.png
             if [ "$FOUND" -ne 1 ]; then
               echo "ERROR: fifth SPLAX_MOBILE_FRAME_OK not observed in adb logcat"
@@ -308,7 +316,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
-          target: google_apis
+          target: default
           arch: x86_64
           profile: pixel_6
           ram-size: 4096M
@@ -405,15 +413,27 @@ jobs:
           # if the app exits before presenting its first frame.
           LOG=dist/smoke/ios_sim_log.txt
           echo "Launching $BUNDLE_ID on $SIM_UDID"
-          SIMCTL_CHILD_RUST_BACKTRACE=1 xcrun simctl launch --console "$SIM_UDID" "$BUNDLE_ID" > "$LOG" 2>&1 &
-          LAUNCH_PID=$!
-          for i in $(seq 1 90); do
-            if grep -q 'SPLAX_MOBILE_FRAME_OK' "$LOG" || ! kill -0 "$LAUNCH_PID" 2>/dev/null; then
-              break
+          for attempt in 1 2 3; do
+            SIMCTL_CHILD_RUST_BACKTRACE=1 xcrun simctl launch --console "$SIM_UDID" "$BUNDLE_ID" > "$LOG" 2>&1 &
+            LAUNCH_PID=$!
+            for i in $(seq 1 90); do
+              if grep -q 'SPLAX_MOBILE_FRAME_OK' "$LOG" || ! kill -0 "$LAUNCH_PID" 2>/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            cat "$LOG"
+            # Retry only a dead CoreSimulator IPC endpoint, never a started
+            # player, missing frame or crash.
+            if [ "$attempt" -lt 3 ] && ! kill -0 "$LAUNCH_PID" 2>/dev/null &&
+               grep -q 'NSMachErrorDomain, code=-308' "$LOG" &&
+               ! grep -Eq 'SplaX|splaxsmoke: [0-9]' "$LOG"; then
+              sleep 10
+              xcrun simctl bootstatus "$SIM_UDID" -b
+              continue
             fi
-            sleep 1
+            break
           done
-          cat "$LOG"
           sleep 3
           xcrun simctl io "$SIM_UDID" screenshot dist/smoke/ios_simulator_smoke.png
           grep -q 'SPLAX_MOBILE_FRAME_OK' "$LOG"
