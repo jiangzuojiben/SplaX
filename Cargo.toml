@@ -50,7 +50,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.7"
+version = "0.7.8"
 edition = "2024"
 authors = ["SplaX Contributors"]
 description = "SplaX — Agent-Native Pixel Gaussian Splat Game Engine with WebGPU & MLS-MPM Physics"

@@ -27,7 +27,7 @@ cargo run --release -p xtask -- dist-engine --out-dir dist/engine
 cargo run --release -p xtask -- dist-engine --skip-web --out-dir dist/engine
 
 # Verify SHA-256 digests of every staged export template
-cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.7.7/templates
+cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.7.8/templates
 ```
 
 ### Cargo Release Profiles (`Cargo.toml`)
@@ -132,7 +132,7 @@ To build Android `.so` libraries and debug APKs locally on Windows:
 splax build --target ios --out-dir dist/ios
 cd dist/ios
 xcodegen generate
-xcodebuild -project <Game>.xcodeproj -scheme <Game> -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build
+xcodebuild -project <Game>.xcodeproj -scheme <Game> -sdk iphonesimulator CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- ENABLE_DEBUG_DYLIB=NO build
 ```
 
 ---
@@ -142,11 +142,13 @@ xcodebuild -project <Game>.xcodeproj -scheme <Game> -sdk iphonesimulator CODE_SI
 When developing on a single Windows workstation without physical Linux, macOS, Android, or iOS hardware, trigger the GitHub Actions workflow `.github/workflows/multiplatform-build-verify.yml` manually (`workflow_dispatch`) or via a `v*` tag push:
 
 - **Windows (`windows-latest`)**: Builds `windows-x86_64` template and verifies both folder & single-EXE exports.
-- **Linux (`ubuntu-latest`)**: Builds `linux-x86_64` template and runs Mesa Lavapipe software-Vulkan smoke check.
-- **WebGPU (`ubuntu-latest`)**: Compiles pinned Roblox Luau `luau_vm.wasm` via Emscripten, optimizes with `wasm-opt`, and runs Playwright Chromium WebGPU verification (`tools/ci/verify_webgpu.mjs --software`) with screenshot artifact.
-- **Android (`ubuntu-latest`)**: Cross-compiles `arm64-v8a` (production) + `x86_64` (emulator) via `cargo-ndk --link-libcxx-shared`, assembles APK via Gradle, boots a headless KVM Android Emulator (`-gpu swiftshader_indirect`), verifies `SPLAX_MOBILE_READY` in `adb logcat`, and uploads `android_emulator_smoke.png`.
-- **macOS & iOS (`macos-latest`)**: Builds `macos-aarch64` `.app` and dual-slice `libsplax_player_mobile.xcframework` (`ios-arm64` + `ios-arm64-sim`), runs `xcodegen` + `xcodebuild`, boots an Apple Silicon iOS Simulator (Metal-backed), and uploads `ios_simulator_smoke.png`.
-- **Unified Templates Bundle**: Downloads all 6 templates into `splax-templates-all` + `SHA256SUMS.txt`. Unzip into `dist/templates/` on your Windows machine to run `splax build --target <any>` offline.
+- **Linux** builds the x86_64 player and renders a 320×200 floating island with Lavapipe.
+- **WebGPU** builds WASM and the Luau sidecar. Playwright uses SwiftShader for both the WebGPU device and Chromium compositor. The verifier waits for GPU completion and checks the scene image. Separate checks cover Xiaohongshu, Bilibili Mini Game and the Bilibili H5 fallback.
+- **Android** builds the arm64-v8a template and a separate x86_64 debug APK. The API 34 AOSP emulator uses KVM and Lavapipe Vulkan. It must report readiness and five presented frames, remain alive and show the scene without an app ANR. The exported Gradle project uses Kotlin BOM 1.8.22 and GameActivity 4.4.0 to match the native glue in android-activity 0.6.1.
+- **macOS and iOS** verify the .app layout and build a dual-slice XCFramework and simulator app. The simulator uses Metal with CPU sorting and direct draws because indirect execution is unavailable. This profile uses sky lighting, disables edge supersampling and substitutes pixel shading for impasto. Physical iOS builds keep the GPU-driven renderer. The simulator must report a presented frame and show the scene.
+- **Unified templates** are in the `splax-templates-all` artifact. Extract it into `dist/`, run `(cd dist/templates && sha256sum -c ../SHA256SUMS.txt)`, then run `cargo run --release -p xtask -- verify-templates --dir dist/templates`.
+
+Tag pushes run the emulator checks automatically. For manual release verification, keep `run_emulators` enabled. The Android, iOS and WebGPU checks use `tools/ci/verify_scene.py` with Pillow 12.1 or later to check for the blank project's cyan hero and ground. Inspect the PNGs as well. These checks do not measure frame rate or validate safe areas on physical devices.
 
 Before store submission, you can optionally upload CI-built APKs to Firebase Test Lab or signed iOS archives to TestFlight for physical-GPU sign-off.
 
