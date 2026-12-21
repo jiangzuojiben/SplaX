@@ -294,11 +294,15 @@ jobs:
             fi
             grep -q 'SPLAX_MOBILE_READY platform=Android backend=Vulkan' dist/smoke/android_logcat.txt
             timeout 15s adb shell pidof "$APP_ID"
+            if grep -Fq "ANR in $APP_ID" dist/smoke/android_logcat.txt; then
+              echo "ERROR: app unresponsive during startup"
+              exit 1
+            fi
             timeout 15s adb shell am force-stop "$APP_ID"
             PYTHONPATH="$RUNNER_TEMP/scene" python3 tools/ci/verify_scene.py dist/smoke/android_emulator_smoke.png
           SMOKE
 
-      - name: Enable KVM & Boot Android Emulator (SwiftShader Vulkan Smoke)
+      - name: Enable KVM & Boot Android Emulator (Lavapipe Vulkan Smoke)
         timeout-minutes: 15
         if: env.RUN_EMULATORS == 'true'
         uses: reactivecircus/android-emulator-runner@v2
@@ -308,7 +312,7 @@ jobs:
           arch: x86_64
           profile: pixel_6
           ram-size: 4096M
-          emulator-options: -no-window -gpu swiftshader -no-audio -no-boot-anim -no-snapshot
+          emulator-options: -no-window -gpu lavapipe -no-audio -no-boot-anim -no-snapshot
           script: bash "$RUNNER_TEMP/smoke-android.sh"
 
       - uses: actions/upload-artifact@v4

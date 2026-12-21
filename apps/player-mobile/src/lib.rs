@@ -147,14 +147,8 @@ impl MobilePlayerApp {
     }
 }
 
-impl ApplicationHandler for MobilePlayerApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let attrs = Window::default_attributes().with_title("SplaX Mobile");
-        let Ok(win) = event_loop.create_window(attrs) else {
-            log::error!("Mobile create_window failed");
-            return;
-        };
-        let window = Arc::new(win);
+impl MobilePlayerApp {
+    fn attach_window(&mut self, window: Arc<Window>) {
         let size = window.inner_size();
         let scale_factor = window.scale_factor() as f32;
 
@@ -238,6 +232,24 @@ impl ApplicationHandler for MobilePlayerApp {
         self.host = Some(host);
         self.last_frame = Instant::now();
     }
+}
+
+impl ApplicationHandler for MobilePlayerApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        let attrs = Window::default_attributes().with_title("SplaX Mobile");
+        let Ok(win) = event_loop.create_window(attrs) else {
+            log::error!("Mobile create_window failed");
+            return;
+        };
+        let window = Arc::new(win);
+        // Let GameActivity finish creating its surface and process initial focus
+        // before cold shader compilation can block the Android looper.
+        if cfg!(target_os = "android") && self.launch.is_some() && !window.has_focus() {
+            self.window = Some(window);
+            return;
+        }
+        self.attach_window(window);
+    }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         // Release native Android ANativeWindow / iOS CAMetalLayer surface cleanly while preserving world state
@@ -252,6 +264,11 @@ impl ApplicationHandler for MobilePlayerApp {
         event: WindowEvent,
     ) {
         match event {
+            WindowEvent::Focused(true) if self.launch.is_some() => {
+                if let Some(window) = self.window.take() {
+                    self.attach_window(window);
+                }
+            }
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
