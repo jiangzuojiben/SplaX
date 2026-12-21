@@ -1,5 +1,6 @@
 use crate::commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel};
 use crate::spatial::SpatialQueryProvider;
+use mlua::FromLua;
 use engine_anim::{
     AnimInspectSnapshot, AnimParamValue, AnimPlayerComp, BoneMask, LayerBlendMode, SkeletonComp,
 };
@@ -1576,14 +1577,37 @@ fn build_stateless_ctx_prototype(lua: &Lua) -> LuaResult<Table> {
         "spawn_particle_burst",
         lua.create_function(
             |lua,
-             (name, pos_val, rgb_val, count, radius, ttl): (
-                String,
-                Value,
-                Value,
-                Option<usize>,
-                Option<f32>,
-                Option<f32>,
-            )| {
+             (a1, a2, a3, a4, a5, a6): (Value, Value, Value, Value, Value, Value)| {
+                // Canonical 6-arg: (name, pos, rgb, count?, radius?, ttl?)
+                // Shorthand 4-arg: (pos, rgb, count?, ttl?)
+                let (name, pos_val, rgb_val, count, radius, ttl) = match a1 {
+                    Value::String(s) => (
+                        s.to_str()?.to_string(),
+                        a2,
+                        a3,
+                        Option::<usize>::from_lua(a4, lua)?,
+                        Option::<f32>::from_lua(a5, lua)?,
+                        Option::<f32>::from_lua(a6, lua)?,
+                    ),
+                    Value::Table(_) => (
+                        "ParticleBurst".to_string(),
+                        a1,
+                        a2,
+                        Option::<usize>::from_lua(a3, lua)?,
+                        None,
+                        Option::<f32>::from_lua(a4, lua)?,
+                    ),
+                    other => {
+                        return Err(mlua::Error::FromLuaConversionError {
+                            from: other.type_name(),
+                            to: "String or Vec3 table".to_string(),
+                            message: Some(
+                                "spawn_particle_burst expects (name, pos, rgb, count?, radius?, ttl?) or (pos, rgb, count?, ttl?)"
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                };
                 let pos = parse_vec3(&pos_val)?;
                 let color = parse_rgb(&rgb_val)?;
                 let c = count.unwrap_or(64).clamp(4, 1024);
@@ -2680,7 +2704,34 @@ fn build_stateless_ctx_prototype(lua: &Lua) -> LuaResult<Table> {
     char_api.set(
         "move",
         lua.create_function(
-            |lua, (eid, dx, dz, jump_opt, sprint_opt): (u64, f32, f32, Option<bool>, Option<bool>)| {
+            |lua, (eid, a2, a3, a4, a5): (u64, Value, Value, Value, Value)| {
+                // Canonical 5-arg: (entity, dx, dz, jump?, sprint?)
+                // Also accepts 4-arg Vec2 shorthand: (entity, {dx, dz}, jump?, sprint?)
+                let (dx, dz, jump_opt, sprint_opt) = match a2 {
+                    Value::Table(t) => {
+                        let x = t
+                            .get::<Option<f32>>(1)?
+                            .or(t.get::<Option<f32>>("x")?)
+                            .unwrap_or(0.0);
+                        let z = t
+                            .get::<Option<f32>>(2)?
+                            .or(t.get::<Option<f32>>("z")?)
+                            .or(t.get::<Option<f32>>("y")?)
+                            .unwrap_or(0.0);
+                        (
+                            x,
+                            z,
+                            Option::<bool>::from_lua(a3, lua)?,
+                            Option::<bool>::from_lua(a4, lua)?,
+                        )
+                    }
+                    other => (
+                        f32::from_lua(other, lua)?,
+                        f32::from_lua(a3, lua)?,
+                        Option::<bool>::from_lua(a4, lua)?,
+                        Option::<bool>::from_lua(a5, lua)?,
+                    ),
+                };
                 let wx = finite_f32(dx, 0.0).clamp(-1.0, 1.0);
                 let wz = finite_f32(dz, 0.0).clamp(-1.0, 1.0);
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {

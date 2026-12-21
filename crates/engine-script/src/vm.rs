@@ -6362,4 +6362,69 @@ mod terrain_bridge_tests {
             out.logs
         );
     }
+
+    #[test]
+    fn spawn_particle_burst_and_char_move_support_canonical_and_shorthand_signatures() {
+        use engine_gameplay::CharacterControllerComp;
+
+        engine_scene::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::default();
+        let hero_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Hero".into(),
+                ..EntityBlueprint::default()
+            }
+            .with_comp("character_controller", &CharacterControllerComp::default())
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "inline/sig_parity".into(),
+                    enabled: true,
+                    params: Default::default(),
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        let mut rt = LuauRuntime::new("scripts").expect("rt");
+        rt.register_inline_module(
+            "inline/sig_parity",
+            r#"
+            return {
+                on_ready = function(ctx)
+                    -- 6-arg canonical + 4-arg shorthand spawn_particle_burst
+                    ctx.world.spawn_particle_burst("SixArgPuff", { 1.0, 2.0, 3.0 }, { 255, 180, 90 }, 16, 0.5, 0.25)
+                    ctx.world.spawn_particle_burst({ -1.0, 1.0, 0.0 }, { 120, 220, 255 }, 12, 0.20)
+                    -- 4-arg Vec2 shorthand char.move
+                    ctx.char.move(ctx.owner, { 0.5, -0.25 }, true, false)
+                    local st = ctx.char.state(ctx.owner)
+                    assert(st ~= nil and type(st.grounded) == "boolean", "ctx.char.state must return CharacterState")
+                    ctx.log("SIG_PARITY_OK")
+                end
+            }
+            "#,
+        );
+
+        let keys = HashSet::new();
+        let out = rt.step_tick(&mut world, 1.0 / 60.0, 0.016, &keys, &keys);
+        assert!(
+            out.logs.iter().all(|l| l.level != ScriptLogLevel::Error),
+            "Unexpected script errors: {:?}",
+            out.logs
+        );
+        assert!(
+            out.logs.iter().any(|l| l.message == "SIG_PARITY_OK"),
+            "Missing SIG_PARITY_OK log: {:?}",
+            out.logs
+        );
+        assert!(
+            out.structure_changed,
+            "spawn_particle_burst must spawn particle entities"
+        );
+        let he = world.hecs_entity(hero_id).unwrap();
+        let cc = world.ecs.get::<&CharacterControllerComp>(he).unwrap();
+        assert!((cc.runtime.scripted_wish_xz[0] - 0.5).abs() < 1e-4);
+        assert!((cc.runtime.scripted_wish_xz[1] + 0.25).abs() < 1e-4);
+        assert!(cc.runtime.scripted_jump && !cc.runtime.scripted_sprint);
+    }
 }

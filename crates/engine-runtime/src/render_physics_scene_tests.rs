@@ -1879,6 +1879,200 @@ return M
 }
 
 #[test]
+fn dynamic_splat_survives_particle_burst_rebuild_and_stop_rolls_back() {
+    use engine_core::render_settings::FootprintShape;
+    use engine_ecs::components::{DynamicSplatComp, ScriptComp};
+    use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+    use engine_scene::scene_doc::SceneDoc;
+    use engine_splat::PixelMaterialComp;
+    use engine_vfs::ProjectContext;
+
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping dynamic_splat particle rebuild GPU test (no GPU adapter)");
+        return;
+    };
+    engine_scene::plugins::ensure_builtin_components_registered();
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splax_dyn_splat_rebuild_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("scenes")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("scripts")).unwrap();
+    std::fs::write(
+        tmp_dir.join("splax.project.ron"),
+        "(schema_version: 1, name: \"DynRebuildTest\", startup_scene: \"res://scenes/main.ron\")",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("scripts/dyn_rebuild.luau"),
+        r#"
+local M = {}
+function M.on_physics_tick(ctx, self, dt)
+    self.tick = (self.tick or 0) + 1
+    if self.tick == 1 then
+        -- Paint 4 bright magenta splats AND spawn a short-lived particle burst on the SAME frame!
+        local pts = {}
+        for i = 1, 4 do
+            pts[i] = {
+                pos = { (i - 2.5) * 0.28, 0.0, 0.0 },
+                scale = { 0.24, 0.24, 0.24 },
+                normal = { 0.0, 0.0, 1.0 },
+                color = { 255, 40, 210 },
+                opacity = 1.0,
+            }
+        end
+        ctx.splat.update_range(ctx.owner, 0, pts)
+        ctx.world.spawn_particle_burst("PaintSparkle", { 8.0, 8.0, 8.0 }, { 255, 220, 80 }, 8, 0.2, 0.05)
+    end
+end
+return M
+"#,
+    )
+    .unwrap();
+
+    let mut world = GameWorld::new(SceneMeta {
+        name: "DynRebuild".into(),
+        ..Default::default()
+    });
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "PaintCanvas".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "dynamic_splat",
+            &DynamicSplatComp {
+                capacity: 32,
+                initial_uri: None,
+                enabled: true,
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                ramp_id: 0,
+                footprint: FootprintShape::HardDisc,
+                ..PixelMaterialComp::default()
+            },
+        )
+        .with_comp(
+            "script",
+            &ScriptComp {
+                script_path: "dyn_rebuild".into(),
+                enabled: true,
+                params: Default::default(),
+            },
+        ),
+    );
+
+    let scene_path = tmp_dir.join("scenes/main.ron");
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        160,
+        120,
+        project,
+        Some(&scene_path),
+    );
+    host.state.camera.target = glam::Vec3::ZERO;
+    host.state.camera.yaw = 0.0;
+    host.state.camera.pitch = 0.0;
+    host.state.camera.distance = 2.4;
+    host.state.settings.pixel_scale = 1;
+    host.state.settings.outline_enabled = false;
+    host.state.settings.ambient_strength = 1.0;
+    host.renderer.ensure_virtual_size(&gpu.device, 160, 120, 1);
+
+    let cam_e = host.effective_camera();
+    let set_e = host.effective_render_settings();
+    host.sync_scene_lighting(&set_e);
+    let (_, _, edit_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam_e,
+        &set_e,
+        0.0,
+        1,
+    );
+
+    // Tick 1: paint splats + spawn particle burst on the same frame
+    host.enter_play();
+    host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 160, 120);
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    let cam_p = host.effective_camera();
+    let set_p = host.effective_render_settings();
+    host.sync_scene_lighting(&set_p);
+    let (_, _, same_frame_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam_p,
+        &set_p,
+        0.016,
+        1,
+    );
+    let same_frame_rmse = rgba8_rgb_rmse(&edit_px, &same_frame_px);
+    assert!(
+        same_frame_rmse > 0.02,
+        "Same-frame dynamic splats + spawn_particle_burst must render immediately (rmse={same_frame_rmse:.4})"
+    );
+
+    // Advance 10 frames past the 0.05s particle TTL so the particle expires and triggers another non-MPM rebuild!
+    for _ in 0..10 {
+        host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 160, 120);
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    }
+    host.sync_scene_lighting(&set_p);
+    let (_, _, after_expire_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam_p,
+        &set_p,
+        0.20,
+        1,
+    );
+    let after_expire_rmse = rgba8_rgb_rmse(&edit_px, &after_expire_px);
+    assert!(
+        after_expire_rmse > 0.02,
+        "DynamicSplatComp strokes MUST survive particle expiry pool rebuild without vanishing (rmse={after_expire_rmse:.4})"
+    );
+
+    // Stop Play -> Edit state must roll back cleanly to the empty canvas!
+    host.stop_play();
+    let _ = host.run_sync_schedule(&gpu.device, &gpu.queue, None);
+    let cam_stop = host.effective_camera();
+    let set_stop = host.effective_render_settings();
+    host.sync_scene_lighting(&set_stop);
+    let (_, _, stop_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam_stop,
+        &set_stop,
+        0.0,
+        1,
+    );
+    let stop_rmse = rgba8_rgb_rmse(&edit_px, &stop_px);
+    assert!(
+        stop_rmse < 0.01,
+        "stop_play() must roll back restored DynamicSplatComp strokes cleanly (rmse={stop_rmse:.4})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
 fn v03_m3_prefab_ref_expansion_and_zero_rebake_lighting_preset_shot_switch() {
     use engine_render_config::render_settings::LightingAtmospherePreset;
     use engine_ecs::components::{PrefabRefComp, ScriptComp};

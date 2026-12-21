@@ -5193,6 +5193,24 @@ impl EngineHost {
             }
         }
 
+        if (!out.splat_patches.is_empty() || !out.splat_active_counts.is_empty())
+            && self.pending_rest_to_live_copy
+        {
+            // Flush any pending rest->live copy BEFORE patching `live_splats_buf` so same-frame
+            // `spawn_particle_burst` / `rebuild_play_gpu_world` + `ctx.splat.update_range` writes
+            // are never overwritten later in the frame by a deferred `encode_rest_to_live_copy`!
+            self.pool.ensure_live_allocated(device, queue);
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("flush_rest_to_live_before_splat_patch"),
+            });
+            self.encode_rest_to_live_copy(&mut enc);
+            queue.submit(Some(enc.finish()));
+            self.pending_rest_to_live_copy = false;
+            self.skinner.mark_dirty();
+            self.terrain_trails.mark_dirty();
+            self.chemistry_surface.mark_dirty();
+        }
+
         for patch in &out.splat_patches {
             let abs_off = if patch.entity.0 == 0 {
                 patch.offset
@@ -5985,6 +6003,8 @@ impl EngineHost {
         self.current_scene_uri = uri.to_string();
         sync_audio_bank_for_play(&mut new_pw, &mut self.audio);
         self.play_baked_materials.clear();
+        self.dynamic_splat_ranges.clear();
+        self.dynamic_splat_active_counts.clear();
         self.rebuild_play_gpu_world(device, queue, &mut new_pw);
         self.play_world_structure_dirty = true;
         self.pending_anim_init_pose = true;
@@ -6357,10 +6377,16 @@ impl EngineHost {
             .iter()
             .any(|&eid| pw.has_csg_group_parent(eid));
         if out.structure_changed || any_csg_child || self.entity_to_instance.is_empty() {
-            let assembled = assemble_scene_instances(
+            let saved_dynamic_splats = self.snapshot_play_dynamic_splats(pw);
+            let mut assembled = assemble_scene_instances(
                 pw,
                 &mut self.state.assets,
                 Some(self.state.bake_resolution),
+            );
+            let restored_active_counts = Self::restore_play_dynamic_splats(
+                &saved_dynamic_splats,
+                &mut assembled.local_splats,
+                &assembled.dynamic_splat_bindings,
             );
             sync_play_baked_materials_baseline_fields(
                 &mut self.play_baked_materials,
@@ -6437,7 +6463,7 @@ impl EngineHost {
                 .into_iter()
                 .map(|b| (b.entity_id, (b.splat_offset, b.capacity)))
                 .collect();
-            self.dynamic_splat_active_counts.clear();
+            self.dynamic_splat_active_counts = restored_active_counts;
             self.pending_rest_to_live_copy = true;
             self.skinner.mark_dirty();
             self.terrain_trails.mark_dirty();
@@ -7391,10 +7417,16 @@ impl EngineHost {
                     })
                 })
                 .collect();
-            let assembled = assemble_scene_instances(
+            let saved_dynamic_splats = self.snapshot_play_dynamic_splats(&pw);
+            let mut assembled = assemble_scene_instances(
                 &pw,
                 &mut self.state.assets,
                 Some(self.state.bake_resolution),
+            );
+            let restored_active_counts = Self::restore_play_dynamic_splats(
+                &saved_dynamic_splats,
+                &mut assembled.local_splats,
+                &assembled.dynamic_splat_bindings,
             );
             self.pool.upload_rest_instanced(
                 device,
@@ -7457,7 +7489,7 @@ impl EngineHost {
                 .into_iter()
                 .map(|b| (b.entity_id, (b.splat_offset, b.capacity)))
                 .collect();
-            self.dynamic_splat_active_counts.clear();
+            self.dynamic_splat_active_counts = restored_active_counts;
             self.pending_rest_to_live_copy = true;
             self.skinner.mark_dirty();
             self.terrain_trails.mark_dirty();
@@ -8335,6 +8367,56 @@ impl EngineHost {
         spawned
     }
 
+    /// Snapshot live Play-mode `DynamicSplatComp` CPU slices before a non-MPM GPU pool rebuild
+    /// (e.g., spawning/expiring `cue_vfx` particles or stamping terrain craters) so painted/scripted
+    /// dynamic splats survive across pool rebuilds without flickering or vanishing.
+    fn snapshot_play_dynamic_splats(&self, pw: &GameWorld) -> Vec<(EntityId, Vec<SplatGpu>)> {
+        self.dynamic_splat_active_counts
+            .iter()
+            .filter_map(|(&eid, &active_count)| {
+                if active_count == 0 || pw.hecs_entity(eid).is_none() {
+                    return None;
+                }
+                let &(old_base, old_cap) = self.dynamic_splat_ranges.get(&eid)?;
+                let count = active_count.min(old_cap) as usize;
+                let start = old_base as usize;
+                let end = start.saturating_add(count).min(self.pool_splats_cpu.len());
+                if end <= start {
+                    return None;
+                }
+                Some((eid, self.pool_splats_cpu[start..end].to_vec()))
+            })
+            .collect()
+    }
+
+    fn restore_play_dynamic_splats(
+        saved: &[(EntityId, Vec<SplatGpu>)],
+        local_splats: &mut [SplatGpu],
+        bindings: &[engine_scene::scene_doc::DynamicSplatBinding],
+    ) -> HashMap<EntityId, u32> {
+        let mut restored = HashMap::new();
+        if saved.is_empty() || bindings.is_empty() {
+            return restored;
+        }
+        let new_ranges: HashMap<EntityId, (u32, u32)> = bindings
+            .iter()
+            .map(|b| (b.entity_id, (b.splat_offset, b.capacity)))
+            .collect();
+        for (eid, slice) in saved {
+            if let Some(&(new_base, new_cap)) = new_ranges.get(eid) {
+                let copy_len = slice.len().min(new_cap as usize);
+                let start = new_base as usize;
+                let end = start.saturating_add(copy_len).min(local_splats.len());
+                if end > start {
+                    let actual = end - start;
+                    local_splats[start..end].copy_from_slice(&slice[..actual]);
+                    restored.insert(*eid, actual as u32);
+                }
+            }
+        }
+        restored
+    }
+
     /// Rebuild Play-mode GPU splat/instance/MPM buffers directly from `pw` (used when runtime voxel
     /// destruction or wildfire collapses carve geometry or spawn new `DynamicRigid` debris islands),
     /// while leaving Edit `state.world` completely untouched for 100% lossless Stop rollback.
@@ -8429,10 +8511,16 @@ impl EngineHost {
         } else {
             self.mpm.clear();
             self.mpm_meta = None;
-            let assembled = assemble_scene_instances(
+            let saved_dynamic_splats = self.snapshot_play_dynamic_splats(pw);
+            let mut assembled = assemble_scene_instances(
                 pw,
                 &mut self.state.assets,
                 Some(self.state.bake_resolution),
+            );
+            let restored_active_counts = Self::restore_play_dynamic_splats(
+                &saved_dynamic_splats,
+                &mut assembled.local_splats,
+                &assembled.dynamic_splat_bindings,
             );
             self.pool.upload_rest_instanced(
                 device,
@@ -8489,7 +8577,7 @@ impl EngineHost {
                 .into_iter()
                 .map(|b| (b.entity_id, (b.splat_offset, b.capacity)))
                 .collect();
-            self.dynamic_splat_active_counts.clear();
+            self.dynamic_splat_active_counts = restored_active_counts;
         }
         sync_play_baked_materials_baseline_fields(
             &mut self.play_baked_materials,

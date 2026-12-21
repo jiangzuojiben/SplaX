@@ -71,7 +71,7 @@ export type WorldApi = {
     spawn_prefab: (uri: string, overrides: { pos: Vec3?, rot_deg: Vec3?, scale: Vec3?, name: string?, ttl: number? }?) -> (),
     spawn_entity: (blueprint: { [string]: any }, ttl: number?) -> (),
     spawn_vfx_sphere: (pos: Vec3, radius: number, color: ColorRgb, ttl: number?) -> (),
-    spawn_particle_burst: (pos: Vec3, color: ColorRgb, count: number?, ttl: number?) -> (),
+    spawn_particle_burst: (name: string, pos: Vec3, color: ColorRgb, count: number?, radius: number?, ttl: number?) -> (),
     despawn: (entity: EntityId) -> (),
 }
 
@@ -292,9 +292,21 @@ export type AnimApi = {
     detach_socket: (entity: EntityId) -> (),
 }
 
+export type CharacterState = {
+    grounded: boolean,
+    vx: number,
+    vy: number,
+    vz: number,
+    speed: number,
+    ground_entity: EntityId?,
+    coyote_timer: number,
+    jump_buffer_timer: number,
+}
+
 export type CharApi = {
-    move: (entity: EntityId, wish_xz: Vec2, jump: boolean?, sprint: boolean?) -> (),
+    move: (entity: EntityId, dx: number, dz: number, jump: boolean?, sprint: boolean?) -> (),
     teleport: (entity: EntityId, pos: Vec3) -> (),
+    state: (entity: EntityId) -> CharacterState?,
     is_grounded: (entity: EntityId) -> boolean,
     velocity: (entity: EntityId) -> Vec3?,
 }
