@@ -11,6 +11,7 @@ func splax_ios_start(_ pakPtr: UnsafePointer<UInt8>, _ pakLen: Int, _ userDir: U
 @main
 struct SplaXIosLauncher {
     static func main() {
+        FileHandle.standardError.write(Data("SplaX iOS host starting\n".utf8))
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -30,7 +31,10 @@ struct SplaXIosLauncher {
         pakData.withUnsafeBytes { rawBuf in
             guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
             docsDir.path.withCString { dirPtr in
-                _ = splax_ios_start(ptr, pakData.count, dirPtr)
+                let result = splax_ios_start(ptr, pakData.count, dirPtr)
+                if result != 0 {
+                    fatalError("splax_ios_start failed: \(result)")
+                }
             }
         }
     }

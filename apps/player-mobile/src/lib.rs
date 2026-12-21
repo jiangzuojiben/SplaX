@@ -368,6 +368,7 @@ pub extern "C" fn splax_ios_start(
     user_dir_utf8: *const std::ffi::c_char,
 ) -> i32 {
     init_mobile_logger();
+    log::info!("SplaX iOS starting with {pak_len} bytes");
     if pak_ptr.is_null() || pak_len == 0 {
         log::error!("SPLAX_MOBILE_ERROR null or empty .splaxpak passed to splax_ios_start");
         return -1;
@@ -387,5 +388,11 @@ pub extern "C" fn splax_ios_start(
         safe_area: SafeAreaInsets::default(),
         quality_tier: RenderQualityTier::Mobile,
     };
-    if run_mobile_player(cfg).is_ok() { 0 } else { -2 }
+    match run_mobile_player(cfg) {
+        Ok(()) => 0,
+        Err(err) => {
+            log::error!("SPLAX_MOBILE_ERROR iOS player failed: {err}");
+            -2
+        }
+    }
 }

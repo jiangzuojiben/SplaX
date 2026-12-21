@@ -13,6 +13,8 @@
  */
 
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import http from "node:http";
 import path from "node:path";
 import process from "node:process";
@@ -32,6 +34,7 @@ function parseArgs(argv) {
     else if (a === "--screenshot" && argv[i + 1]) opts.screenshot = argv[++i];
     else if (a === "--software") opts.software = true;
     else if (a === "--require-luau") opts.requireLuau = true;
+    else if (a === "--check-scene") opts.checkScene = true;
     else if (a === "--min-frames" && argv[i + 1]) opts.minFrames = Number(argv[++i]);
     else if (a === "--timeout-ms" && argv[i + 1]) opts.timeoutMs = Number(argv[++i]);
   }
@@ -105,9 +108,23 @@ async function main() {
   const pageErrors = [];
   const gpuErrors = new Set();
   try {
-    browser = await chromium.launch({ headless: true, args: launchArgs });
+    browser = await chromium.launch({ channel: "chromium", headless: true, args: launchArgs });
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await context.newPage();
+    // The player's frame counter counts submissions. Wait for GPU completion
+    // as well, especially with asynchronous SwiftShader rendering.
+    await page.addInitScript(() => {
+      if (!globalThis.GPUAdapter) return;
+      const requestDevice = GPUAdapter.prototype.requestDevice;
+      GPUAdapter.prototype.requestDevice = async function (...args) {
+        const device = await requestDevice.apply(this, args);
+        globalThis.__smokeQueue = device.queue;
+        device.addEventListener("uncapturederror", e => {
+          globalThis.__splaxLastError = e.error.message;
+        });
+        return device;
+      };
+    });
 
     page.on("pageerror", (err) => pageErrors.push(String(err)));
     page.on("console", (msg) => {
@@ -140,6 +157,18 @@ async function main() {
       await new Promise((r) => setTimeout(r, 250));
     }
 
+    if (telemetry) {
+      await page.evaluate(async (timeout) => {
+        await Promise.race([
+          (async () => {
+            await globalThis.__smokeQueue.onSubmittedWorkDone();
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          })(),
+          new Promise((_, reject) => setTimeout(() => reject(Error("GPU presentation timeout")), timeout)),
+        ]);
+      }, opts.timeoutMs);
+      lastErr = await page.evaluate(() => globalThis.__splaxLastError);
+    }
     if (opts.screenshot) {
       await page.screenshot({ path: opts.screenshot, fullPage: false, timeout: opts.timeoutMs });
       console.log(`[verify_webgpu] Saved screenshot -> ${path.resolve(opts.screenshot)}`);
@@ -161,6 +190,11 @@ async function main() {
     }
     if (opts.requireLuau && !String(telemetry.scriptBackend || "").toLowerCase().includes("web")) {
       throw new Error(`Expected Web Luau sidecar backend, got: ${telemetry.scriptBackend}`);
+    }
+    if (opts.checkScene) {
+      if (telemetry.backend !== "BrowserWebGpu") throw Error("Expected BrowserWebGpu");
+      execFileSync("python3", [fileURLToPath(new URL("./verify_scene.py", import.meta.url)), opts.screenshot],
+        { stdio: "inherit" });
     }
 
     console.log("[verify_webgpu] PASS telemetry =", JSON.stringify(telemetry, null, 2));
