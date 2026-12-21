@@ -1,8 +1,22 @@
 name: Multi-Platform Build & Verify
 
+run-name: "${{ inputs.platform || 'Release' }} · ${{ inputs.source_ref || github.ref_name }}"
+
 on:
   workflow_dispatch:
     inputs:
+      platform:
+        description: "Build one platform (only stable release tags build all six)"
+        required: true
+        type: choice
+        default: linux
+        options:
+          - linux
+          - windows
+          - webgpu
+          - android
+          - macos
+          - ios
       source_ref:
         description: "Optional source commit to verify with this workflow revision"
         required: false
@@ -21,16 +35,19 @@ on:
         default: "0.653"
         type: string
       run_emulators:
-        description: "Run Android Emulator (SwiftShader), iOS Simulator (Metal), and Playwright WebGPU smoke checks"
+        description: "Run the Android emulator, iOS simulator or Playwright for the selected platform"
         required: false
         default: true
         type: boolean
   push:
     tags:
-      - "v*"
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
 
 concurrency:
-  group: multiplatform-${{ github.ref }}-${{ inputs.source_ref || 'current' }}
+  group: multiplatform-${{ github.ref }}-${{ inputs.platform || 'release' }}-${{ inputs.source_ref || 'current' }}
   cancel-in-progress: true
 
 env:
@@ -39,8 +56,11 @@ env:
   LUAU_TAG: ${{ inputs.luau_tag || '0.653' }}
   RUN_EMULATORS: ${{ (github.event_name == 'push' || inputs.run_emulators) && 'true' || 'false' }}
 
+# Keep smoke inputs in this run, including the verifiers from the selected source.
+# A failed smoke job can retry without a checkout, compiler or signing step.
 jobs:
   windows-x64:
+    if: (github.event_name == 'push' && !github.event.deleted) || inputs.platform == 'windows'
     name: Windows (x86_64)
     runs-on: windows-latest
     steps:
@@ -69,9 +89,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: template-windows-x86_64
+          overwrite: true
+          if-no-files-found: error
           path: dist/templates/windows-x86_64
 
   linux-x64:
+    if: (github.event_name == 'push' && !github.event.deleted) || inputs.platform == 'linux'
     name: Linux (x86_64 + Lavapipe Smoke)
     runs-on: ubuntu-latest
     steps:
@@ -112,17 +135,21 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: template-linux-x86_64
+          overwrite: true
+          if-no-files-found: error
           path: dist/templates/linux-x86_64
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: smoke-linux
+          overwrite: true
           path: dist/smoke/linux_smoke.png
           if-no-files-found: ignore
 
   web-webgpu:
-    name: WebGPU (WASM + Luau Sidecar + Playwright)
+    if: (github.event_name == 'push' && !github.event.deleted) || inputs.platform == 'webgpu'
+    name: Build WebGPU (WASM + Luau sidecar)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -146,7 +173,7 @@ jobs:
 
       - name: Clone Pinned Roblox Luau & Build luau_vm.wasm Sidecar
         run: |
-          git clone --depth 1 --branch "${{ env.LUAU_TAG }}" https://github.com/luau-lang/luau.git /tmp/luau-src
+          git clone --depth 1 --branch "$LUAU_TAG" https://github.com/luau-lang/luau.git /tmp/luau-src
           cargo run --release -p xtask -- build-luau-wasm --luau-src /tmp/luau-src --out-dir templates/web_shell
           ls -lh templates/web_shell/luau_vm.*
 
@@ -157,12 +184,49 @@ jobs:
           ./target/release/splax init SplaXSmoke --dir dist/smoke_project --template blank
           ./target/release/splax --project dist/smoke_project build --target web --templates-dir dist/templates --out-dir dist/smoke/web
 
-      - name: Run Headless Playwright WebGPU & Social Sandbox Smoke Tests (SwiftShader)
+      - name: Export social sandbox projects
         if: env.RUN_EMULATORS == 'true'
         run: |
           ./target/release/splax --project dist/smoke_project build --target xhs-minitool --out-dir dist/smoke/xhs
           ./target/release/splax --project dist/smoke_project build --target bilibili-minigame --out-dir dist/smoke/bili-mini
           ./target/release/splax --project dist/smoke_project build --target bilibili-h5 --templates-dir dist/templates --out-dir dist/smoke/bili-h5
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: template-web-wasm-webgpu
+          overwrite: true
+          if-no-files-found: error
+          path: dist/templates/web-wasm-webgpu
+
+      - name: Pack WebGPU smoke inputs
+        if: env.RUN_EMULATORS == 'true'
+        run: |
+          tar -cf webgpu-smoke.tar tools/ci/verify_scene.py \
+            tools/ci/verify_webgpu.mjs tools/ci/verify_platforms_web.mjs \
+            dist/smoke/web dist/smoke/xhs dist/smoke/bili-mini dist/smoke/bili-h5
+
+      - uses: actions/upload-artifact@v4
+        if: env.RUN_EMULATORS == 'true'
+        with:
+          name: webgpu-smoke-inputs
+          overwrite: true
+          path: webgpu-smoke.tar
+          retention-days: 7
+          if-no-files-found: error
+
+  webgpu-smoke:
+    name: Playwright WebGPU and social sandbox smoke (SwiftShader)
+    needs: web-webgpu
+    if: github.event_name == 'push' || (inputs.platform == 'webgpu' && inputs.run_emulators)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: webgpu-smoke-inputs
+      - run: tar -xf webgpu-smoke.tar
+
+      - name: Verify WebGPU and social exports
+        run: |
           npm install --no-save playwright
           python3 -m pip install --target "$RUNNER_TEMP/scene" "Pillow>=12.1"
           export PYTHONPATH="$RUNNER_TEMP/scene"
@@ -182,14 +246,10 @@ jobs:
             --software
 
       - uses: actions/upload-artifact@v4
-        with:
-          name: template-web-wasm-webgpu
-          path: dist/templates/web-wasm-webgpu
-
-      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: smoke-webgpu
+          overwrite: true
           path: |
             dist/smoke/webgpu_smoke.png
             dist/smoke/xhs_minitool_smoke.png
@@ -198,7 +258,8 @@ jobs:
           if-no-files-found: ignore
 
   android-arm64:
-    name: Android (NDK arm64-v8a + Emulator Smoke)
+    if: (github.event_name == 'push' && !github.event.deleted) || inputs.platform == 'android'
+    name: Build Android (arm64-v8a template + APK)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -225,7 +286,7 @@ jobs:
       - name: Install Android NDK & cargo-ndk
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends acl libasound2-dev libwayland-dev libxkbcommon-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libasound2-dev libwayland-dev libxkbcommon-dev pkg-config
           sdkmanager "ndk;26.3.11579264" "platforms;android-35" "build-tools;35.0.0"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/26.3.11579264" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked
@@ -260,9 +321,60 @@ jobs:
           gradle assembleDebug --no-daemon
           ls -lh app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Prepare Android smoke script for a single shell
+      - uses: actions/upload-artifact@v4
+        with:
+          name: template-android-arm64-v8a
+          overwrite: true
+          if-no-files-found: error
+          path: dist/templates/android-arm64-v8a
+
+      - uses: actions/upload-artifact@v4
+        if: env.RUN_EMULATORS != 'true'
+        with:
+          name: android-arm64-apk
+          overwrite: true
+          path: dist/smoke/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Pack Android smoke inputs
         if: env.RUN_EMULATORS == 'true'
         run: |
+          tar -cf android-smoke.tar tools/ci/verify_scene.py \
+            dist/smoke/android/app/build.gradle.kts \
+            dist/smoke/android/app/build/outputs/apk/debug/app-debug.apk
+
+      - uses: actions/upload-artifact@v4
+        if: env.RUN_EMULATORS == 'true'
+        with:
+          name: android-smoke-inputs
+          overwrite: true
+          path: android-smoke.tar
+          retention-days: 7
+          if-no-files-found: error
+
+  android-smoke:
+    name: Android emulator smoke (Lavapipe Vulkan)
+    needs: android-arm64
+    if: github.event_name == 'push' || (inputs.platform == 'android' && inputs.run_emulators)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-smoke-inputs
+      - run: tar -xf android-smoke.tar
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Prepare Android smoke script for a single shell
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends acl
           sudo setfacl -m u:"$USER":rw /dev/kvm
           python3 -m pip install --target "$RUNNER_TEMP/scene" "Pillow>=12.1"
           cat > "$RUNNER_TEMP/smoke-android.sh" <<'SMOKE'
@@ -312,7 +424,6 @@ jobs:
 
       - name: Enable KVM & Boot Android Emulator (Lavapipe Vulkan Smoke)
         timeout-minutes: 15
-        if: env.RUN_EMULATORS == 'true'
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -324,22 +435,18 @@ jobs:
           script: bash "$RUNNER_TEMP/smoke-android.sh"
 
       - uses: actions/upload-artifact@v4
-        with:
-          name: template-android-arm64-v8a
-          path: dist/templates/android-arm64-v8a
-
-      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: smoke-android
+          overwrite: true
           path: |
-            dist/smoke/android/app/build/outputs/apk/debug/app-debug.apk
             dist/smoke/android_emulator_smoke.png
             dist/smoke/android_logcat.txt
           if-no-files-found: ignore
 
   macos-and-ios:
-    name: macOS (.app) & iOS (XCFramework + Simulator Smoke)
+    if: (github.event_name == 'push' && !github.event.deleted) || inputs.platform == 'macos' || inputs.platform == 'ios'
+    name: Build ${{ inputs.platform || 'macOS and iOS' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -348,31 +455,39 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          targets: ${{ inputs.platform != 'macos' && 'aarch64-apple-ios,aarch64-apple-ios-sim' || '' }}
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Build splax CLI, macOS Template & iOS XCFramework Template
+      - name: Build shared CLI and create smoke project
         run: |
           cargo build --release -p splax
-          cargo run --release -p xtask -- build-template --target macos-arm64 --profile ${{ env.SPLAX_PROFILE }} --out-dir dist/templates
-          cargo run --release -p xtask -- build-template --target ios-arm64 --profile ${{ env.SPLAX_PROFILE }} --include-ios-sim --out-dir dist/templates
-
-      - name: Export & Verify macOS .app Bundle
-        run: |
           ./target/release/splax init SplaXSmoke --dir dist/smoke_project --template blank
+
+      - name: Build macOS template and verify .app bundle
+        if: inputs.platform != 'ios'
+        run: |
+          cargo run --release -p xtask -- build-template --target macos-arm64 --profile ${{ env.SPLAX_PROFILE }} --out-dir dist/templates
           ./target/release/splax --project dist/smoke_project build --target macos --templates-dir dist/templates --out-dir dist/smoke/macos
           APP_DIR=$(find dist/smoke/macos -maxdepth 1 -name "*.app" | head -n 1)
           test -f "$APP_DIR/Contents/Info.plist"
           test -f "$APP_DIR/Contents/Resources/game.splaxpak"
           test -x "$APP_DIR/Contents/MacOS/$(basename "$APP_DIR" .app)"
 
-      - name: Export iOS XcodeGen Project & Build for iOS Simulator
+      - uses: actions/upload-artifact@v4
+        if: inputs.platform != 'ios'
+        with:
+          name: template-macos-aarch64
+          overwrite: true
+          if-no-files-found: error
+          path: dist/templates/macos-aarch64
+
+      - name: Build iOS XCFramework and simulator app
+        if: inputs.platform != 'macos'
         run: |
+          brew install xcodegen
+          cargo run --release -p xtask -- build-template --target ios-arm64 --profile ${{ env.SPLAX_PROFILE }} --include-ios-sim --out-dir dist/templates
           ./target/release/splax --project dist/smoke_project build --target ios --templates-dir dist/templates --out-dir dist/smoke/ios
           cd dist/smoke/ios
           xcodegen generate
@@ -387,9 +502,43 @@ jobs:
             CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- ENABLE_DEBUG_DYLIB=NO \
             build
 
+      - uses: actions/upload-artifact@v4
+        if: inputs.platform != 'macos'
+        with:
+          name: template-ios-arm64
+          overwrite: true
+          if-no-files-found: error
+          path: dist/templates/ios-arm64
+
+      - name: Pack iOS smoke inputs
+        if: inputs.platform != 'macos' && env.RUN_EMULATORS == 'true'
+        run: |
+          # tar preserves executable permissions and symlinks in the signed .app.
+          tar -cf ios-smoke.tar tools/ci/verify_scene.py \
+            dist/smoke/ios/build/Build/Products/Debug-iphonesimulator/*.app
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.platform != 'macos' && env.RUN_EMULATORS == 'true'
+        with:
+          name: ios-smoke-inputs
+          overwrite: true
+          path: ios-smoke.tar
+          retention-days: 7
+          if-no-files-found: error
+
+  ios-smoke:
+    name: iOS simulator smoke (Metal)
+    needs: macos-and-ios
+    if: github.event_name == 'push' || (inputs.platform == 'ios' && inputs.run_emulators)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-smoke-inputs
+      - run: tar -xf ios-smoke.tar
+
       - name: Boot iOS Simulator (Metal) & Capture Smoke Screenshot
         timeout-minutes: 15
-        if: env.RUN_EMULATORS == 'true'
         run: |
           set -e
           python3 -m pip install --target "$RUNNER_TEMP/scene" "Pillow>=12.1"
@@ -443,19 +592,10 @@ jobs:
           PYTHONPATH="$RUNNER_TEMP/scene" python3 tools/ci/verify_scene.py dist/smoke/ios_simulator_smoke.png
 
       - uses: actions/upload-artifact@v4
-        with:
-          name: template-macos-aarch64
-          path: dist/templates/macos-aarch64
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: template-ios-arm64
-          path: dist/templates/ios-arm64
-
-      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: smoke-ios
+          overwrite: true
           path: |
             dist/smoke/ios_simulator_smoke.png
             dist/smoke/ios_sim_log.txt
@@ -466,12 +606,9 @@ jobs:
   bundle-all-templates:
     name: Bundle Unified 6-Platform Export Templates
     runs-on: ubuntu-latest
-    needs: [windows-x64, linux-x64, web-webgpu, android-arm64, macos-and-ios]
+    if: github.event_name == 'push'
+    needs: [windows-x64, linux-x64, webgpu-smoke, android-smoke, ios-smoke]
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_ref || github.sha }}
-          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: staged-templates
@@ -479,15 +616,15 @@ jobs:
       - name: Assemble Unified templates/ Directory & Checksums
         run: |
           mkdir -p bundle/templates
-          for d in staged-templates/template-*; do
-            name="${d#staged-templates/template-}"
-            cp -r "$d" "bundle/templates/$name"
+          for name in windows-x86_64 linux-x86_64 web-wasm-webgpu android-arm64-v8a macos-aarch64 ios-arm64; do
+            cp -r "staged-templates/template-$name" "bundle/templates/$name"
           done
-          (cd bundle/templates && find . -type f | sort | xargs sha256sum > ../SHA256SUMS.txt)
+          (cd bundle/templates && find . -type f -print0 | sort -z | xargs -0 sha256sum > ../SHA256SUMS.txt)
           cat bundle/SHA256SUMS.txt
           ls -la bundle/templates
 
       - uses: actions/upload-artifact@v4
         with:
           name: splax-templates-all
+          overwrite: true
           path: bundle/
