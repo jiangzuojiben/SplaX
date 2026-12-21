@@ -189,6 +189,20 @@ fn fs_main(in: VsOut) -> FsVisOut {
         cam.params
     );
 
+    let u_local = in.local_uv;
+    var sdf_d = 0.0;
+    if (footprint_id == 1u) {
+        sdf_d = length(u_local) - 0.88;
+    } else if (footprint_id != 0u) {
+        let tile_uv = clamp(u_local / 2.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.02), vec2<f32>(0.98));
+        let col = f32(footprint_id);
+        let row = f32(seed & 3u);
+        let atlas_uv = vec2<f32>((col + tile_uv.x) / 8.0, (row + tile_uv.y) / 4.0);
+        let enc_d = textureSampleLevel(footprint_atlas, atlas_sampler, atlas_uv, 0.0).r;
+        sdf_d = (enc_d - 0.5) * 2.0;
+    }
+    let sdf_width = fwidth(sdf_d);
+
     var alpha = 0.0;
     if (footprint_id == 0u) {
         if (analytic_cell) {
@@ -214,24 +228,11 @@ fn fs_main(in: VsOut) -> FsVisOut {
             alpha = opacity * exp(-0.5 * q_eff);
         }
     } else {
-        let u_local = in.local_uv;
         if (abs(u_local.x) > 1.2 || abs(u_local.y) > 1.2) {
             discard;
         }
-        var sdf_d: f32;
-        if (footprint_id == 1u) {
-            sdf_d = length(u_local) - 0.88;
-        } else {
-            let tile_uv = clamp(u_local / 2.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.02), vec2<f32>(0.98));
-            let col = f32(footprint_id);
-            let row = f32(seed & 3u);
-            let atlas_uv = vec2<f32>((col + tile_uv.x) / 8.0, (row + tile_uv.y) / 4.0);
-            let enc_d = textureSampleLevel(footprint_atlas, atlas_sampler, atlas_uv, 0.0).r;
-            sdf_d = (enc_d - 0.5) * 2.0;
-        }
         let softness = max(style.splat_params.z, 0.01);
-        let fw = fwidth(sdf_d);
-        let aa_w = max(softness, fw * 0.75);
+        let aa_w = max(softness, sdf_width * 0.75);
         let cov = 1.0 - smoothstep(-aa_w, aa_w, sdf_d);
         alpha = opacity * cov;
     }

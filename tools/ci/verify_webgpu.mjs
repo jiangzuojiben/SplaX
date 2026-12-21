@@ -103,7 +103,7 @@ async function main() {
 
   let browser;
   const pageErrors = [];
-  const consoleErrors = [];
+  const gpuErrors = new Set();
   try {
     browser = await chromium.launch({ headless: true, args: launchArgs });
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
@@ -112,7 +112,7 @@ async function main() {
     page.on("pageerror", (err) => pageErrors.push(String(err)));
     page.on("console", (msg) => {
       const txt = msg.text();
-      if (msg.type() === "error") consoleErrors.push(txt);
+      if (/Error while parsing WGSL|Invalid CommandBuffer/.test(txt)) gpuErrors.add(txt);
       if (txt.includes("SplaX") || msg.type() === "error" || msg.type() === "warning") {
         console.log(`[browser:${msg.type()}] ${txt}`);
       }
@@ -141,7 +141,7 @@ async function main() {
     }
 
     if (opts.screenshot) {
-      await page.screenshot({ path: opts.screenshot, fullPage: false });
+      await page.screenshot({ path: opts.screenshot, fullPage: false, timeout: opts.timeoutMs });
       console.log(`[verify_webgpu] Saved screenshot -> ${path.resolve(opts.screenshot)}`);
     }
 
@@ -155,6 +155,9 @@ async function main() {
     }
     if (pageErrors.length > 0) {
       throw new Error(`Uncaught browser page errors: ${pageErrors.join(" | ")}`);
+    }
+    if (gpuErrors.size > 0) {
+      throw new Error(`WebGPU validation errors: ${[...gpuErrors].join(" | ")}`);
     }
     if (opts.requireLuau && !String(telemetry.scriptBackend || "").toLowerCase().includes("web")) {
       throw new Error(`Expected Web Luau sidecar backend, got: ${telemetry.scriptBackend}`);

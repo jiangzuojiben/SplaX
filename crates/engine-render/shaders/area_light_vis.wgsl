@@ -102,6 +102,15 @@ fn vs_main(
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Evaluate derivatives before depth rejection and divergent shape branches.
+    let al = area_lights[in.inst_idx];
+    let hw = al.right_half_w.w;
+    let tr = max(al.area_params.x, 1e-4);
+    let dx = max(abs(in.local_uv.x) - hw, 0.0);
+    let cap_d = length(vec2<f32>(dx, in.local_uv.y)) / tr;
+    let r = length(in.local_uv);
+    let disk_aa = max(fwidth(r), 0.015);
+    let tube_aa = max(fwidth(cap_d), 0.02);
     if (in.lin_z <= 1e-4) {
         discard;
     }
@@ -115,7 +124,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let al = area_lights[in.inst_idx];
     let packed = bitcast<u32>(al.normal_packed.w);
     let shape = packed & 0xFu;
     let tex_slot = (packed >> 24u) & 0x1Fu;
@@ -129,23 +137,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var raw_uv = vec2<f32>(in.local_uv.x * 0.5 + 0.5, 0.5 - in.local_uv.y * 0.5);
 
     if (shape == AREA_SHAPE_DISK) {
-        let r = length(in.local_uv);
         if (r >= 1.0) {
             discard;
         }
-        let aa = max(fwidth(r), 0.015);
-        alpha = 1.0 - smoothstep(1.0 - aa, 1.0, r);
+        alpha = 1.0 - smoothstep(1.0 - disk_aa, 1.0, r);
         vig_factor = 1.0 - vignette * smoothstep(0.30, 1.0, r) * 0.78;
     } else if (shape == AREA_SHAPE_TUBE) {
-        let hw = al.right_half_w.w;
-        let tr = max(al.area_params.x, 1e-4);
-        let dx = max(abs(in.local_uv.x) - hw, 0.0);
-        let cap_d = length(vec2<f32>(dx, in.local_uv.y)) / tr;
         if (cap_d >= 1.0) {
             discard;
         }
-        let aa = max(fwidth(cap_d), 0.02);
-        alpha = 1.0 - smoothstep(1.0 - aa, 1.0, cap_d);
+        alpha = 1.0 - smoothstep(1.0 - tube_aa, 1.0, cap_d);
         let cyl_profile = sqrt(max(1.0 - cap_d * cap_d, 0.0));
         vig_factor = mix(1.0, 0.45 + 0.55 * cyl_profile, 0.35 + 0.65 * vignette);
         raw_uv = vec2<f32>(

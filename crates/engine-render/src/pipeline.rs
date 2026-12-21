@@ -16457,6 +16457,8 @@ impl SplatRenderer {
                         ));
                         let edge_indirect_buf =
                             graph.create_buffer(RgBufferDesc::new("edge_ssaa_indirect", 64));
+                        let filter_dispatch_buf =
+                            graph.create_buffer(RgBufferDesc::new("edge_ssaa_filter_dispatch", 12));
                         let edge_splats_buf = graph.create_buffer(RgBufferDesc::new(
                             "edge_ssaa_splats",
                             (MAX_EDGE_SSAA_SPLATS as u64) * 4,
@@ -16480,6 +16482,9 @@ impl SplatRenderer {
                                     .read_write_buf(edge_tile_buf)
                                     .read_write_buf(edge_pixels_buf)
                                     .copy_dst_buf(edge_indirect_buf)
+                                    .copy_src_buf(edge_indirect_buf)
+                                    .copy_dst_buf(filter_dispatch_buf)
+                                    .indirect_buf(filter_dispatch_buf)
                                     .read_write_buf(edge_indirect_buf)
                                     .indirect_buf(edge_indirect_buf)
                                     .read_write_buf(edge_splats_buf)
@@ -16570,6 +16575,12 @@ impl SplatRenderer {
                                     cpass.dispatch_workgroups(1, 1, 1);
                                 }
 
+                                // Filtering increments the draw count in edge_indirect_buf. WebGPU
+                                // forbids using that writable buffer as the same dispatch's arguments.
+                                ctx.encoder.copy_buffer_to_buffer(
+                                    ctx.resources.buffer(edge_indirect_buf), 16,
+                                    ctx.resources.buffer(filter_dispatch_buf), 0, 12,
+                                );
                                 let flt_keys = [
                                     PhysicalBindingKey::buffer(es.u_pid, 0),
                                     ctx.resources.buf_binding_key(edge_indirect_buf),
@@ -16605,7 +16616,7 @@ impl SplatRenderer {
                                     });
                                     cpass.set_pipeline(&es.filter_pipeline);
                                     cpass.set_bind_group(0, flt_bg.as_ref(), &[]);
-                                    cpass.dispatch_workgroups_indirect(ctx.resources.buffer(edge_indirect_buf), 16);
+                                    cpass.dispatch_workgroups_indirect(ctx.resources.buffer(filter_dispatch_buf), 0);
                                 }
 
                                 let st_keys = [ctx.resources.tex_binding_key(edge_mask_rg)];

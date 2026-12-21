@@ -50,17 +50,29 @@ struct SortMeta {
 @group(0) @binding(3) var<storage, read_write> indirect_args: array<u32>;
 
 var<workgroup> wg_scan: array<u32, 256>;
+var<workgroup> wg_compact_l2: u32;
 
 @compute @workgroup_size(256)
 fn cs_compact_spine(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     let lid = lid_v.x;
-    let num_l2 = select(cfg.num_l2, sort_meta.compact_l2, cfg.use_dynamic_l2 != 0u);
+    // All lanes must take the same number of iterations around the barriers.
+    // A direct read from read_write storage is non-uniform in WGSL.
+    var num_l2 = cfg.num_l2;
+    if (cfg.use_dynamic_l2 != 0u) {
+        if (lid == 0u) {
+            wg_compact_l2 = sort_meta.compact_l2;
+        }
+        num_l2 = workgroupUniformLoad(&wg_compact_l2);
+    }
     let num_iters = (num_l2 + 255u) / 256u;
 
     var running = 0u;
     for (var it = 0u; it < num_iters; it = it + 1u) {
         let idx = it * 256u + lid;
-        wg_scan[lid] = select(0u, l2_sums[idx], idx < num_l2);
+        wg_scan[lid] = 0u;
+        if (idx < num_l2) {
+            wg_scan[lid] = l2_sums[idx];
+        }
         workgroupBarrier();
 
         var offset = 1u;
