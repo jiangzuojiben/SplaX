@@ -4,8 +4,8 @@
 
 > **Production Documentation Suite**
 > - [Pull Request Checks & Codex Review](docs/PR_REVIEW.md) — Required CI, change-based test selection, draft handling, and manual review requests.
-> - [Changelog (v0.7.7)](docs/CHANGELOG.md) — Native Luau particle and character calls, plus persistent dynamic splats during Play.
-> - [API Reference (v0.7.7)](docs/API_REFERENCE.md) — Complete public interfaces across Luau SDK, RenderGraph, 64 ECS components, 105 OpenRPC methods, 56 CLI subcommands, 29 Stdio MCP tools (6 resources), and C-ABI extensions.
+> - [Changelog (v0.7.8)](docs/CHANGELOG.md) — Android and iOS startup fixes, WebGPU shader compatibility and scene screenshot checks.
+> - [API Reference (v0.7.8)](docs/API_REFERENCE.md) — Complete public interfaces across Luau SDK, RenderGraph, 64 ECS components, 105 OpenRPC methods, 56 CLI subcommands, 29 Stdio MCP tools (6 resources), and C-ABI extensions.
 > - [Agentic 3D Modeling Skill & MCP Reference](docs/AGENT_MODELING_SKILL.md) — Extensible 2D Canvas Workflows (`modeling_strict` & `lighting_cinematic` in `splax-harness`), `LightingAuthor` geometry guard, Lookdev QC & Master Light Rigs, L2.5 Sandboxed Luau Authoring PTC (`splax_ptc_luau`), declarative layout solver, multi-level deterministic verifier, read-only multi-view/`#ID` observers, 3-tier memory, and `splax mcp serve`.
 > - [Architecture & Decoupling Guide](docs/ARCHITECTURE.md) — 41-member layered workspace architecture, dependency red lines, optional scripting feature (`2B`), 3-tier multi-viewport RenderGraph, and O(1) `Edit ↔ Play` rollback.
 > - [Dual-Viewport & RunTime Window Guide](docs/DUAL_VIEWPORT_RUNTIME_GUIDE.md) — `Device → World → Viewport` GPU ownership, strict `editor_camera` vs `play_camera` separation, and Studio `RunTime` docking/focus/recording contracts.
@@ -101,7 +101,7 @@ cargo build --release -p splax-studio -p splax-harness -p splax-player -p splax 
 ```powershell
 # Assemble redistributable Engine SDK (bin/, sdk/, templates/ + SHA-256 manifests)
 cargo run --release -p xtask -- dist-engine --out-dir dist/engine
-cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.7.7/templates
+cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.7.8/templates
 
 # Analyze bundle dependency graph & package game builds (Desktop, WebGPU, Xiaohongshu/Bilibili, Mobile)
 .\target\release\splax.exe --json pack analyze --target web --chunk-by-scene

@@ -1,6 +1,6 @@
-# SplaX Engine v0.7.7 接口参考文档 (API Reference)
+# SplaX Engine v0.7.8 接口参考文档 (API Reference)
 
-> **适用版本**：SplaX Engine `v0.7.7`（涵盖 `v0.4.0`–`v0.7.7` 全部公开接口演进）
+> **适用版本**：SplaX Engine `v0.7.8`（涵盖 `v0.4.0`–`v0.7.8` 全部公开接口演进）
 > **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。
 > **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [DUAL_VIEWPORT_RUNTIME_GUIDE.md](./DUAL_VIEWPORT_RUNTIME_GUIDE.md) · [I18N_GUIDE.md](./I18N_GUIDE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
 
@@ -36,7 +36,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 | **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
 
 > [!NOTE]
-> **v0.4.0 → v0.7.7 主要接口演进速览**：
+> **v0.4.0 → v0.7.8 主要接口演进速览**：
 > - **全局光照与阴影**：以 **World-Space 3D Radiance Cascades + 4 级 Surfel Clipmap 全场景远景 GI** 替代旧版 2.5D SSRC / SSGI（`GiTier::WorldRcVctSsr`、`DebugView::WorldRc`、`RenderShowFlags.world_rc`）；以确定性 **Voxel Cone AO (VCAO)** 与 **Soft Vogel PCF / PCSS + 方向光 Cookie** 替代 Contact Shadow & Bitmask GTAO，并支持阴影动静分离缓存。
 > - **GPU-Driven 3DGS 与超分/景深**：新增 O(W×H) 5×5 屏幕空间联合双边法线滤波（v0.7.2 移除旧版 `ObjectEwa` 成为唯一默认法线滤波）、`EdgeSupersampleMode`（边缘 2×2 超采样）、`UpscalerMode`（TAA / FSR 1.0 / FSR 2）、`DepthOfFieldSettings`（物理薄透镜 + 移轴）、`VolumetricFogSettings.start_distance`、`sh_max_degree`/`sh_strength`（SH 1-3 阶球谐）以及 254 色 `32³` Oklab Shortlist LUT 调色板。
 > - **多材质、程序化建模与流式容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）、4 个程序化建模组件（`VegetationComp` / `GeoFormComp` / `ArchBuildComp` / `CableAndClothComp`）；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1 / v2**（分层粗到细流式块）容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
@@ -85,6 +85,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 >   - **Web Luau 沙箱与 `splaxpak` 加固**：修复 `luau_bridge.js` 全链路沙箱边界（二阶段原子持久事务与失败回滚、共享 Upvalue Cell 引用计数守恒、字符串与桥表按对象实付临时额度溯源、替换边感知的 256 节点 Bacon-Rajan 局部环试删、规范 `1..n` 数组下标同步及 JS 保留字转义），同步补全 RON 注释/原始字符串解析与 `shipping_overrides.hot_reload` 双向打包支持。
 
 > - **[v0.7.7 补丁](CHANGELOG.md)** 更新了原生粒子爆发、角色移动和角色状态的类型声明，兼容旧简写，并修复了 Play 模式下非 MPM 池重建导致动态 Splat 消失的问题。
+> - **[v0.7.8 补丁](CHANGELOG.md)** 修复 Android 导出和启动、iOS 模拟器 Metal 绘制及浏览器 WebGPU 兼容问题。Luau 调用签名沿用 v0.7.7。
 
 ---
 
@@ -687,7 +688,7 @@ Play 模式下，粒子生成或到期触发非 MPM 池重建时，仍有 `Dynam
 
 ### 5.2 全量 105 个 OpenRPC 方法目录
 
-按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.7`）：
+按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.7.8`）：
 
 | 子系统 | 方法名 (`method`) |
 | --- | --- |

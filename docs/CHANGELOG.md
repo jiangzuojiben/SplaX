@@ -1,5 +1,16 @@
 # SplaX Engine changelog
 
+## v0.7.8 — 2026-12-21
+
+Changes since [v0.7.7](https://github.com/jiangzuojiben/SplaX/tree/v0.7.7) in [PR #4](https://github.com/jiangzuojiben/SplaX/pull/4).
+
+- **Android.** Regenerate the Gradle export to pick up the aligned Kotlin libraries, AndroidX theme and GameActivity dependency. The player waits for focus before cold GPU setup and synchronizes software Vulkan submissions before presentation.
+- **iOS.** The Metal simulator now uses CPU sorting and direct draws on the same game scene. Physical device builds retain indirect rendering. See the [packaging guide](BUILD_AND_PACKAGING.md) for simulator rendering limits.
+- **WebGPU.** Fixed WGSL validation and radix scan bounds, isolated SSAA dispatch arguments from writable storage, and corrected fallback detection when the browser lacks a usable WebGPU entry point.
+- **Verification.** Release tags now run the mobile simulators and browser checks. The smoke tests check actual scene pixels as well as runtime telemetry. Linux captures a Lavapipe render. The [six-platform run](https://github.com/jiangzuojiben/SplaX/actions/runs/50827631174) verified the code before the version bump.
+
+Luau scripts and existing scenes need no migration for this patch.
+
 ## v0.7.7 — 2026-12-21
 
 Changes since v0.7.6 (`2877072`) from `cacb9d4`.
