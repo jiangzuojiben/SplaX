@@ -37,7 +37,7 @@ env:
   CARGO_TERM_COLOR: always
   SPLAX_PROFILE: ${{ inputs.profile || 'release' }}
   LUAU_TAG: ${{ inputs.luau_tag || '0.653' }}
-  RUN_EMULATORS: ${{ inputs.run_emulators != false && 'true' || 'false' }}
+  RUN_EMULATORS: ${{ (github.event_name == 'push' || inputs.run_emulators) && 'true' || 'false' }}
 
 jobs:
   windows-x64:
@@ -103,8 +103,11 @@ jobs:
           PLAYER_BIN=$(find dist/smoke/linux -maxdepth 1 -type f ! -name "*.splaxpak" | head -n 1)
           test -x "$PLAYER_BIN"
           # Verify offline CLI Lavapipe headless render works on Linux
-          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
-            ./target/release/splax --preset floating_island render snapshot --out dist/smoke/linux_smoke.png || true
+          LVP_ICD=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -f "$LVP_ICD"
+          VK_ICD_FILENAMES="$LVP_ICD" \
+            ./target/release/splax --preset floating_island render shot --width 320 --height 200 --scale 1 --out dist/smoke/linux_smoke.png
+          test -s dist/smoke/linux_smoke.png
 
       - uses: actions/upload-artifact@v4
         with:
