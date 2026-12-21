@@ -278,7 +278,7 @@ impl GpuSplatPool {
             label: Some("pool_draw_indirect"),
             size: std::mem::size_of::<DualDrawIndirectArgs>() as u64,
             usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
+                | crate::context::INDIRECT_USAGE
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });

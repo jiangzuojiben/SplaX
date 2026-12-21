@@ -101,7 +101,10 @@ async function main() {
     "--disable-gpu-sandbox",
   ];
   if (opts.software) {
-    launchArgs.push("--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader");
+    // A cold SwiftShader pipeline compilation can exceed Chromium's GPU
+    // watchdog. Enforce the smoke deadline and GPU completion explicitly.
+    launchArgs.push("--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+      "--disable-gpu-watchdog");
   }
 
   let browser;
@@ -119,6 +122,10 @@ async function main() {
       GPUAdapter.prototype.requestDevice = async function (...args) {
         const device = await requestDevice.apply(this, args);
         globalThis.__smokeQueue = device.queue;
+        device.lost.then(info => {
+          globalThis.__splaxLastError = `WebGPU device lost: ${info.reason} ${info.message}`;
+          console.error(globalThis.__splaxLastError);
+        });
         device.addEventListener("uncapturederror", e => {
           globalThis.__splaxLastError = e.error.message;
         });
@@ -166,14 +173,14 @@ async function main() {
           })(),
           new Promise((_, reject) => setTimeout(() => reject(Error("GPU presentation timeout")), timeout)),
         ]);
-      }, opts.timeoutMs);
-      lastErr = await page.evaluate(() => globalThis.__splaxLastError);
+      }, opts.timeoutMs).catch(err => { lastErr = String(err); });
     }
     if (opts.screenshot) {
       await page.screenshot({ path: opts.screenshot, fullPage: false, timeout: opts.timeoutMs });
       console.log(`[verify_webgpu] Saved screenshot -> ${path.resolve(opts.screenshot)}`);
     }
 
+    lastErr ||= await page.evaluate(() => globalThis.__splaxLastError);
     if (lastErr) {
       throw new Error(`Runtime __splaxLastError reported: ${lastErr}`);
     }

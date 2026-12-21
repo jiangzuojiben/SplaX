@@ -601,7 +601,7 @@ impl GpuRadixSorter {
             label: Some("radix_sort_indirect_args"),
             size: 64, // 4 x DispatchIndirectArgs (16B-aligned slots)
             usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
+                | engine_gpu::context::INDIRECT_USAGE
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -609,7 +609,7 @@ impl GpuRadixSorter {
             label: Some("radix_sort_compact_indirect"),
             size: 32, // 2 x DispatchIndirectArgs (blocks @ 0, l2 @ 16)
             usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
+                | engine_gpu::context::INDIRECT_USAGE
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });

@@ -844,7 +844,7 @@ impl WorldRcTargets {
             &wgpu::util::BufferInitDescriptor {
                 label: Some("wrc_indirect_args"),
                 contents: bytemuck::cast_slice(&[1u32, 1u32, 1u32, 0u32]),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+                usage: wgpu::BufferUsages::STORAGE | engine_gpu::context::INDIRECT_USAGE,
             },
         );
 
@@ -2256,6 +2256,17 @@ pub struct SplatRenderer {
     light_tex_tracker: LightTexSlotTracker,
     light_tex_uri_map: std::collections::HashMap<String, String>,
     pub last_visible_estimate: u32,
+}
+
+fn direct_draw_settings(source: &RenderSettings) -> RenderSettings {
+    let mut settings = source.clone();
+    settings.sort_mode = SortMode::CpuCounting;
+    settings.edge_supersample = crate::settings::EdgeSupersampleMode::Off;
+    settings.lighting.gi_tier = GiTier::SkyShOnly;
+    if settings.pipeline_mode == StylizationPipelineMode::PainterlyImpasto {
+        settings.pipeline_mode = StylizationPipelineMode::StylizedHdrToPixel;
+    }
+    settings
 }
 
 impl SplatRenderer {
@@ -7301,6 +7312,15 @@ impl SplatRenderer {
         is_sub_camera: bool,
         is_offline_single_frame: bool,
     ) -> FramePrep {
+        // CPU counting uploads the sorted indices for direct draws. World RC,
+        // stroke seeding and edge voting each require indirect dispatch too.
+        let direct;
+        let settings = if engine_gpu::context::INDIRECT_USAGE.is_empty() {
+            direct = direct_draw_settings(settings);
+            &direct
+        } else {
+            settings
+        };
         let world_pre_stepped = world_snap.is_some();
         if !world_pre_stepped {
             pool.flush_dirty_clusters(queue);
@@ -20137,6 +20157,20 @@ mod tests {
     use engine_core::palette::builtin_palettes;
     use engine_gpu::context::GpuContext;
     use engine_splat::baker::{bake_scene_script, preset_floating_island};
+
+    #[test]
+    fn direct_draw_profile_avoids_indirect_passes() {
+        let mut source = RenderSettings::default();
+        source.pipeline_mode = StylizationPipelineMode::PainterlyImpasto;
+        source.sort_mode = SortMode::GpuRadix;
+        source.lighting.gi_tier = GiTier::WorldRcVctSsr;
+        let direct = direct_draw_settings(&source);
+        assert_eq!(direct.sort_mode, SortMode::CpuCounting);
+        assert_eq!(direct.edge_supersample, crate::settings::EdgeSupersampleMode::Off);
+        assert_eq!(direct.lighting.gi_tier, GiTier::SkyShOnly);
+        assert_eq!(direct.pipeline_mode, StylizationPipelineMode::StylizedHdrToPixel);
+        assert_eq!(source.sort_mode, SortMode::GpuRadix);
+    }
 
     #[test]
     fn octahedral_normal_roundtrip_under_0_05_degrees() {

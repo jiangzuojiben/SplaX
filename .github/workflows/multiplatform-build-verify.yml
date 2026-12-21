@@ -167,7 +167,7 @@ jobs:
           python3 -m pip install --target "$RUNNER_TEMP/scene" "Pillow>=12.1"
           export PYTHONPATH="$RUNNER_TEMP/scene"
           npx playwright install chromium --with-deps
-          node tools/ci/verify_webgpu.mjs \
+          DEBUG=pw:browser timeout 180s node tools/ci/verify_webgpu.mjs \
             --dir dist/smoke/web \
             --screenshot dist/smoke/webgpu_smoke.png \
             --software \
@@ -273,7 +273,7 @@ jobs:
             # Boot alone does not prove that a frame was presented.
             FOUND=0
             for i in $(seq 1 90); do
-              if adb logcat -d -s SplaXMobile:* | grep -q "SPLAX_MOBILE_FRAME_OK"; then
+              if adb logcat -d -s SplaXMobile:* | grep -q "SPLAX_MOBILE_FRAME_OK frames=5 "; then
                 FOUND=1
                 break
               fi
@@ -284,7 +284,7 @@ jobs:
             adb logcat -d -s SplaXMobile:* AndroidRuntime:E DEBUG:* libc:F ActivityManager:W > dist/smoke/android_logcat.txt
             cat dist/smoke/android_logcat.txt
             if [ "$FOUND" -ne 1 ]; then
-              echo "ERROR: SPLAX_MOBILE_FRAME_OK not observed in adb logcat"
+              echo "ERROR: fifth SPLAX_MOBILE_FRAME_OK not observed in adb logcat"
               exit 1
             fi
             grep -q 'SPLAX_MOBILE_READY' dist/smoke/android_logcat.txt
