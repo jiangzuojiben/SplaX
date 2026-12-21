@@ -27,7 +27,7 @@ cargo run --release -p xtask -- dist-engine --out-dir dist/engine
 cargo run --release -p xtask -- dist-engine --skip-web --out-dir dist/engine
 
 # Verify SHA-256 digests of every staged export template
-cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.7.6/templates
+cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.7.7/templates
 ```
 
 ### Cargo Release Profiles (`Cargo.toml`)
