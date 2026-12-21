@@ -63,6 +63,8 @@
   "component.environment_field": "Environment Field",
   "component.force_field": "Force Field",
   "component.geo_form": "Geological Form",
+  "component.hlod_member": "HLOD Member",
+  "component.lod_group": "LOD Group",
   "component.material": "PBR / Pixel Material",
   "component.material_palette": "Material Palette (Per-Splat Slots)",
   "component.mpm_body": "MPM Physics Body",

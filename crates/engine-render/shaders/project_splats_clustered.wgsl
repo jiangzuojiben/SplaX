@@ -51,8 +51,9 @@ struct SplatClusterGpu {
     instance_idx: u32,
     first_splat: u32,
     count_opacity_flags: u32,
-    sphere_radius: f32,
+    lod_error_packed: u32,
     lod_budget: f32,
+    parent_sphere: vec4<f32>,
 };
 
 struct DrawIndirectArgs {
@@ -151,20 +152,42 @@ fn project_cluster_splat(
         let is_boundary_ordered = ((cluster.count_opacity_flags >> 17u) & 16u) != 0u;
         let rank = select(reverseBits(lid) >> 24u, lid, is_boundary_ordered);
         if (f32(rank) >= lod_k) {
-            projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
             return 0u;
         }
         let fade = clamp(lod_k - f32(rank), 0.0, 1.0);
         lod_scale_boost = clamp(sqrt(f32(count) / max(lod_k, 1.0)), 1.0, 2.5) * smoothstep(0.0, 1.0, fade);
         if (lod_scale_boost < 0.05) {
-            projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
             return 0u;
+        }
+    }
+
+    // Phase 2/3 Entity LOD & HLOD Cross-Fade / Scale-Fade (packed into `vis_clusters.parent_sphere`).
+    if (cluster.parent_sphere.w > 0.5) {
+        let fade_a = clamp(cluster.parent_sphere.x, 0.0, 1.0);
+        let fade_mode = u32(cluster.parent_sphere.y + 0.5);
+        let fade_sign = u32(cluster.parent_sphere.z + 0.5);
+        if (fade_mode == 2u) {
+            lod_scale_boost = lod_scale_boost * fade_a;
+            if (lod_scale_boost < 0.05) {
+                projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+                return 0u;
+            }
+        } else if (fade_mode == 1u) {
+            let h = fract(f32(((idx * 1664525u + 1013904223u) >> 8u) & 0xFFFFu) * (1.0 / 65536.0));
+            let keep_fade = select(h < fade_a, h >= (1.0 - fade_a), fade_sign != 0u);
+            if (!keep_fade) {
+                projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+                return 0u;
+            }
+            lod_scale_boost = lod_scale_boost * mix(1.0, 1.15, 1.0 - fade_a);
         }
     }
 
     let inst_flags = inst.entity_id_flags.z;
     if ((inst_flags & 1u) == 0u) {
-        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return 0u;
     }
 
@@ -207,7 +230,7 @@ fn project_cluster_splat(
         opacity = clamp(mat.base_color_opacity.w, 0.0, 1.0);
     }
     if (!(opacity > 0.001)) {
-        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return 0u;
     }
 
@@ -253,19 +276,19 @@ fn project_cluster_splat(
     let near = cam.params.y;
     let far = cam.params.z;
     if (!(depth > near && depth < far)) {
-        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return 0u;
     }
 
     let clip = cam.proj * view_pos;
     if (abs(clip.w) < 1e-6) {
-        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return 0u;
     }
     let ndc = clip.xyz / clip.w;
     let ndc_lim = select(1.35, 1.85, is_vol_media);
     if (ndc.x < -ndc_lim || ndc.x > ndc_lim || ndc.y < -ndc_lim || ndc.y > ndc_lim || ndc.z < 0.0 || ndc.z > 1.0) {
-        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return 0u;
     }
 
@@ -337,7 +360,7 @@ fn project_cluster_splat(
         let eff_peak = raw_opacity * peak_cov;
         let cull_min = select(0.10, 0.025, bayer_alpha);
         if (eff_peak < cull_min) {
-            projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
             return 0u;
         }
         let eig_theta = 0.5 * atan2(2.0 * b, a0 - c0);
@@ -364,14 +387,14 @@ fn project_cluster_splat(
         let c = c0 + lowpass_var;
         let det = a * c - b * b;
         if (det <= 1e-6) {
-            projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
             return 0u;
         }
         if (!is_vol_media && !bayer_alpha) {
             let mip_comp = sqrt(clamp(det_raw / max(det, 1e-6), 0.05, 1.0));
             opacity = opacity * mip_comp;
             if (opacity < 0.14) {
-                projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+                projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
                 return 0u;
             }
         }
@@ -415,7 +438,7 @@ fn project_cluster_splat(
 
     if (center_px.x + radius_px < 0.0 || center_px.x - radius_px > vw ||
         center_px.y + radius_px < 0.0 || center_px.y - radius_px > vh) {
-        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return 0u;
     }
 
@@ -481,7 +504,7 @@ fn project_cluster_splat(
         let palette_mode = unpack_material_palette_mode(mat) & 0x3u;
         let outline_flags = ((outline_group_u & 0x7FFFu) | (palette_mode << 16u) | (pixel_override << 18u) | PROJ_FLAG_VOLUMETRIC_MEDIA);
 
-        projected[idx] = ProjectedSplat(
+        projected[slot] = ProjectedSplat(
             vec4<f32>(center_px.x, center_px.y, depth, radius_px),
             vec4<f32>(p00, p01, p02, opacity),
             vec4<f32>(r, g, b_col, temp_norm),
@@ -491,7 +514,7 @@ fn project_cluster_splat(
         );
 
         sort_keys[slot] = encode_back_to_front_depth_key(depth, true);
-        sort_vals[slot] = idx;
+        sort_vals[slot] = slot;
         return 3u;
     }
 
@@ -509,19 +532,28 @@ fn project_cluster_splat(
     let has_splat_anim = ((style.counts_debug.w & 1u) != 0u) && (anim_mode != 0u) && (anim_mode < 64u);
     let anim_flag = select(0u, PROJ_FLAG_HAS_SPLAT_ANIM, has_splat_anim);
     let world_live_flag = select(0u, PROJ_FLAG_WORLD_LIVE, is_world_live);
+    // Pack LOD/HLOD diagnostics into free top byte [24..32] of `outline_flags`:
+    //   bits 24..26 = lod_level (0..=7), bit 27 = prefix_sparse, bits 28..30 = hlod_tier (0..=7).
+    let lod_lvl_u = (cluster.count_opacity_flags >> 26u) & 7u;
+    let hlod_tier_u = (cluster.count_opacity_flags >> 29u) & 7u;
+    let prefix_sparse_u = select(0u, 1u, lod_k < f32(count) * 0.85);
+    let lod_dbg_byte = (lod_lvl_u | (prefix_sparse_u << 3u) | (hlod_tier_u << 4u)) << 24u;
     let outline_flags = (outline_group_u & 0x7FFFu)
         | (palette_mode << 16u)
         | (pixel_override << 18u)
         | tint_flag
         | analytic_flag
         | anim_flag
-        | world_live_flag;
+        | world_live_flag
+        | lod_dbg_byte;
 
     let crisp_nrm_bit = select(0u, 0x40000000u, (inst_flags & 64u) != 0u);
-    projected[idx] = ProjectedSplat(
+    // Pack physical source splat index `idx` into `color_ramp.w` (`ramp_u` is already in `pbr_packed[28..32]`),
+    // enabling zero-overhead GPU geometry instancing where multiple instances share `raw_splats[idx]`!
+    projected[slot] = ProjectedSplat(
         vec4<f32>(center_px.x, center_px.y, depth, radius_px),
         vec4<f32>(conic.x, conic.y, conic.z, opacity),
-        vec4<f32>(r, g, b_col, f32(ramp_u)),
+        vec4<f32>(r, g, b_col, bitcast<f32>(idx)),
         vec4<f32>(normal.x, normal.y, normal.z, bitcast<f32>(packed_raster_meta)),
         inv_axes,
         vec4<u32>((inst_idx + 1u) | crisp_nrm_bit, mat_id, pbr_packed, outline_flags)
@@ -531,11 +563,11 @@ fn project_cluster_splat(
     let is_opaque_earlyz = earlyz_enabled && (bayer_alpha || raw_opacity >= 0.90);
     if (is_opaque_earlyz) {
         sort_keys[slot] = 0xFFFFFFFEu;
-        sort_vals[slot] = idx;
+        sort_vals[slot] = slot;
         return 1u;
     } else {
         sort_keys[slot] = encode_back_to_front_depth_key(depth, false);
-        sort_vals[slot] = idx;
+        sort_vals[slot] = slot;
         return 2u;
     }
 }
@@ -550,9 +582,11 @@ fn cs_project_clusters(
     let c_slot = base_cluster + wg_id.x;
     let lid = lid_v.x;
     let slot = c_slot * 256u + lid;
-
-    sort_keys[slot] = 0xFFFFFFFFu;
-    sort_vals[slot] = 0u;
+    let slot_in_bounds = slot < arrayLength(&projected) && slot < arrayLength(&sort_keys);
+    if (slot_in_bounds) {
+        sort_keys[slot] = 0xFFFFFFFFu;
+        sort_vals[slot] = 0u;
+    }
 
     // Uniformly hoist cluster metadata, owning instance, normal cofactor matrix & `w_rot * a_mat`
     // ONCE per 256-splat workgroup, and initialize workgroup-local atomic counters.
@@ -603,7 +637,7 @@ fn cs_project_clusters(
     let count = cluster.count_opacity_flags & 0x1FFu;
     let idx = cluster.first_splat + lid;
     var kind = 0u;
-    if (lid < count && idx < style.counts_debug.x) {
+    if (slot_in_bounds && lid < count && idx < style.counts_debug.x) {
         kind = project_cluster_splat(
             idx,
             slot,
@@ -615,6 +649,8 @@ fn cs_project_clusters(
             wg_m_va,
             wg_m_va_t,
         );
+    } else if (slot_in_bounds) {
+        projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
     if (kind == 1u) {

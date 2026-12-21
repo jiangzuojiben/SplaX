@@ -75,6 +75,14 @@ pub struct ChunkLodNode {
     pub splat_count: u16,
     /// Number of leading high-importance boundary/silhouette splats in this chunk.
     pub boundary_count: u16,
+    /// Monotonic local-space geometric+radiometric approximation error relative to LOD 0 leaves
+    /// (`0.0` for LOD 0 leaves; strictly `parent.self_error > max(child.self_error)`).
+    pub self_error: f32,
+    /// Parent chunk's `self_error` (`f32::INFINITY` for coarsest root chunks).
+    pub parent_error: f32,
+    /// Parent chunk's conservative bounding sphere `[cx, cy, cz, radius]` for crack-free GPU Tree Cut
+    /// (equals own sphere for coarsest root chunks).
+    pub parent_sphere: [f32; 4],
 }
 
 /// Complete coarse-to-fine Chunk LOD tree ready for `SPXG v2` serialization or progressive GPU upload.
@@ -693,20 +701,23 @@ pub fn moment_match_merge_with_pbr(
     )
 }
 
-/// Coarsen a group of up to `fanout` boundary-ordered child chunks into a single `<= 256`-splat
+/// Coarsen a group of up to `fanout` boundary-ordered child chunks into a single `<= target_splats`
 /// parent chunk, preserving outer silhouette/boundary splats verbatim and moment-matching interior splats.
+/// Returns `(splats, pbr_packed, scores, boundary_count, merge_error)`.
 fn coarsen_child_chunks(
     children: &[(&[SplatGpu], &[u32], &[f32])],
     preserve_ratio: f32,
     has_pbr: bool,
     oct12_normals: bool,
     toksvig_strength: f32,
-) -> (Vec<SplatGpu>, Vec<u32>, Vec<f32>, u16) {
+    target_splats: usize,
+) -> (Vec<SplatGpu>, Vec<u32>, Vec<f32>, u16, f32) {
     let total_in: usize = children.iter().map(|(s, _, _)| s.len()).sum();
     if total_in == 0 {
-        return (Vec::new(), Vec::new(), Vec::new(), 0);
+        return (Vec::new(), Vec::new(), Vec::new(), 0, 0.0);
     }
-    if total_in <= CHUNK_LOD_SIZE {
+    let target_len = target_splats.clamp(32, CHUNK_LOD_SIZE);
+    if total_in <= target_len {
         let mut combined = Vec::with_capacity(total_in);
         let mut combined_pbr = Vec::with_capacity(if has_pbr { total_in } else { 0 });
         for &(s, pbr, _) in children {
@@ -722,12 +733,12 @@ fn coarsen_child_chunks(
             if has_pbr { Some(combined_pbr.as_mut_slice()) } else { None },
             oct12_normals,
         );
-        return (combined, combined_pbr, scores, bcnt);
+        return (combined, combined_pbr, scores, bcnt, 1e-4);
     }
 
-    let target_len = CHUNK_LOD_SIZE;
+    let min_side = 8usize.min(target_len / 2);
     let preserve_budget = ((target_len as f32) * preserve_ratio.clamp(0.15, 0.70)).round() as usize;
-    let preserve_budget = preserve_budget.clamp(16, target_len - 16);
+    let preserve_budget = preserve_budget.clamp(min_side, target_len.saturating_sub(min_side));
     let merge_budget = target_len - preserve_budget;
 
     // Gather all child splats with their local boundary importance score.
@@ -794,23 +805,66 @@ fn coarsen_child_chunks(
         };
 
         let n_int = interior.len();
+        let mut merge_errors = Vec::with_capacity(merge_budget);
         for b in 0..merge_budget {
             let start = (b * n_int) / merge_budget;
             let end = ((b + 1) * n_int) / merge_budget;
             if start < end {
+                let slice_in = &sorted_splats[start..end];
                 let pbr_slice = if has_pbr { Some(&sorted_pbr[start..end]) } else { None };
                 let (m_splat, m_pbr) = moment_match_merge_with_pbr(
-                    &sorted_splats[start..end],
+                    slice_in,
                     pbr_slice,
                     oct12_normals,
                     toksvig_strength,
                 );
+                // Measure spatial + radiometric approximation error of this merged representative.
+                let m_pos = m_splat.position();
+                let (m_rgb, _) = unpack_rgb_ramp(m_splat.cov0_color[3]);
+                let m_tr = (m_splat.cov0_color[0] + m_splat.cov1_kind[0] + m_splat.cov1_kind[2]).max(0.0);
+                let mut avg_tr = 0.0f32;
+                let mut max_disp = 0.0f32;
+                let mut max_col_d = 0.0f32;
+                for s in slice_in {
+                    let tr = (s.cov0_color[0] + s.cov1_kind[0] + s.cov1_kind[2]).max(0.0);
+                    avg_tr += tr;
+                    let dp = (s.position() - m_pos).length();
+                    if dp.is_finite() {
+                        max_disp = max_disp.max(dp);
+                    }
+                    let (rgb, _) = unpack_rgb_ramp(s.cov0_color[3]);
+                    let dr = (rgb[0] as f32 - m_rgb[0] as f32) / 255.0;
+                    let dg = (rgb[1] as f32 - m_rgb[1] as f32) / 255.0;
+                    let db = (rgb[2] as f32 - m_rgb[2] as f32) / 255.0;
+                    max_col_d = max_col_d.max((dr * dr + dg * dg + db * db).sqrt());
+                }
+                avg_tr /= slice_in.len().max(1) as f32;
+                let var_growth = (m_tr - avg_tr).max(0.0).sqrt();
+                let geom_err = max_disp.max(var_growth);
+                let rad_err = 0.25 * max_col_d * m_tr.sqrt().max(geom_err);
+                merge_errors.push(geom_err + rad_err);
                 out.push(m_splat);
                 if has_pbr {
                     out_pbr.push(m_pbr);
                 }
             }
         }
+        let merge_err = if merge_errors.is_empty() {
+            1e-4
+        } else {
+            merge_errors.sort_unstable_by(|a, b| a.total_cmp(b));
+            // 90th percentile guards against single outlier splats while remaining conservative.
+            let idx = ((merge_errors.len() * 9) / 10).min(merge_errors.len() - 1);
+            merge_errors[idx].max(1e-4)
+        };
+        let mut dummy_idx = Vec::new();
+        let (scores, bcnt) = sort_chunk_by_boundary_importance_indexed(
+            &mut out,
+            &mut dummy_idx,
+            if has_pbr { Some(out_pbr.as_mut_slice()) } else { None },
+            oct12_normals,
+        );
+        return (out, out_pbr, scores, bcnt, merge_err);
     }
 
     let mut dummy_idx = Vec::new();
@@ -820,7 +874,7 @@ fn coarsen_child_chunks(
         if has_pbr { Some(out_pbr.as_mut_slice()) } else { None },
         oct12_normals,
     );
-    (out, out_pbr, scores, bcnt)
+    (out, out_pbr, scores, bcnt, 1e-4)
 }
 
 #[derive(Clone)]
@@ -832,6 +886,7 @@ struct TempChunk {
     aabb_min: [f32; 3],
     aabb_max: [f32; 3],
     boundary_count: u16,
+    self_error: f32,
     /// Indices in the immediately finer level (`level - 1`) that are children of this chunk.
     child_start_in_finer: usize,
     child_count: usize,
@@ -921,11 +976,20 @@ pub fn build_boundary_aware_chunk_lod_with_pbr(
     levels.push(leaf_chunks);
 
     if leaf_chunk_count >= config.min_chunks_for_hierarchy {
+        let desired_root_splats =
+            ((leaf_splat_count as f32) * config.target_coarse_ratio.clamp(0.01, 0.50)).ceil()
+                as usize;
         for _lvl in 0..config.max_levels {
             let prev = levels.last().unwrap();
             if prev.len() <= target_coarse_chunks || prev.len() <= 1 {
                 break;
             }
+            let next_parent_count = prev.len().div_ceil(fanout);
+            let target_parent_splats = if next_parent_count == 1 {
+                desired_root_splats.clamp(32, CHUNK_LOD_SIZE)
+            } else {
+                CHUNK_LOD_SIZE
+            };
             let next_level = coarsen_level_parallel(
                 prev,
                 fanout,
@@ -933,6 +997,7 @@ pub fn build_boundary_aware_chunk_lod_with_pbr(
                 has_pbr,
                 config.oct12_normals,
                 config.toksvig_strength,
+                target_parent_splats,
             );
             if next_level.is_empty() || next_level.len() >= prev.len() {
                 break;
@@ -1006,7 +1071,24 @@ pub fn build_boundary_aware_chunk_lod_with_pbr(
                 splat_offset,
                 splat_count: tc.splats.len() as u16,
                 boundary_count: tc.boundary_count,
+                self_error: tc.self_error,
+                parent_error: f32::INFINITY,
+                parent_sphere: aabb_to_sphere(tc.aabb_min, tc.aabb_max),
             });
+        }
+    }
+
+    // Stamp exact parent_error & parent_sphere for crack-free GPU Cluster-Tree Cut.
+    let parent_meta: Vec<(f32, [f32; 4])> = flat_chunks
+        .iter()
+        .map(|c| (c.self_error, aabb_to_sphere(c.aabb_min, c.aabb_max)))
+        .collect();
+    for node in &mut flat_chunks {
+        if node.parent_chunk != u32::MAX {
+            if let Some(&(p_err, p_sph)) = parent_meta.get(node.parent_chunk as usize) {
+                node.parent_error = p_err;
+                node.parent_sphere = p_sph;
+            }
         }
     }
 
@@ -1063,9 +1145,56 @@ fn process_leaf_chunk(
         aabb_min,
         aabb_max,
         boundary_count,
+        self_error: 0.0,
         child_start_in_finer: 0,
         child_count: 0,
     }
+}
+
+#[inline]
+pub fn aabb_to_sphere(aabb_min: [f32; 3], aabb_max: [f32; 3]) -> [f32; 4] {
+    let cx = 0.5 * (aabb_min[0] + aabb_max[0]);
+    let cy = 0.5 * (aabb_min[1] + aabb_max[1]);
+    let cz = 0.5 * (aabb_min[2] + aabb_max[2]);
+    let dx = (0.5 * (aabb_max[0] - aabb_min[0])).max(0.0);
+    let dy = (0.5 * (aabb_max[1] - aabb_min[1])).max(0.0);
+    let dz = (0.5 * (aabb_max[2] - aabb_min[2])).max(0.0);
+    let r = (dx * dx + dy * dy + dz * dz).sqrt();
+    [cx, cy, cz, r]
+}
+
+/// Pure-Rust reference evaluator for GPU lock-free Cluster-Tree Cut (`evaluate_tree_cut_reference`).
+/// Selects node `i` iff `projected_error(parent) > err_thresh_px && projected_error(self) <= err_thresh_px`
+/// (with LOD 0 leaves having `self_error == 0.0` and coarsest roots having `parent_error == INFINITY`).
+/// Guarantees every leaf is covered by **exactly one** selected node (zero holes, zero double-draw).
+pub fn evaluate_tree_cut_reference(
+    tree: &ChunkLodTree,
+    cam_pos: Vec3,
+    focal_max: f32,
+    near: f32,
+    err_thresh_px: f32,
+) -> Vec<usize> {
+    let project_err = |sphere: [f32; 4], world_err: f32| -> f32 {
+        if !world_err.is_finite() {
+            return f32::INFINITY;
+        }
+        if world_err <= 0.0 {
+            return 0.0;
+        }
+        let center = Vec3::new(sphere[0], sphere[1], sphere[2]);
+        let d_min = ((center - cam_pos).length() - sphere[3]).max(near.max(1e-4));
+        world_err * focal_max / d_min
+    };
+    let mut selected = Vec::new();
+    for (idx, node) in tree.chunks.iter().enumerate() {
+        let own_sph = aabb_to_sphere(node.aabb_min, node.aabb_max);
+        let self_px = project_err(own_sph, node.self_error);
+        let parent_px = project_err(node.parent_sphere, node.parent_error);
+        if parent_px > err_thresh_px && self_px <= err_thresh_px {
+            selected.push(idx);
+        }
+    }
+    selected
 }
 
 fn build_leaf_chunks_parallel(
@@ -1112,26 +1241,32 @@ fn build_parent_chunk(
     has_pbr: bool,
     oct12_normals: bool,
     toksvig_strength: f32,
+    target_parent_splats: usize,
 ) -> TempChunk {
     let mut child_refs: Vec<(&[SplatGpu], &[u32], &[f32])> = Vec::with_capacity(count);
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
+    let mut max_child_err = 0.0f32;
     for tc in &prev[start..start + count] {
         child_refs.push((tc.splats.as_slice(), tc.pbr_packed.as_slice(), tc.scores.as_slice()));
         let (u_min, u_max) = union_aabb(bmin, bmax, tc.aabb_min, tc.aabb_max);
         bmin = u_min;
         bmax = u_max;
+        max_child_err = max_child_err.max(tc.self_error);
     }
-    let (splats, pbr_packed, scores, boundary_count) = coarsen_child_chunks(
+    let (splats, pbr_packed, scores, boundary_count, merge_err) = coarsen_child_chunks(
         &child_refs,
         preserve_ratio,
         has_pbr,
         oct12_normals,
         toksvig_strength,
+        target_parent_splats,
     );
     let (p_min, p_max) = compute_chunk_aabb_3sigma(&splats);
     // Parent AABB strictly encloses both its own 3-sigma splats AND all child AABBs!
     let (aabb_min, aabb_max) = union_aabb(bmin, bmax, p_min, p_max);
+    // Enforce strict parent > max(child) monotonicity so GPU Tree Cut is always a valid partition.
+    let self_error = (max_child_err * 1.15 + 1e-4).max(merge_err).max(1e-4);
     TempChunk {
         splats,
         pbr_packed,
@@ -1140,6 +1275,7 @@ fn build_parent_chunk(
         aabb_min,
         aabb_max,
         boundary_count,
+        self_error,
         child_start_in_finer: start,
         child_count: count,
     }
@@ -1152,6 +1288,7 @@ fn coarsen_level_parallel(
     has_pbr: bool,
     oct12_normals: bool,
     toksvig_strength: f32,
+    target_parent_splats: usize,
 ) -> Vec<TempChunk> {
     let parent_count = prev.len().div_ceil(fanout);
     #[cfg(not(target_arch = "wasm32"))]
@@ -1181,6 +1318,7 @@ fn coarsen_level_parallel(
                                 has_pbr,
                                 oct12_normals,
                                 toksvig_strength,
+                                target_parent_splats,
                             ));
                         }
                     });
@@ -1201,6 +1339,7 @@ fn coarsen_level_parallel(
                 has_pbr,
                 oct12_normals,
                 toksvig_strength,
+                target_parent_splats,
             )
         })
         .collect()
@@ -1421,5 +1560,103 @@ mod tests {
         assert_eq!(odd_r[0], (0, 256));
         assert_eq!(odd_r[1], (256, 512));
         assert_eq!(odd_r[2], (512, 513));
+    }
+
+    #[test]
+    fn small_asset_coarse_root_scales_proportionally_without_256_bloat() {
+        for &n in &[1024usize, 2048usize] {
+            let mut splats = Vec::with_capacity(n);
+            for i in 0..n {
+                let x = ((i % 16) as f32) * 0.25;
+                let y = (((i / 16) % 16) as f32) * 0.25;
+                let z = ((i / 256) as f32) * 0.25;
+                splats.push(make_splat(Vec3::new(x, y, z), Vec3::Y, [180, 140, 120], 0.12, 0.92));
+            }
+            let tree = build_boundary_aware_chunk_lod(&splats, ChunkLodConfig::default());
+            assert_eq!(tree.leaf_splat_count, n as u32);
+            assert_eq!(tree.coarse_chunk_count, 1);
+            let ratio = tree.coarse_splat_count as f32 / tree.leaf_splat_count as f32;
+            assert!(
+                ratio <= 0.08,
+                "small asset ({n} splats) coarse root should be <=8% of leaves (got {} = {:.1}%)",
+                tree.coarse_splat_count,
+                ratio * 100.0
+            );
+            assert!(tree.coarse_splat_count >= 32);
+        }
+    }
+
+    #[test]
+    fn tree_cut_is_strictly_monotonic_and_crack_free_partition() {
+        let mut splats = Vec::with_capacity(8192);
+        for i in 0..8192u32 {
+            let x = (i % 32) as f32 * 0.5;
+            let y = ((i / 32) % 16) as f32 * 0.5;
+            let z = (i / 512) as f32 * 0.5;
+            splats.push(make_splat(Vec3::new(x, y, z), Vec3::Y, [180, 190, 210], 0.15, 0.92));
+        }
+        let tree = build_boundary_aware_chunk_lod(&splats, ChunkLodConfig::default());
+        assert_eq!(tree.max_lod, 2);
+
+        // 1. Strict monotonic parent > child error invariant
+        for (idx, node) in tree.chunks.iter().enumerate() {
+            if node.lod_level == 0 {
+                assert_eq!(node.self_error, 0.0);
+            } else {
+                assert!(node.self_error > 0.0 && node.self_error.is_finite());
+                for c in 0..node.child_count as usize {
+                    let child = &tree.chunks[node.first_child as usize + c];
+                    assert!(
+                        node.self_error > child.self_error,
+                        "parent {idx} error {} must be > child error {}",
+                        node.self_error,
+                        child.self_error
+                    );
+                    assert_eq!(child.parent_error, node.self_error);
+                }
+            }
+            if node.parent_chunk == u32::MAX {
+                assert!(node.parent_error.is_infinite());
+            }
+        }
+
+        // 2. Across wide distances & thresholds, every LOD 0 leaf must be covered EXACTLY ONCE!
+        let leaf_start = tree.leaf_chunk_start as usize;
+        let leaf_end = leaf_start + tree.leaf_chunk_count as usize;
+        for &dist in &[2.0f32, 12.0, 45.0, 120.0, 400.0, 2000.0] {
+            let cam = Vec3::new(8.0, 4.0, 4.0 + dist);
+            for &thresh in &[0.5f32, 1.5, 4.0, 16.0] {
+                let cut = evaluate_tree_cut_reference(&tree, cam, 900.0, 0.1, thresh);
+                assert!(!cut.is_empty());
+                let mut leaf_hits = vec![0u32; tree.leaf_chunk_count as usize];
+                for &sel in &cut {
+                    let mut stack = vec![sel];
+                    while let Some(n) = stack.pop() {
+                        let node = &tree.chunks[n];
+                        if node.lod_level == 0 {
+                            leaf_hits[n - leaf_start] += 1;
+                        } else {
+                            for c in 0..node.child_count as usize {
+                                stack.push(node.first_child as usize + c);
+                            }
+                        }
+                    }
+                }
+                for (li, &hits) in leaf_hits.iter().enumerate() {
+                    assert_eq!(
+                        hits, 1,
+                        "leaf {} hit {hits} times at dist={dist}, thresh={thresh} (must be 1: zero holes, zero double-draw)",
+                        leaf_start + li
+                    );
+                }
+                let _ = leaf_end;
+            }
+        }
+        // Far distance should select coarse root (fewer clusters than leaves)
+        let far_cut = evaluate_tree_cut_reference(&tree, Vec3::new(8.0, 4.0, 5000.0), 900.0, 0.1, 1.5);
+        assert_eq!(far_cut.len(), tree.coarse_chunk_count as usize);
+        // Very close distance should refine to leaves
+        let near_cut = evaluate_tree_cut_reference(&tree, Vec3::new(8.0, 4.0, 4.0), 900.0, 0.1, 1.5);
+        assert_eq!(near_cut.len(), tree.leaf_chunk_count as usize);
     }
 }

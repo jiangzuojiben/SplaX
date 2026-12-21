@@ -27,9 +27,11 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::mpsc;
+use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 use web_time::Instant;
 
 pub const SPXG_MAGIC: [u8; 4] = *b"SPXG";
@@ -45,7 +47,21 @@ pub const SPXG_V2_FLAG_HAS_GSTEX: u32 = 1 << 7;
 /// Option 2B Phase 1: LOD 0 leaf chunks were packed via longest-axis median KD-split (<= 256 splats/leaf).
 /// Legacy `.spxg2` files without this bit trigger automatic lightweight load/stream-time KD-split!
 pub const SPXG_V2_FLAG_KD_SPLIT: u32 = 1 << 8;
+/// Phase 1 GPU Cluster-Tree Cut: trailing LZ4-compressed `SpxgV2ChunkLodError[total_chunks]` sideband
+/// storing monotonic `(self_error, parent_error, parent_sphere)` for every chunk node.
+pub const SPXG_V2_FLAG_HAS_LOD_ERROR: u32 = 1 << 9;
 pub const SPXG_V2_CHUNKS_PER_PAGE: usize = 16;
+
+/// 24-byte per-chunk monotonic LOD error & parent sphere sideband entry for GPU Cluster-Tree Cut.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct SpxgV2ChunkLodError {
+    pub self_error: f32,
+    pub parent_error: f32,
+    pub parent_sphere: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<SpxgV2ChunkLodError>() == 24);
 
 const MAX_SPXG_V2_MATERIALS: usize = 4096;
 const MAX_SPXG_V2_CHUNKS: usize = 262_144;
@@ -408,6 +424,7 @@ pub fn encode_spxg_v2_from_tree_with_gstex(
     let mut skin_comp: Vec<u8> = Vec::new();
     let mut pbr_comp: Vec<u8> = Vec::new();
     let mut gstex_blob: Vec<u8> = Vec::new();
+    let mut lod_err_comp: Vec<u8> = Vec::new();
     let leaf_n = tree.leaf_splat_count as usize;
     let has_leaf_perm = tree.leaf_source_indices.len() == leaf_n;
 
@@ -479,6 +496,20 @@ pub fn encode_spxg_v2_from_tree_with_gstex(
         }
     }
 
+    if !tree.chunks.is_empty() {
+        let lod_errs: Vec<SpxgV2ChunkLodError> = tree
+            .chunks
+            .iter()
+            .map(|c| SpxgV2ChunkLodError {
+                self_error: c.self_error,
+                parent_error: c.parent_error,
+                parent_sphere: c.parent_sphere,
+            })
+            .collect();
+        lod_err_comp = lz4_flex::block::compress_prepend_size(bytemuck::cast_slice(&lod_errs));
+        flags |= SPXG_V2_FLAG_HAS_LOD_ERROR;
+    }
+
     let header = SpxgV2Header {
         magic: SPXG_MAGIC,
         version: SPXG_VERSION_2,
@@ -505,7 +536,8 @@ pub fn encode_spxg_v2_from_tree_with_gstex(
     let sideband_bytes = (if !sh_comp.is_empty() { 4 + sh_comp.len() } else { 0 })
         + (if !skin_comp.is_empty() { 4 + skin_comp.len() } else { 0 })
         + (if !pbr_comp.is_empty() { 4 + pbr_comp.len() } else { 0 })
-        + (if !gstex_blob.is_empty() { 4 + gstex_blob.len() } else { 0 });
+        + (if !gstex_blob.is_empty() { 4 + gstex_blob.len() } else { 0 })
+        + (if !lod_err_comp.is_empty() { 4 + lod_err_comp.len() } else { 0 });
     let total_file_bytes = cur_offset as usize + sideband_bytes;
     let mut out = Vec::with_capacity(total_file_bytes);
     out.extend_from_slice(bytemuck::bytes_of(&header));
@@ -532,6 +564,10 @@ pub fn encode_spxg_v2_from_tree_with_gstex(
     if !gstex_blob.is_empty() {
         out.extend_from_slice(&(gstex_blob.len() as u32).to_le_bytes());
         out.extend_from_slice(&gstex_blob);
+    }
+    if !lod_err_comp.is_empty() {
+        out.extend_from_slice(&(lod_err_comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&lod_err_comp);
     }
 
     let stats = SpxgV2WriteStats {
@@ -1035,14 +1071,68 @@ fn decode_spxg_v2_gstex_blob(blob: &[u8]) -> Option<SplatGstexData> {
     })
 }
 
+/// Derive conservative monotonic `SpxgV2ChunkLodError` entries for legacy `.spxg2` archives
+/// that predate `SPXG_V2_FLAG_HAS_LOD_ERROR` or leaf-only rewritten archives.
+pub fn derive_fallback_chunk_lod_errors(meta: &SpxgV2Metadata) -> Vec<SpxgV2ChunkLodError> {
+    let n = meta.chunks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut self_errs = vec![0.0f32; n];
+    // Chunks are stored coarse-to-fine; iterate reverse (fine-to-coarse) so children precede parents.
+    for i in (0..n).rev() {
+        let ce = &meta.chunks[i];
+        let lvl = ce.lod_level();
+        if lvl == 0 {
+            self_errs[i] = 0.0;
+        } else {
+            let (_, r) = ce.bounds_sphere();
+            let mut max_child = 0.0f32;
+            let fc = ce.first_child as usize;
+            let cc = ce.child_count() as usize;
+            if ce.first_child != u32::MAX && fc + cc <= n {
+                for &ch_e in &self_errs[fc..fc + cc] {
+                    max_child = max_child.max(ch_e);
+                }
+            }
+            let est = (r * 0.04 * (1u32 << (lvl.min(6) - 1)) as f32).max(1e-4);
+            self_errs[i] = (max_child * 1.15 + 1e-4).max(est);
+        }
+    }
+    let spheres: Vec<[f32; 4]> = meta
+        .chunks
+        .iter()
+        .map(|ce| {
+            let (c, r) = ce.bounds_sphere();
+            [c[0], c[1], c[2], r]
+        })
+        .collect();
+    let mut out = Vec::with_capacity(n);
+    for (i, ce) in meta.chunks.iter().enumerate() {
+        let (p_err, p_sph) = if ce.parent_chunk != u32::MAX && (ce.parent_chunk as usize) < n {
+            let pi = ce.parent_chunk as usize;
+            (self_errs[pi], spheres[pi])
+        } else {
+            (f32::INFINITY, spheres[i])
+        };
+        out.push(SpxgV2ChunkLodError {
+            self_error: self_errs[i],
+            parent_error: p_err,
+            parent_sphere: p_sph,
+        });
+    }
+    out
+}
+
 fn read_spxg_v2_pbr_and_gstex_from_file(
     file: &mut std::fs::File,
     meta: &SpxgV2Metadata,
-) -> (Vec<u32>, SplatGstexData) {
+) -> (Vec<u32>, SplatGstexData, Vec<SpxgV2ChunkLodError>) {
     let want_pbr = (meta.header.flags & SPXG_V2_FLAG_HAS_PBR_SIDEBAND) != 0;
     let want_gx = (meta.header.flags & SPXG_V2_FLAG_HAS_GSTEX) != 0;
-    if (!want_pbr && !want_gx) || meta.pages.is_empty() {
-        return (Vec::new(), SplatGstexData::default());
+    let want_lod_err = (meta.header.flags & SPXG_V2_FLAG_HAS_LOD_ERROR) != 0;
+    if (!want_pbr && !want_gx && !want_lod_err) || meta.pages.is_empty() {
+        return (Vec::new(), SplatGstexData::default(), derive_fallback_chunk_lod_errors(meta));
     }
     let last_p = &meta.pages[meta.pages.len() - 1];
     let mut off = last_p.file_offset() + last_p.compressed_len as u64;
@@ -1060,22 +1150,22 @@ fn read_spxg_v2_pbr_and_gstex_from_file(
     };
     if (meta.header.flags & SPXG_V2_FLAG_HAS_SH) != 0 && meta.header.sh_degree > 0 {
         if !skip_blob(file, &mut off) {
-            return (Vec::new(), SplatGstexData::default());
+            return (Vec::new(), SplatGstexData::default(), derive_fallback_chunk_lod_errors(meta));
         }
     }
     if (meta.header.flags & SPXG_V2_FLAG_HAS_SKIN) != 0 {
         if !skip_blob(file, &mut off) {
-            return (Vec::new(), SplatGstexData::default());
+            return (Vec::new(), SplatGstexData::default(), derive_fallback_chunk_lod_errors(meta));
         }
     }
     let mut pbr_out = Vec::new();
     if want_pbr {
         if file.seek(SeekFrom::Start(off)).is_err() {
-            return (pbr_out, SplatGstexData::default());
+            return (pbr_out, SplatGstexData::default(), derive_fallback_chunk_lod_errors(meta));
         }
         let mut len_b = [0u8; 4];
         if file.read_exact(&mut len_b).is_err() {
-            return (pbr_out, SplatGstexData::default());
+            return (pbr_out, SplatGstexData::default(), derive_fallback_chunk_lod_errors(meta));
         }
         let comp_len = u32::from_le_bytes(len_b) as usize;
         off += 4 + comp_len as u64;
@@ -1099,6 +1189,7 @@ fn read_spxg_v2_pbr_and_gstex_from_file(
             let mut len_b = [0u8; 4];
             if file.read_exact(&mut len_b).is_ok() {
                 let blob_len = u32::from_le_bytes(len_b) as usize;
+                off += 4 + blob_len as u64;
                 if blob_len > 0 && blob_len <= 512 * 1024 * 1024 {
                     let mut blob = vec![0u8; blob_len];
                     if file.read_exact(&mut blob).is_ok() {
@@ -1112,30 +1203,53 @@ fn read_spxg_v2_pbr_and_gstex_from_file(
             }
         }
     }
-    (pbr_out, gx_out)
+    let mut lod_errs = Vec::new();
+    if want_lod_err {
+        if file.seek(SeekFrom::Start(off)).is_ok() {
+            let mut len_b = [0u8; 4];
+            if file.read_exact(&mut len_b).is_ok() {
+                let comp_len = u32::from_le_bytes(len_b) as usize;
+                if comp_len > 0 && comp_len <= 64 * 1024 * 1024 {
+                    let mut comp = vec![0u8; comp_len];
+                    if file.read_exact(&mut comp).is_ok() {
+                        if let Ok(raw) = lz4_flex::block::decompress_size_prepended(&comp) {
+                            if raw.len() == meta.chunks.len() * std::mem::size_of::<SpxgV2ChunkLodError>() {
+                                lod_errs = bytemuck::cast_slice::<u8, SpxgV2ChunkLodError>(&raw).to_vec();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if lod_errs.len() != meta.chunks.len() {
+        lod_errs = derive_fallback_chunk_lod_errors(meta);
+    }
+    (pbr_out, gx_out, lod_errs)
 }
 
 fn parse_spxg_v2_pbr_and_gstex_from_bytes(
     bytes: &[u8],
     meta: &SpxgV2Metadata,
-) -> (Vec<u32>, SplatGstexData) {
+) -> (Vec<u32>, SplatGstexData, Vec<SpxgV2ChunkLodError>) {
     let want_pbr = (meta.header.flags & SPXG_V2_FLAG_HAS_PBR_SIDEBAND) != 0;
     let want_gx = (meta.header.flags & SPXG_V2_FLAG_HAS_GSTEX) != 0;
-    if (!want_pbr && !want_gx) || meta.pages.is_empty() {
-        return (Vec::new(), SplatGstexData::default());
+    let want_lod_err = (meta.header.flags & SPXG_V2_FLAG_HAS_LOD_ERROR) != 0;
+    if (!want_pbr && !want_gx && !want_lod_err) || meta.pages.is_empty() {
+        return (Vec::new(), SplatGstexData::default(), derive_fallback_chunk_lod_errors(meta));
     }
     let last_p = &meta.pages[meta.pages.len() - 1];
     let mut off = (last_p.file_offset() + last_p.compressed_len as u64) as usize;
     if (meta.header.flags & SPXG_V2_FLAG_HAS_SH) != 0 && meta.header.sh_degree > 0 {
         if off + 4 > bytes.len() {
-            return (Vec::new(), SplatGstexData::default());
+            return (Vec::new(), SplatGstexData::default(), derive_fallback_chunk_lod_errors(meta));
         }
         let comp_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
         off = off.saturating_add(4 + comp_len);
     }
     if (meta.header.flags & SPXG_V2_FLAG_HAS_SKIN) != 0 {
         if off + 4 > bytes.len() {
-            return (Vec::new(), SplatGstexData::default());
+            return (Vec::new(), SplatGstexData::default(), derive_fallback_chunk_lod_errors(meta));
         }
         let comp_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
         off = off.saturating_add(4 + comp_len);
@@ -1168,9 +1282,27 @@ fn parse_spxg_v2_pbr_and_gstex_from_bytes(
                     gx_out = gx;
                 }
             }
+            off = off.saturating_add(blob_len);
         }
     }
-    (pbr_out, gx_out)
+    let mut lod_errs = Vec::new();
+    if want_lod_err && off + 4 <= bytes.len() {
+        let comp_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + comp_len <= bytes.len() {
+            if let Ok(raw) =
+                lz4_flex::block::decompress_size_prepended(&bytes[off..off + comp_len])
+            {
+                if raw.len() == meta.chunks.len() * std::mem::size_of::<SpxgV2ChunkLodError>() {
+                    lod_errs = bytemuck::cast_slice::<u8, SpxgV2ChunkLodError>(&raw).to_vec();
+                }
+            }
+        }
+    }
+    if lod_errs.len() != meta.chunks.len() {
+        lod_errs = derive_fallback_chunk_lod_errors(meta);
+    }
+    (pbr_out, gx_out, lod_errs)
 }
 
 fn decompress_page_indices_parallel(
@@ -1346,7 +1478,13 @@ pub struct SpxgV2Streamer {
     pub gstex: SplatGstexData,
     /// Prefix-sum splat offset of each chunk into `pbr_sideband` / `gstex.uvs` (`total_chunks` entries).
     pub chunk_splat_offsets: Vec<u32>,
+    /// Monotonic per-chunk LOD error & parent sphere metadata (`total_chunks` entries) for GPU Cluster-Tree Cut.
+    pub chunk_lod_errors: Vec<SpxgV2ChunkLodError>,
     pub ttff_ms: f32,
+    /// True when opened in `DeferredSmallLeaf` mode (`0` coarse splats on Frame 0, LOD 0 leaves streamed directly).
+    pub deferred_small_leaf: bool,
+    /// True when opened in `DirectLeafSmall` mode (intermediate parent LODs bypassed on Frame 0).
+    pub direct_leaf_immediate: bool,
     resident_pages: Vec<bool>,
     resident_chunks: Vec<bool>,
     resident_child_counts: Vec<u16>,
@@ -1364,18 +1502,123 @@ pub struct SpxgV2Streamer {
     #[cfg(not(target_arch = "wasm32"))]
     rx: Option<mpsc::Receiver<WorkerDecodedPage>>,
     #[cfg(not(target_arch = "wasm32"))]
-    worker: Option<std::thread::JoinHandle<()>>,
+    in_flight_queued: Arc<AtomicU32>,
+    #[cfg(not(target_arch = "wasm32"))]
+    parked_job: Arc<Mutex<Option<Box<StreamJobState>>>>,
     #[cfg(target_arch = "wasm32")]
     wasm_bytes: Option<Arc<[u8]>>,
     #[cfg(target_arch = "wasm32")]
     wasm_cam_pos: Vec3,
 }
 
+/// Small SPXG v2 assets at or below this leaf splat count bypass intermediate LOD1..LODmax parent
+/// chunks when opened in `DirectLeafSmall` or `DeferredSmallLeaf` mode, eliminating 25-51% parent
+/// splat bloat and dead `SUBDIVIDED` clusters on modular city props (GPU-03).
+pub const SMALL_SPXG_DIRECT_LEAF_SPLATS: u32 = 2_048;
+
+/// Opening strategy for `SpxgV2Streamer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpxgV2OpenMode {
+    /// Standard coarse-first progressive streaming (all LOD levels starting from coarse root).
+    CoarseFirst,
+    /// Small assets (`leaf_splat_count <= SMALL_SPXG_DIRECT_LEAF_SPLATS`) skip intermediate parent
+    /// LODs and load LOD 0 leaves immediately on Frame 0 (zero parent bloat, zero worker round-trips).
+    DirectLeafSmall,
+    /// Multi-asset modular city mode (GPU-03): small assets (`leaf_splat_count <= SMALL_SPXG_DIRECT_LEAF_SPLATS`)
+    /// read ONLY header + tables on Frame 0 (`0` coarse splats uploaded -> slashes TTFF and keeps
+    /// scene coarse/leaf ratio ~6.5%), then stream ONLY LOD 0 leaf pages on the shared worker pool.
+    DeferredSmallLeaf,
+}
+
+/// Rewrite an `SpxgV2Metadata` (+ optional PBR & GStex sidebands) in-memory to retain ONLY LOD 0
+/// leaf chunks & pages, eliminating intermediate parent splats and dead `SUBDIVIDED` clusters.
+/// Returns `true` if rewritten to leaf-only mode.
+fn rewrite_meta_to_leaf_only(
+    meta: &mut SpxgV2Metadata,
+    pbr_sideband: &mut Vec<u32>,
+    gstex: &mut SplatGstexData,
+    deferred: bool,
+) -> bool {
+    let leaf_chunk_start = meta.header.leaf_chunk_start as usize;
+    let leaf_chunk_count = meta.header.leaf_chunk_count as usize;
+    if leaf_chunk_count == 0 || leaf_chunk_start + leaf_chunk_count > meta.chunks.len() {
+        return false;
+    }
+    let leaf_pages_orig: Vec<SpxgV2PageEntry> = meta
+        .pages
+        .iter()
+        .copied()
+        .filter(|p| p.lod_level() == 0)
+        .collect();
+    if leaf_pages_orig.is_empty() {
+        return false;
+    }
+    let leaf_splat_start: usize = meta.chunks[..leaf_chunk_start]
+        .iter()
+        .map(|c| c.splat_count() as usize)
+        .sum();
+    let leaf_splat_count = meta.header.leaf_splat_count as usize;
+    let page_sum_splats: usize = leaf_pages_orig.iter().map(|p| p.splat_count as usize).sum();
+    if page_sum_splats != leaf_splat_count {
+        return false;
+    }
+
+    let mut new_pages = Vec::with_capacity(leaf_pages_orig.len());
+    let mut new_chunks = Vec::with_capacity(leaf_chunk_count);
+    for (new_p_idx, mut p) in leaf_pages_orig.into_iter().enumerate() {
+        let orig_first = p.first_chunk as usize;
+        let cnt = p.chunk_count as usize;
+        if orig_first < leaf_chunk_start || orig_first + cnt > leaf_chunk_start + leaf_chunk_count {
+            return false;
+        }
+        p.first_chunk = (orig_first - leaf_chunk_start) as u32;
+        p.lod_and_flags = 0;
+        new_pages.push(p);
+        for c_orig in &meta.chunks[orig_first..orig_first + cnt] {
+            let mut ce = *c_orig;
+            ce.parent_chunk = u32::MAX;
+            ce.first_child = u32::MAX;
+            ce.page_index = new_p_idx as u32;
+            // Clear child_count (upper 16 bits) and lod_level (lower 8 bits), keep splat_count & boundary_count.
+            ce.packed_counts &= 0xFFFF;
+            ce.packed_lod &= !0xFF;
+            new_chunks.push(ce);
+        }
+    }
+    if new_chunks.len() != leaf_chunk_count {
+        return false;
+    }
+
+    if !pbr_sideband.is_empty() && leaf_splat_start + leaf_splat_count <= pbr_sideband.len() {
+        *pbr_sideband = pbr_sideband[leaf_splat_start..leaf_splat_start + leaf_splat_count].to_vec();
+    }
+    if !gstex.uvs.is_empty() && leaf_splat_start + leaf_splat_count <= gstex.uvs.len() {
+        gstex.uvs = gstex.uvs[leaf_splat_start..leaf_splat_start + leaf_splat_count].to_vec();
+    }
+
+    meta.chunks = new_chunks;
+    meta.pages = new_pages;
+    meta.header.total_chunks = leaf_chunk_count as u32;
+    meta.header.leaf_chunk_start = 0;
+    meta.header.leaf_chunk_count = leaf_chunk_count as u32;
+    meta.header.total_splats = leaf_splat_count as u32;
+    meta.header.page_count = meta.pages.len() as u32;
+    meta.header.max_lod = 0;
+    if deferred {
+        meta.header.coarse_chunk_count = 0;
+        meta.header.coarse_page_count = 0;
+    } else {
+        meta.header.coarse_chunk_count = leaf_chunk_count as u32;
+        meta.header.coarse_page_count = meta.pages.len() as u32;
+    }
+    true
+}
+
 impl SpxgV2Streamer {
     /// Open an `SPXG v2` file on disk: reads ONLY the coarse root synchronously for instant TTFF,
     /// then streams fine LOD pages asynchronously on a background worker thread.
     pub fn open_path(path: &Path, initial_camera_pos: Vec3) -> Result<Self, String> {
-        Self::open_path_with_axis_scale(path, initial_camera_pos, Vec3::ONE)
+        Self::open_path_with_mode(path, initial_camera_pos, Vec3::ONE, SpxgV2OpenMode::CoarseFirst)
     }
 
     /// Open an `SPXG v2` file on disk with instance world axis scaling so legacy non-KD-split
@@ -1385,31 +1628,63 @@ impl SpxgV2Streamer {
         initial_camera_pos: Vec3,
         axis_scale: Vec3,
     ) -> Result<Self, String> {
+        Self::open_path_with_mode(path, initial_camera_pos, axis_scale, SpxgV2OpenMode::CoarseFirst)
+    }
+
+    /// Open an `SPXG v2` file on disk with explicit small-asset streaming policy (`SpxgV2OpenMode`).
+    pub fn open_path_with_mode(
+        path: &Path,
+        initial_camera_pos: Vec3,
+        axis_scale: Vec3,
+        mode: SpxgV2OpenMode,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
         let mut file = std::fs::File::open(path)
             .map_err(|e| format!("Failed to open SPXG v2 '{}': {e}", path.display()))?;
-        let meta = read_spxg_v2_metadata_from_file(&mut file)?;
+        let mut meta = read_spxg_v2_metadata_from_file(&mut file)?;
+        let (mut pbr_sideband, mut gstex, mut chunk_lod_errors) =
+            read_spxg_v2_pbr_and_gstex_from_file(&mut file, &meta);
 
-        // Synchronously read ONLY coarse root pages [0..coarse_page_count] (1 contiguous seek!).
-        let coarse_n = meta.header.coarse_page_count as usize;
-        let first_off = meta.pages[0].file_offset();
-        let last_p = &meta.pages[coarse_n - 1];
-        let coarse_span = (last_p.file_offset() + last_p.compressed_len as u64 - first_off) as usize;
-        let mut coarse_buf = vec![0u8; coarse_span];
-        file.seek(SeekFrom::Start(first_off))
-            .map_err(|e| format!("Failed to seek SPXG v2 coarse root: {e}"))?;
-        file.read_exact(&mut coarse_buf)
-            .map_err(|e| format!("Failed to read SPXG v2 coarse root: {e}"))?;
-
-        let mut coarse_splats = Vec::with_capacity(
-            meta.pages[..coarse_n].iter().map(|p| p.splat_count as usize).sum(),
-        );
-        for p in &meta.pages[..coarse_n] {
-            let rel = (p.file_offset() - first_off) as usize;
-            let decoded = decompress_spxg_v2_page(&coarse_buf[rel..rel + p.compressed_len as usize], p)?;
-            coarse_splats.extend_from_slice(&decoded);
+        let is_small = meta.header.leaf_splat_count <= SMALL_SPXG_DIRECT_LEAF_SPLATS;
+        let use_deferred = mode == SpxgV2OpenMode::DeferredSmallLeaf && is_small;
+        let use_direct_leaf =
+            (mode == SpxgV2OpenMode::DirectLeafSmall && is_small && meta.header.max_lod > 0)
+                || use_deferred;
+        let mut bypassed_parents = false;
+        if use_direct_leaf {
+            bypassed_parents =
+                rewrite_meta_to_leaf_only(&mut meta, &mut pbr_sideband, &mut gstex, use_deferred);
+            if bypassed_parents {
+                chunk_lod_errors = derive_fallback_chunk_lod_errors(&meta);
+            }
         }
-        let (pbr_sideband, gstex) = read_spxg_v2_pbr_and_gstex_from_file(&mut file, &meta);
+
+        // Synchronously read ONLY coarse root pages [0..coarse_page_count] (0 reads if deferred!).
+        let coarse_n = meta.header.coarse_page_count as usize;
+        let coarse_splats = if coarse_n > 0 {
+            let first_off = meta.pages[0].file_offset();
+            let last_p = &meta.pages[coarse_n - 1];
+            let coarse_span =
+                (last_p.file_offset() + last_p.compressed_len as u64 - first_off) as usize;
+            let mut coarse_buf = vec![0u8; coarse_span];
+            file.seek(SeekFrom::Start(first_off))
+                .map_err(|e| format!("Failed to seek SPXG v2 coarse root: {e}"))?;
+            file.read_exact(&mut coarse_buf)
+                .map_err(|e| format!("Failed to read SPXG v2 coarse root: {e}"))?;
+
+            let mut out = Vec::with_capacity(
+                meta.pages[..coarse_n].iter().map(|p| p.splat_count as usize).sum(),
+            );
+            for p in &meta.pages[..coarse_n] {
+                let rel = (p.file_offset() - first_off) as usize;
+                let decoded =
+                    decompress_spxg_v2_page(&coarse_buf[rel..rel + p.compressed_len as usize], p)?;
+                out.extend_from_slice(&decoded);
+            }
+            out
+        } else {
+            Vec::new()
+        };
         let ttff_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
         Self::finish_init(
@@ -1417,16 +1692,19 @@ impl SpxgV2Streamer {
             coarse_splats,
             pbr_sideband,
             gstex,
+            chunk_lod_errors,
             ttff_ms,
             StreamSource::File(path.to_path_buf()),
             initial_camera_pos,
             axis_scale,
+            bypassed_parents && use_deferred,
+            bypassed_parents && !use_deferred,
         )
     }
 
     /// Open an `SPXG v2` archive from an in-memory `Arc<[u8]>` (VFS / `.splaxpak` / WASM).
     pub fn open_bytes(bytes: Arc<[u8]>, initial_camera_pos: Vec3) -> Result<Self, String> {
-        Self::open_bytes_with_axis_scale(bytes, initial_camera_pos, Vec3::ONE)
+        Self::open_bytes_with_mode(bytes, initial_camera_pos, Vec3::ONE, SpxgV2OpenMode::CoarseFirst)
     }
 
     /// Open an `SPXG v2` archive from an in-memory `Arc<[u8]>` with instance world axis scaling.
@@ -1435,8 +1713,35 @@ impl SpxgV2Streamer {
         initial_camera_pos: Vec3,
         axis_scale: Vec3,
     ) -> Result<Self, String> {
+        Self::open_bytes_with_mode(bytes, initial_camera_pos, axis_scale, SpxgV2OpenMode::CoarseFirst)
+    }
+
+    /// Open an `SPXG v2` archive from in-memory bytes with explicit small-asset streaming policy.
+    pub fn open_bytes_with_mode(
+        bytes: Arc<[u8]>,
+        initial_camera_pos: Vec3,
+        axis_scale: Vec3,
+        mode: SpxgV2OpenMode,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
-        let meta = parse_spxg_v2_metadata_from_bytes(&bytes)?;
+        let mut meta = parse_spxg_v2_metadata_from_bytes(&bytes)?;
+        let (mut pbr_sideband, mut gstex, mut chunk_lod_errors) =
+            parse_spxg_v2_pbr_and_gstex_from_bytes(&bytes, &meta);
+
+        let is_small = meta.header.leaf_splat_count <= SMALL_SPXG_DIRECT_LEAF_SPLATS;
+        let use_deferred = mode == SpxgV2OpenMode::DeferredSmallLeaf && is_small;
+        let use_direct_leaf =
+            (mode == SpxgV2OpenMode::DirectLeafSmall && is_small && meta.header.max_lod > 0)
+                || use_deferred;
+        let mut bypassed_parents = false;
+        if use_direct_leaf {
+            bypassed_parents =
+                rewrite_meta_to_leaf_only(&mut meta, &mut pbr_sideband, &mut gstex, use_deferred);
+            if bypassed_parents {
+                chunk_lod_errors = derive_fallback_chunk_lod_errors(&meta);
+            }
+        }
+
         let coarse_n = meta.header.coarse_page_count as usize;
         let mut coarse_splats = Vec::with_capacity(
             meta.pages[..coarse_n].iter().map(|p| p.splat_count as usize).sum(),
@@ -1450,7 +1755,6 @@ impl SpxgV2Streamer {
             let decoded = decompress_spxg_v2_page(&bytes[off..end], p)?;
             coarse_splats.extend_from_slice(&decoded);
         }
-        let (pbr_sideband, gstex) = parse_spxg_v2_pbr_and_gstex_from_bytes(&bytes, &meta);
         let ttff_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
         Self::finish_init(
@@ -1458,10 +1762,13 @@ impl SpxgV2Streamer {
             coarse_splats,
             pbr_sideband,
             gstex,
+            chunk_lod_errors,
             ttff_ms,
             StreamSource::Bytes(bytes),
             initial_camera_pos,
             axis_scale,
+            bypassed_parents && use_deferred,
+            bypassed_parents && !use_deferred,
         )
     }
 
@@ -1471,10 +1778,13 @@ impl SpxgV2Streamer {
         mut coarse_splats: Vec<SplatGpu>,
         mut pbr_sideband: Vec<u32>,
         mut gstex: SplatGstexData,
+        chunk_lod_errors: Vec<SpxgV2ChunkLodError>,
         ttff_ms: f32,
         source: StreamSource,
         initial_camera_pos: Vec3,
         axis_scale: Vec3,
+        deferred_small_leaf: bool,
+        direct_leaf_immediate: bool,
     ) -> Result<Self, String> {
         let total_pages = meta.pages.len();
         let total_chunks = meta.chunks.len();
@@ -1544,8 +1854,10 @@ impl SpxgV2Streamer {
                 AtomicU32::new(initial_camera_pos.z.to_bits()),
             ]);
             let cancel = Arc::new(AtomicBool::new(false));
-            let (rx, worker) = if coarse_pages < total_pages {
-                let (tx, rx) = mpsc::sync_channel::<WorkerDecodedPage>(32);
+            let in_flight_queued = Arc::new(AtomicU32::new(0));
+            let parked_job: Arc<Mutex<Option<Box<StreamJobState>>>> = Arc::new(Mutex::new(None));
+            let rx = if coarse_pages < total_pages {
+                let (tx, rx) = mpsc::channel::<WorkerDecodedPage>();
                 let worker_pages = meta.pages.clone();
                 let worker_centers: Vec<Vec3> = meta
                     .pages
@@ -1556,33 +1868,27 @@ impl SpxgV2Streamer {
                         0.5 * (c0.center() + c1.center())
                     })
                     .collect();
-                let cam_clone = Arc::clone(&cam_pos);
-                let cancel_clone = Arc::clone(&cancel);
-                let leaf_chunk_count = meta.header.leaf_chunk_count as usize;
-                let leaf_splat_count = meta.header.leaf_splat_count as usize;
-                let handle = std::thread::Builder::new()
-                    .name("spxg-v2-stream".to_string())
-                    .spawn(move || {
-                        run_stream_worker(
-                            source,
-                            worker_pages,
-                            worker_centers,
-                            coarse_pages,
-                            cam_clone,
-                            cancel_clone,
-                            tx,
-                            worker_legacy_kd,
-                            axis_scale,
-                            boundary_ordered,
-                            oct12_normals,
-                            leaf_chunk_count,
-                            leaf_splat_count,
-                        );
-                    })
-                    .map_err(|e| format!("Failed to spawn SPXG v2 stream worker: {e}"))?;
-                (Some(rx), Some(handle))
+                let job = StreamJobState::new(
+                    source,
+                    worker_pages,
+                    worker_centers,
+                    coarse_pages,
+                    Arc::clone(&cam_pos),
+                    Arc::clone(&cancel),
+                    tx,
+                    Arc::clone(&in_flight_queued),
+                    Arc::clone(&parked_job),
+                    worker_legacy_kd,
+                    axis_scale,
+                    boundary_ordered,
+                    oct12_normals,
+                    meta.header.leaf_chunk_count as usize,
+                    meta.header.leaf_splat_count as usize,
+                );
+                global_stream_worker_pool().enqueue(Box::new(job));
+                Some(rx)
             } else {
-                (None, None)
+                None
             };
 
             Ok(Self {
@@ -1591,7 +1897,10 @@ impl SpxgV2Streamer {
                 pbr_sideband,
                 gstex,
                 chunk_splat_offsets,
+                chunk_lod_errors,
                 ttff_ms,
+                deferred_small_leaf,
+                direct_leaf_immediate,
                 resident_pages,
                 resident_chunks,
                 resident_child_counts,
@@ -1605,7 +1914,8 @@ impl SpxgV2Streamer {
                 cam_pos,
                 cancel,
                 rx,
-                worker,
+                in_flight_queued,
+                parked_job,
             })
         }
 
@@ -1622,7 +1932,10 @@ impl SpxgV2Streamer {
                 pbr_sideband,
                 gstex,
                 chunk_splat_offsets,
+                chunk_lod_errors,
                 ttff_ms,
+                deferred_small_leaf,
+                direct_leaf_immediate,
                 resident_pages,
                 resident_chunks,
                 resident_child_counts,
@@ -1667,8 +1980,21 @@ impl SpxgV2Streamer {
             if let Some(ref rx) = self.rx {
                 for _ in 0..max_pages {
                     match rx.try_recv() {
-                        Ok(item) => decoded_list.push(item),
+                        Ok(item) => {
+                            self.in_flight_queued.fetch_sub(1, Ordering::AcqRel);
+                            decoded_list.push(item);
+                        }
                         Err(_) => break,
+                    }
+                }
+            }
+            if !decoded_list.is_empty()
+                && self.in_flight_queued.load(Ordering::Acquire) < STREAM_JOB_RESUME_THRESHOLD
+            {
+                if let Ok(mut guard) = self.parked_job.lock() {
+                    if let Some(job) = guard.take() {
+                        drop(guard);
+                        global_stream_worker_pool().enqueue(job);
                     }
                 }
             }
@@ -1844,8 +2170,8 @@ impl Drop for SpxgV2Streamer {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
         self.rx.take();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        if let Ok(mut guard) = self.parked_job.lock() {
+            guard.take();
         }
     }
 }
@@ -1857,46 +2183,103 @@ enum StreamSource {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[inline]
-fn load_atomic_cam_pos(cam_pos: &[AtomicU32; 3]) -> Vec3 {
-    let x = f32::from_bits(cam_pos[0].load(Ordering::Relaxed));
-    let y = f32::from_bits(cam_pos[1].load(Ordering::Relaxed));
-    let z = f32::from_bits(cam_pos[2].load(Ordering::Relaxed));
-    let v = Vec3::new(x, y, z);
-    if v.is_finite() { v } else { Vec3::ZERO }
-}
+const STREAM_JOB_BATCH_PAGES: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const STREAM_JOB_MAX_IN_FLIGHT: u32 = 16;
+#[cfg(not(target_arch = "wasm32"))]
+const STREAM_JOB_RESUME_THRESHOLD: u32 = 10;
 
 #[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::too_many_arguments)]
-fn run_stream_worker(
+struct StreamJobState {
     source: StreamSource,
     pages: Vec<SpxgV2PageEntry>,
     page_centers: Vec<Vec3>,
-    coarse_pages: usize,
+    lod_buckets: Vec<(usize, Vec<usize>)>,
+    current_sorted_cam: Vec3,
+    current_bucket_sorted: bool,
+    since_recheck: usize,
     cam_pos: Arc<[AtomicU32; 3]>,
     cancel: Arc<AtomicBool>,
-    tx: mpsc::SyncSender<WorkerDecodedPage>,
+    tx: mpsc::Sender<WorkerDecodedPage>,
+    in_flight_queued: Arc<AtomicU32>,
+    parked_job: Arc<Mutex<Option<Box<StreamJobState>>>>,
     legacy_kd_split: bool,
     axis_scale: Vec3,
     boundary_ordered: bool,
     oct12_normals: bool,
     leaf_chunk_count: usize,
     leaf_splat_count: usize,
-) {
-    const CAM_RECHECK_BATCH: usize = 16;
-    const CAM_RESORT_DIST_SQ: f32 = 0.25;
+}
 
-    let mut file_opt = match &source {
-        StreamSource::File(p) => std::fs::File::open(p).ok(),
-        StreamSource::Bytes(_) => None,
-    };
+#[cfg(not(target_arch = "wasm32"))]
+impl StreamJobState {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        source: StreamSource,
+        pages: Vec<SpxgV2PageEntry>,
+        page_centers: Vec<Vec3>,
+        coarse_pages: usize,
+        cam_pos: Arc<[AtomicU32; 3]>,
+        cancel: Arc<AtomicBool>,
+        tx: mpsc::Sender<WorkerDecodedPage>,
+        in_flight_queued: Arc<AtomicU32>,
+        parked_job: Arc<Mutex<Option<Box<StreamJobState>>>>,
+        legacy_kd_split: bool,
+        axis_scale: Vec3,
+        boundary_ordered: bool,
+        oct12_normals: bool,
+        leaf_chunk_count: usize,
+        leaf_splat_count: usize,
+    ) -> Self {
+        let max_pending_lod = pages[coarse_pages..]
+            .iter()
+            .map(SpxgV2PageEntry::lod_level)
+            .max()
+            .unwrap_or(0) as usize;
+        let mut raw_buckets: Vec<Vec<usize>> = vec![Vec::new(); max_pending_lod + 1];
+        for (p_idx, p) in pages.iter().enumerate().skip(coarse_pages) {
+            raw_buckets[p.lod_level() as usize].push(p_idx);
+        }
+        // Stored in ascending LOD order so `pop()` visits highest LOD down to LOD 0.
+        let lod_buckets: Vec<(usize, Vec<usize>)> = raw_buckets
+            .into_iter()
+            .enumerate()
+            .filter(|(_, b)| !b.is_empty())
+            .collect();
+        let initial_cam = load_atomic_cam_pos(&cam_pos);
+        Self {
+            source,
+            pages,
+            page_centers,
+            lod_buckets,
+            current_sorted_cam: initial_cam,
+            current_bucket_sorted: false,
+            since_recheck: 0,
+            cam_pos,
+            cancel,
+            tx,
+            in_flight_queued,
+            parked_job,
+            legacy_kd_split,
+            axis_scale,
+            boundary_ordered,
+            oct12_normals,
+            leaf_chunk_count,
+            leaf_splat_count,
+        }
+    }
 
-    let decode_one_page = |p: &SpxgV2PageEntry,
-                           file_opt: &mut Option<std::fs::File>,
-                           io_buf: &mut Vec<u8>|
-     -> Option<Vec<SplatGpu>> {
-        let decoded = match &source {
-            StreamSource::File(_) => {
+    fn decode_one_page(
+        &self,
+        p: &SpxgV2PageEntry,
+        file_opt: &mut Option<std::fs::File>,
+        io_buf: &mut Vec<u8>,
+    ) -> Option<Vec<SplatGpu>> {
+        let decoded = match &self.source {
+            StreamSource::File(path) => {
+                if file_opt.is_none() {
+                    *file_opt = std::fs::File::open(path).ok();
+                }
                 let f = file_opt.as_mut()?;
                 io_buf.resize(p.compressed_len as usize, 0);
                 if f.seek(SeekFrom::Start(p.file_offset())).is_err()
@@ -1916,111 +2299,140 @@ fn run_stream_worker(
             }
         };
         decoded.ok()
-    };
-
-    // Partition pending fine pages by LOD level so we only sort/pop the active highest LOD bucket
-    // (reduces O(P^2) linear scans + per-page mutex locks to O(P log P) batched lock-free pops!).
-    let max_pending_lod = pages[coarse_pages..]
-        .iter()
-        .map(SpxgV2PageEntry::lod_level)
-        .max()
-        .unwrap_or(0) as usize;
-    let mut lod_buckets: Vec<Vec<usize>> = vec![Vec::new(); max_pending_lod + 1];
-    for (p_idx, p) in pages.iter().enumerate().skip(coarse_pages) {
-        lod_buckets[p.lod_level() as usize].push(p_idx);
     }
 
-    let mut io_buf: Vec<u8> = Vec::new();
+    /// Decode up to `STREAM_JOB_BATCH_PAGES` pages. Returns:
+    /// - `StreamStepResult::Done` if finished or cancelled
+    /// - `StreamStepResult::Requeue` if more pages remain and room is available
+    /// - `StreamStepResult::Park` if receiver queue is full (`>= STREAM_JOB_MAX_IN_FLIGHT`)
+    fn step(&mut self, io_buf: &mut Vec<u8>) -> StreamStepResult {
+        const CAM_RECHECK_BATCH: usize = 16;
+        const CAM_RESORT_DIST_SQ: f32 = 0.25;
 
-    // Pop buckets from highest remaining LOD down to LOD 0 (`lod_level DESC`).
-    for (lod_level, mut bucket) in lod_buckets.into_iter().enumerate().rev() {
-        if bucket.is_empty() {
-            continue;
+        if self.cancel.load(Ordering::Acquire) {
+            return StreamStepResult::Done;
+        }
+        if self.in_flight_queued.load(Ordering::Acquire) >= STREAM_JOB_MAX_IN_FLIGHT {
+            return StreamStepResult::Park;
         }
 
-        // Legacy `.spxg2` compatibility: on LOD 0, decode this asset's leaf pages on the worker
-        // thread, repack with 256-aligned longest-world-axis median KD-split + tightened 3-sigma
-        // AABBs, and stream out the repacked pages with exact sideband permutation.
-        if lod_level == 0 && legacy_kd_split {
-            bucket.sort_unstable_by_key(|&p_idx| pages[p_idx].first_chunk);
-            let mut all_leaf_splats = Vec::with_capacity(leaf_splat_count);
-            let mut total_chunks_in_bucket = 0usize;
-            let mut decoded_ok = true;
-            for &page_index in &bucket {
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let p = &pages[page_index];
-                let Some(sp) = decode_one_page(p, &mut file_opt, &mut io_buf) else {
-                    decoded_ok = false;
-                    break;
-                };
-                total_chunks_in_bucket += p.chunk_count as usize;
-                all_leaf_splats.extend_from_slice(&sp);
+        let mut file_opt: Option<std::fs::File> = None;
+        let mut decoded_this_step = 0usize;
+
+        while decoded_this_step < STREAM_JOB_BATCH_PAGES {
+            if self.cancel.load(Ordering::Acquire) {
+                return StreamStepResult::Done;
             }
-            if decoded_ok
-                && total_chunks_in_bucket == leaf_chunk_count
-                && all_leaf_splats.len() == leaf_splat_count
-            {
-                let repacked = repack_legacy_leaf_splats_kd(
-                    &all_leaf_splats,
-                    axis_scale,
-                    boundary_ordered,
-                    oct12_normals,
-                );
-                if repacked.chunk_sizes.len() == leaf_chunk_count {
-                    let mut chunk_cursor = 0usize;
-                    let mut splat_cursor = 0usize;
-                    let mut perm_opt = Some(repacked.leaf_perm);
-                    for page_index in bucket {
-                        if cancel.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let c_cnt = pages[page_index].chunk_count as usize;
-                        let c_end = chunk_cursor + c_cnt;
-                        let page_sizes = repacked.chunk_sizes[chunk_cursor..c_end].to_vec();
-                        let page_bounds = repacked.chunk_bounds[chunk_cursor..c_end].to_vec();
-                        let page_splat_cnt: usize = page_sizes.iter().map(|&s| s as usize).sum();
-                        let page_splats =
-                            repacked.splats[splat_cursor..splat_cursor + page_splat_cnt].to_vec();
-                        chunk_cursor = c_end;
-                        splat_cursor += page_splat_cnt;
-                        if tx
-                            .send(WorkerDecodedPage {
-                                page_index,
-                                splats: page_splats,
-                                override_chunk_bounds: Some(page_bounds),
-                                override_chunk_sizes: Some(page_sizes),
-                                leaf_perm: perm_opt.take(),
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
+            if self.in_flight_queued.load(Ordering::Acquire) >= STREAM_JOB_MAX_IN_FLIGHT {
+                return StreamStepResult::Park;
+            }
+            let Some((lod_level, _)) = self.lod_buckets.last() else {
+                return StreamStepResult::Done;
+            };
+            let lod_level = *lod_level;
+
+            // Legacy `.spxg2` compatibility: on LOD 0, decode & KD-repack leaf pages as a unit.
+            if lod_level == 0 && self.legacy_kd_split {
+                let (_, mut bucket) = self.lod_buckets.pop().unwrap();
+                bucket.sort_unstable_by_key(|&p_idx| self.pages[p_idx].first_chunk);
+                let mut all_leaf_splats = Vec::with_capacity(self.leaf_splat_count);
+                let mut total_chunks_in_bucket = 0usize;
+                let mut decoded_ok = true;
+                for &page_index in &bucket {
+                    if self.cancel.load(Ordering::Acquire) {
+                        return StreamStepResult::Done;
                     }
-                    continue;
+                    let p = self.pages[page_index];
+                    let Some(sp) = self.decode_one_page(&p, &mut file_opt, io_buf) else {
+                        decoded_ok = false;
+                        break;
+                    };
+                    total_chunks_in_bucket += p.chunk_count as usize;
+                    all_leaf_splats.extend_from_slice(&sp);
                 }
+                if decoded_ok
+                    && total_chunks_in_bucket == self.leaf_chunk_count
+                    && all_leaf_splats.len() == self.leaf_splat_count
+                {
+                    let repacked = repack_legacy_leaf_splats_kd(
+                        &all_leaf_splats,
+                        self.axis_scale,
+                        self.boundary_ordered,
+                        self.oct12_normals,
+                    );
+                    if repacked.chunk_sizes.len() == self.leaf_chunk_count {
+                        let mut chunk_cursor = 0usize;
+                        let mut splat_cursor = 0usize;
+                        let mut perm_opt = Some(repacked.leaf_perm);
+                        for page_index in bucket {
+                            if self.cancel.load(Ordering::Acquire) {
+                                return StreamStepResult::Done;
+                            }
+                            let c_cnt = self.pages[page_index].chunk_count as usize;
+                            let c_end = chunk_cursor + c_cnt;
+                            let page_sizes = repacked.chunk_sizes[chunk_cursor..c_end].to_vec();
+                            let page_bounds = repacked.chunk_bounds[chunk_cursor..c_end].to_vec();
+                            let page_splat_cnt: usize = page_sizes.iter().map(|&s| s as usize).sum();
+                            let page_splats =
+                                repacked.splats[splat_cursor..splat_cursor + page_splat_cnt].to_vec();
+                            chunk_cursor = c_end;
+                            splat_cursor += page_splat_cnt;
+                            self.in_flight_queued.fetch_add(1, Ordering::AcqRel);
+                            if self
+                                .tx
+                                .send(WorkerDecodedPage {
+                                    page_index,
+                                    splats: page_splats,
+                                    override_chunk_bounds: Some(page_bounds),
+                                    override_chunk_sizes: Some(page_sizes),
+                                    leaf_perm: perm_opt.take(),
+                                })
+                                .is_err()
+                            {
+                                self.in_flight_queued.fetch_sub(1, Ordering::AcqRel);
+                                return StreamStepResult::Done;
+                            }
+                        }
+                        self.current_bucket_sorted = false;
+                        break;
+                    }
+                }
+                // Fallback: restore bucket without legacy_kd_split
+                self.legacy_kd_split = false;
+                self.lod_buckets.push((0, bucket));
+                self.current_bucket_sorted = false;
             }
-            // Fallback: if counts didn't match (e.g. partial/unusual file), stream LOD 0 verbatim below.
-        }
 
-        let mut sorted_cam = load_atomic_cam_pos(&cam_pos);
-        // Sort by `distance_squared(cam) DESC` so the nearest page sits at the end for O(1) `pop()`.
-        bucket.sort_unstable_by(|&a, &b| {
-            let da = page_centers[a].distance_squared(sorted_cam);
-            let db = page_centers[b].distance_squared(sorted_cam);
-            db.total_cmp(&da)
-        });
-
-        let mut since_recheck = 0usize;
-        while let Some(page_index) = bucket.pop() {
-            if cancel.load(Ordering::Acquire) {
-                return;
+            if !self.current_bucket_sorted {
+                let cur_cam = load_atomic_cam_pos(&self.cam_pos);
+                self.current_sorted_cam = cur_cam;
+                let centers = &self.page_centers;
+                if let Some((_, bucket)) = self.lod_buckets.last_mut() {
+                    bucket.sort_unstable_by(|&a, &b| {
+                        let da = centers[a].distance_squared(cur_cam);
+                        let db = centers[b].distance_squared(cur_cam);
+                        db.total_cmp(&da)
+                    });
+                }
+                self.current_bucket_sorted = true;
+                self.since_recheck = 0;
             }
 
-            let p = &pages[page_index];
-            if let Some(splats) = decode_one_page(p, &mut file_opt, &mut io_buf) {
-                if tx
+            let next_page = self
+                .lod_buckets
+                .last_mut()
+                .and_then(|(_, bucket)| bucket.pop());
+            let Some(page_index) = next_page else {
+                self.lod_buckets.pop();
+                self.current_bucket_sorted = false;
+                continue;
+            };
+
+            let p = self.pages[page_index];
+            if let Some(splats) = self.decode_one_page(&p, &mut file_opt, io_buf) {
+                self.in_flight_queued.fetch_add(1, Ordering::AcqRel);
+                if self
+                    .tx
                     .send(WorkerDecodedPage {
                         page_index,
                         splats,
@@ -2030,25 +2442,149 @@ fn run_stream_worker(
                     })
                     .is_err()
                 {
-                    return;
+                    self.in_flight_queued.fetch_sub(1, Ordering::AcqRel);
+                    return StreamStepResult::Done;
                 }
             }
-
-            since_recheck += 1;
-            if since_recheck >= CAM_RECHECK_BATCH && bucket.len() > 1 {
-                since_recheck = 0;
-                let cur_cam = load_atomic_cam_pos(&cam_pos);
-                if cur_cam.distance_squared(sorted_cam) > CAM_RESORT_DIST_SQ {
-                    sorted_cam = cur_cam;
-                    bucket.sort_unstable_by(|&a, &b| {
-                        let da = page_centers[a].distance_squared(sorted_cam);
-                        let db = page_centers[b].distance_squared(sorted_cam);
-                        db.total_cmp(&da)
-                    });
+            decoded_this_step += 1;
+            self.since_recheck += 1;
+            if self.since_recheck >= CAM_RECHECK_BATCH {
+                self.since_recheck = 0;
+                let cur_cam = load_atomic_cam_pos(&self.cam_pos);
+                if cur_cam.distance_squared(self.current_sorted_cam) > CAM_RESORT_DIST_SQ {
+                    self.current_bucket_sorted = false;
                 }
+            }
+            if self.lod_buckets.last().is_some_and(|(_, b)| b.is_empty()) {
+                self.lod_buckets.pop();
+                self.current_bucket_sorted = false;
             }
         }
+
+        if self.lod_buckets.is_empty() {
+            StreamStepResult::Done
+        } else {
+            StreamStepResult::Requeue
+        }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum StreamStepResult {
+    Done,
+    Requeue,
+    Park,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SpxgV2WorkerPool {
+    queue: Arc<(Mutex<VecDeque<Box<StreamJobState>>>, Condvar)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SpxgV2WorkerPool {
+    fn new() -> Self {
+        let queue = Arc::new((Mutex::new(VecDeque::<Box<StreamJobState>>::new()), Condvar::new()));
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 4);
+        for idx in 0..worker_count {
+            let q = Arc::clone(&queue);
+            let _ = std::thread::Builder::new()
+                .name(format!("spxg-v2-pool-{idx}"))
+                .spawn(move || {
+                    let mut io_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                    loop {
+                        let mut job = {
+                            let (lock, cv) = &*q;
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            while guard.is_empty() {
+                                guard = match cv.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(p) => p.into_inner(),
+                                };
+                            }
+                            guard.pop_front().unwrap()
+                        };
+                        match job.step(&mut io_buf) {
+                            StreamStepResult::Done => {
+                                drop(job);
+                            }
+                            StreamStepResult::Requeue => {
+                                let (lock, cv) = &*q;
+                                let mut guard = match lock.lock() {
+                                    Ok(g) => g,
+                                    Err(p) => p.into_inner(),
+                                };
+                                guard.push_back(job);
+                                cv.notify_one();
+                            }
+                            StreamStepResult::Park => {
+                                let parked = Arc::clone(&job.parked_job);
+                                let in_flight = Arc::clone(&job.in_flight_queued);
+                                let cancel = Arc::clone(&job.cancel);
+                                if cancel.load(Ordering::Acquire) {
+                                    drop(job);
+                                    continue;
+                                }
+                                let mut maybe_requeue: Option<Box<StreamJobState>> = None;
+                                if let Ok(mut pguard) = parked.lock() {
+                                    *pguard = Some(job);
+                                    // Race-free re-check: if main thread drained while we were parking, wake immediately.
+                                    if in_flight.load(Ordering::Acquire) < STREAM_JOB_RESUME_THRESHOLD
+                                        || cancel.load(Ordering::Acquire)
+                                    {
+                                        maybe_requeue = pguard.take();
+                                    }
+                                }
+                                if let Some(job_back) = maybe_requeue {
+                                    if !job_back.cancel.load(Ordering::Acquire) {
+                                        let (lock, cv) = &*q;
+                                        let mut guard = match lock.lock() {
+                                            Ok(g) => g,
+                                            Err(p) => p.into_inner(),
+                                        };
+                                        guard.push_back(job_back);
+                                        cv.notify_one();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+        Self { queue }
+    }
+
+    fn enqueue(&self, job: Box<StreamJobState>) {
+        let (lock, cv) = &*self.queue;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.push_back(job);
+        cv.notify_one();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn global_stream_worker_pool() -> &'static SpxgV2WorkerPool {
+    static POOL: OnceLock<SpxgV2WorkerPool> = OnceLock::new();
+    POOL.get_or_init(SpxgV2WorkerPool::new)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn load_atomic_cam_pos(cam_pos: &[AtomicU32; 3]) -> Vec3 {
+    let x = f32::from_bits(cam_pos[0].load(Ordering::Relaxed));
+    let y = f32::from_bits(cam_pos[1].load(Ordering::Relaxed));
+    let z = f32::from_bits(cam_pos[2].load(Ordering::Relaxed));
+    let v = Vec3::new(x, y, z);
+    if v.is_finite() { v } else { Vec3::ZERO }
 }
 
 // Implement helper trait for page plan slicing inside `encode_spxg_v2_from_tree`.
@@ -2578,5 +3114,91 @@ mod tests {
         run_case(16, 32, false);
         // 2. max_lod >= 1 (4,096 splats = 16 leaf chunks -> worker background KD-split)
         run_case(32, 128, true);
+    }
+
+    #[test]
+    fn small_asset_direct_and_deferred_leaf_modes_eliminate_parent_bloat() {
+        use engine_splat::types::{AnimMode, FootprintShape};
+        // 1,536 splats (6 leaf chunks -> multi-LOD file with LOD1+LOD2 parents on disk)
+        let n = 1536usize;
+        let mut splats = Vec::with_capacity(n);
+        let mut pbr_words = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = ((i % 24) as f32) * 0.25;
+            let z = ((i / 24) as f32) * 0.25;
+            let rough = (0.1 + 0.8 * (z / 16.0)).clamp(0.05, 0.95);
+            splats.push(SplatGpu::new(
+                Vec3::new(x, 0.0, z),
+                0.95,
+                [0.03, 0.0, 0.0, 0.03, 0.0, 0.03],
+                [180, 120, 90],
+                0,
+                1,
+                FootprintShape::HardDisc,
+                0,
+                Vec3::Y,
+                AnimMode::Static,
+                0.0,
+                0.0,
+                0.0,
+            ));
+            pbr_words.push(SplatPbrData::pack(rough, 0.5, 1.0, 1.0));
+        }
+        let mut wb = WorldBuffer::from_splats("small_prop", splats);
+        wb.pbr = SplatPbrData { packed_u32: pbr_words };
+        let (v2_bytes, write_stats) =
+            encode_spxg_v2_from_world(&wb, ChunkLodConfig::default()).expect("encode small");
+        assert!(write_stats.max_lod >= 1, "encoded 1536-splat asset should have multi-LOD hierarchy");
+        assert!(write_stats.total_splats_all_lods > n as u32);
+        let shared: Arc<[u8]> = Arc::from(v2_bytes);
+
+        // 1. DirectLeafSmall: Frame-0 immediate LOD 0 leaves, ZERO parent splat bloat!
+        let direct = SpxgV2Streamer::open_bytes_with_mode(
+            Arc::clone(&shared),
+            Vec3::ZERO,
+            Vec3::ONE,
+            SpxgV2OpenMode::DirectLeafSmall,
+        )
+        .expect("direct leaf");
+        assert!(direct.direct_leaf_immediate);
+        assert!(!direct.deferred_small_leaf);
+        assert!(direct.is_complete(), "DirectLeafSmall must complete immediately on Frame 0");
+        assert_eq!(direct.meta.header.max_lod, 0);
+        assert_eq!(direct.meta.header.total_splats, n as u32);
+        assert_eq!(direct.coarse_splats.len(), n);
+        assert_eq!(direct.pbr_sideband.len(), n);
+        for (sp, &pw) in direct.coarse_splats.iter().zip(direct.pbr_sideband.iter()) {
+            let (r, _, _, valid, _) = SplatPbrData::unpack(pw);
+            assert!(valid);
+            let exp_r = (0.1 + 0.8 * (sp.pos_density[2] / 16.0)).clamp(0.05, 0.95);
+            assert!((r - exp_r).abs() < 0.02);
+        }
+
+        // 2. DeferredSmallLeaf: 0 coarse splats on Frame 0, streams ONLY LOD 0 leaves with 0 parents!
+        let mut deferred = SpxgV2Streamer::open_bytes_with_mode(
+            shared,
+            Vec3::ZERO,
+            Vec3::ONE,
+            SpxgV2OpenMode::DeferredSmallLeaf,
+        )
+        .expect("deferred leaf");
+        assert!(deferred.deferred_small_leaf);
+        assert!(!deferred.is_complete());
+        assert_eq!(deferred.coarse_splats.len(), 0, "DeferredSmallLeaf must upload 0 coarse splats on Frame 0");
+        assert_eq!(deferred.meta.header.total_splats, n as u32);
+        let mut streamed_splats = 0usize;
+        let mut subdivided = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !deferred.is_complete() {
+            assert!(std::time::Instant::now() < deadline, "deferred small streamer timed out");
+            for batch in deferred.poll_ready_pages(4) {
+                assert_eq!(batch.lod_level, 0);
+                subdivided += batch.newly_subdivided_parents.len();
+                streamed_splats += batch.splats.len();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(streamed_splats, n);
+        assert_eq!(subdivided, 0, "DeferredSmallLeaf must produce zero dead SUBDIVIDED parents");
     }
 }

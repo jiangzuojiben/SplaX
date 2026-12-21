@@ -27,10 +27,11 @@ use engine_scene::layout_solver::{
 };
 use engine_scene::scene_doc::{
     SceneDoc, assemble_scene_instances, collect_scene_lighting_input,
-    resolve_effective_render_settings, resolve_primary_camera,
+    expand_prefab_refs_in_world_collecting, resolve_effective_render_settings,
+    resolve_primary_camera,
 };
 use engine_scene::verifier::{
-    VerificationConfig, build_scene_state_graph, verify_scene,
+    VerificationConfig, build_scene_state_graph_with_vfs, verify_scene_with_vfs,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -752,8 +753,16 @@ pub fn run_verify_offline(
     project: Option<&Path>,
 ) -> Result<Value, CliErr> {
     let mut state = load_offline_state_with_project(project, scene, preset)?;
+    let vfs_ctx = crate::resolve_offline_project_context(project, scene)
+        .ok()
+        .flatten();
     let cfg = parse_verify_config(args)?;
-    let report = verify_scene(&state.world, &mut state.assets, &cfg);
+    let report = verify_scene_with_vfs(
+        &state.world,
+        &mut state.assets,
+        vfs_ctx.as_ref().map(|c| c.vfs.as_ref()),
+        &cfg,
+    );
     let rep_val = serde_json::to_value(&report).unwrap_or_default();
     if let Some(ref ckpt) = args.record_checkpoint {
         let ws = workspace_root(project);
@@ -790,7 +799,7 @@ pub fn run_inspect_on_state(state: &mut EngineState, action: &InspectAction) -> 
             }))
         }
         InspectAction::StateGraph => {
-            let sg = build_scene_state_graph(&state.world, &mut state.assets);
+            let sg = build_scene_state_graph_with_vfs(&state.world, &mut state.assets, None);
             Ok(serde_json::to_value(sg).unwrap_or_default())
         }
         InspectAction::EntitySheet {
@@ -974,6 +983,9 @@ pub fn run_inspect_offline(
         }));
     }
     let mut state = load_offline_state_with_project(project, scene, preset)?;
+    if let Ok(Some(vfs_ctx)) = crate::resolve_offline_project_context(project, scene) {
+        let _ = expand_prefab_refs_in_world_collecting(&mut state.world, vfs_ctx.vfs.as_ref());
+    }
     run_inspect_on_state(&mut state, action)
 }
 

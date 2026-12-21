@@ -160,10 +160,14 @@ pub enum DebugView {
 
     // ── Environment Chemistry Diagnostics (47) ──
     ChemistryField = 47,
+
+    // ── LOD & HLOD Diagnostics (48..=49) ──
+    LodLevel = 48,
+    HlodClusters = 49,
 }
 
 impl DebugView {
-    pub const ALL: [DebugView; 47] = [
+    pub const ALL: [DebugView; 49] = [
         DebugView::Final,
         DebugView::RawSplats,
         DebugView::PreTonemapHdr,
@@ -211,6 +215,8 @@ impl DebugView {
         DebugView::WaterRefraction,
         DebugView::WaterReflection,
         DebugView::ChemistryField,
+        DebugView::LodLevel,
+        DebugView::HlodClusters,
     ];
 
     pub fn category(self) -> DebugViewCategory {
@@ -258,7 +264,9 @@ impl DebugView {
             | Self::WaterNormals
             | Self::WaterRefraction
             | Self::WaterReflection
-            | Self::ChemistryField => DebugViewCategory::DiagnosticsAndVolume,
+            | Self::ChemistryField
+            | Self::LodLevel
+            | Self::HlodClusters => DebugViewCategory::DiagnosticsAndVolume,
         }
     }
 
@@ -311,6 +319,8 @@ impl DebugView {
             Self::WaterRefraction => "Water Refraction & Caustics",
             Self::WaterReflection => "Water Reflections (SSR + Surfel + Sky)",
             Self::ChemistryField => "Chemistry Field Heatmap (8-Ch)",
+            Self::LodLevel => "LOD Level & Density Heatmap",
+            Self::HlodClusters => "HLOD Clusters & Proxies",
         }
     }
 
@@ -363,6 +373,8 @@ impl DebugView {
             Self::WaterRefraction => "Water Refr",
             Self::WaterReflection => "Water Refl",
             Self::ChemistryField => "Chem Field",
+            Self::LodLevel => "LOD Level",
+            Self::HlodClusters => "HLOD Cells",
         }
     }
 
@@ -418,6 +430,8 @@ impl DebugView {
             "water_normals" | "water_normal" => Some(Self::WaterNormals),
             "water_refraction" | "water_caustics" => Some(Self::WaterRefraction),
             "water_reflection" | "water_ssr" => Some(Self::WaterReflection),
+            "lod" | "lod_level" | "lod_heatmap" => Some(Self::LodLevel),
+            "hlod" | "hlod_clusters" | "hlod_cells" => Some(Self::HlodClusters),
             "chemistry" | "chem" | "chem_field" | "chemistry_field" | "chem_heatmap" => {
                 Some(Self::ChemistryField)
             }
@@ -443,6 +457,8 @@ impl DebugView {
                 | Self::ShadingModel
                 | Self::PbrValidator
                 | Self::ChemistryField
+                | Self::LodLevel
+                | Self::HlodClusters
         )
     }
 
@@ -529,6 +545,19 @@ impl DebugView {
             Self::NanInfDetector => &[
                 DebugLegendEntry { rgb: [255, 0, 255], label: "NaN / Inf Detected!" },
                 DebugLegendEntry { rgb: [90, 96, 108], label: "Finite (Clean)" },
+            ],
+            Self::LodLevel => &[
+                DebugLegendEntry { rgb: [52, 196, 110], label: "LOD 0 (Full)" },
+                DebugLegendEntry { rgb: [72, 164, 250], label: "LOD 1 (4x)" },
+                DebugLegendEntry { rgb: [245, 200, 58], label: "LOD 2 (16x)" },
+                DebugLegendEntry { rgb: [238, 92, 54], label: "LOD 3+ (64x)" },
+                DebugLegendEntry { rgb: [185, 110, 245], label: "Prefix Sparse" },
+            ],
+            Self::HlodClusters => &[
+                DebugLegendEntry { rgb: [115, 130, 148], label: "Source Entity" },
+                DebugLegendEntry { rgb: [64, 214, 152], label: "HLOD 0 Proxy" },
+                DebugLegendEntry { rgb: [250, 178, 55], label: "HLOD 1 Proxy" },
+                DebugLegendEntry { rgb: [240, 82, 122], label: "HLOD 2+ Proxy" },
             ],
             Self::ChemistryField => &[
                 DebugLegendEntry { rgb: [76, 168, 82], label: "Fuel (Grass)" },
@@ -2429,6 +2458,75 @@ impl EdgeSupersampleMode {
     }
 }
 
+fn default_lod_one() -> f32 {
+    1.0
+}
+fn default_lod_error_px() -> f32 {
+    1.5
+}
+fn default_lod_density_mult() -> f32 {
+    0.85
+}
+fn default_subpixel_cull_px() -> f32 {
+    0.18
+}
+fn default_lod_hysteresis() -> f32 {
+    0.10
+}
+
+/// Global GPU LOD & HLOD rendering controls (`RenderSettings::lod`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LodSettings {
+    /// Master switch for GPU cluster-tree LOD, in-cluster prefix LOD, and entity `LodGroupComp`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Enable GPU hierarchical Cluster-Tree Cut over `SPXG v2` multi-LOD hierarchies.
+    #[serde(default = "default_true")]
+    pub cluster_tree_lod: bool,
+    /// Global LOD detail bias (`> 1.0` = finer detail, `< 1.0` = coarser; clamped `0.1..=4.0`).
+    #[serde(default = "default_lod_one")]
+    pub lod_bias: f32,
+    /// Screen-space geometric error threshold in pixels for Cluster-Tree Cut (`0.25..=16.0`, default `1.5`).
+    #[serde(default = "default_lod_error_px")]
+    pub pixel_error_threshold: f32,
+    /// In-cluster prefix LOD density multiplier (`area_px * lod_density_mult`, default `0.85`).
+    #[serde(default = "default_lod_density_mult")]
+    pub lod_density_mult: f32,
+    /// Sub-pixel cluster/instance rejection threshold in pixels (default `0.18`).
+    #[serde(default = "default_subpixel_cull_px")]
+    pub subpixel_cull_px: f32,
+    /// Hysteresis fraction (`0.0..=0.35`, default `0.10`) preventing frame-to-frame LOD oscillation.
+    #[serde(default = "default_lod_hysteresis")]
+    pub hysteresis: f32,
+    /// Master switch for scene-level HLOD proxy switching.
+    #[serde(default = "default_true")]
+    pub hlod_enabled: bool,
+    /// In Studio Edit mode, preview HLOD proxy replacement (default `false` so picking hits source entities).
+    #[serde(default)]
+    pub hlod_preview_in_edit: bool,
+    /// Optional forced global LOD override (`None` = automatic, `Some(0..=3)` = pin to level).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_lod: Option<u8>,
+}
+
+impl Default for LodSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cluster_tree_lod: true,
+            lod_bias: default_lod_one(),
+            pixel_error_threshold: default_lod_error_px(),
+            lod_density_mult: default_lod_density_mult(),
+            subpixel_cull_px: default_subpixel_cull_px(),
+            hysteresis: default_lod_hysteresis(),
+            hlod_enabled: true,
+            hlod_preview_in_edit: false,
+            forced_lod: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RenderSettings {
@@ -2486,6 +2584,8 @@ pub struct RenderSettings {
     pub glyph_ascii: GlyphAsciiSettings,
     #[serde(default)]
     pub debug_config: RenderDebugConfig,
+    #[serde(default)]
+    pub lod: LodSettings,
 }
 
 impl Default for RenderSettings {
@@ -2528,6 +2628,7 @@ impl Default for RenderSettings {
             painterly: PainterlySettings::default(),
             glyph_ascii: GlyphAsciiSettings::default(),
             debug_config: RenderDebugConfig::default(),
+            lod: LodSettings::default(),
         }
     }
 }
@@ -2978,9 +3079,9 @@ mod tests {
     #[test]
     fn extended_debug_view_and_render_debug_config_roundtrip_and_uniform_packing() {
         use std::collections::HashSet;
-        assert_eq!(DebugView::ALL.len(), 47);
+        assert_eq!(DebugView::ALL.len(), 49);
         let ids: HashSet<u32> = DebugView::ALL.iter().map(|v| *v as u32).collect();
-        assert_eq!(ids.len(), 47, "all DebugView discriminants must be unique");
+        assert_eq!(ids.len(), 49, "all DebugView discriminants must be unique");
 
         for &dv in &DebugView::ALL {
             assert!(!dv.label().is_empty());
@@ -3002,6 +3103,10 @@ mod tests {
         assert_eq!(DebugView::from_name("chemistry"), Some(DebugView::ChemistryField));
         assert_eq!(DebugView::from_name("chem_field"), Some(DebugView::ChemistryField));
         assert_eq!(DebugView::ChemistryField.legend().len(), 8);
+        assert_eq!(DebugView::from_name("lod"), Some(DebugView::LodLevel));
+        assert_eq!(DebugView::from_name("hlod"), Some(DebugView::HlodClusters));
+        assert_eq!(DebugView::LodLevel.legend().len(), 5);
+        assert_eq!(DebugView::HlodClusters.legend().len(), 4);
 
         let mut cfg = RenderDebugConfig::default();
         assert!(cfg.is_default_clean());

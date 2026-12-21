@@ -213,8 +213,9 @@ fn fs_main(in: VsOut) -> FsOut {
         return out;
     }
 
-    let splat_idx = min(vis_id - 1u, arrayLength(&raw_splats) - 1u);
-    let p = projected[splat_idx];
+    let proj_idx = min(vis_id - 1u, arrayLength(&projected) - 1u);
+    let p = projected[proj_idx];
+    let splat_idx = min(bitcast<u32>(p.color_ramp.w), arrayLength(&raw_splats) - 1u);
     let s = raw_splats[splat_idx];
     let inst_raw = p.entity_meta.x & 0x3FFFFFFFu;
     let inst_idx = select(0u, inst_raw - 1u, inst_raw > 0u);
@@ -366,7 +367,12 @@ fn fs_main(in: VsOut) -> FsOut {
     }
 
     let mat_id = p.entity_meta.y & 0xFFFFu;
-    let outline_group_id = p.entity_meta.w & 0xFFFFu;
+    var outline_group_id = p.entity_meta.w & 0xFFFFu;
+    let dbg_mode = style.counts_debug.z;
+    if (dbg_mode == 48u || dbg_mode == 49u) {
+        let lod_dbg_byte = (p.entity_meta.w >> 24u) & 0xFFu;
+        outline_group_id = lod_dbg_byte | ((inst_idx & 0xFFu) << 8u);
+    }
 
     out.gbuf_albedo = vec4<f32>(albedo, 1.0);
     out.gbuf_normal = encode_octahedral_normal(world_n);

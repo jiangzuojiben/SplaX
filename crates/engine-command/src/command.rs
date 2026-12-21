@@ -153,6 +153,8 @@ pub struct RenderSettingsPatch {
     #[serde(default)]
     pub debug_config: Option<engine_render_config::render_settings::RenderDebugConfig>,
     #[serde(default)]
+    pub lod: Option<engine_render_config::render_settings::LodSettings>,
+    #[serde(default)]
     pub sh_max_degree: Option<u8>,
     #[serde(default)]
     pub sh_strength: Option<f32>,
@@ -308,6 +310,9 @@ impl RenderSettingsPatch {
         }
         if let Some(ref v) = self.debug_config {
             s.debug_config = v.clone();
+        }
+        if let Some(v) = self.lod {
+            s.lod = v;
         }
         dirty
     }

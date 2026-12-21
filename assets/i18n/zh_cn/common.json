@@ -63,6 +63,8 @@
   "component.environment_field": "元素化学反应场",
   "component.force_field": "物理力场",
   "component.geo_form": "程序化岩石 / 有机体",
+  "component.hlod_member": "HLOD 层次代理成员",
+  "component.lod_group": "LOD 细节层次组",
   "component.material": "像素 / PBR 材质",
   "component.material_palette": "多槽 PBR 材质调色板",
   "component.mpm_body": "MLS-MPM 物理体",

@@ -17,12 +17,15 @@ struct CameraUniform {
 };
 
 struct ClusterCullUniform {
-    // x = cluster_count, y = num_wgs, z = phase (0 = P1, 1 = P2), w = flags (bit0=force_all_p1, bit1=lod_enabled, bit2=freeze_vis)
+    // x = cluster_count, y = num_wgs, z = phase (0 = P1, 1 = P2),
+    // w = flags (bit0=force_all_p1, bit1=lod_enabled, bit2=freeze_vis, bit3=cluster_tree_lod, bits4..6=forced_lod_plus1)
     counts_flags: vec4<u32>,
     // x = hiz_w, y = hiz_h, z = max_mip, w = _pad
     hiz_dims: vec4<u32>,
     // x = splat_scale_mult, y = subpixel_px_thresh, z = lod_density_mult, w = hiz_bias
     params: vec4<f32>,
+    // x = pixel_error_thresh_eff, y = hysteresis, z = lod_bias, w = 0
+    lod_params: vec4<f32>,
 };
 
 struct SplatClusterGpu {
@@ -32,8 +35,9 @@ struct SplatClusterGpu {
     instance_idx: u32,
     first_splat: u32,
     count_opacity_flags: u32,
-    sphere_radius: f32,
+    lod_error_packed: u32,
     lod_budget: f32,
+    parent_sphere: vec4<f32>,
 };
 
 struct GpuInstance {
@@ -70,6 +74,86 @@ struct CullMetaDispatch {
 const CLUSTER_FLAG_DYNAMIC: u32 = 1u;
 const CLUSTER_FLAG_HAS_VOL: u32 = 2u;
 const CLUSTER_FLAG_SUBDIVIDED: u32 = 8u;
+const CLUSTER_FLAG_TREE_LOD: u32 = 64u;
+
+fn eval_cluster_tree_cut(
+    c: SplatClusterGpu,
+    inst: GpuInstance,
+    is_subdivided: bool,
+    is_tree_lod: bool,
+    was_vis: bool,
+    tree_lod_enabled: bool,
+    forced_lod_plus1: u32,
+) -> bool {
+    if (!tree_lod_enabled || !is_tree_lod) {
+        return !is_subdivided;
+    }
+    if (forced_lod_plus1 != 0u) {
+        let target_lod = forced_lod_plus1 - 1u;
+        let my_lod = (c.count_opacity_flags >> 26u) & 7u;
+        if (my_lod == target_lod) {
+            return true;
+        }
+        // If requested LOD isn't resident yet, fall back to finest resident ancestor.
+        if (my_lod > target_lod && !is_subdivided) {
+            return true;
+        }
+        return false;
+    }
+
+    let errs = unpack2x16float(c.lod_error_packed);
+    let self_err = errs.x;
+    let parent_err = errs.y;
+    let base_thresh = max(cfg.lod_params.x, 0.1);
+    let hyst = clamp(cfg.lod_params.y, 0.0, 0.35);
+    let self_thresh = select(base_thresh, base_thresh * (1.0 + hyst), was_vis);
+    let parent_thresh = select(base_thresh, base_thresh * max(1.0 - hyst, 0.5), was_vis);
+
+    let is_world_live = (inst.entity_id_flags.z & 2u) != 0u;
+    var inst_scale = 1.0;
+    if (!is_world_live) {
+        inst_scale = max(
+            length(inst.model[0].xyz),
+            max(length(inst.model[1].xyz), length(inst.model[2].xyz))
+        );
+    }
+    let f_max = max(cam.viewport_focal.z, cam.viewport_focal.w);
+    let is_ortho = cam.params.x > 0.5;
+    let near = max(cam.params.y, 1e-4);
+
+    var parent_px = 1e30;
+    if (parent_err < 65000.0) {
+        let p_center_w = select(
+            (inst.model * vec4<f32>(c.parent_sphere.xyz, 1.0)).xyz,
+            c.parent_sphere.xyz,
+            is_world_live
+        );
+        let p_r_w = c.parent_sphere.w * inst_scale;
+        let p_dist = max(length(p_center_w - cam.eye_time.xyz) - p_r_w, near);
+        parent_px = select(
+            parent_err * inst_scale * f_max / p_dist,
+            parent_err * inst_scale * f_max,
+            is_ortho
+        );
+    }
+    if (!(parent_px > parent_thresh)) {
+        return false;
+    }
+    if (!is_subdivided || self_err <= 0.0) {
+        return true;
+    }
+    let own_c_l = 0.5 * (c.aabb_min + c.aabb_max);
+    let own_r_l = 0.5 * length(c.aabb_max - c.aabb_min);
+    let own_c_w = select((inst.model * vec4<f32>(own_c_l, 1.0)).xyz, own_c_l, is_world_live);
+    let own_r_w = own_r_l * inst_scale;
+    let own_dist = max(length(own_c_w - cam.eye_time.xyz) - own_r_w, near);
+    let self_px = select(
+        self_err * inst_scale * f_max / own_dist,
+        self_err * inst_scale * f_max,
+        is_ortho
+    );
+    return self_px <= self_thresh;
+}
 
 var<workgroup> wg_scan: array<u32, 256>;
 var<workgroup> wg_vis_bits: array<u32, 256>;
@@ -217,6 +301,8 @@ fn cs_cluster_cull_eval(
     let force_all_p1 = (flags_cfg & 1u) != 0u;
     let lod_enabled = (flags_cfg & 2u) != 0u;
     let freeze_vis = (flags_cfg & 4u) != 0u;
+    let tree_lod_enabled = (flags_cfg & 8u) != 0u;
+    let forced_lod_plus1 = (flags_cfg >> 4u) & 7u;
 
     let lid = lid_v.x;
     let cid = wg_id.x * 256u + lid;
@@ -226,19 +312,31 @@ fn cs_cluster_cull_eval(
     if (cid < cluster_count) {
         let c = clusters[cid];
         let count = c.count_opacity_flags & 0x1FFu;
-        let cflags = c.count_opacity_flags >> 17u;
+        let cflags = (c.count_opacity_flags >> 17u) & 0x1FFu;
         let is_dyn = (cflags & CLUSTER_FLAG_DYNAMIC) != 0u;
         let has_vol = (cflags & CLUSTER_FLAG_HAS_VOL) != 0u;
         let is_subdivided = (cflags & CLUSTER_FLAG_SUBDIVIDED) != 0u;
+        let is_tree_lod = (cflags & CLUSTER_FLAG_TREE_LOD) != 0u;
 
         let inst_len = arrayLength(&instances);
         let inst_valid = c.instance_idx < inst_len;
         let inst = instances[select(0u, c.instance_idx, inst_valid)];
-        let inst_active = inst_valid && ((inst.entity_id_flags.z & 1u) != 0u) && !is_subdivided;
+        let inst_base_active = inst_valid && ((inst.entity_id_flags.z & 1u) != 0u);
 
         if (phase == 0u) {
+            let prev_word = vis_prev[cid >> 5u];
+            let was_vis = ((prev_word >> (cid & 31u)) & 1u) != 0u;
+            let cut_pass = inst_base_active && eval_cluster_tree_cut(
+                c,
+                inst,
+                is_subdivided,
+                is_tree_lod,
+                was_vis && !force_all_p1,
+                tree_lod_enabled,
+                forced_lod_plus1,
+            );
             var eval_word = 0u;
-            if (inst_active && count > 0u) {
+            if (cut_pass && count > 0u) {
                 var frustum_vis = true;
                 var straddles_near = true;
                 var lod_k = f32(count);
@@ -278,8 +376,6 @@ fn cs_cluster_cull_eval(
                 }
 
                 if (frustum_vis) {
-                    let prev_word = vis_prev[cid >> 5u];
-                    let was_vis = ((prev_word >> (cid & 31u)) & 1u) != 0u;
                     let p1_keep = force_all_p1 || was_vis || is_dyn || straddles_near;
                     let lod_fp16 = clamp(u32(round(lod_k * 128.0)), 1u, 65535u);
                     eval_word = select(2u, 1u, p1_keep)
@@ -299,7 +395,7 @@ fn cs_cluster_cull_eval(
 
             if (was_p1 || was_p2_cand) {
                 var hiz_vis = true;
-                if (!bypass_hiz && inst_active) {
+                if (!bypass_hiz && inst_base_active) {
                     let pb = project_cluster_bounds(c, inst);
                     if (!pb.frustum_vis) {
                         hiz_vis = false;
@@ -401,17 +497,21 @@ fn cs_cluster_scan_spine(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     }
 
     if (lid == 0u) {
+        let max_vis = arrayLength(&vis_clusters);
         if (phase == 0u) {
-            cull_meta.p1_dispatch = vec4<u32>(running, 1u, 1u, 0u);
+            let p1 = min(running, max_vis);
+            cull_meta.p1_dispatch = vec4<u32>(p1, 1u, 1u, 0u);
             cull_meta.p2_dispatch = vec4<u32>(0u, 1u, 1u, 0u);
-            cull_meta.total_dispatch = vec4<u32>(running, 1u, 1u, 0u);
-            cull_meta.counts = vec4<u32>(running, 0u, running, 0u);
+            cull_meta.total_dispatch = vec4<u32>(p1, 1u, 1u, 0u);
+            cull_meta.counts = vec4<u32>(p1, 0u, p1, 0u);
         } else {
             let p1 = cull_meta.counts.x;
-            let tot = p1 + running;
-            cull_meta.p2_dispatch = vec4<u32>(running, 1u, 1u, 0u);
+            let p2_avail = select(0u, max_vis - p1, max_vis > p1);
+            let p2 = min(running, p2_avail);
+            let tot = p1 + p2;
+            cull_meta.p2_dispatch = vec4<u32>(p2, 1u, 1u, 0u);
             cull_meta.total_dispatch = vec4<u32>(tot, 1u, 1u, 0u);
-            cull_meta.counts = vec4<u32>(p1, running, tot, 0u);
+            cull_meta.counts = vec4<u32>(p1, p2, tot, 0u);
         }
     }
 }
@@ -469,8 +569,12 @@ fn cs_cluster_scatter(
     if (keep == 1u) {
         let base_out = select(0u, cull_meta.counts.x, phase == 1u);
         let dst = base_out + wg_counts[wg_id.x] + wg_scan[lid];
-        var c = clusters[cid];
-        c.lod_budget = f32(eval_word >> 16u) / 128.0;
-        vis_clusters[dst] = c;
+        if (dst < arrayLength(&vis_clusters)) {
+            var c = clusters[cid];
+            c.lod_budget = f32(eval_word >> 16u) / 128.0;
+            // Clear `parent_sphere` in `vis_clusters` so `project_splats_clustered` reads clean default fade (1.0, off).
+            c.parent_sphere = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+            vis_clusters[dst] = c;
+        }
     }
 }

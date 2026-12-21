@@ -59,8 +59,9 @@ struct SplatClusterGpu {
     instance_idx: u32,
     first_splat: u32,
     count_opacity_flags: u32,
-    sphere_radius: f32,
+    lod_error_packed: u32,
     lod_budget: f32,
+    parent_sphere: vec4<f32>,
 };
 
 struct GpuInstance {
@@ -766,7 +767,8 @@ fn cs_wrc_probe_trace(
                     let p_min = c.aabb_min - vec3<f32>(extra_pad);
                     let p_max = c.aabb_max + vec3<f32>(extra_pad);
                     let p_ext = max(p_max - p_min, vec3<f32>(1e-4));
-                    let b_base = cid * SUB_CLUSTER_BUCKET_STRIDE;
+                    let blas_cid = resolve_cluster_blas_id(c.count_opacity_flags, c.lod_budget, cid);
+                    let b_base = blas_cid * SUB_CLUSTER_BUCKET_STRIDE;
 
                     // Tiered dispatch: `surf8` for C0/C1 near range (`raw_gh.x < t_surf8_limit`);
                     // `mac64` for C2/C3 and far continuation (`raw_gh.x >= t_surf8_limit`)!

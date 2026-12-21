@@ -762,6 +762,8 @@ pub fn debug_view_label(dv: DebugView) -> &'static str {
         DebugView::ChemistryField => {
             t("debug_view.full.chemistry_field") /* Chemistry Field (Elemental Reactions) */
         }
+        DebugView::LodLevel => "LOD Level & Density Heatmap",
+        DebugView::HlodClusters => "HLOD Clusters & Proxies",
     }
 }
 
@@ -814,6 +816,8 @@ pub fn debug_view_short_label(dv: DebugView) -> &'static str {
         DebugView::WaterRefraction => t("debug_view.short.water_refr") /* Water Refr */,
         DebugView::WaterReflection => t("debug_view.short.water_refl") /* Water Refl */,
         DebugView::ChemistryField => t("debug_view.short.chemistry_field") /* Chemistry */,
+        DebugView::LodLevel => "LOD Level",
+        DebugView::HlodClusters => "HLOD Cells",
     }
 }
 
@@ -862,8 +866,10 @@ pub fn debug_quad_quadrant_labels(preset: DebugQuadPreset) -> [&'static str; 4] 
 pub fn component_display_title(type_id: &str, fallback_en: &'static str) -> &'static str {
     match type_id {
         "transform" => t("component.transform") /* Transform */,
-        // Core L1 (17)
+        // Core L1 (19)
         "splat_asset" | "splat_asset_ref" => t("component.splat_asset") /* Splat Asset Ref */,
+        "lod_group" => t("component.lod_group") /* LOD Group */,
+        "hlod_member" => t("component.hlod_member") /* HLOD Member */,
         "csg_group" => t("component.csg_group") /* CSG Sculpt Group */,
         "particle_volume" => t("component.particle_volume") /* Particle Volume */,
         "cloth" | "cloth_sheet" => t("component.cloth") /* Cloth Sheet */,
@@ -1665,10 +1671,10 @@ mod tests {
     fn editor_i18n_defaults_to_zh_and_switches_live_across_core_tables() {
         let prev = current_language();
 
-        // Verify all 47 DebugViews (iterated via DebugView::ALL — discriminant 26 is reserved)
+        // Verify all 49 DebugViews (iterated via DebugView::ALL — discriminant 26 is reserved)
         set_language(UiLanguage::ZhCn);
         assert!(is_zh());
-        assert_eq!(DebugView::ALL.len(), 47);
+        assert_eq!(DebugView::ALL.len(), 49);
         for dv in DebugView::ALL {
             assert!(
                 !debug_view_label(dv).is_empty() && !debug_view_short_label(dv).is_empty(),
@@ -1695,8 +1701,8 @@ mod tests {
         let registry = engine_scene::plugins::standard_component_registry();
         assert_eq!(
             registry.len(),
-            64,
-            "Expected 64 registered ECS components (17 core + 47 plugin)"
+            66,
+            "Expected 66 registered ECS components (19 core + 47 plugin)"
         );
         let extra_ids = [
             "transform",

@@ -39,8 +39,9 @@ struct SplatClusterGpu {
     instance_idx: u32,
     first_splat: u32,
     count_opacity_flags: u32,
-    sphere_radius: f32,
+    lod_error_packed: u32,
     lod_budget: f32,
+    parent_sphere: vec4<f32>,
 };
 
 struct RtShadowUniform {
@@ -317,8 +318,9 @@ fn trace_bvh_shadow_ray(
         );
         let cl_max_plane_guard = max(self_plane_eps, cl_world_scale * 0.45);
 
-        let bucket_base = cid * SUB_CLUSTER_BUCKET_STRIDE;
-        let perm_base = cid * SUB_CLUSTER_PERM_WORDS;
+        let blas_cid = resolve_cluster_blas_id(cl.count_opacity_flags, cl.lod_budget, cid);
+        let bucket_base = blas_cid * SUB_CLUSTER_BUCKET_STRIDE;
+        let perm_base = blas_cid * SUB_CLUSTER_PERM_WORDS;
 
         let anim_enabled = (rt_u.counts_flags.w & (1u << 11u)) != 0u;
         let anim_time = cam.eye_time.w;

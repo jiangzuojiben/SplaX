@@ -275,6 +275,47 @@ fn eval_gbuffer_debug(uv: vec2<f32>) -> DebugColorOut {
         return DebugColorOut(col, true);
     }
 
+    // 48 = LOD Level & Prefix Density Heatmap (Cluster-Tree LOD + Entity LodGroup + Prefix Sparse)
+    if (debug_mode == 48u) {
+        let mk = textureLoad(gbuf_mat_kind, px, 0).xy;
+        let lod_byte = mk.y & 0xFFu;
+        let lod_lvl = lod_byte & 7u;
+        let is_prefix_sparse = (lod_byte & 8u) != 0u;
+        var base_col = vec3<f32>(0.20, 0.77, 0.43); // LOD 0 = Green
+        if (lod_lvl == 1u) {
+            base_col = vec3<f32>(0.28, 0.64, 0.98); // LOD 1 = Blue
+        } else if (lod_lvl == 2u) {
+            base_col = vec3<f32>(0.96, 0.78, 0.23); // LOD 2 = Yellow
+        } else if (lod_lvl >= 3u) {
+            base_col = vec3<f32>(0.93, 0.36, 0.21); // LOD 3+ = Orange-Red
+        }
+        if (is_prefix_sparse) {
+            base_col = mix(base_col, vec3<f32>(0.73, 0.43, 0.96), 0.55); // Prefix Sparse tint = Violet
+        }
+        let n = decode_octahedral_normal(textureLoad(gbuf_normal, px, 0).xy);
+        let relief = 0.65 + 0.35 * (dot(n, normalize(vec3<f32>(0.42, 0.84, 0.34))) * 0.5 + 0.5);
+        return DebugColorOut(base_col * relief, true);
+    }
+
+    // 49 = HLOD Clusters & Proxies (Source vs HLOD0/1/2+ pseudo-colored per proxy instance)
+    if (debug_mode == 49u) {
+        let mk = textureLoad(gbuf_mat_kind, px, 0).xy;
+        let lod_byte = mk.y & 0xFFu;
+        let inst_hash_id = (mk.y >> 8u) & 0xFFu;
+        let hlod_tier = (lod_byte >> 4u) & 7u;
+        var base_col = vec3<f32>(0.45, 0.51, 0.58); // Source Entity = Slate
+        if (hlod_tier == 1u) {
+            base_col = mix(vec3<f32>(0.25, 0.84, 0.60), kind_debug_color(f32(inst_hash_id + 1u)), 0.30);
+        } else if (hlod_tier == 2u) {
+            base_col = mix(vec3<f32>(0.98, 0.70, 0.22), kind_debug_color(f32(inst_hash_id + 17u)), 0.30);
+        } else if (hlod_tier >= 3u) {
+            base_col = mix(vec3<f32>(0.94, 0.32, 0.48), kind_debug_color(f32(inst_hash_id + 37u)), 0.30);
+        }
+        let n = decode_octahedral_normal(textureLoad(gbuf_normal, px, 0).xy);
+        let relief = 0.65 + 0.35 * (dot(n, normalize(vec3<f32>(0.42, 0.84, 0.34))) * 0.5 + 0.5);
+        return DebugColorOut(base_col * relief, true);
+    }
+
     // Fallback: visualize PBR (R=roughness, G=metallic, B=ao)
     return DebugColorOut(vec3<f32>(f32(pbr.r) / 255.0, f32(pbr.g) / 255.0, f32(pbr.b) / 255.0), true);
 }

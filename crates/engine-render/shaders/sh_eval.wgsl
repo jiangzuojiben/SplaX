@@ -52,8 +52,9 @@ struct SplatClusterGpu {
     instance_idx: u32,
     first_splat: u32,
     count_opacity_flags: u32,
-    sphere_radius: f32,
+    lod_error_packed: u32,
     lod_budget: f32,
+    parent_sphere: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -132,14 +133,18 @@ const SH_C3_5: f32 = 1.44530572132;
 const SH_C3_6: f32 = -0.59004358993;
 
 fn eval_sh_for_splat(
-    idx: u32,
+    proj_slot: u32,
+    src_idx: u32,
     inst: GpuInstance,
     sh_meta: ShInstanceMetaGpu,
     deg: u32,
     use_precomp_cof: bool,
     precomp_cof: mat3x3<f32>,
 ) {
-    let proj_meta = projected[idx];
+    if (proj_slot >= arrayLength(&projected)) {
+        return;
+    }
+    let proj_meta = projected[proj_slot];
     if (proj_meta.center_depth_radius.w <= 0.0) {
         return;
     }
@@ -156,7 +161,7 @@ fn eval_sh_for_splat(
         return;
     }
 
-    let s = raw_splats[idx];
+    let s = raw_splats[src_idx];
     let is_world_live = (inst_flags & 2u) != 0u;
     var world_pos = s.pos_density.xyz;
     if (!is_world_live) {
@@ -194,7 +199,7 @@ fn eval_sh_for_splat(
         }
     }
 
-    let local_idx = idx - sh_meta.base_splat;
+    let local_idx = src_idx - sh_meta.base_splat;
     let bps = select(select(9u, 24u, sh_meta.degree == 2u), 45u, sh_meta.degree >= 3u);
     let base_byte = sh_meta.byte_offset + local_idx * bps;
     let wbase = base_byte >> 2u;
@@ -280,9 +285,9 @@ fn eval_sh_for_splat(
         f32((col_bits >> 16u) & 0xFFu) / 255.0
     );
     let sh_srgb = clamp(dc_srgb + delta * sh_u.params.x, vec3<f32>(0.0), vec3<f32>(1.0));
-    projected[idx].color_ramp.x = srgb_to_linear_scalar(sh_srgb.x);
-    projected[idx].color_ramp.y = srgb_to_linear_scalar(sh_srgb.y);
-    projected[idx].color_ramp.z = srgb_to_linear_scalar(sh_srgb.z);
+    projected[proj_slot].color_ramp.x = srgb_to_linear_scalar(sh_srgb.x);
+    projected[proj_slot].color_ramp.y = srgb_to_linear_scalar(sh_srgb.y);
+    projected[proj_slot].color_ramp.z = srgb_to_linear_scalar(sh_srgb.z);
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -309,7 +314,7 @@ fn cs_sh_eval(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec3<f32>(0.0, 1.0, 0.0),
         vec3<f32>(0.0, 0.0, 1.0),
     );
-    eval_sh_for_splat(idx, inst, sh_meta, deg, false, dummy_cof);
+    eval_sh_for_splat(idx, idx, inst, sh_meta, deg, false, dummy_cof);
 }
 
 var<workgroup> wg_sh_cluster: SplatClusterGpu;
@@ -365,9 +370,10 @@ fn cs_sh_eval_clustered(
     if (lid >= count) {
         return;
     }
-    let idx = c.first_splat + lid;
-    if (idx >= sh_u.counts.x) {
+    let src_idx = c.first_splat + lid;
+    let proj_slot = wg_id.x * 256u + lid;
+    if (src_idx >= sh_u.counts.x) {
         return;
     }
-    eval_sh_for_splat(idx, wg_sh_inst, wg_sh_meta, deg, true, wg_sh_cof);
+    eval_sh_for_splat(proj_slot, src_idx, wg_sh_inst, wg_sh_meta, deg, true, wg_sh_cof);
 }

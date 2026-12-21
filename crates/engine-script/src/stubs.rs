@@ -666,6 +666,9 @@ export type RenderApi = {
     set_enabled: (name: string, enabled: boolean) -> (),
     set_param: (graph: string, buffer: string, values: { number }) -> (),
     apply_lighting_preset: (uri_or_table: string | { [string]: any }) -> (),
+    set_lod_bias: (bias: number) -> (),
+    set_forced_lod: (level: number?) -> (),
+    set_hlod_enabled: (enabled: boolean) -> (),
 }
 
 export type TextureApi = {

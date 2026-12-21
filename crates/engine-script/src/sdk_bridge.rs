@@ -4083,6 +4083,44 @@ fn attach_render_ext_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
             Ok(())
         })?,
     )?;
+    render_api.set(
+        "set_lod_bias",
+        lua.create_function(|lua, bias: f32| -> LuaResult<()> {
+            if bias.is_finite() {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::RenderExt(
+                        ScriptRenderExtCmd::SetLodBias {
+                            bias: bias.clamp(0.1, 4.0),
+                        },
+                    ));
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    render_api.set(
+        "set_forced_lod",
+        lua.create_function(|lua, level: Option<i32>| -> LuaResult<()> {
+            let clamped = level.and_then(|v| (v >= 0).then(|| (v.min(6)) as u8));
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::RenderExt(
+                    ScriptRenderExtCmd::SetForcedLod { level: clamped },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    render_api.set(
+        "set_hlod_enabled",
+        lua.create_function(|lua, enabled: bool| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::RenderExt(
+                    ScriptRenderExtCmd::SetHlodEnabled { enabled },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
     ctx.set("render", render_api)?;
 
     // ── ctx.texture ───────────────────────────────────────────────────────────

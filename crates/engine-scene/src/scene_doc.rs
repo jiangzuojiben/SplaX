@@ -7,8 +7,9 @@ use engine_render_config::render_settings::{AnimMode, AssetId, FootprintShape, R
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
     CameraComp, ClothSheetComp, CsgGroupComp, DirectionalLightComp, EntityId, GlobalTransform,
-    Name, ParticleVolumeComp, PointLightComp, PrefabRefComp, ProceduralAnimComp, RectLightComp,
-    SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp, Tags, Transform, VideoSourceComp,
+    LodGroupComp, Name, ParticleVolumeComp, PointLightComp, PrefabRefComp, ProceduralAnimComp,
+    RectLightComp, SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp, Tags, Transform,
+    VideoSourceComp,
 };
 use engine_ecs::world::{EntityBlueprint, EntitySummary, GameWorld, SceneMeta};
 use engine_splat::baker::{
@@ -49,6 +50,9 @@ pub const SCENE_SCHEMA_VERSION: u32 = 1;
 /// Internal tag marking transient entities spawned by `PrefabRefComp` expansion so scene saves
 /// keep only the lightweight `PrefabRefComp` reference instead of duplicating child entities.
 pub const TRANSIENT_PREFAB_CHILD_TAG: &str = "__splax_prefab_child";
+/// Internal tag marking transient HLOD proxy entities mounted from an `.hlod.ron` manifest so
+/// scene saves never duplicate derived HLOD proxies into authored scenes.
+pub const TRANSIENT_HLOD_PROXY_TAG: &str = "__splax_hlod_proxy";
 
 /// Multi-entity `.prefab.ron` container (also accepts single `EntityBlueprint` files).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -80,6 +84,9 @@ pub struct SceneDoc {
     pub editor_camera: Option<OrbitCamera>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volumetric_fog: Option<engine_render_config::render_settings::VolumetricFogSettings>,
+    /// Optional scene-level HLOD manifest URI (`res://hlod/<scene>/manifest.hlod.ron`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hlod_manifest_uri: Option<String>,
     pub entities: Vec<EntityBlueprint>,
 }
 
@@ -88,7 +95,11 @@ impl SceneDoc {
         world
             .export_all_blueprints()
             .into_iter()
-            .filter(|bp| !bp.tags.iter().any(|t| t == TRANSIENT_PREFAB_CHILD_TAG))
+            .filter(|bp| {
+                !bp.tags
+                    .iter()
+                    .any(|t| t == TRANSIENT_PREFAB_CHILD_TAG || t == TRANSIENT_HLOD_PROXY_TAG)
+            })
             .collect()
     }
 
@@ -100,6 +111,7 @@ impl SceneDoc {
             render_settings: None,
             editor_camera: None,
             volumetric_fog: world.volumetric_fog.clone(),
+            hlod_manifest_uri: world.hlod_manifest_uri.clone(),
             entities: Self::export_non_transient_blueprints(world),
         }
     }
@@ -116,6 +128,7 @@ impl SceneDoc {
             render_settings,
             editor_camera,
             volumetric_fog: world.volumetric_fog.clone(),
+            hlod_manifest_uri: world.hlod_manifest_uri.clone(),
             entities: Self::export_non_transient_blueprints(world),
         }
     }
@@ -124,6 +137,7 @@ impl SceneDoc {
         crate::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(self.meta.clone());
         world.volumetric_fog = self.volumetric_fog.clone();
+        world.hlod_manifest_uri = self.hlod_manifest_uri.clone();
         world.spawn_batch(self.entities.iter().cloned());
         world
     }
@@ -337,29 +351,46 @@ fn apply_prefab_overrides(
     }
 }
 
-fn expand_entity_prefab_recursive(
+/// Non-fatal or fatal issue encountered while recursively expanding `PrefabRefComp` references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefabExpansionIssue {
+    pub entity_id: EntityId,
+    pub source_uri: String,
+    pub kind: &'static str,
+    pub message: String,
+}
+
+fn expand_entity_prefab_recursive_collecting(
     world: &mut GameWorld,
     host_id: EntityId,
     vfs: &dyn Vfs,
     visited_stack: &mut HashSet<String>,
+    prefab_cache: &mut HashMap<String, Result<Vec<EntityBlueprint>, String>>,
     depth: usize,
     spawned_count: &mut usize,
-) -> Result<(), String> {
-    if depth >= 8 {
-        return Err(format!(
-            "PrefabRefComp recursion depth exceeded limit (8) on entity {}",
-            host_id.0
-        ));
-    }
+    issues: &mut Vec<PrefabExpansionIssue>,
+) {
     let Some(pref) = world
         .hecs_entity(host_id)
         .and_then(|he| world.ecs.get::<&PrefabRefComp>(he).ok().map(|p| (*p).clone()))
     else {
-        return Ok(());
+        return;
     };
     let uri = pref.source_uri.trim().to_string();
     if uri.is_empty() {
-        return Ok(());
+        return;
+    }
+    if depth >= 8 {
+        issues.push(PrefabExpansionIssue {
+            entity_id: host_id,
+            source_uri: uri,
+            kind: "depth_exceeded",
+            message: format!(
+                "PrefabRefComp recursion depth exceeded limit (8) on entity {}",
+                host_id.0
+            ),
+        });
+        return;
     }
     // Idempotency: if host already owns transient expanded children, skip re-expanding.
     let already_expanded = world.children_of(host_id).into_iter().any(|cid| {
@@ -375,18 +406,45 @@ fn expand_entity_prefab_recursive(
             .unwrap_or(false)
     });
     if already_expanded {
-        return Ok(());
+        return;
     }
     if !visited_stack.insert(uri.clone()) {
-        return Err(format!(
-            "Cyclic PrefabRefComp reference detected at '{uri}' (depth={depth})"
-        ));
+        issues.push(PrefabExpansionIssue {
+            entity_id: host_id,
+            source_uri: uri.clone(),
+            kind: "cyclic_reference",
+            message: format!(
+                "Cyclic PrefabRefComp reference detected at '{uri}' (depth={depth})"
+            ),
+        });
+        return;
     }
 
-    let text = vfs
-        .read_res_string(&uri)
-        .map_err(|e| format!("Failed to load PrefabRefComp '{uri}': {e}"))?;
-    let blueprints = parse_prefab_blueprints(&text, &uri)?;
+    let cached = prefab_cache.entry(uri.clone()).or_insert_with(|| {
+        let text = vfs
+            .read_res_string(&uri)
+            .map_err(|e| format!("Failed to load PrefabRefComp '{uri}': {e}"))?;
+        parse_prefab_blueprints(&text, &uri)
+    });
+    let blueprints = match cached {
+        Ok(bps) => bps.clone(),
+        Err(msg) => {
+            let kind = if msg.starts_with("Failed to load PrefabRefComp") {
+                "missing_prefab"
+            } else {
+                "invalid_prefab"
+            };
+            issues.push(PrefabExpansionIssue {
+                entity_id: host_id,
+                source_uri: uri.clone(),
+                kind,
+                message: msg.clone(),
+            });
+            visited_stack.remove(&uri);
+            return;
+        }
+    };
+
     let orig_ids: HashSet<EntityId> = blueprints.iter().filter_map(|b| b.id).collect();
     let mut id_map: HashMap<EntityId, EntityId> = HashMap::new();
     let mut newly_spawned = Vec::with_capacity(blueprints.len());
@@ -417,15 +475,27 @@ fn expand_entity_prefab_recursive(
     }
 
     for cid in newly_spawned {
-        expand_entity_prefab_recursive(world, cid, vfs, visited_stack, depth + 1, spawned_count)?;
+        expand_entity_prefab_recursive_collecting(
+            world,
+            cid,
+            vfs,
+            visited_stack,
+            prefab_cache,
+            depth + 1,
+            spawned_count,
+            issues,
+        );
     }
     visited_stack.remove(&uri);
-    Ok(())
 }
 
 /// Recursively expands all `PrefabRefComp` entities in `world` using `vfs` (up to depth 8,
-/// with cycle detection and `PrefabRefComp::overrides` component merging).
-pub fn expand_prefab_refs_in_world(world: &mut GameWorld, vfs: &dyn Vfs) -> Result<usize, String> {
+/// with cycle detection, parsed prefab blueprint caching, and `PrefabRefComp::overrides` merging),
+/// collecting every expansion error without aborting sibling prefab expansion.
+pub fn expand_prefab_refs_in_world_collecting(
+    world: &mut GameWorld,
+    vfs: &dyn Vfs,
+) -> (usize, Vec<PrefabExpansionIssue>) {
     let candidates: Vec<EntityId> = world
         .entity_ids()
         .iter()
@@ -439,11 +509,32 @@ pub fn expand_prefab_refs_in_world(world: &mut GameWorld, vfs: &dyn Vfs) -> Resu
         .collect();
     let mut spawned_count = 0usize;
     let mut visited = HashSet::new();
+    let mut prefab_cache = HashMap::new();
+    let mut issues = Vec::new();
     for id in candidates {
-        expand_entity_prefab_recursive(world, id, vfs, &mut visited, 0, &mut spawned_count)?;
+        expand_entity_prefab_recursive_collecting(
+            world,
+            id,
+            vfs,
+            &mut visited,
+            &mut prefab_cache,
+            0,
+            &mut spawned_count,
+            &mut issues,
+        );
     }
     if spawned_count > 0 {
         world.rebuild_children_and_transforms();
+    }
+    (spawned_count, issues)
+}
+
+/// Recursively expands all `PrefabRefComp` entities in `world` using `vfs` (up to depth 8,
+/// with cycle detection and `PrefabRefComp::overrides` component merging).
+pub fn expand_prefab_refs_in_world(world: &mut GameWorld, vfs: &dyn Vfs) -> Result<usize, String> {
+    let (spawned_count, issues) = expand_prefab_refs_in_world_collecting(world, vfs);
+    if let Some(first) = issues.into_iter().next() {
+        return Err(first.message);
     }
     Ok(spawned_count)
 }
@@ -2325,6 +2416,21 @@ pub struct DynamicSplatBinding {
     pub capacity: u32,
 }
 
+/// Per-instance GPU LOD / HLOD culling range emitted during `assemble_scene_instances`.
+#[derive(Copy, Clone, Debug)]
+pub struct AssembledInstanceLodSpec {
+    pub instance_idx: u32,
+    pub min_thresh: f32,
+    pub max_thresh: f32,
+    pub fade_width: f32,
+    pub lod_level: u8,
+    pub fade_mode: u8,
+    pub hlod_tier: u8,
+    pub lod_bias: f32,
+    pub is_distance_mode: bool,
+    pub hlod_role_flag: u32,
+}
+
 pub struct AssembledScene {
     pub local_splats: Vec<SplatGpu>,
     pub splat_instance_ids: Vec<u32>,
@@ -2343,7 +2449,13 @@ pub struct AssembledScene {
     pub gstex_splat_count: u32,
     pub instance_local_bounds: Vec<(Vec3, Vec3)>,
     pub entity_to_instance: HashMap<EntityId, u32>,
+    /// Extra GPU instance indices owned by an entity (e.g., additional `LodGroupComp` asset tiers).
+    pub entity_extra_instances: HashMap<EntityId, Vec<u32>>,
     pub entity_to_material: HashMap<EntityId, u32>,
+    /// Per-instance GPU LOD / HLOD culling descriptors for `GpuSplatPool::apply_instance_lod_ranges`.
+    pub instance_lod_specs: Vec<AssembledInstanceLodSpec>,
+    /// Runtime HLOD proxy-to-source bindings for Play-mode Break-out & Edit/Play rollback.
+    pub hlod_cell_bindings: Vec<crate::hlod::HlodRuntimeCellBinding>,
     pub skinned_bindings: Vec<SkinnedSplatBinding>,
     pub terrain_trail_bindings: Vec<TerrainTrailBinding>,
     pub chemistry_surface_bindings: Vec<ChemistrySurfaceBinding>,
@@ -3148,6 +3260,184 @@ pub fn assemble_scene_instances(
         }
     }
 
+    // Phase 2: Resolve `LodGroupComp` (multi-asset tiers AND Unity-style `child_entities` tiers).
+    let mut entity_extra_instances: HashMap<EntityId, Vec<u32>> = HashMap::new();
+    let mut instance_lod_specs: Vec<AssembledInstanceLodSpec> = Vec::new();
+    let lod_entities: Vec<(EntityId, LodGroupComp)> = world
+        .entity_ids()
+        .iter()
+        .filter_map(|&id| {
+            let e = world.hecs_entity(id)?;
+            let lg = world.ecs.get::<&LodGroupComp>(e).ok()?;
+            (!lg.levels.is_empty()).then(|| (id, (*lg).clone()))
+        })
+        .collect();
+    for (id, lg) in lod_entities {
+        let bands = lg.resolve_bands();
+        let fade_mode_u8 = lg.fade_mode as u8;
+        let fade_w = lg.fade_width.max(0.0);
+        let bias = lg.lod_bias.clamp(0.1, 4.0);
+        let primary_inst = entity_to_instance.get(&id).copied();
+
+        for (li, (lvl, band)) in lg.levels.iter().zip(bands.iter()).enumerate() {
+            // Mode B: Child-entity LOD binding (Unity LODGroup style)
+            for &child_id in &lvl.child_entities {
+                if let Some(&c_inst_idx) = entity_to_instance.get(&child_id) {
+                    if let Some(inst) = instances.get_mut(c_inst_idx as usize) {
+                        if !lvl.cast_shadows {
+                            inst.entity_id_flags[2] |= INSTANCE_FLAG_NO_SHADOW;
+                        }
+                        if !band.active {
+                            inst.entity_id_flags[2] &= !engine_splat::types::INSTANCE_FLAG_ACTIVE;
+                        }
+                    }
+                    instance_lod_specs.push(AssembledInstanceLodSpec {
+                        instance_idx: c_inst_idx,
+                        min_thresh: band.min_thresh,
+                        max_thresh: band.max_thresh,
+                        fade_width: fade_w,
+                        lod_level: band.lod_level,
+                        fade_mode: fade_mode_u8,
+                        hlod_tier: 0,
+                        lod_bias: bias,
+                        is_distance_mode: band.is_distance_mode,
+                        hlod_role_flag: 0,
+                    });
+                }
+            }
+
+            // Mode A: Single entity primary geometry as LOD 0
+            if li == 0 {
+                if let Some(p_idx) = primary_inst {
+                    if let Some(inst) = instances.get_mut(p_idx as usize) {
+                        if !lvl.cast_shadows {
+                            inst.entity_id_flags[2] |= INSTANCE_FLAG_NO_SHADOW;
+                        }
+                        if !band.active {
+                            inst.entity_id_flags[2] &= !engine_splat::types::INSTANCE_FLAG_ACTIVE;
+                        }
+                    }
+                    instance_lod_specs.push(AssembledInstanceLodSpec {
+                        instance_idx: p_idx,
+                        min_thresh: band.min_thresh,
+                        max_thresh: band.max_thresh,
+                        fade_width: fade_w,
+                        lod_level: band.lod_level,
+                        fade_mode: fade_mode_u8,
+                        hlod_tier: 0,
+                        lod_bias: bias,
+                        is_distance_mode: band.is_distance_mode,
+                        hlod_role_flag: 0,
+                    });
+                    continue;
+                }
+            }
+
+            // Mode A: Additional external asset URI tier on the same entity
+            let Some(uri) = lvl.source_uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Ok(aid) = assets.ensure_uri_loaded_with_options(
+                uri,
+                &engine_assets::codecs::AssetImportOptions::default(),
+            ) else {
+                continue;
+            };
+            let Some(asset) = assets.get(aid) else {
+                continue;
+            };
+            if asset.splats.is_empty() {
+                continue;
+            }
+            let (mat_base, per_splat_mat) = if !asset.materials.is_empty() {
+                let base = materials.len() as u32;
+                materials.extend_from_slice(&asset.materials);
+                (base, true)
+            } else {
+                emit_entity_materials(world, id, &mut materials, None, true)
+            };
+            let Some(mut inst) = build_entity_gpu_instance_with_mat(world, id, mat_base, per_splat_mat) else {
+                continue;
+            };
+            if asset.oct12_normals {
+                inst.entity_id_flags[2] |= INSTANCE_FLAG_OCT12_NORMALS;
+            }
+            let has_asset_pbr = !asset.pbr.is_empty() && asset.pbr.splat_count() == asset.splats.len();
+            if has_asset_pbr {
+                inst.entity_id_flags[2] |= INSTANCE_FLAG_HAS_PBR_SIDEBAND;
+            }
+            if !lvl.cast_shadows {
+                inst.entity_id_flags[2] |= INSTANCE_FLAG_NO_SHADOW;
+            }
+            if !band.active {
+                inst.entity_id_flags[2] &= !engine_splat::types::INSTANCE_FLAG_ACTIVE;
+            }
+            let inst_idx = instances.len() as u32;
+            instances.push(inst);
+            instance_local_bounds.push((asset.bounds_min, asset.bounds_max));
+            if primary_inst.is_none() && li == 0 {
+                entity_to_instance.insert(id, inst_idx);
+            } else {
+                entity_extra_instances.entry(id).or_default().push(inst_idx);
+            }
+            let splat_offset = local_splats.len() as u32;
+            if !asset.sh.is_empty() && asset.sh.splat_count() == asset.splats.len() {
+                while sh_coeffs_bytes.len() % 4 != 0 {
+                    sh_coeffs_bytes.push(0);
+                }
+                let byte_offset = sh_coeffs_bytes.len() as u32;
+                sh_coeffs_bytes.extend_from_slice(&asset.sh.coeffs_u8);
+                sh_splat_count = sh_splat_count.saturating_add(asset.splats.len() as u32);
+                sh_instance_meta.push(ShInstanceMetaGpu {
+                    byte_offset,
+                    degree: asset.sh.degree as u32,
+                    scale: asset.sh.scale,
+                    base_splat: splat_offset,
+                });
+            } else {
+                sh_instance_meta.push(ShInstanceMetaGpu {
+                    byte_offset: 0,
+                    degree: 0,
+                    scale: 1.0,
+                    base_splat: splat_offset,
+                });
+            }
+            if has_asset_pbr {
+                let word_offset = pbr_sideband_u32.len() as u32;
+                pbr_sideband_u32.extend_from_slice(&asset.pbr.packed_u32);
+                pbr_splat_count = pbr_splat_count.saturating_add(asset.splats.len() as u32);
+                pbr_instance_meta.push(PbrInstanceMetaGpu {
+                    word_offset,
+                    splat_count: asset.splats.len() as u32,
+                    base_splat: splat_offset,
+                    flags: 1,
+                });
+            } else {
+                pbr_instance_meta.push(PbrInstanceMetaGpu {
+                    word_offset: 0,
+                    splat_count: 0,
+                    base_splat: splat_offset,
+                    flags: 0,
+                });
+            }
+            gstex_instance_meta.push(GstexInstanceMetaGpu::default());
+            local_splats.extend_from_slice(&asset.splats);
+            splat_instance_ids.resize(local_splats.len(), inst_idx);
+            instance_lod_specs.push(AssembledInstanceLodSpec {
+                instance_idx: inst_idx,
+                min_thresh: band.min_thresh,
+                max_thresh: band.max_thresh,
+                fade_width: fade_w,
+                lod_level: band.lod_level,
+                fade_mode: fade_mode_u8,
+                hlod_tier: 0,
+                lod_bias: bias,
+                is_distance_mode: band.is_distance_mode,
+                hlod_role_flag: 0,
+            });
+        }
+    }
+
     let (bounds_min, bounds_max) =
         compute_instances_world_bounds(&instances, &instance_local_bounds);
 
@@ -3181,7 +3471,10 @@ pub fn assemble_scene_instances(
         gstex_splat_count,
         instance_local_bounds,
         entity_to_instance,
+        entity_extra_instances,
         entity_to_material,
+        instance_lod_specs,
+        hlod_cell_bindings: Vec::new(),
         skinned_bindings,
         terrain_trail_bindings,
         chemistry_surface_bindings,

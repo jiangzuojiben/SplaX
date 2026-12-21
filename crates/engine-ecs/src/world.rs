@@ -402,6 +402,8 @@ struct HierarchyScratch {
 pub struct GameWorld {
     pub meta: SceneMeta,
     pub volumetric_fog: Option<engine_core::render_settings::VolumetricFogSettings>,
+    /// Optional scene-level HLOD manifest URI (`res://hlod/<scene>/manifest.hlod.ron`).
+    pub hlod_manifest_uri: Option<String>,
     pub ecs: hecs::World,
     pub registry: Arc<ComponentRegistry>,
     id_to_entity: HashMap<EntityId, hecs::Entity>,
@@ -426,6 +428,7 @@ impl GameWorld {
         Self {
             meta,
             volumetric_fog: None,
+            hlod_manifest_uri: None,
             ecs: hecs::World::new(),
             registry,
             id_to_entity: HashMap::new(),
@@ -943,6 +946,7 @@ impl GameWorld {
     pub fn clone_snapshot(&self) -> Self {
         let mut cloned = Self::with_registry(self.meta.clone(), Arc::clone(&self.registry));
         cloned.volumetric_fog = self.volumetric_fog.clone();
+        cloned.hlod_manifest_uri = self.hlod_manifest_uri.clone();
         for &id in &self.order {
             let Some(&se) = self.id_to_entity.get(&id) else {
                 continue;

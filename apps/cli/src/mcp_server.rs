@@ -27,7 +27,7 @@ use engine_pipeline::{
 use engine_scene::layout_solver::{SpatialConstraint, solve_spatial_constraints};
 use engine_scene::scene_doc::SceneDoc;
 use engine_scene::verifier::{
-    VerificationConfig, VerifyCheckKind, build_scene_state_graph, verify_scene_with_vfs,
+    VerificationConfig, VerifyCheckKind, build_scene_state_graph_with_vfs, verify_scene_with_vfs,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -629,8 +629,18 @@ fn dispatch_mcp_tool(ctx: &mut McpServerContext, name: &str, args: &Value) -> Re
             let mut val = if let Some(ref rpc) = live {
                 run_inspect_live(rpc, &InspectAction::StateGraph)?
             } else {
+                let vfs_ctx = crate::resolve_offline_project_context(
+                    ctx.project.as_deref(),
+                    ctx.scene.as_deref(),
+                )
+                .ok()
+                .flatten();
                 let st = ctx.ensure_offline_state()?;
-                let sg = build_scene_state_graph(&st.world, &mut st.assets);
+                let sg = build_scene_state_graph_with_vfs(
+                    &st.world,
+                    &mut st.assets,
+                    vfs_ctx.as_ref().map(|c| c.vfs.as_ref()),
+                );
                 serde_json::to_value(sg).unwrap_or_default()
             };
             if let Some(limit) = max_entities {

@@ -98,8 +98,9 @@ mod exit_code {
 fn run_scene_validate_offline(
     state: &mut EngineState,
     project: Option<&Path>,
+    scene: Option<&Path>,
 ) -> Result<serde_json::Value, CliErr> {
-    let vfs_ctx = engine_vfs::ProjectContext::discover(project).ok();
+    let vfs_ctx = resolve_offline_project_context(project, scene).ok().flatten();
     let cfg = engine_scene::verifier::VerificationConfig {
         checks: engine_scene::verifier::VerifyCheckKind::INTEGRITY_ONLY.to_vec(),
         ..Default::default()
@@ -114,6 +115,9 @@ fn run_scene_validate_offline(
         "valid": report.passed,
         "scene": state.world.meta.name,
         "entities": report.total_entities,
+        "authored_entities": report.authored_entities,
+        "prefab_instances_expanded": report.prefab_instances_expanded,
+        "unique_splat_assets": report.unique_splat_assets,
         "splats": report.total_splats,
         "report": report,
     });
@@ -1725,6 +1729,39 @@ enum SceneAction {
         #[arg(long)]
         res: Option<f32>,
     },
+    /// Offline build spatial HLOD `.spxg2` proxies + `manifest.hlod.ron` for static entities in a scene
+    BuildHlod {
+        /// Scene path or `res://` URI
+        #[arg(long)]
+        scene: String,
+        /// Output directory for baked HLOD `.spxg2` cells and `manifest.hlod.ron`
+        #[arg(long, default_value = "assets/hlod")]
+        out_dir: PathBuf,
+        /// Base HLOD0 XZ cell size in meters
+        #[arg(long, default_value_t = 64.0)]
+        cell_size: f32,
+        /// Base HLOD0 switch distance in meters
+        #[arg(long, default_value_t = 120.0)]
+        switch_distance: f32,
+        /// Target maximum splats per HLOD0 proxy cell
+        #[arg(long, default_value_t = 12288)]
+        target_splats: u32,
+        /// Number of HLOD tiers to generate (`1` = HLOD0 only, `2` = HLOD0 + HLOD1)
+        #[arg(long, default_value_t = 2)]
+        layers: u8,
+        /// Minimum static entities required in a cell to build an HLOD proxy
+        #[arg(long, default_value_t = 2)]
+        min_entities: usize,
+        /// Optional output scene `.ron` path updated with `hlod_manifest_uri`
+        #[arg(long)]
+        out_scene: Option<PathBuf>,
+        /// Optional SDF baking voxel resolution override
+        #[arg(long)]
+        res: Option<f32>,
+        /// Disable incremental content-hash cell reuse and rebuild all cells
+        #[arg(long)]
+        no_incremental: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2199,6 +2236,8 @@ enum CliPass {
     WaterRefraction,
     WaterReflection,
     ChemistryField,
+    LodLevel,
+    HlodClusters,
 }
 
 impl From<CliPass> for DebugView {
@@ -2251,6 +2290,8 @@ impl From<CliPass> for DebugView {
             CliPass::WaterRefraction => DebugView::WaterRefraction,
             CliPass::WaterReflection => DebugView::WaterReflection,
             CliPass::ChemistryField => DebugView::ChemistryField,
+            CliPass::LodLevel => DebugView::LodLevel,
+            CliPass::HlodClusters => DebugView::HlodClusters,
         }
     }
 }
@@ -3085,7 +3126,7 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 )
                 .map_err(CliErr::from_rpc)
             }
-            SceneAction::BakeSplats { .. } => dispatch_offline(cli),
+            SceneAction::BakeSplats { .. } | SceneAction::BuildHlod { .. } => dispatch_offline(cli),
         },
         Commands::Sdf { action } => match action {
             SdfAction::Eval { x, y, z } => query(EngineQuery::SdfEval { pos: [*x, *y, *z] }),
@@ -6316,7 +6357,11 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
         },
 
         Commands::Scene { action } => {
-            let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+            let mut state = load_offline_state_with_project(
+                cli.project.as_deref(),
+                cli.scene.as_deref(),
+                cli.preset.as_deref(),
+            )?;
             match action {
                 SceneAction::Inspect => {
                     state.ensure_baked_world();
@@ -6324,7 +6369,11 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                         .map_err(CliErr::internal)
                 }
                 SceneAction::Validate => {
-                    run_scene_validate_offline(&mut state, cli.project.as_deref())
+                    run_scene_validate_offline(
+                        &mut state,
+                        cli.project.as_deref(),
+                        cli.scene.as_deref(),
+                    )
                 }
                 SceneAction::New { out, name } => {
                     let target_path = out
@@ -6472,6 +6521,31 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     group_by,
                     out_scene.as_deref(),
                     *res,
+                )
+                .map_err(CliErr::internal),
+                SceneAction::BuildHlod {
+                    scene,
+                    out_dir,
+                    cell_size,
+                    switch_distance,
+                    target_splats,
+                    layers,
+                    min_entities,
+                    out_scene,
+                    res,
+                    no_incremental,
+                } => sdk_cmds::run_scene_build_hlod_offline(
+                    cli.project.as_deref(),
+                    scene,
+                    out_dir,
+                    *cell_size,
+                    *switch_distance,
+                    *target_splats,
+                    *layers,
+                    *min_entities,
+                    out_scene.as_deref(),
+                    *res,
+                    !*no_incremental,
                 )
                 .map_err(CliErr::internal),
             }

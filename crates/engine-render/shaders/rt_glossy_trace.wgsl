@@ -71,8 +71,9 @@ struct SplatClusterGpu {
     instance_idx: u32,
     first_splat: u32,
     count_opacity_flags: u32,
-    sphere_radius: f32,
+    lod_error_packed: u32,
     lod_budget: f32,
+    parent_sphere: vec4<f32>,
 };
 
 struct GpuLight {
@@ -468,8 +469,9 @@ fn cs_rt_glossy_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
         let p_ext = max(p_max - p_min, vec3<f32>(1e-4));
-        let b_base = cid * SUB_CLUSTER_BUCKET_STRIDE;
-        let p_base = cid * SUB_CLUSTER_PERM_WORDS;
+        let blas_cid = resolve_cluster_blas_id(c.count_opacity_flags, c.lod_budget, cid);
+        let b_base = blas_cid * SUB_CLUSTER_BUCKET_STRIDE;
+        let p_base = blas_cid * SUB_CLUSTER_PERM_WORDS;
 
         for (var g = 0u; g < 4u; g = g + 1u) {
             let mg = sub_buckets[b_base + g];

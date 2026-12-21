@@ -415,6 +415,137 @@ fn asset_ext_for_format(fmt: AssetFormat) -> &'static str {
     }
 }
 
+/// Offline `splax scene build-hlod` — partitions eligible static entities into spatial XZ cells,
+/// bakes multi-tier `.spxg2` HLOD proxies via Moment-Matched Gaussian Mixture + Toksvig roughness,
+/// emits `manifest.hlod.ron`, and optionally writes an updated scene `.ron` referencing the manifest.
+#[allow(clippy::too_many_arguments)]
+pub fn run_scene_build_hlod_offline(
+    project_dir_opt: Option<&Path>,
+    scene: &str,
+    out_dir: &Path,
+    cell_size: f32,
+    switch_distance: f32,
+    target_splats: u32,
+    layer_count: u8,
+    min_entities: usize,
+    out_scene_opt: Option<&Path>,
+    res: Option<f32>,
+    incremental: bool,
+) -> Result<serde_json::Value, String> {
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let ctx_opt = ProjectContext::discover(project_dir_opt).ok();
+    let mut doc = if scene.starts_with("res://") {
+        let ctx = ctx_opt
+            .as_ref()
+            .ok_or_else(|| format!("Cannot resolve '{scene}' without a project context"))?;
+        SceneDoc::load_from_vfs(ctx.vfs.as_ref(), scene)?
+    } else {
+        SceneDoc::load_from_path(Path::new(scene))?
+    };
+
+    let mut world = doc.to_world();
+    let mut assets = AssetServer::new();
+    let project_root = ctx_opt
+        .as_ref()
+        .and_then(|ctx| ctx.vfs.project_root().map(|p| p.to_path_buf()));
+    let resolved_out_dir = if let Some(ref ctx) = ctx_opt {
+        let _ = expand_prefab_refs_in_world(&mut world, ctx.vfs.as_ref());
+        assets.set_base_dir(project_root.clone());
+        assets.set_byte_source(Some(Arc::new(CliVfsByteSource(Arc::clone(&ctx.vfs)))));
+        if out_dir.is_relative() {
+            if let Some(ref root) = project_root {
+                root.join(out_dir)
+            } else {
+                out_dir.to_path_buf()
+            }
+        } else {
+            out_dir.to_path_buf()
+        }
+    } else {
+        out_dir.to_path_buf()
+    };
+
+    let uri_prefix = if let Some(ref root) = project_root {
+        resolved_out_dir
+            .strip_prefix(root)
+            .ok()
+            .map(|rel| format!("res://{}", rel.to_string_lossy().replace('\\', "/")))
+            .unwrap_or_else(|| resolved_out_dir.to_string_lossy().replace('\\', "/"))
+    } else {
+        resolved_out_dir.to_string_lossy().replace('\\', "/")
+    };
+
+    let mut layers = vec![engine_scene::hlod::HlodLayerConfig {
+        name: "hlod0".to_string(),
+        tier: 1,
+        cell_size: cell_size.max(4.0),
+        switch_distance: switch_distance.max(5.0),
+        fade_width: (switch_distance * 0.1).clamp(2.0, 32.0),
+        target_splats_per_cell: target_splats.clamp(256, 65_536),
+        cast_shadows: true,
+        contribute_gi: true,
+    }];
+    if layer_count >= 2 {
+        layers.push(engine_scene::hlod::HlodLayerConfig {
+            name: "hlod1".to_string(),
+            tier: 2,
+            cell_size: (cell_size * 4.0).max(16.0),
+            switch_distance: (switch_distance * 2.8).max(switch_distance + 20.0),
+            fade_width: (switch_distance * 0.2).clamp(4.0, 48.0),
+            target_splats_per_cell: (target_splats / 2).clamp(256, 32_768),
+            cast_shadows: false,
+            contribute_gi: false,
+        });
+    }
+
+    let cfg = engine_scene::hlod::HlodBuildConfig {
+        layers,
+        min_entities_per_cell: min_entities.max(1),
+        bake_resolution: res,
+        incremental,
+    };
+
+    let (_manifest, report) = engine_scene::hlod::build_scene_hlod(
+        &world,
+        &mut assets,
+        &resolved_out_dir,
+        &uri_prefix,
+        &cfg,
+    )?;
+
+    let saved_scene = if let Some(out_scene) = out_scene_opt {
+        doc.hlod_manifest_uri = Some(report.manifest_uri.clone());
+        let out_p = if out_scene.is_relative() {
+            if let Some(ref root) = project_root {
+                root.join(out_scene)
+            } else {
+                out_scene.to_path_buf()
+            }
+        } else {
+            out_scene.to_path_buf()
+        };
+        if out_p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            doc.save_json(&out_p)?;
+        } else {
+            doc.save_ron(&out_p)?;
+        }
+        Some(out_p.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "report": report,
+        "out_dir": resolved_out_dir.to_string_lossy(),
+        "saved_scene": saved_scene,
+    }))
+}
+
 /// Offline `splax scene bake-splats` — bakes SDF/CSG entities into compressed `.spz`/`.splat`/`.ply`
 /// assets and writes a lightweight baked `.ron` scene replacing baked SDFs with `SplatAssetRefComp`.
 pub fn run_scene_bake_splats_offline(

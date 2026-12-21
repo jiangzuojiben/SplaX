@@ -272,6 +272,68 @@ impl EngineHost {
                         })
                     })
                     .collect();
+                let vb = self.pool.vram_breakdown();
+                let gpu_pool_json = serde_json::json!({
+                    "instanced_geometry": self.pool.is_instanced_geometry(),
+                    "unique_assets": self.pool.unique_source_count(),
+                    "unique_blas_clusters": self.pool.unique_blas_clusters(),
+                    "physical_splats": self.pool.splat_count,
+                    "logical_splats": self.pool.logical_splat_count,
+                    "physical_capacity": self.pool.capacity_padded,
+                    "projected_slot_capacity": self.pool.projected_slot_capacity,
+                    "logical_instance_count": self.pool.instance_count,
+                    "cluster_count": self.pool.cluster_count,
+                    "instance_cull_ready": self.pool.is_instance_cull_ready(),
+                    "instance_cull_count": self.pool.instance_cull_count(),
+                    "splat_upload_count": self.pool.splat_upload_count(),
+                    "instance_write_count": self.pool.instance_write_count(),
+                    "base_instance_write_count": self.pool.base_instance_write_count(),
+                    "material_write_count": self.pool.material_write_count(),
+                    "vram_bytes": {
+                        "geometry_reserved": vb.geometry_reserved_bytes,
+                        "geometry_used": vb.geometry_used_bytes,
+                        "live_reserved": vb.live_reserved_bytes,
+                        "instance_reserved": vb.instance_reserved_bytes,
+                        "instance_used": vb.instance_used_bytes,
+                        "cluster_reserved": vb.cluster_reserved_bytes,
+                        "cluster_used": vb.cluster_used_bytes,
+                        "projected_reserved": vb.projected_reserved_bytes,
+                        "sorting_reserved": vb.sorting_reserved_bytes,
+                        "sideband_reserved": vb.sideband_reserved_bytes,
+                        "compact_reserved": vb.compact_reserved_bytes,
+                        "total_reserved": vb.total_reserved_bytes,
+                    },
+                });
+                let st = self.spxg_stream_stats();
+                let spxg_streaming_json = serde_json::json!({
+                    "active": st.active,
+                    "instanced_geometry": st.instanced_geometry,
+                    "stream_count": st.stream_count,
+                    "unique_stream_sources": st.stream_count,
+                    "logical_stream_references": st.logical_stream_references,
+                    "ttff_ms": st.ttff_ms,
+                    "ttff_open_ms": st.ttff_open_ms,
+                    "ttff_upload_ms": st.ttff_upload_ms,
+                    "total_stream_ms": st.total_stream_ms,
+                    "coarse_splats": st.coarse_splats,
+                    "logical_coarse_splats": st.logical_coarse_splats,
+                    "resident_splats": st.resident_splats,
+                    "logical_resident_splats": st.logical_resident_splats,
+                    "total_splats": st.total_splats,
+                    "logical_total_splats": st.logical_total_splats,
+                    "leaf_splats": st.leaf_splats,
+                    "physical_leaf_splats": st.physical_leaf_splats,
+                    "resident_chunks": st.resident_chunks,
+                    "logical_resident_chunks": st.logical_resident_chunks,
+                    "total_chunks": st.total_chunks,
+                    "logical_total_chunks": st.logical_total_chunks,
+                    "subdivided_parents": st.subdivided_parents,
+                    "unique_geometry_bytes": st.unique_geometry_bytes,
+                    "coarse_resident_bytes": st.coarse_resident_bytes,
+                    "deferred_small_sources": st.deferred_small_sources,
+                    "direct_leaf_sources": st.direct_leaf_sources,
+                    "complete": st.complete,
+                });
                 Ok(serde_json::json!({
                     "virtual_size": self.renderer.virtual_size(),
                     "graph_passes_total": gs.total_passes,
@@ -297,20 +359,8 @@ impl EngineHost {
                     "gpu_pass_timings": gpu_timings,
                     "pool_vram_mb": self.pool.vram_bytes_estimate() as f64 / (1024.0 * 1024.0),
                     "live_splats_allocated": self.pool.is_live_allocated(),
-                    "spxg_streaming": {
-                        "active": self.spxg_stream_stats().active,
-                        "stream_count": self.spxg_stream_stats().stream_count,
-                        "ttff_ms": self.spxg_stream_stats().ttff_ms,
-                        "total_stream_ms": self.spxg_stream_stats().total_stream_ms,
-                        "coarse_splats": self.spxg_stream_stats().coarse_splats,
-                        "resident_splats": self.spxg_stream_stats().resident_splats,
-                        "total_splats": self.spxg_stream_stats().total_splats,
-                        "leaf_splats": self.spxg_stream_stats().leaf_splats,
-                        "resident_chunks": self.spxg_stream_stats().resident_chunks,
-                        "total_chunks": self.spxg_stream_stats().total_chunks,
-                        "subdivided_parents": self.spxg_stream_stats().subdivided_parents,
-                        "complete": self.spxg_stream_stats().complete,
-                    },
+                    "gpu_pool": gpu_pool_json,
+                    "spxg_streaming": spxg_streaming_json,
                 }))
             }
 
@@ -2093,9 +2143,10 @@ impl EngineHost {
 
             "engine.state_graph" => {
                 let world = self.play_world.as_ref().unwrap_or(&self.state.world);
-                let sg = engine_scene::verifier::build_scene_state_graph(
+                let sg = engine_scene::verifier::build_scene_state_graph_with_vfs(
                     world,
                     &mut self.state.assets,
+                    Some(self.project.vfs.as_ref()),
                 );
                 Ok(serde_json::to_value(sg).unwrap_or_default())
             }

@@ -31,8 +31,9 @@ struct SplatClusterGpu {
     instance_idx: u32,
     first_splat: u32,
     count_opacity_flags: u32,
-    sphere_radius: f32,
+    lod_error_packed: u32,
     lod_budget: f32,
+    parent_sphere: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> pbr_u: PbrEvalUniform;
@@ -44,11 +45,14 @@ struct SplatClusterGpu {
 @group(0) @binding(4) var<storage, read_write> projected: array<ProjectedSplat>;
 @group(0) @binding(5) var<storage, read> vis_clusters: array<SplatClusterGpu>;
 
-fn apply_pbr_sideband_for_splat(idx: u32, pbr_meta: PbrInstanceMetaGpu) {
-    if (projected[idx].center_depth_radius.w <= 0.0) {
+fn apply_pbr_sideband_for_splat(proj_slot: u32, src_idx: u32, pbr_meta: PbrInstanceMetaGpu) {
+    if (proj_slot >= arrayLength(&projected) || projected[proj_slot].center_depth_radius.w <= 0.0) {
         return;
     }
-    let local_idx = idx - pbr_meta.base_splat;
+    if (src_idx < pbr_meta.base_splat) {
+        return;
+    }
+    let local_idx = src_idx - pbr_meta.base_splat;
     if (local_idx >= pbr_meta.splat_count) {
         return;
     }
@@ -61,9 +65,9 @@ fn apply_pbr_sideband_for_splat(idx: u32, pbr_meta: PbrInstanceMetaGpu) {
     if (((pbr_word >> 24u) & 1u) == 0u) {
         return;
     }
-    let cur_pbr = projected[idx].entity_meta.z;
+    let cur_pbr = projected[proj_slot].entity_meta.z;
     // Preserve high 8 bits (`model_ramp_u8 = shading_model | (ramp_u << 4)`) and replace low 24 bits (rough, metal, ao).
-    projected[idx].entity_meta.z = (cur_pbr & 0xFF000000u) | (pbr_word & 0x00FFFFFFu);
+    projected[proj_slot].entity_meta.z = (cur_pbr & 0xFF000000u) | (pbr_word & 0x00FFFFFFu);
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -83,7 +87,7 @@ fn cs_pbr_sideband(@builtin(global_invocation_id) gid: vec3<u32>) {
     if ((pbr_meta.flags & 1u) == 0u || pbr_meta.splat_count == 0u) {
         return;
     }
-    apply_pbr_sideband_for_splat(idx, pbr_meta);
+    apply_pbr_sideband_for_splat(idx, idx, pbr_meta);
 }
 
 var<workgroup> wg_pbr_cluster: SplatClusterGpu;
@@ -115,9 +119,10 @@ fn cs_pbr_sideband_clustered(
     if (lid >= count) {
         return;
     }
-    let idx = c.first_splat + lid;
-    if (idx >= pbr_u.counts.x) {
+    let src_idx = c.first_splat + lid;
+    let proj_slot = wg_id.x * 256u + lid;
+    if (src_idx >= pbr_u.counts.x) {
         return;
     }
-    apply_pbr_sideband_for_splat(idx, pbr_meta);
+    apply_pbr_sideband_for_splat(proj_slot, src_idx, pbr_meta);
 }

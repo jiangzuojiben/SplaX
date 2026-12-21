@@ -516,7 +516,7 @@ fn project_one_splat(idx: u32) -> u32 {
     projected[idx] = ProjectedSplat(
         vec4<f32>(center_px.x, center_px.y, depth, radius_px),
         vec4<f32>(conic.x, conic.y, conic.z, opacity),
-        vec4<f32>(r, g, b_col, f32(ramp_u)),
+        vec4<f32>(r, g, b_col, bitcast<f32>(idx)),
         vec4<f32>(normal.x, normal.y, normal.z, bitcast<f32>(packed_raster_meta)),
         inv_axes,
         vec4<u32>((inst_idx + 1u) | crisp_nrm_bit, mat_id, pbr_packed, outline_flags)

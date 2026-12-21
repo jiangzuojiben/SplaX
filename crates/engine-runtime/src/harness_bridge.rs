@@ -18,7 +18,7 @@ use engine_ecs::validation::{AgentDiagnostic, ValidationMode};
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
 use engine_scene::layout_solver::{SpatialConstraint, solve_spatial_constraints};
 use engine_scene::verifier::{
-    VerificationConfig, VerifyCheckKind, build_scene_state_graph, verify_scene_with_vfs,
+    VerificationConfig, VerifyCheckKind, build_scene_state_graph_with_vfs, verify_scene_with_vfs,
 };
 use engine_vfs::Vfs;
 use serde_json::{Value, json};
@@ -105,7 +105,7 @@ impl<'a> EngineStatePtcHost<'a> {
 
 impl<'a> AuthoringPtcHost for EngineStatePtcHost<'a> {
     fn state_graph(&mut self) -> Result<Value, String> {
-        let sg = build_scene_state_graph(&self.state.world, &mut self.state.assets);
+        let sg = build_scene_state_graph_with_vfs(&self.state.world, &mut self.state.assets, self.vfs);
         serde_json::to_value(sg).map_err(|e| e.to_string())
     }
 

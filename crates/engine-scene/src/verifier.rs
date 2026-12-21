@@ -8,6 +8,10 @@
 //! `SceneStateGraph` JSON representation for VLM/LLM planning.
 
 use crate::layout_solver::compute_entity_world_aabb;
+use crate::scene_doc::{
+    PrefabExpansionIssue, SceneDoc, TRANSIENT_PREFAB_CHILD_TAG,
+    expand_prefab_refs_in_world_collecting,
+};
 use engine_assets::asset_server::AssetServer;
 use engine_curve::SplineSweepComp;
 use engine_destruct::DestructibleVoxelComp;
@@ -90,6 +94,10 @@ pub struct VerifyIssue {
     pub suggested_fix: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct VerificationConfig {
     /// Active checks (defaults to fast deterministic suite; add `PhysicsStability` for final gate per `3A`).
@@ -104,6 +112,9 @@ pub struct VerificationConfig {
     pub max_splat_budget: usize,
     /// Optional explicit ground plane Y fallback when no wide ground platform exists (default `0.0`).
     pub ground_y_fallback: f32,
+    /// Recursively expand unexpanded `PrefabRefComp` references via VFS during verification (default `true`).
+    #[serde(default = "default_true")]
+    pub expand_prefabs: bool,
 }
 
 impl Default for VerificationConfig {
@@ -115,6 +126,7 @@ impl Default for VerificationConfig {
             max_connectivity_gap_m: 0.25,
             max_splat_budget: 2_500_000,
             ground_y_fallback: 0.0,
+            expand_prefabs: true,
         }
     }
 }
@@ -126,6 +138,12 @@ pub struct VerificationReport {
     pub error_count: usize,
     pub warning_count: usize,
     pub total_entities: usize,
+    #[serde(default)]
+    pub authored_entities: usize,
+    #[serde(default)]
+    pub prefab_instances_expanded: usize,
+    #[serde(default)]
+    pub unique_splat_assets: usize,
     pub visual_entities: usize,
     pub total_splats: usize,
     pub issues: Vec<VerifyIssue>,
@@ -272,9 +290,79 @@ fn classify_role(world: &GameWorld, id: EntityId) -> &'static str {
     }
 }
 
+fn world_has_unexpanded_prefabs(world: &GameWorld) -> bool {
+    world.entity_ids().iter().copied().any(|id| {
+        let Some(e) = world.hecs_entity(id) else {
+            return false;
+        };
+        let has_ref = world
+            .ecs
+            .get::<&PrefabRefComp>(e)
+            .ok()
+            .is_some_and(|p| !p.source_uri.trim().is_empty());
+        if !has_ref {
+            return false;
+        }
+        let already_expanded = world.children_of(id).into_iter().any(|cid| {
+            world
+                .hecs_entity(cid)
+                .and_then(|ce| {
+                    world
+                        .ecs
+                        .get::<&Tags>(ce)
+                        .ok()
+                        .map(|t| t.0.iter().any(|tag| tag == TRANSIENT_PREFAB_CHILD_TAG))
+                })
+                .unwrap_or(false)
+        });
+        !already_expanded
+    })
+}
+
+fn count_transient_prefab_children(world: &GameWorld) -> usize {
+    world
+        .entity_ids()
+        .iter()
+        .copied()
+        .filter(|&id| {
+            world
+                .hecs_entity(id)
+                .and_then(|e| {
+                    world
+                        .ecs
+                        .get::<&Tags>(e)
+                        .ok()
+                        .map(|t| t.0.iter().any(|tag| tag == TRANSIENT_PREFAB_CHILD_TAG))
+                })
+                .unwrap_or(false)
+        })
+        .count()
+}
+
 /// Build a compact, LLM-friendly `SceneStateGraph` summarizing entity transforms, world AABBs,
 /// sockets, and inferred `on_top_of` / `adjacent_to` spatial relationships.
 pub fn build_scene_state_graph(world: &GameWorld, assets: &mut AssetServer) -> SceneStateGraph {
+    build_scene_state_graph_with_vfs(world, assets, None)
+}
+
+/// Build a `SceneStateGraph`, transiently expanding any unexpanded `PrefabRefComp` references via `vfs`.
+pub fn build_scene_state_graph_with_vfs(
+    world: &GameWorld,
+    assets: &mut AssetServer,
+    vfs: Option<&dyn Vfs>,
+) -> SceneStateGraph {
+    let expanded_owned: Option<GameWorld> = if let Some(vfs_ref) = vfs {
+        if world_has_unexpanded_prefabs(world) {
+            let mut cloned = SceneDoc::from_world(world).to_world();
+            let _ = expand_prefab_refs_in_world_collecting(&mut cloned, vfs_ref);
+            Some(cloned)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let world = expanded_owned.as_ref().unwrap_or(world);
     let default_res = world.meta.default_res;
     let mut nodes = Vec::new();
     let mut aabbs: HashMap<u64, (Vec3, Vec3, String)> = HashMap::new();
@@ -420,10 +508,69 @@ pub fn verify_scene_with_vfs(
     vfs: Option<&dyn Vfs>,
     config: &VerificationConfig,
 ) -> VerificationReport {
-    let default_res = world.meta.default_res;
     let enabled: HashSet<VerifyCheckKind> = config.checks.iter().copied().collect();
     let mut issues: Vec<VerifyIssue> = Vec::new();
+    let mut reported_missing_prefabs: HashSet<(u64, String)> = HashSet::new();
+
+    let mut expanded_owned: Option<GameWorld> = None;
+    if config.expand_prefabs {
+        if let Some(vfs_ref) = vfs {
+            if world_has_unexpanded_prefabs(world) {
+                let mut cloned = SceneDoc::from_world(world).to_world();
+                let (_spawned, pref_issues) =
+                    expand_prefab_refs_in_world_collecting(&mut cloned, vfs_ref);
+                if enabled.contains(&VerifyCheckKind::SceneIntegrity) {
+                    for PrefabExpansionIssue {
+                        entity_id,
+                        source_uri,
+                        kind,
+                        message,
+                    } in pref_issues
+                    {
+                        let ename = entity_name(&cloned, entity_id);
+                        if kind == "missing_prefab" {
+                            reported_missing_prefabs.insert((entity_id.0, source_uri.clone()));
+                        }
+                        let suggested_fix = match kind {
+                            "missing_prefab" => format!(
+                                "Update `prefab_ref.source_uri` on Entity #{} to an existing `.prefab.ron` or `.prefab.json`.",
+                                entity_id.0
+                            ),
+                            "cyclic_reference" => format!(
+                                "Break the cyclic `prefab_ref` chain involving '{source_uri}' on Entity #{}.",
+                                entity_id.0
+                            ),
+                            "depth_exceeded" => format!(
+                                "Flatten nested `prefab_ref` depth (<= 8 levels) on Entity #{}.",
+                                entity_id.0
+                            ),
+                            _ => format!(
+                                "Fix malformed prefab asset '{source_uri}' referenced by Entity #{}.",
+                                entity_id.0
+                            ),
+                        };
+                        issues.push(VerifyIssue {
+                            kind: VerifyCheckKind::SceneIntegrity,
+                            severity: VerifySeverity::Error,
+                            entity_ids: vec![entity_id.0],
+                            entity_names: vec![ename],
+                            metric: 1.0,
+                            diagnosis: message,
+                            suggested_fix,
+                        });
+                    }
+                }
+                expanded_owned = Some(cloned);
+            }
+        }
+    }
+
+    let world = expanded_owned.as_ref().unwrap_or(world);
+    let prefab_instances_expanded = count_transient_prefab_children(world);
+    let authored_entities = world.entity_count().saturating_sub(prefab_instances_expanded);
+    let default_res = world.meta.default_res;
     let mut aabbs: HashMap<EntityId, (Vec3, Vec3, usize)> = HashMap::new();
+    let mut unique_asset_keys: HashSet<String> = HashSet::new();
     let mut total_splats = 0usize;
     let mut has_camera = false;
     let mut has_light = false;
@@ -536,7 +683,10 @@ pub fn verify_scene_with_vfs(
                     }
                 }
                 if let Ok(pref) = world.ecs.get::<&PrefabRefComp>(e) {
-                    if pref.source_uri.starts_with("res://") && !vfs_ref.exists_res(&pref.source_uri) {
+                    if pref.source_uri.starts_with("res://")
+                        && !vfs_ref.exists_res(&pref.source_uri)
+                        && !reported_missing_prefabs.contains(&(id.0, pref.source_uri.trim().to_string()))
+                    {
                         issues.push(VerifyIssue {
                             kind: VerifyCheckKind::SceneIntegrity,
                             severity: VerifySeverity::Error,
@@ -649,6 +799,16 @@ pub fn verify_scene_with_vfs(
             if let Some((lo, hi, cnt)) = compute_entity_world_aabb(world, assets, id, default_res) {
                 total_splats += cnt;
                 aabbs.insert(id, (lo, hi, cnt));
+                if let Ok(aref) = world.ecs.get::<&SplatAssetRefComp>(e) {
+                    if let Some(ref uri) = aref.source_uri {
+                        let trimmed = uri.trim();
+                        if !trimmed.is_empty() {
+                            unique_asset_keys.insert(trimmed.to_string());
+                        }
+                    } else if aref.asset.0 != 0 {
+                        unique_asset_keys.insert(format!("asset_id:{}", aref.asset.0));
+                    }
+                }
             } else if enabled.contains(&VerifyCheckKind::Geometry) {
                 if let Ok(aref) = world.ecs.get::<&SplatAssetRefComp>(e) {
                     let (diagnosis, suggested_fix) = if let Some(ref uri) = aref.source_uri {
@@ -1036,6 +1196,9 @@ pub fn verify_scene_with_vfs(
         error_count,
         warning_count,
         total_entities: world.entity_count(),
+        authored_entities,
+        prefab_instances_expanded,
+        unique_splat_assets: unique_asset_keys.len(),
         visual_entities: aabbs.len(),
         total_splats,
         issues,
@@ -1264,5 +1427,135 @@ mod tests {
                 && i.entity_ids.contains(&eid.0)
                 && i.diagnosis.contains("missing.prefab.ron")
         }));
+    }
+
+    #[test]
+    fn verifier_and_state_graph_expand_nested_prefabs_and_catch_cycles() {
+        crate::plugins::ensure_builtin_components_registered();
+        let tmp = std::env::temp_dir().join(format!(
+            "splax_verifier_prefab_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("prefabs")).unwrap();
+
+        // Leaf prefab containing one procedural box SDF
+        let leaf_json = serde_json::json!({
+            "entities": [{
+                "name": "TowerBox",
+                "active": true,
+                "transform": { "pos": [0.0, 1.0, 0.0], "rot_deg": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "sdf": {
+                        "shape": { "Box": { "half_extents": [0.5, 1.0, 0.5] } },
+                        "res": 6
+                    }
+                }
+            }]
+        });
+        std::fs::write(
+            tmp.join("prefabs/leaf.prefab.json"),
+            serde_json::to_string(&leaf_json).unwrap(),
+        )
+        .unwrap();
+
+        // Nested prefab referencing leaf prefab twice
+        let nested_json = serde_json::json!({
+            "entities": [
+                {
+                    "name": "ChildA",
+                    "active": true,
+                    "transform": { "pos": [-2.0, 0.0, 0.0], "rot_deg": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": { "prefab_ref": { "source_uri": "res://prefabs/leaf.prefab.json" } }
+                },
+                {
+                    "name": "ChildB",
+                    "active": true,
+                    "transform": { "pos": [2.0, 0.0, 0.0], "rot_deg": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": { "prefab_ref": { "source_uri": "res://prefabs/leaf.prefab.json" } }
+                }
+            ]
+        });
+        std::fs::write(
+            tmp.join("prefabs/nested.prefab.json"),
+            serde_json::to_string(&nested_json).unwrap(),
+        )
+        .unwrap();
+
+        // Cyclic prefab A -> B -> A
+        let cyc_a = serde_json::json!({
+            "entities": [{
+                "name": "CycA",
+                "active": true,
+                "components": { "prefab_ref": { "source_uri": "res://prefabs/cyc_b.prefab.json" } }
+            }]
+        });
+        let cyc_b = serde_json::json!({
+            "entities": [{
+                "name": "CycB",
+                "active": true,
+                "components": { "prefab_ref": { "source_uri": "res://prefabs/cyc_a.prefab.json" } }
+            }]
+        });
+        std::fs::write(tmp.join("prefabs/cyc_a.prefab.json"), serde_json::to_string(&cyc_a).unwrap()).unwrap();
+        std::fs::write(tmp.join("prefabs/cyc_b.prefab.json"), serde_json::to_string(&cyc_b).unwrap()).unwrap();
+
+        let vfs = engine_vfs::DirVfs::new(tmp.clone(), tmp.clone());
+        let mut world = GameWorld::new(SceneMeta::default());
+        let mut assets = AssetServer::new();
+        for i in 0..5 {
+            world.spawn_blueprint(
+                EntityBlueprint {
+                    name: format!("Cluster_{i}"),
+                    transform: Transform { pos: [i as f32 * 8.0, 0.0, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("prefab_ref", &PrefabRefComp {
+                    source_uri: "res://prefabs/nested.prefab.json".into(),
+                    ..Default::default()
+                }),
+            );
+        }
+
+        let cfg = VerificationConfig {
+            checks: VerifyCheckKind::INTEGRITY_ONLY.to_vec(),
+            ..Default::default()
+        };
+        let rep = verify_scene_with_vfs(&world, &mut assets, Some(&vfs), &cfg);
+        assert!(rep.passed, "Nested prefab verification should pass: {:?}", rep.issues);
+        assert_eq!(world.entity_count(), 5, "Verifier must NOT mutate caller's GameWorld");
+        assert_eq!(rep.authored_entities, 5);
+        assert_eq!(rep.visual_entities, 10, "5 clusters * 2 leaves = 10 visual entities");
+        assert!(rep.total_splats > 0, "Expanded prefab leaves must contribute splats");
+        assert_eq!(rep.prefab_instances_expanded, 20, "5 * (2 nested + 2 leaf) = 20 transient children");
+
+        let sg = build_scene_state_graph_with_vfs(&world, &mut assets, Some(&vfs));
+        assert_eq!(sg.total_splats, rep.total_splats);
+        assert_eq!(sg.entities.len(), 25);
+
+        // Opt-out `expand_prefabs: false` matches legacy authored-only behavior
+        let mut cfg_no_exp = cfg.clone();
+        cfg_no_exp.expand_prefabs = false;
+        let rep_no_exp = verify_scene_with_vfs(&world, &mut assets, Some(&vfs), &cfg_no_exp);
+        assert_eq!(rep_no_exp.visual_entities, 0);
+        assert_eq!(rep_no_exp.total_splats, 0);
+
+        // Add cyclic prefab alongside valid prefabs: must catch cycle AND still count valid siblings!
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "BadCycle".into(),
+                ..Default::default()
+            }
+            .with_comp("prefab_ref", &PrefabRefComp {
+                source_uri: "res://prefabs/cyc_a.prefab.json".into(),
+                ..Default::default()
+            }),
+        );
+        let rep_cyc = verify_scene_with_vfs(&world, &mut assets, Some(&vfs), &cfg);
+        assert!(!rep_cyc.passed, "Cyclic prefab must fail SceneIntegrity");
+        assert_eq!(rep_cyc.visual_entities, 10, "Valid sibling prefabs must still be counted");
+        assert!(rep_cyc.issues.iter().any(|i| i.diagnosis.contains("Cyclic PrefabRefComp")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

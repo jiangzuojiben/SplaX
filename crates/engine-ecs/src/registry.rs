@@ -266,6 +266,15 @@ impl ComponentRegistry {
         reg.register(TypedComponent::<CustomDataComp>::new("custom_data", "CustomData", "Logic", "🗂"));
         reg.register(TypedComponent::<PrefabRefComp>::new("prefab_ref", "PrefabRef", "Scene", "🧩"));
         reg.register(TypedComponent::<ColliderLayerComp>::new("collider_layer", "ColliderLayer", "Physics", "🛡"));
+        reg.register(
+            TypedComponent::<LodGroupComp>::new("lod_group", "LodGroup", "Rendering", "📶")
+                .with_asset_rebuild(true)
+                .with_spatial_visual(true),
+        );
+        reg.register(
+            TypedComponent::<HlodMemberComp>::new("hlod_member", "HlodMember", "Scene", "🧱")
+                .with_spatial_visual(true),
+        );
         reg
     }
 

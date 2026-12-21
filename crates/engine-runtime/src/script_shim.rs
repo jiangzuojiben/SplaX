@@ -292,6 +292,9 @@ mod null_backend {
         SetGraphEnabled { name: String, enabled: bool },
         SetParamFloats { graph: String, buffer: String, values: Vec<f32> },
         ApplyLightingPreset { uri_or_json: String },
+        SetLodBias { bias: f32 },
+        SetForcedLod { level: Option<u8> },
+        SetHlodEnabled { enabled: bool },
     }
 
     #[derive(Clone, Debug)]

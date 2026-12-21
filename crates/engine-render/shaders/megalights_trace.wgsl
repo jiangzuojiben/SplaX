@@ -34,8 +34,9 @@ struct SplatClusterGpu {
     instance_idx: u32,
     first_splat: u32,
     count_opacity_flags: u32,
-    sphere_radius: f32,
+    lod_error_packed: u32,
     lod_budget: f32,
+    parent_sphere: vec4<f32>,
 };
 
 struct MegaLightsUniform {
@@ -237,8 +238,9 @@ fn trace_bvh_local_shadow_ray(
             continue;
         }
 
-        let bucket_base = cid * SUB_CLUSTER_BUCKET_STRIDE;
-        let perm_base = cid * SUB_CLUSTER_PERM_WORDS;
+        let blas_cid = resolve_cluster_blas_id(cl.count_opacity_flags, cl.lod_budget, cid);
+        let bucket_base = blas_cid * SUB_CLUSTER_BUCKET_STRIDE;
+        let perm_base = blas_cid * SUB_CLUSTER_PERM_WORDS;
         let anim_enabled = (ml_u.counts_flags.w & (1u << 11u)) != 0u;
         let anim_time = cam.eye_time.w;
         let is_dyn_cl = (node.node_meta & (1u << 9u)) != 0u;

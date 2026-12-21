@@ -28,8 +28,9 @@ struct SplatClusterGpu {
     instance_idx: u32,
     first_splat: u32,
     count_opacity_flags: u32,
-    sphere_radius: f32,
+    lod_error_packed: u32,
     lod_budget: f32,
+    parent_sphere: vec4<f32>,
 };
 
 struct SubClusterBuildUniform {
@@ -153,6 +154,7 @@ fn cs_subcluster_build(
     }
     let lid = lid_v.x;
     let c = clusters[cid];
+    let blas_cid = resolve_cluster_blas_id(c.count_opacity_flags, c.lod_budget, cid);
     let count = min(c.count_opacity_flags & 0x1FFu, 256u);
     let s_mult = max(cfg.params.x, 0.2);
     let extra_pad = max(s_mult - 1.0, 0.0) * 3.0 * c.max_scale;
@@ -284,7 +286,7 @@ fn cs_subcluster_build(
         let i1 = select(k1 & 0xFFu, 0xFFu, k1 == 0xFFFFFFFFu);
         let i2 = select(k2 & 0xFFu, 0xFFu, k2 == 0xFFFFFFFFu);
         let i3 = select(k3 & 0xFFu, 0xFFu, k3 == 0xFFFFFFFFu);
-        sub_perm[cid * SUB_CLUSTER_PERM_WORDS + lid] = i0 | (i1 << 8u) | (i2 << 16u) | (i3 << 24u);
+        sub_perm[blas_cid * SUB_CLUSTER_PERM_WORDS + lid] = i0 | (i1 << 8u) | (i2 << 16u) | (i3 << 24u);
     }
 
     // 2. Reduce 32 tight 8-splat leaf buckets + pre-baked `BucketSurfel8B` cards (threads 0..32)
@@ -376,7 +378,7 @@ fn cs_subcluster_build(
         let b_flags = (all_disc & 1u) | ((any_disc & 1u) << 1u) | ((any_emissive & 1u) << 2u);
         let qb = pack_quantized_aabb(lmin, lmax, p_min, inv_p_ext, valid_cnt, max_op, b_flags);
         wg_leaf_q[lid] = qb;
-        sub_buckets[cid * SUB_CLUSTER_BUCKET_STRIDE + 4u + lid] = qb;
+        sub_buckets[blas_cid * SUB_CLUSTER_BUCKET_STRIDE + 4u + lid] = qb;
 
         var surf = BucketSurfel8B(0u, 0u);
         if (valid_cnt > 0u && sum_w > 1e-7) {
@@ -413,7 +415,7 @@ fn cs_subcluster_build(
             );
         }
         wg_leaf_surf[lid] = surf;
-        sub_surfel_cards[cid * SUB_CLUSTER_BUCKET_STRIDE + 4u + lid] = surf;
+        sub_surfel_cards[blas_cid * SUB_CLUSTER_BUCKET_STRIDE + 4u + lid] = surf;
     }
     workgroupBarrier();
 
@@ -481,7 +483,7 @@ fn cs_subcluster_build(
                 oct_encode_u16(m_norm) | (mfill_u8 << 16u) | (230u << 24u)
             );
         }
-        sub_buckets[cid * SUB_CLUSTER_BUCKET_STRIDE + lid] = mg;
-        sub_surfel_cards[cid * SUB_CLUSTER_BUCKET_STRIDE + lid] = msurf;
+        sub_buckets[blas_cid * SUB_CLUSTER_BUCKET_STRIDE + lid] = mg;
+        sub_surfel_cards[blas_cid * SUB_CLUSTER_BUCKET_STRIDE + lid] = msurf;
     }
 }

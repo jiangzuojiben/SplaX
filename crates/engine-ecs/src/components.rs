@@ -892,6 +892,236 @@ pub enum ScriptValue {
     Vec3([f32; 3]),
 }
 
+fn default_lod_group_hysteresis() -> f32 {
+    0.08
+}
+fn default_lod_group_fade_width() -> f32 {
+    0.04
+}
+fn default_lod_group_bias() -> f32 {
+    1.0
+}
+
+/// Cross-fade strategy when transitioning between discrete entity LOD levels.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LodFadeMode {
+    None = 0,
+    #[default]
+    CrossFadeDither = 1,
+    ScaleFade = 2,
+}
+
+/// One discrete LOD tier inside `LodGroupComp` (ordered finest LOD 0 -> coarsest LOD N-1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LodLevelSpec {
+    /// Optional external splat asset URI (`.spxg2`/`.spz`/`.splat`/`.ply`/`.glb`) for this LOD tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_uri: Option<String>,
+    /// Optional child entity IDs belonging to this LOD tier (Unity `LODGroup` style).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_entities: Vec<EntityId>,
+    /// Minimum projected screen-height fraction (`0.0..=1.0`) required to display this tier.
+    #[serde(default)]
+    pub min_screen_height: f32,
+    /// Optional explicit world-space max distance in meters (`> 0.0` switches this group to distance mode).
+    #[serde(default)]
+    pub max_distance: f32,
+    /// Whether this LOD tier casts opaque/RT shadows (coarser tiers may disable shadows for speed).
+    #[serde(default = "default_true")]
+    pub cast_shadows: bool,
+}
+
+impl Default for LodLevelSpec {
+    fn default() -> Self {
+        Self {
+            source_uri: None,
+            child_entities: Vec::new(),
+            min_screen_height: 0.0,
+            max_distance: 0.0,
+            cast_shadows: true,
+        }
+    }
+}
+
+/// Resolved per-level GPU activation band computed from `LodGroupComp`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ResolvedLodBand {
+    pub lod_level: u8,
+    pub min_thresh: f32,
+    pub max_thresh: f32,
+    pub is_distance_mode: bool,
+    pub active: bool,
+}
+
+/// Entity-level explicit multi-tier LOD controller (`type_id = "lod_group"`).
+/// Evaluated directly on GPU in `instance_cull.wgsl` (zero per-frame CPU traversal, per-viewport isolated).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LodGroupComp {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub levels: Vec<LodLevelSpec>,
+    /// Cull the entire entity when projected screen-height falls below this threshold (`0.0` = never cull).
+    #[serde(default)]
+    pub cull_screen_height: f32,
+    /// Hysteresis band fraction (`0.0..=0.35`, default `0.08`) to damp boundary oscillation.
+    #[serde(default = "default_lod_group_hysteresis")]
+    pub hysteresis: f32,
+    #[serde(default)]
+    pub fade_mode: LodFadeMode,
+    /// Transition overlap width for `CrossFadeDither` / `ScaleFade` (default `0.04`).
+    #[serde(default = "default_lod_group_fade_width")]
+    pub fade_width: f32,
+    /// Per-entity LOD bias multiplier (`> 1.0` = stay finer longer, `< 1.0` = switch coarser earlier).
+    #[serde(default = "default_lod_group_bias")]
+    pub lod_bias: f32,
+    /// Optional forced LOD tier override (`None` = automatic, `Some(i)` = pin to `levels[i]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_lod: Option<u8>,
+}
+
+impl Default for LodGroupComp {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            levels: vec![
+                LodLevelSpec {
+                    min_screen_height: 0.35,
+                    cast_shadows: true,
+                    ..Default::default()
+                },
+                LodLevelSpec {
+                    min_screen_height: 0.12,
+                    cast_shadows: true,
+                    ..Default::default()
+                },
+                LodLevelSpec {
+                    min_screen_height: 0.03,
+                    cast_shadows: false,
+                    ..Default::default()
+                },
+            ],
+            cull_screen_height: 0.0,
+            hysteresis: default_lod_group_hysteresis(),
+            fade_mode: LodFadeMode::CrossFadeDither,
+            fade_width: default_lod_group_fade_width(),
+            lod_bias: default_lod_group_bias(),
+            forced_lod: None,
+        }
+    }
+}
+
+impl LodGroupComp {
+    /// Resolve non-overlapping GPU activation thresholds for each entry in `self.levels`.
+    pub fn resolve_bands(&self) -> Vec<ResolvedLodBand> {
+        let n = self.levels.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let use_distance = self.levels.iter().any(|l| l.max_distance > 0.0);
+        let mut out = Vec::with_capacity(n);
+        if !self.enabled {
+            for i in 0..n {
+                out.push(ResolvedLodBand {
+                    lod_level: i.min(7) as u8,
+                    min_thresh: 0.0,
+                    max_thresh: if i == 0 { 1e30 } else { 0.0 },
+                    is_distance_mode: false,
+                    active: i == 0,
+                });
+            }
+            return out;
+        }
+        if let Some(forced) = self.forced_lod {
+            let target = (forced as usize).min(n - 1);
+            for i in 0..n {
+                out.push(ResolvedLodBand {
+                    lod_level: i.min(7) as u8,
+                    min_thresh: 0.0,
+                    max_thresh: if i == target { 1e30 } else { 0.0 },
+                    is_distance_mode: false,
+                    active: i == target,
+                });
+            }
+            return out;
+        }
+        if use_distance {
+            let mut prev_max = 0.0f32;
+            for (i, lvl) in self.levels.iter().enumerate() {
+                let d_max = if lvl.max_distance > prev_max {
+                    lvl.max_distance
+                } else if i + 1 == n {
+                    1e30
+                } else {
+                    prev_max + 25.0
+                };
+                out.push(ResolvedLodBand {
+                    lod_level: i.min(7) as u8,
+                    min_thresh: prev_max,
+                    max_thresh: d_max,
+                    is_distance_mode: true,
+                    active: true,
+                });
+                prev_max = d_max;
+            }
+        } else {
+            let cull = self.cull_screen_height.max(0.0);
+            let mut prev_min = 1e30f32;
+            for (i, lvl) in self.levels.iter().enumerate() {
+                let min_h = if i + 1 == n {
+                    lvl.min_screen_height.max(cull)
+                } else {
+                    lvl.min_screen_height.clamp(cull, prev_min)
+                };
+                out.push(ResolvedLodBand {
+                    lod_level: i.min(7) as u8,
+                    min_thresh: min_h,
+                    max_thresh: prev_min,
+                    is_distance_mode: false,
+                    active: prev_min > min_h || i == 0,
+                });
+                prev_min = min_h;
+            }
+        }
+        out
+    }
+}
+
+fn default_hlod_layer() -> String {
+    "default".to_string()
+}
+
+/// Optional per-entity HLOD membership & spatial clustering control (`type_id = "hlod_member"`).
+/// Static splat entities participate in HLOD automatically unless opted out via `include_in_hlod: false`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HlodMemberComp {
+    /// Set `false` to exclude this entity from HLOD proxy baking (e.g. hero landmarks or moving props).
+    #[serde(default = "default_true")]
+    pub include_in_hlod: bool,
+    /// Target HLOD layer name (default `"default"`).
+    #[serde(default = "default_hlod_layer")]
+    pub hlod_layer: String,
+    /// Optional explicit XZ cell coordinate override `(cx, cz)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_override: Option<[i32; 2]>,
+    /// Optional custom HLOD switch distance in meters (`0.0` = use layer default).
+    #[serde(default)]
+    pub switch_distance_override: f32,
+}
+
+impl Default for HlodMemberComp {
+    fn default() -> Self {
+        Self {
+            include_in_hlod: true,
+            hlod_layer: default_hlod_layer(),
+            cell_override: None,
+            switch_distance_override: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ScriptComp {
     pub script_path: String,
@@ -957,5 +1187,30 @@ mod tests {
         assert!((sl.cookie_rotation_deg - 0.0).abs() < 1e-5);
         assert!(sl.cast_shadows);
         assert!((sl.outer_cone_deg - 40.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn lod_group_comp_resolves_screen_and_distance_bands_and_forced_lod() {
+        let mut g = LodGroupComp::default();
+        let bands = g.resolve_bands();
+        assert_eq!(bands.len(), 3);
+        assert!(!bands[0].is_distance_mode);
+        assert!((bands[0].min_thresh - 0.35).abs() < 1e-5 && bands[0].max_thresh > 1e20);
+        assert!((bands[1].min_thresh - 0.12).abs() < 1e-5 && (bands[1].max_thresh - 0.35).abs() < 1e-5);
+        assert!((bands[2].min_thresh - 0.03).abs() < 1e-5 && (bands[2].max_thresh - 0.12).abs() < 1e-5);
+
+        g.forced_lod = Some(1);
+        let forced = g.resolve_bands();
+        assert!(!forced[0].active && forced[1].active && !forced[2].active);
+
+        g.forced_lod = None;
+        g.levels[0].max_distance = 30.0;
+        g.levels[1].max_distance = 90.0;
+        g.levels[2].max_distance = 0.0;
+        let dist = g.resolve_bands();
+        assert!(dist[0].is_distance_mode);
+        assert_eq!((dist[0].min_thresh, dist[0].max_thresh), (0.0, 30.0));
+        assert_eq!((dist[1].min_thresh, dist[1].max_thresh), (30.0, 90.0));
+        assert!(dist[2].min_thresh == 90.0 && dist[2].max_thresh > 1e20);
     }
 }

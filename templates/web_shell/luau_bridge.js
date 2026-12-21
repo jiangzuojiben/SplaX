@@ -3341,6 +3341,17 @@ export class LuauWebRuntime {
           const uri_or_json = typeof arg === "string" ? arg : JSON.stringify(arg ?? {});
           commands.push({ op: "render_apply_lighting_preset", uri_or_json });
         },
+        set_lod_bias: (bias) => {
+          const b = Number(bias);
+          if (Number.isFinite(b)) commands.push({ op: "render_set_lod_bias", bias: b });
+        },
+        set_forced_lod: (level) => {
+          const v = level == null ? null : Math.max(0, Math.min(6, Math.floor(Number(level))));
+          commands.push({ op: "render_set_forced_lod", level: Number.isFinite(v) ? v : null });
+        },
+        set_hlod_enabled: (enabled) => {
+          commands.push({ op: "render_set_hlod_enabled", enabled: Boolean(enabled) });
+        },
       },
       texture: {
         create: (name, w, h, fmt = "rgba8_srgb") =>

@@ -10,9 +10,10 @@
 
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::splat_pool::{
-    CLUSTER_FLAG_DYNAMIC, CLUSTER_FLAG_HAS_VOL, CLUSTER_FLAG_OPAQUE_ONLY, CLUSTER_FLAG_SUBDIVIDED,
-    GpuInstance, INSTANCE_FLAG_ACTIVE, INSTANCE_FLAG_NO_GI, INSTANCE_FLAG_NO_SHADOW,
-    INSTANCE_FLAG_VOLUMETRIC_MEDIA, INSTANCE_FLAG_WORLD_SPACE_LIVE, SplatClusterGpu,
+    CLUSTER_FLAG_DYNAMIC, CLUSTER_FLAG_HAS_VOL, CLUSTER_FLAG_OPAQUE_ONLY,
+    CLUSTER_FLAG_SHARED_BLAS, CLUSTER_FLAG_SUBDIVIDED, GpuInstance, INSTANCE_FLAG_ACTIVE,
+    INSTANCE_FLAG_NO_GI, INSTANCE_FLAG_NO_SHADOW, INSTANCE_FLAG_VOLUMETRIC_MEDIA,
+    INSTANCE_FLAG_WORLD_SPACE_LIVE, SplatClusterGpu,
 };
 use glam::{Mat4, Vec3};
 
@@ -1116,7 +1117,26 @@ impl ShadowBvhSystem {
         use std::hash::{Hash, Hasher};
 
         let cluster_count = clusters.len() as u32;
-        self.ensure_subcluster_capacity(device, cluster_count);
+        // Detect instanced shared-BLAS clusters (`CLUSTER_FLAG_SHARED_BLAS`) so `sub_buckets` /
+        // `sub_perm` / `sub_surfel_cards` allocate and build ONLY unique BLAS micro-trees (e.g. 94 instead of 9,400!).
+        let mut any_shared_blas = false;
+        let mut max_blas_id = 0u32;
+        for (cid, c) in clusters.iter().enumerate() {
+            if (c.flags() & CLUSTER_FLAG_SHARED_BLAS) != 0 {
+                any_shared_blas = true;
+                max_blas_id = max_blas_id.max(c.lod_budget.to_bits());
+            } else {
+                max_blas_id = max_blas_id.max(cid as u32);
+            }
+        }
+        let subcluster_slot_count = if cluster_count == 0 {
+            0
+        } else if any_shared_blas {
+            max_blas_id.saturating_add(1)
+        } else {
+            cluster_count
+        };
+        self.ensure_subcluster_capacity(device, subcluster_slot_count);
 
         let mut static_th = DefaultHasher::new();
         pool_gen.hash(&mut static_th);
@@ -1219,8 +1239,54 @@ impl ShadowBvhSystem {
         }
         let need_subcluster_build = cluster_count > 0 && sub_sig != self.last_subcluster_sig;
         if need_subcluster_build {
+            let mut build_list: Option<Vec<u32>> = None;
             if used_incremental_refit && !dirty_list.is_empty() && self.last_subcluster_sig != 0 {
-                let needed_dirty = dirty_list.len() as u32;
+                if any_shared_blas {
+                    let mut seen = std::collections::HashSet::with_capacity(dirty_list.len());
+                    let deduped: Vec<u32> = dirty_list
+                        .iter()
+                        .copied()
+                        .filter(|&cid| {
+                            let c = &clusters[cid as usize];
+                            let bid = if (c.flags() & CLUSTER_FLAG_SHARED_BLAS) != 0 {
+                                c.lod_budget.to_bits()
+                            } else {
+                                cid
+                            };
+                            seen.insert(bid)
+                        })
+                        .collect();
+                    build_list = Some(deduped);
+                } else {
+                    build_list = Some(dirty_list);
+                }
+            } else if any_shared_blas {
+                let mut seen = vec![false; subcluster_slot_count as usize];
+                let mut canonical = Vec::with_capacity(subcluster_slot_count as usize);
+                for (cid, c) in clusters.iter().enumerate() {
+                    if c.count() == 0 || (c.flags() & CLUSTER_FLAG_SUBDIVIDED) != 0 {
+                        continue;
+                    }
+                    let bid = if (c.flags() & CLUSTER_FLAG_SHARED_BLAS) != 0 {
+                        c.lod_budget.to_bits() as usize
+                    } else {
+                        cid
+                    };
+                    if bid < seen.len() && !seen[bid] {
+                        seen[bid] = true;
+                        canonical.push(cid as u32);
+                    }
+                }
+                build_list = Some(canonical);
+            }
+
+            if let Some(list) = build_list {
+                let needed_dirty = list.len() as u32;
+                if needed_dirty == 0 {
+                    self.subcluster_dispatch_count = 0;
+                    self.last_subcluster_sig = sub_sig;
+                    return false;
+                }
                 if needed_dirty > self.dirty_clusters_cap {
                     let cap = needed_dirty.next_power_of_two().max(64);
                     self.dirty_clusters_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1232,12 +1298,12 @@ impl ShadowBvhSystem {
                     self.dirty_clusters_cap = cap;
                     self.dirty_clusters_gen = self.dirty_clusters_gen.wrapping_add(1).max(1);
                 }
-                queue.write_buffer(&self.dirty_clusters_buf, 0, bytemuck::cast_slice(&dirty_list));
+                queue.write_buffer(&self.dirty_clusters_buf, 0, bytemuck::cast_slice(&list));
                 let u = SubClusterBuildUniform {
                     counts_flags: [
                         needed_dirty,
                         total_splats,
-                        (if anim_enabled { 1 } else { 0 }) | 2, // bit 1 = incremental dirty list
+                        (if anim_enabled { 1 } else { 0 }) | 2, // bit 1 = explicit cluster list
                         footprint_override,
                     ],
                     params: [splat_scale, alpha_cutoff, sim_time, 0.0],
@@ -1577,8 +1643,9 @@ mod tests {
                 instance_idx: i,
                 first_splat: i * 64,
                 count_opacity_flags: SplatClusterGpu::pack_meta(64, 255, 0),
-                sphere_radius: 0.9,
+                lod_error_packed: engine_gpu::splat_pool::LOD_ERROR_PACKED_LEAF_ROOT,
                 lod_budget: 64.0,
+                parent_sphere: [i as f32 * 4.0 + 0.5, 0.5, 0.5, 0.9],
             })
             .collect();
         let nodes = build_cluster_tlas_sah(&clusters, &instances, 1.0);
@@ -1651,8 +1718,9 @@ mod tests {
                     instance_idx: i,
                     first_splat: i * 32,
                     count_opacity_flags: SplatClusterGpu::pack_meta(32, 255, flags),
-                    sphere_radius: 0.9,
+                    lod_error_packed: engine_gpu::splat_pool::LOD_ERROR_PACKED_LEAF_ROOT,
                     lod_budget: 32.0,
+                    parent_sphere: [i as f32 * 3.0 + 0.5, 0.5, 0.5, 0.9],
                 }
             })
             .collect();
@@ -1825,8 +1893,9 @@ mod tests {
                 instance_idx: inst_idx,
                 first_splat: i * 256,
                 count_opacity_flags: SplatClusterGpu::pack_meta(256, 255, flags),
-                sphere_radius: 0.9,
+                lod_error_packed: engine_gpu::splat_pool::LOD_ERROR_PACKED_LEAF_ROOT,
                 lod_budget: 256.0,
+                parent_sphere: [0.0, 0.0, 0.0, 0.9],
             });
         }
 
@@ -1893,8 +1962,9 @@ mod tests {
                 instance_idx: if is_dyn { 1 } else { 0 },
                 first_splat: i * 256,
                 count_opacity_flags: SplatClusterGpu::pack_meta(256, 255, flags),
-                sphere_radius: 0.9,
+                lod_error_packed: engine_gpu::splat_pool::LOD_ERROR_PACKED_LEAF_ROOT,
                 lod_budget: 256.0,
+                parent_sphere: [0.0, 0.0, 0.0, 0.9],
             });
         }
         let (mut nodes, parents, c2l) =

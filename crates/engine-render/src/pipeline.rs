@@ -3,7 +3,7 @@ use crate::brush_atlas::{
     BRUSH_ATLAS_LAYERS, BRUSH_ATLAS_MIPS, BRUSH_ATLAS_SIZE, PAPER_ATLAS_LAYERS, PAPER_ATLAS_MIPS,
     PAPER_ATLAS_SIZE, generate_brush_atlas_mips, generate_paper_atlas_mips,
 };
-use crate::cluster_cull::{GpuClusterCuller, OcclusionHiZ};
+use crate::cluster_cull::{GpuClusterCuller, InstanceCullInputs, OcclusionHiZ};
 use crate::custom_graph::{CustomRenderGraphRuntime, HookTexSlots};
 use crate::dynamic_textures::DynamicTexturePool;
 use crate::env_ibl::EnvIblCache;
@@ -1605,6 +1605,7 @@ struct FramePrep {
     compact_32b_active: bool,
     opaque_earlyz_active: bool,
     cluster_cull_active: bool,
+    cluster_cull_no_history: bool,
     glyph_ascii_atlas_slot: String,
     dir_cookie_slot: String,
     sh_eval_active: bool,
@@ -1923,6 +1924,8 @@ struct StaticPipelines {
     splat_vis_bgl: wgpu::BindGroupLayout,
     splat_vis_layout_key: LayoutKey,
     splat_vis_pipeline: wgpu::RenderPipeline,
+    splat_vis_fast_pipeline: wgpu::RenderPipeline,
+    splat_vis_2dgs_large_pipeline: wgpu::RenderPipeline,
 
     splat_gbuf_resolve_bgl: wgpu::BindGroupLayout,
     splat_gbuf_resolve_layout_key: LayoutKey,
@@ -3219,11 +3222,11 @@ impl SplatRenderer {
             label: Some("splat_vis_bgl"),
             entries: &[
                 uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                uniform_entry(1, wgpu::ShaderStages::FRAGMENT),
+                uniform_entry(1, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 storage_entry(2, wgpu::ShaderStages::VERTEX, true),
                 storage_entry(3, wgpu::ShaderStages::VERTEX, true),
-                storage_entry(4, wgpu::ShaderStages::FRAGMENT, true),
-                storage_entry(5, wgpu::ShaderStages::FRAGMENT, true),
+                storage_entry(4, wgpu::ShaderStages::VERTEX_FRAGMENT, true),
+                storage_entry(5, wgpu::ShaderStages::VERTEX_FRAGMENT, true),
                 uniform_entry(6, wgpu::ShaderStages::FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
                     binding: 7,
@@ -3292,6 +3295,76 @@ impl SplatRenderer {
             multiview: None,
             cache: None,
         });
+        let splat_vis_fast_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("splat_vis_fast_pipeline"),
+                layout: Some(&splat_vis_layout),
+                vertex: wgpu::VertexState {
+                    module: &splat_vis_shader,
+                    entry_point: Some("vs_fast_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &splat_vis_shader,
+                    entry_point: Some("fs_fast_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Uint,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+        let splat_vis_2dgs_large_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("splat_vis_2dgs_large_pipeline"),
+                layout: Some(&splat_vis_layout),
+                vertex: wgpu::VertexState {
+                    module: &splat_vis_shader,
+                    entry_point: Some("vs_2dgs_large_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &splat_vis_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Uint,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
 
         // P1: Zero-Overdraw Fullscreen 7-MRT G-Buffer Resolve + GStex PBR Atlas Sampling (7/8 SB, 4/16 Tex, 32B/px)
         let splat_gbuf_resolve_src =
@@ -5919,6 +5992,8 @@ impl SplatRenderer {
                 splat_vis_bgl,
                 splat_vis_layout_key: LayoutKey::next(),
                 splat_vis_pipeline,
+                splat_vis_fast_pipeline,
+                splat_vis_2dgs_large_pipeline,
                 splat_gbuf_resolve_bgl,
                 splat_gbuf_resolve_layout_key: LayoutKey::next(),
                 splat_gbuf_resolve_pipeline,
@@ -7389,8 +7464,12 @@ impl SplatRenderer {
         let cam_u = camera.build_uniform_jittered(render_w, render_h, elapsed_time, jitter_px);
         let cam_unjittered_u = camera.build_uniform(render_w, render_h, elapsed_time);
         let opaque_earlyz_active = settings.sort_mode == SortMode::GpuRadix;
+        let force_instanced_cluster_cull =
+            pool.is_instanced_geometry() && opaque_earlyz_active && pool.cluster_count > 0;
         let cluster_cull_active =
-            allow_cluster_cull && !is_sub_camera && opaque_earlyz_active && pool.cluster_count > 0;
+            (allow_cluster_cull && !is_sub_camera && opaque_earlyz_active && pool.cluster_count > 0)
+                || force_instanced_cluster_cull;
+        let cluster_cull_no_history = !allow_cluster_cull || is_sub_camera;
         let mut style_u = settings.to_uniform(pool.splat_count, pool.sort_slot_count());
         if opaque_earlyz_active {
             style_u.counts_debug[3] |= 2;
@@ -7399,7 +7478,7 @@ impl SplatRenderer {
         style_final_u.counts_debug[2] = DebugView::Final as u32;
         queue.write_buffer(&self.res.cam_buf, 0, bytemuck::bytes_of(&cam_u));
         if cluster_cull_active {
-            if self.last_cluster_cull_viewport != Some(viewport_id) {
+            if !cluster_cull_no_history && self.last_cluster_cull_viewport != Some(viewport_id) {
                 self.res.cluster_culler.invalidate_history();
                 self.last_cluster_cull_viewport = Some(viewport_id);
             }
@@ -7415,9 +7494,18 @@ impl SplatRenderer {
                 pool.generation,
                 pool.base_instance_write_count(),
                 pool.cluster_count,
+                pool.max_visible_clusters(),
                 settings.splat_scale,
-                true,
+                settings.lod,
+                cluster_cull_no_history,
                 &self.res.occlusion_hiz,
+                InstanceCullInputs {
+                    descs_buf: &pool.instance_cull_descs_buf,
+                    source_chunk_cids_buf: &pool.source_chunk_base_cids_buf,
+                    desc_count: pool.instance_cull_count(),
+                    ready: pool.is_instance_cull_ready(),
+                    has_lod_or_hlod: pool.has_instance_lod_or_hlod(),
+                },
             );
         }
         let sh_eval_active = pool.sh_splat_count > 0
@@ -8883,6 +8971,7 @@ impl SplatRenderer {
             compact_32b_active: settings.use_compact_32b_static && pool.compact_32b_ready(),
             opaque_earlyz_active,
             cluster_cull_active,
+            cluster_cull_no_history,
             glyph_ascii_atlas_slot,
             dir_cookie_slot: self.resolved_dir_cookie_slot.clone().unwrap_or_else(|| {
                 let raw = self.scene_lighting.dir_cookie_uri.trim();
@@ -8925,6 +9014,7 @@ impl SplatRenderer {
         compact_32b_active: bool,
         opaque_earlyz_active: bool,
         cluster_cull_active: bool,
+        cluster_cull_no_history: bool,
         extract_gbuffer: bool,
         custom_ctx: Option<(&'a CustomRenderGraphRuntime, &'a DynamicTexturePool, ViewportId)>,
     ) -> (SceneGBuffer, ImportedSplatPoolBuffers) {
@@ -9361,14 +9451,16 @@ impl SplatRenderer {
                                         occlusion_query_set: None,
                                     },
                                 );
-                                rpass.set_pipeline(&res.splat_vis_pipeline);
                                 rpass.set_bind_group(0, vbg.as_ref(), &[]);
+                                rpass.set_pipeline(&res.splat_vis_fast_pipeline);
+                                rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 32);
+                                rpass.set_pipeline(&res.splat_vis_2dgs_large_pipeline);
                                 rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 32);
                             }
 
-                            // Static converged frames (`static_frames >= 2 && history_valid`): P1 covers
-                            // 100% of converged visible clusters (`vis_prev` locked) — skip Hi-Z & Phase 2!
-                            if res.cluster_culler.is_static_converged() {
+                            // Static converged frames (`static_frames >= 2 && history_valid`) OR no-history single-phase
+                            // sub-camera draws (`force_all_p1 = true`): P1 already covers 100% of visible clusters!
+                            if cluster_cull_no_history || res.cluster_culler.is_static_converged() {
                                 return;
                             }
 
@@ -9381,7 +9473,7 @@ impl SplatRenderer {
                             );
                         }
 
-                        if res.cluster_culler.is_static_converged() {
+                        if cluster_cull_no_history || res.cluster_culler.is_static_converged() {
                             return;
                         }
 
@@ -9531,8 +9623,10 @@ impl SplatRenderer {
                                         occlusion_query_set: None,
                                     },
                                 );
-                                rpass.set_pipeline(&res.splat_vis_pipeline);
                                 rpass.set_bind_group(0, vis_opaque_bg.as_ref(), &[]);
+                                rpass.set_pipeline(&res.splat_vis_fast_pipeline);
+                                rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 48);
+                                rpass.set_pipeline(&res.splat_vis_2dgs_large_pipeline);
                                 rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 48);
                             }
                         }
@@ -10156,11 +10250,14 @@ impl SplatRenderer {
                             timestamp_writes: res.gpu_profiler.render_writes("splat_vis_pass"),
                             occlusion_query_set: None,
                         });
-                        rpass.set_pipeline(&res.splat_vis_pipeline);
                         if let Some(ref vop) = vis_opaque_bg {
                             rpass.set_bind_group(0, vop.as_ref(), &[]);
+                            rpass.set_pipeline(&res.splat_vis_fast_pipeline);
+                            rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 32);
+                            rpass.set_pipeline(&res.splat_vis_2dgs_large_pipeline);
                             rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 32);
                         }
+                        rpass.set_pipeline(&res.splat_vis_pipeline);
                         rpass.set_bind_group(0, vis_sorted_bg.as_ref(), &[]);
                         match cpu_draw_count {
                             Some((op_n, _)) => {
@@ -17520,6 +17617,7 @@ impl SplatRenderer {
             prep.compact_32b_active,
             prep.opaque_earlyz_active,
             prep.cluster_cull_active,
+            prep.cluster_cull_no_history,
             desc.extract_policy.extract_gbuffer(),
             custom_ctx,
         );
@@ -17686,7 +17784,7 @@ impl SplatRenderer {
         if desc.profile_gpu {
             self.res.gpu_profiler.end_frame(encoder);
         }
-        if prep.cluster_cull_active {
+        if prep.cluster_cull_active && !prep.cluster_cull_no_history {
             self.res.cluster_culler.finish_frame();
         }
         view.last_graph_stats = exec.graph_stats;
@@ -18054,6 +18152,7 @@ impl SplatRenderer {
             prep.compact_32b_active,
             prep.opaque_earlyz_active,
             prep.cluster_cull_active,
+            prep.cluster_cull_no_history,
             true,
             Some((custom_graphs, dyn_tex, ViewportId::Primary)),
         );
@@ -18250,7 +18349,7 @@ impl SplatRenderer {
             &mut view.bind_cache,
             &mut view.extracted,
         );
-        if prep.cluster_cull_active {
+        if prep.cluster_cull_active && !prep.cluster_cull_no_history {
             self.res.cluster_culler.finish_frame();
         }
         view.last_graph_stats = exec.graph_stats;
@@ -18452,6 +18551,7 @@ impl SplatRenderer {
             compact_32b_active: false,
             opaque_earlyz_active: false,
             cluster_cull_active: false,
+            cluster_cull_no_history: false,
             glyph_ascii_atlas_slot: String::new(),
             dir_cookie_slot: String::new(),
             sh_eval_active: false,

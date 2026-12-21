@@ -77,8 +77,9 @@ struct SplatClusterGpu {
     instance_idx: u32,
     first_splat: u32,
     count_opacity_flags: u32,
-    sphere_radius: f32,
+    sphere_radius_unused_err: u32,
     lod_budget: f32,
+    parent_sphere: vec4<f32>,
 };
 
 struct SubClusterBuildUniform {
@@ -561,8 +562,9 @@ struct SplatClusterGpu {
     instance_idx: u32,
     first_splat: u32,
     count_opacity_flags: u32,
-    sphere_radius: f32,
+    sphere_radius_unused_err: u32,
     lod_budget: f32,
+    parent_sphere: vec4<f32>,
 };
 
 struct SurfaceHit {
@@ -1251,8 +1253,9 @@ struct SplatClusterGpu {
     instance_idx: u32,
     first_splat: u32,
     count_opacity_flags: u32,
-    sphere_radius: f32,
+    sphere_radius_unused_err: u32,
     lod_budget: f32,
+    parent_sphere: vec4<f32>,
 };
 
 struct BucketSurfel8B {
@@ -2106,6 +2109,7 @@ fn kd_recluster_active_splats(
             if any_vol { flags |= CLUSTER_FLAG_HAS_VOL; }
             if all_opaque { flags |= CLUSTER_FLAG_OPAQUE_ONLY; }
             let half = (cmax - cmin) * 0.5;
+            let ctr = (cmin + cmax) * 0.5;
             out_clusters.push(SplatClusterGpu {
                 aabb_min: cmin.to_array(),
                 max_scale,
@@ -2117,8 +2121,9 @@ fn kd_recluster_active_splats(
                     (max_op * 255.0).round().clamp(0.0, 255.0) as u32,
                     flags,
                 ),
-                sphere_radius: half.length(),
+                lod_error_packed: engine_gpu::splat_pool::LOD_ERROR_PACKED_LEAF_ROOT,
                 lod_budget: len as f32,
+                parent_sphere: [ctr.x, ctr.y, ctr.z, half.length()],
             });
         }
     }

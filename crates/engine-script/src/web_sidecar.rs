@@ -227,6 +227,9 @@ enum SidecarCmdDto {
     RenderSetEnabled { name: String, enabled: bool },
     RenderSetParam { graph: String, buffer: String, values: Vec<f32> },
     RenderApplyLightingPreset { uri_or_json: String },
+    RenderSetLodBias { bias: f32 },
+    RenderSetForcedLod { #[serde(default)] level: Option<u8> },
+    RenderSetHlodEnabled { enabled: bool },
     SetGroupActive { tag: String, active: bool },
     TextureCreate { name: String, width: u32, height: u32, format: String },
     TextureDrawTextGrid {
@@ -1413,6 +1416,27 @@ impl LuauRuntime {
                 SidecarCmdDto::RenderApplyLightingPreset { uri_or_json } => {
                     out.render_cmds.push(
                         crate::commands::ScriptRenderExtCmd::ApplyLightingPreset { uri_or_json },
+                    );
+                }
+                SidecarCmdDto::RenderSetLodBias { bias } => {
+                    if bias.is_finite() {
+                        out.render_cmds.push(
+                            crate::commands::ScriptRenderExtCmd::SetLodBias {
+                                bias: bias.clamp(0.1, 4.0),
+                            },
+                        );
+                    }
+                }
+                SidecarCmdDto::RenderSetForcedLod { level } => {
+                    out.render_cmds.push(
+                        crate::commands::ScriptRenderExtCmd::SetForcedLod {
+                            level: level.map(|v| v.min(6)),
+                        },
+                    );
+                }
+                SidecarCmdDto::RenderSetHlodEnabled { enabled } => {
+                    out.render_cmds.push(
+                        crate::commands::ScriptRenderExtCmd::SetHlodEnabled { enabled },
                     );
                 }
                 SidecarCmdDto::SetGroupActive { tag, active } => {

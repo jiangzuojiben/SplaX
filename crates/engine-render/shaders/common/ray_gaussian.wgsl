@@ -10,6 +10,18 @@
 
 const SUB_CLUSTER_BUCKET_STRIDE: u32 = 36u; // 4 macro groups + 32 leaf buckets of 8 splats
 const SUB_CLUSTER_PERM_WORDS: u32 = 64u;    // 256 x u8 packed into 64 u32 words
+const CLUSTER_FLAG_SHARED_BLAS: u32 = 1u << 5u;
+
+/// Resolve canonical BLAS sub-cluster index for `sub_buckets` / `sub_perm` / `sub_surfel_cards`.
+/// When `CLUSTER_FLAG_SHARED_BLAS` is set on a cluster in `clusters_buf`, `lod_budget` carries the
+/// bitcast canonical `blas_cluster_id`; otherwise falls back to `cid`.
+fn resolve_cluster_blas_id(count_opacity_flags: u32, lod_budget_f: f32, cid: u32) -> u32 {
+    let cflags = count_opacity_flags >> 17u;
+    if ((cflags & CLUSTER_FLAG_SHARED_BLAS) != 0u) {
+        return bitcast<u32>(lod_budget_f);
+    }
+    return cid;
+}
 
 // Leaf flags packed into `ShadowBvhNodeGpu.node_meta` bits [8..16]:
 const BVH_LEAF_FLAG_WORLD_LIVE: u32 = 1u << 8u;

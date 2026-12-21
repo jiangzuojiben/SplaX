@@ -1,4 +1,5 @@
 pub mod collision;
+pub mod hlod;
 pub mod ink_studio;
 pub mod layout_solver;
 pub mod plugins;

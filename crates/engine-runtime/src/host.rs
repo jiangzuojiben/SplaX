@@ -22,7 +22,8 @@ use engine_assets::codecs::{
 use engine_assets::hot_reload::SceneHotReloader;
 use engine_assets::spxg_v2::{
     SPXG_V2_FLAG_BOUNDARY_ORDERED, SPXG_V2_FLAG_HAS_GSTEX, SPXG_V2_FLAG_HAS_PBR_SIDEBAND,
-    SPXG_V2_FLAG_OCT12_NORMALS, SpxgV2Streamer, is_spxg_v2_bytes, is_spxg_v2_file,
+    SPXG_V2_FLAG_KD_SPLIT, SPXG_V2_FLAG_OCT12_NORMALS, SpxgV2OpenMode, SpxgV2Streamer,
+    is_spxg_v2_bytes,
 };
 use engine_audio::{
     AudioBackendKind, AudioDriverMode, AudioEngine, AudioTransform3D, VoiceSpatialParams,
@@ -60,7 +61,9 @@ use engine_gpu::ocean_fft::GpuOceanFft;
 use engine_gpu::skinning::{GpuSplatSkinner, SkinnedEntitySlice, SplatSkinWeightGpu};
 use engine_gpu::splat_pool::{
     GpuInstance, GpuSplatPool, GstexInstanceMetaGpu, GstexMaterialLayer, INSTANCE_FLAG_ACTIVE,
-    INSTANCE_FLAG_HAS_GSTEX, INSTANCE_FLAG_HAS_PBR_SIDEBAND, INSTANCE_FLAG_OCT12_NORMALS,
+    INSTANCE_FLAG_HAS_GSTEX, INSTANCE_FLAG_HAS_PBR_SIDEBAND, INSTANCE_FLAG_MAT_OVERRIDE,
+    INSTANCE_FLAG_NO_GI, INSTANCE_FLAG_NO_SHADOW, INSTANCE_FLAG_OCT12_NORMALS,
+    INSTANCE_FLAG_PER_SPLAT_MAT, INSTANCE_FLAG_VOLUMETRIC_MEDIA,
     PbrInstanceMetaGpu, SplatGstexUvGpu,
 };
 use engine_gpu::terrain_clipmap::GpuTerrainClipmap;
@@ -104,8 +107,6 @@ use engine_splat::paint::{
 };
 use engine_splat::sdf::{CsgOp, SdfShape, bounds_with_modifiers};
 use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
-#[cfg(test)]
-use engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT;
 use engine_splat::types::{
     FootprintShape, INSTANCE_FLAG_TINT_OVERRIDE, SplatGpu, unpack_kind_footprint_mat,
     unpack_rgb_ramp,
@@ -152,10 +153,13 @@ impl EngineMode {
     }
 }
 
-/// Per-entity live `SPXG v2` coarse-first background streamer state owned by `EngineHost`.
+/// Per-unique-source live `SPXG v2` coarse-first background streamer state owned by `EngineHost`.
+/// When multiple entities reference the same `.spxg2` source, a single `ActiveSpxgV2Stream`
+/// streams physical geometry ONCE into `GpuSplatPool` and fans out lightweight `SplatClusterGpu`
+/// descriptors across all `instance_refs`.
 struct ActiveSpxgV2Stream {
-    instance_idx: u32,
-    inv_model: Mat4,
+    instance_refs: Vec<engine_gpu::splat_pool::InstancedSourceRef>,
+    inv_models: Vec<Mat4>,
     streamer: SpxgV2Streamer,
     chunk_to_gpu_cluster: Vec<u32>,
     boundary_ordered: bool,
@@ -166,16 +170,48 @@ struct ActiveSpxgV2Stream {
 #[derive(Clone, Debug, Default)]
 pub struct SpxgStreamRuntimeStats {
     pub active: bool,
+    pub instanced_geometry: bool,
+    /// Number of unique physical SPXG v2 source streams.
     pub stream_count: usize,
+    /// Number of logical entity references across all SPXG v2 streams.
+    pub logical_stream_references: usize,
     pub ttff_ms: f32,
+    pub ttff_open_ms: f32,
+    pub ttff_upload_ms: f32,
     pub total_stream_ms: f32,
+    /// Physical coarse splats resident in `rest_splats_buf` (deduplicated when instanced).
     pub coarse_splats: u32,
+    /// Logical coarse splats summed across all referencing instances.
+    pub logical_coarse_splats: u32,
+    /// Physical splats currently resident in `rest_splats_buf` (deduplicated when instanced).
     pub resident_splats: u32,
+    /// Logical splats currently resident summed across all referencing instances.
+    pub logical_resident_splats: u32,
+    /// Physical total splats across unique sources (all LODs).
     pub total_splats: u32,
+    /// Logical total splats across all referencing instances (all LODs).
+    pub logical_total_splats: u32,
+    /// Logical leaf splats summed across all referencing instances (matches offline `scene validate` budget).
     pub leaf_splats: u32,
+    /// Physical unique leaf splats across unique sources.
+    pub physical_leaf_splats: u32,
+    /// Physical resident chunks across unique sources.
     pub resident_chunks: u32,
+    /// Logical resident chunks across all referencing instances.
+    pub logical_resident_chunks: u32,
+    /// Physical total chunks across unique sources.
     pub total_chunks: u32,
+    /// Logical total chunks across all referencing instances.
+    pub logical_total_chunks: u32,
     pub subdivided_parents: u32,
+    /// Physical unique geometry bytes currently resident in `rest_splats_buf`.
+    pub unique_geometry_bytes: u64,
+    /// Physical coarse root splat bytes resident at TTFF.
+    pub coarse_resident_bytes: u64,
+    /// Number of small SPXG v2 sources (`<= 2048` leaf splats) opened in deferred direct-leaf mode.
+    pub deferred_small_sources: usize,
+    /// Number of small SPXG v2 sources (`<= 2048` leaf splats) opened in immediate direct-leaf mode.
+    pub direct_leaf_sources: usize,
     pub complete: bool,
 }
 
@@ -361,6 +397,14 @@ pub struct EngineHost {
     pub schedule: EngineSchedule,
     /// Maps ECS `EntityId` -> slot index inside `pool.instances_buf` for O(1) zero-rebake updates.
     pub entity_to_instance: HashMap<EntityId, u32>,
+    /// Extra GPU instances owned by an entity (e.g., `LodGroupComp` additional LOD asset tiers).
+    pub entity_extra_instances: HashMap<EntityId, Vec<u32>>,
+    /// Active loaded scene HLOD manifest (if `world.hlod_manifest_uri` resolved).
+    pub active_hlod_manifest: Option<engine_scene::hlod::HlodManifest>,
+    /// Runtime HLOD proxy-to-source cell bindings for Play-mode Break-out & Edit rollback.
+    pub hlod_cell_bindings: Vec<engine_scene::hlod::HlodRuntimeCellBinding>,
+    /// Indices into `hlod_cell_bindings` currently broken out (proxy hidden, source entities unrestricted).
+    pub broken_hlod_cells: std::collections::HashSet<usize>,
     /// Maps ECS `EntityId` -> slot index inside `pool.materials_buf` for O(1) zero-rebake PBR/pixel updates.
     pub entity_to_material: HashMap<EntityId, u32>,
     /// Per-instance local-space AABBs matching `pool.instances_cpu` for O(instances) world-bounds refresh.
@@ -917,6 +961,10 @@ impl EngineHost {
             pending_editor_select_entity: None,
             schedule: EngineSchedule::new(),
             entity_to_instance: HashMap::new(),
+            entity_extra_instances: HashMap::new(),
+            active_hlod_manifest: None,
+            hlod_cell_bindings: Vec::new(),
+            broken_hlod_cells: std::collections::HashSet::new(),
             entity_to_material: HashMap::new(),
             instance_local_bounds: Vec::new(),
             pool_splats_cpu: Vec::new(),
@@ -1780,11 +1828,21 @@ impl EngineHost {
             self.mpm.clear();
             self.mpm_meta = None;
             if !self.try_start_spxg_v2_streaming(device, queue) {
-                let assembled = assemble_scene_instances(
+                let mut assembled = assemble_scene_instances(
                     &self.state.world,
                     &mut self.state.assets,
                     Some(self.state.bake_resolution),
                 );
+                self.active_hlod_manifest = self.load_hlod_manifest_for_world(&self.state.world);
+                self.broken_hlod_cells.clear();
+                if let Some(ref manifest) = self.active_hlod_manifest {
+                    engine_scene::hlod::mount_hlod_manifest_into_assembled(
+                        &mut assembled,
+                        &mut self.state.assets,
+                        manifest,
+                    );
+                }
+                self.hlod_cell_bindings = std::mem::take(&mut assembled.hlod_cell_bindings);
                 self.pool.upload_rest_instanced(
                     device,
                     queue,
@@ -1792,6 +1850,7 @@ impl EngineHost {
                     &assembled.splat_instance_ids,
                     &assembled.instances,
                 );
+                self.apply_assembled_lod_specs(queue, &assembled.instance_lod_specs);
                 self.pool
                     .upload_materials(device, queue, &assembled.materials);
                 self.pool.upload_sh_sideband(
@@ -1833,6 +1892,7 @@ impl EngineHost {
                 self.pool_splats_cpu = assembled.local_splats;
                 self.instance_local_bounds = assembled.instance_local_bounds;
                 self.entity_to_instance = assembled.entity_to_instance;
+                self.entity_extra_instances = assembled.entity_extra_instances;
                 self.sync_semantic_motion_bindings(device);
                 self.entity_to_material = assembled.entity_to_material;
                 self.dynamic_splat_ranges = assembled
@@ -1940,114 +2000,299 @@ impl EngineHost {
             return false;
         }
 
-        // Open SPXG v2 streamers (reading ONLY header + tables + coarse root pages!)
-        let mut opened: Vec<(EntityId, Mat4, SpxgV2Streamer)> = Vec::with_capacity(candidates.len());
+        // Deduplicate unique SPXG v2 sources BEFORE opening files, then open unique sources in
+        // parallel on native (slashes multi-asset modular city TTFF by 4-6x!).
+        struct PendingUriGroup {
+            disk_path: std::path::PathBuf,
+            is_disk_file: bool,
+            raw_bytes: Option<Arc<[u8]>>,
+            entity_refs: Vec<(EntityId, Mat4, Vec3, [i32; 3])>,
+        }
+        struct OpenedUniqueSource {
+            streamer: SpxgV2Streamer,
+            entity_refs: Vec<(EntityId, Mat4)>,
+        }
+        let open_t0 = engine_core::time::Instant::now();
+        let mut pending_groups: Vec<PendingUriGroup> = Vec::new();
+        let mut group_by_uri: HashMap<String, usize> = HashMap::new();
+        let mut group_by_canon: HashMap<String, usize> = HashMap::new();
+
         for (eid, uri, model) in &candidates {
-            let inv_m = model.inverse();
-            let local_cam = if inv_m.is_finite() {
-                inv_m.transform_point3(cam_world)
-            } else {
-                cam_world
-            };
-            // Prefer disk path for zero-RAM random-access seeking when not shipping VFS-only.
             let axis_scale = Vec3::new(
                 model.x_axis.truncate().length().max(1e-4),
                 model.y_axis.truncate().length().max(1e-4),
                 model.z_axis.truncate().length().max(1e-4),
             );
+            let axis_key = [
+                (axis_scale.x * 100.0).round() as i32,
+                (axis_scale.y * 100.0).round() as i32,
+                (axis_scale.z * 100.0).round() as i32,
+            ];
+            // O(1) URI fast path avoids repeating `resolve_uri_path` + Win32 `stat()` syscalls
+            // 10,000 times for repeated instances of the same asset!
+            if let Some(&g_idx) = group_by_uri.get(uri) {
+                pending_groups[g_idx]
+                    .entity_refs
+                    .push((*eid, *model, axis_scale, axis_key));
+                continue;
+            }
             let disk_path = self.state.assets.resolve_uri_path(uri);
-            let streamer_opt = if disk_path.is_file() && is_spxg_v2_file(&disk_path) {
-                SpxgV2Streamer::open_path_with_axis_scale(&disk_path, local_cam, axis_scale).ok()
-            } else if let Ok(bytes) = self.state.assets.read_raw_uri_bytes(uri) {
-                if is_spxg_v2_bytes(&bytes) {
-                    SpxgV2Streamer::open_bytes_with_axis_scale(
-                        Arc::from(bytes.into_boxed_slice()),
-                        local_cam,
-                        axis_scale,
-                    )
-                    .ok()
-                } else {
-                    None
-                }
+            let is_disk_file = disk_path.is_file();
+            let canon_key = if is_disk_file {
+                disk_path.to_string_lossy().to_string()
             } else {
-                None
+                uri.clone()
             };
-            let Some(streamer) = streamer_opt else {
+            if let Some(&g_idx) = group_by_canon.get(&canon_key) {
+                group_by_uri.insert(uri.clone(), g_idx);
+                pending_groups[g_idx]
+                    .entity_refs
+                    .push((*eid, *model, axis_scale, axis_key));
+                continue;
+            }
+            // Note: disk SPXG v2 magic validation happens inside the parallel `open_path_with_mode`
+            // (eliminating a redundant synchronous `File::open` per unique asset!).
+            let raw_bytes = if is_disk_file {
+                None
+            } else if let Ok(bytes) = self.state.assets.read_raw_uri_bytes(uri) {
+                if !is_spxg_v2_bytes(&bytes) {
+                    return false;
+                }
+                Some(Arc::from(bytes.into_boxed_slice()))
+            } else {
                 return false;
             };
-            opened.push((*eid, *model, streamer));
+            let g_idx = pending_groups.len();
+            pending_groups.push(PendingUriGroup {
+                disk_path,
+                is_disk_file,
+                raw_bytes,
+                entity_refs: vec![(*eid, *model, axis_scale, axis_key)],
+            });
+            group_by_uri.insert(uri.clone(), g_idx);
+            group_by_canon.insert(canon_key, g_idx);
         }
 
-        // Verify total multi-LOD capacity fits within current adapter storage limits; else gracefully fall back!
-        let total_all_splats: u64 = opened
-            .iter()
-            .map(|(_, _, s)| s.meta.header.total_splats as u64)
-            .sum();
-        let total_all_chunks: u64 = opened
-            .iter()
-            .map(|(_, _, s)| s.meta.header.total_chunks as u64)
-            .sum();
-        let max_cap = GpuSplatPool::max_splat_capacity(device) as u64;
-        if max_cap > 0
-            && (total_all_splats > max_cap || total_all_chunks.saturating_mul(256) > max_cap)
+        // GPU-03 small-asset policy: in multi-asset modular scenes (>= 8 unique SPXG v2 sources),
+        // defer small assets (<= 2,048 leaf splats) to background LOD 0 direct-leaf streaming so
+        // Frame 0 coarse/leaf stays ~6.5% and TTFF stays minimal with zero parent splat bloat!
+        // In smaller scenes, small multi-LOD assets load LOD 0 leaves immediately (still zero parent bloat).
+        let open_mode = if pending_groups.len() >= 8 {
+            SpxgV2OpenMode::DeferredSmallLeaf
+        } else {
+            SpxgV2OpenMode::DirectLeafSmall
+        };
+
+        let open_one_group = |grp: &PendingUriGroup| -> Option<Vec<OpenedUniqueSource>> {
+            let (_, first_model, first_scale, first_axis_key) = grp.entity_refs[0];
+            let inv_m = first_model.inverse();
+            let local_cam = if inv_m.is_finite() {
+                inv_m.transform_point3(cam_world)
+            } else {
+                cam_world
+            };
+            let open_variant = |cam: Vec3, scale: Vec3| -> Option<SpxgV2Streamer> {
+                if grp.is_disk_file {
+                    SpxgV2Streamer::open_path_with_mode(&grp.disk_path, cam, scale, open_mode).ok()
+                } else {
+                    let bytes = grp.raw_bytes.as_ref()?;
+                    SpxgV2Streamer::open_bytes_with_mode(Arc::clone(bytes), cam, scale, open_mode)
+                        .ok()
+                }
+            };
+            let primary = open_variant(local_cam, first_scale)?;
+            let is_kd_split = (primary.meta.header.flags & SPXG_V2_FLAG_KD_SPLIT) != 0;
+            if is_kd_split || grp.entity_refs.len() == 1 {
+                let refs = grp.entity_refs.iter().map(|&(e, m, _, _)| (e, m)).collect();
+                return Some(vec![OpenedUniqueSource {
+                    streamer: primary,
+                    entity_refs: refs,
+                }]);
+            }
+            // Legacy non-KD-split `.spxg2`: partition entity refs by quantized `axis_scale`.
+            let mut primary_refs = Vec::new();
+            let mut extra_buckets: Vec<([i32; 3], Vec3, Vec<(EntityId, Mat4)>)> = Vec::new();
+            for &(eid, model, scale, akey) in &grp.entity_refs {
+                if akey == first_axis_key {
+                    primary_refs.push((eid, model));
+                } else if let Some(b) = extra_buckets.iter_mut().find(|b| b.0 == akey) {
+                    b.2.push((eid, model));
+                } else {
+                    extra_buckets.push((akey, scale, vec![(eid, model)]));
+                }
+            }
+            let mut out = Vec::with_capacity(1 + extra_buckets.len());
+            out.push(OpenedUniqueSource {
+                streamer: primary,
+                entity_refs: primary_refs,
+            });
+            for (_akey, scale, refs) in extra_buckets {
+                let inv = refs[0].1.inverse();
+                let lcam = if inv.is_finite() {
+                    inv.transform_point3(cam_world)
+                } else {
+                    cam_world
+                };
+                let st = open_variant(lcam, scale)?;
+                out.push(OpenedUniqueSource {
+                    streamer: st,
+                    entity_refs: refs,
+                });
+            }
+            Some(out)
+        };
+
+        let mut opened_groups: Vec<Option<Vec<OpenedUniqueSource>>> =
+            (0..pending_groups.len()).map(|_| None).collect();
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            log::warn!(
-                "SPXG v2 multi-LOD total ({total_all_splats} splats, {total_all_chunks} chunks) exceeds GPU pool capacity {max_cap}; falling back to synchronous full-leaf load"
-            );
-            return false;
+            let threads = std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .min(8);
+            if threads > 1 && pending_groups.len() >= 4 {
+                let per_thread = pending_groups.len().div_ceil(threads);
+                let groups_ref = &pending_groups;
+                std::thread::scope(|s| {
+                    let mut offset = 0usize;
+                    for slice in opened_groups.chunks_mut(per_thread) {
+                        let start = offset;
+                        offset += slice.len();
+                        s.spawn(move || {
+                            for (i, dst) in slice.iter_mut().enumerate() {
+                                *dst = open_one_group(&groups_ref[start + i]);
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (grp, dst) in pending_groups.iter().zip(opened_groups.iter_mut()) {
+                    *dst = open_one_group(grp);
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            for (grp, dst) in pending_groups.iter().zip(opened_groups.iter_mut()) {
+                *dst = open_one_group(grp);
+            }
+        }
+        let mut opened_sources: Vec<OpenedUniqueSource> = Vec::with_capacity(pending_groups.len());
+        for opt in opened_groups {
+            let Some(mut list) = opt else {
+                return false;
+            };
+            opened_sources.append(&mut list);
+        }
+        let _ = pending_groups;
+        let ttff_open_ms = open_t0.elapsed().as_secs_f32() * 1000.0;
+        let upload_t0 = engine_core::time::Instant::now();
+
+        let any_instanced = opened_sources.iter().any(|s| s.entity_refs.len() > 1);
+        let phys_all_splats: u64 = opened_sources
+            .iter()
+            .map(|s| s.streamer.meta.header.total_splats as u64)
+            .sum();
+        let phys_all_chunks: u64 = opened_sources
+            .iter()
+            .map(|s| s.streamer.meta.header.total_chunks as u64)
+            .sum();
+        let logical_all_splats: u64 = opened_sources
+            .iter()
+            .map(|s| (s.streamer.meta.header.total_splats as u64) * (s.entity_refs.len() as u64))
+            .sum();
+        let logical_all_chunks: u64 = opened_sources
+            .iter()
+            .map(|s| (s.streamer.meta.header.total_chunks as u64) * (s.entity_refs.len() as u64))
+            .sum();
+        let logical_leaf_chunks: u64 = opened_sources
+            .iter()
+            .map(|s| {
+                (s.streamer.meta.header.leaf_chunk_count as u64) * (s.entity_refs.len() as u64)
+            })
+            .sum();
+
+        let max_cap = GpuSplatPool::max_splat_capacity(device) as u64;
+        if max_cap > 0 {
+            if any_instanced {
+                if phys_all_splats > max_cap {
+                    log::warn!(
+                        "SPXG v2 unique physical splats ({phys_all_splats}) exceed GPU pool capacity {max_cap}; falling back to synchronous full-leaf load"
+                    );
+                    return false;
+                }
+            } else if phys_all_splats > max_cap || phys_all_chunks.saturating_mul(256) > max_cap {
+                log::warn!(
+                    "SPXG v2 multi-LOD total ({phys_all_splats} splats, {phys_all_chunks} chunks) exceeds GPU pool capacity {max_cap}; falling back to synchronous full-leaf load"
+                );
+                return false;
+            }
         }
 
+        let total_entities_ref: usize = opened_sources.iter().map(|s| s.entity_refs.len()).sum();
         let mut materials = vec![engine_splat::types::MaterialGpu::default()];
-        let mut instances = Vec::with_capacity(opened.len());
-        let mut instance_local_bounds = Vec::with_capacity(opened.len());
-        let mut entity_to_instance = HashMap::with_capacity(opened.len());
-        let mut entity_to_material = HashMap::with_capacity(opened.len());
+        let mut instances = Vec::with_capacity(total_entities_ref);
+        let mut instance_local_bounds = Vec::with_capacity(total_entities_ref);
+        let mut entity_to_instance = HashMap::with_capacity(total_entities_ref);
+        let mut entity_to_material = HashMap::with_capacity(total_entities_ref);
 
-        let coarse_total_splats: usize = opened.iter().map(|(_, _, s)| s.coarse_splats.len()).sum();
-        let any_stream_has_pbr = opened.iter().any(|(_, _, s)| !s.pbr_sideband.is_empty());
-        let any_stream_has_gstex = opened.iter().any(|(_, _, s)| !s.gstex.is_empty());
-        let mut coarse_splats = Vec::with_capacity(coarse_total_splats);
-        let mut coarse_inst_ids = Vec::with_capacity(coarse_total_splats);
+        let phys_coarse_total: usize = opened_sources
+            .iter()
+            .map(|s| s.streamer.coarse_splats.len())
+            .sum();
+        let any_stream_has_pbr = opened_sources
+            .iter()
+            .any(|s| !s.streamer.pbr_sideband.is_empty());
+        let any_stream_has_gstex = opened_sources.iter().any(|s| !s.streamer.gstex.is_empty());
+        let mut coarse_splats = Vec::with_capacity(phys_coarse_total);
+        let mut coarse_inst_ids = Vec::with_capacity(phys_coarse_total);
         let mut coarse_pbr_words: Vec<u32> = if any_stream_has_pbr {
-            Vec::with_capacity(coarse_total_splats)
+            Vec::with_capacity(phys_coarse_total)
         } else {
             Vec::new()
         };
         let mut coarse_gstex_uvs: Vec<SplatGstexUvGpu> = if any_stream_has_gstex {
-            Vec::with_capacity(coarse_total_splats)
+            Vec::with_capacity(phys_coarse_total)
         } else {
             Vec::new()
         };
         let mut gstex_atlas_dim: u32 = 0;
         let mut gstex_layers: Vec<GstexMaterialLayer> = Vec::new();
-        let mut pbr_instance_meta: Vec<PbrInstanceMetaGpu> = Vec::with_capacity(opened.len());
-        let mut gstex_instance_meta: Vec<GstexInstanceMetaGpu> = Vec::with_capacity(opened.len());
-        let mut coarse_chunk_specs: Vec<(u32, u16)> = Vec::new();
-        let mut active_streams: Vec<ActiveSpxgV2Stream> = Vec::with_capacity(opened.len());
+        let mut pbr_instance_meta: Vec<PbrInstanceMetaGpu> = Vec::with_capacity(total_entities_ref);
+        let mut gstex_instance_meta: Vec<GstexInstanceMetaGpu> =
+            Vec::with_capacity(total_entities_ref);
 
-        let mut total_leaf_splats = 0u32;
-        let mut total_coarse_chunks = 0u32;
+        // Per-source metadata needed for either flat or instanced pool init
+        struct PreparedSourceInit {
+            streamer: SpxgV2Streamer,
+            splat_offset: u32,
+            coarse_chunk_sizes: Vec<u16>,
+            coarse_chunk_bounds: Vec<([f32; 3], [f32; 3])>,
+            instance_refs: Vec<engine_gpu::splat_pool::InstancedSourceRef>,
+            inv_models: Vec<Mat4>,
+            boundary_ordered: bool,
+            completed: bool,
+        }
+        let mut prepared_sources: Vec<PreparedSourceInit> = Vec::with_capacity(opened_sources.len());
+        let mut coarse_chunk_specs_flat: Vec<(u32, u16)> = Vec::new();
+
+        let mut phys_leaf_splats = 0u32;
+        let mut logical_leaf_splats = 0u32;
+        let mut phys_coarse_chunks = 0u32;
+        let mut logical_coarse_chunks = 0u32;
+        let mut logical_coarse_splats = 0u32;
         let mut all_boundary_ordered = true;
 
-        for (eid, model, streamer) in opened {
+        for src in opened_sources {
+            let streamer = src.streamer;
             let hdr = streamer.meta.header;
-            let (mat_base, per_splat_mat) = if !streamer.meta.materials.is_empty() {
+            let has_embedded_mats = !streamer.meta.materials.is_empty();
+            let shared_embedded_mat_base = if has_embedded_mats {
                 let base = materials.len() as u32;
                 materials.extend_from_slice(&streamer.meta.materials);
-                entity_to_material.insert(eid, base);
-                (base, true)
+                Some(base)
             } else {
-                let m = build_entity_material_gpu(&self.state.world, eid).unwrap_or_default();
-                let base = materials.len() as u32;
-                materials.push(m);
-                entity_to_material.insert(eid, base);
-                (base, false)
-            };
-
-            let Some(mut inst) =
-                build_entity_gpu_instance_with_mat(&self.state.world, eid, mat_base, per_splat_mat)
-            else {
-                continue;
+                None
             };
             let has_pbr = !streamer.pbr_sideband.is_empty()
                 && (hdr.flags & SPXG_V2_FLAG_HAS_PBR_SIDEBAND) != 0;
@@ -2055,59 +2300,144 @@ impl EngineHost {
                 && (hdr.flags & SPXG_V2_FLAG_HAS_GSTEX) != 0
                 && (gstex_atlas_dim == 0 || gstex_atlas_dim == streamer.gstex.atlas_dim)
                 && gstex_layers.len() + streamer.gstex.layers.len() <= 128;
-            if (hdr.flags & SPXG_V2_FLAG_OCT12_NORMALS) != 0 {
-                inst.entity_id_flags[2] |= INSTANCE_FLAG_OCT12_NORMALS;
-            }
-            if has_pbr {
-                inst.entity_id_flags[2] |= INSTANCE_FLAG_HAS_PBR_SIDEBAND;
-            }
-            if has_gstex {
-                inst.entity_id_flags[2] |= INSTANCE_FLAG_HAS_GSTEX;
-            }
-            let inst_idx = instances.len() as u32;
-            instances.push(inst);
-            pbr_instance_meta.push(if has_pbr {
-                PbrInstanceMetaGpu {
-                    word_offset: 0,
-                    splat_count: total_all_splats as u32,
-                    base_splat: 0,
-                    flags: 1,
-                }
-            } else {
-                PbrInstanceMetaGpu::default()
-            });
-            gstex_instance_meta.push(if has_gstex {
+            let shared_gstex_layer_offset = if has_gstex {
                 let layer_offset = gstex_layers.len() as u32;
                 if gstex_atlas_dim == 0 {
                     gstex_atlas_dim = streamer.gstex.atlas_dim;
                 }
                 gstex_layers.extend(streamer.gstex.layers.iter().cloned());
-                GstexInstanceMetaGpu {
-                    uv_offset: 0,
-                    splat_count: total_all_splats as u32,
-                    base_splat: 0,
-                    layer_flags: (layer_offset & 0xFFFF) | (1u32 << 16),
-                }
+                Some(layer_offset)
             } else {
-                GstexInstanceMetaGpu::default()
-            });
-            instance_local_bounds.push((Vec3::from(hdr.bounds_min), Vec3::from(hdr.bounds_max)));
-            entity_to_instance.insert(eid, inst_idx);
+                None
+            };
+
+            let mut instance_refs: Vec<engine_gpu::splat_pool::InstancedSourceRef> =
+                Vec::with_capacity(src.entity_refs.len());
+            let mut inv_models: Vec<Mat4> = Vec::with_capacity(src.entity_refs.len());
+            let mut canonical_blas_sig: Option<(bool, u32, [u8; 64], u32, [u32; 4])> = None;
+
+            for (eid, model) in src.entity_refs {
+                let (mat_base, per_splat_mat, mat_bytes) = if let Some(base) = shared_embedded_mat_base {
+                    entity_to_material.insert(eid, base);
+                    (base, true, [0u8; 64])
+                } else {
+                    let m = build_entity_material_gpu(&self.state.world, eid).unwrap_or_default();
+                    let mut mb = [0u8; 64];
+                    mb.copy_from_slice(bytemuck::bytes_of(&m));
+                    let base = materials.len() as u32;
+                    materials.push(m);
+                    entity_to_material.insert(eid, base);
+                    (base, false, mb)
+                };
+
+                let Some(mut inst) = build_entity_gpu_instance_with_mat(
+                    &self.state.world,
+                    eid,
+                    mat_base,
+                    per_splat_mat,
+                ) else {
+                    continue;
+                };
+                if (hdr.flags & SPXG_V2_FLAG_OCT12_NORMALS) != 0 {
+                    inst.entity_id_flags[2] |= INSTANCE_FLAG_OCT12_NORMALS;
+                }
+                if has_pbr {
+                    inst.entity_id_flags[2] |= INSTANCE_FLAG_HAS_PBR_SIDEBAND;
+                }
+                if has_gstex {
+                    inst.entity_id_flags[2] |= INSTANCE_FLAG_HAS_GSTEX;
+                }
+
+                // Compare BLAS-affecting instance signature (by value for per-entity MaterialGpu) so
+                // identical instances share 1 GPU micro-BVH while preserving per-entity editable material slots!
+                let blas_flag_mask = INSTANCE_FLAG_TINT_OVERRIDE
+                    | INSTANCE_FLAG_MAT_OVERRIDE
+                    | INSTANCE_FLAG_PER_SPLAT_MAT
+                    | INSTANCE_FLAG_OCT12_NORMALS
+                    | INSTANCE_FLAG_NO_SHADOW
+                    | INSTANCE_FLAG_NO_GI
+                    | INSTANCE_FLAG_VOLUMETRIC_MEDIA;
+                let sig = (
+                    per_splat_mat,
+                    if per_splat_mat { inst.entity_id_flags[3] } else { 0 },
+                    mat_bytes,
+                    inst.entity_id_flags[2] & blas_flag_mask,
+                    [
+                        inst.tint_material[0].to_bits(),
+                        inst.tint_material[1].to_bits(),
+                        inst.tint_material[2].to_bits(),
+                        inst.tint_material[3].to_bits(),
+                    ],
+                );
+                let share_blas = match canonical_blas_sig {
+                    None => {
+                        canonical_blas_sig = Some(sig);
+                        true
+                    }
+                    Some(csig) => csig == sig,
+                };
+
+                let inst_idx = instances.len() as u32;
+                instances.push(inst);
+                pbr_instance_meta.push(if has_pbr {
+                    PbrInstanceMetaGpu {
+                        word_offset: 0,
+                        splat_count: phys_all_splats as u32,
+                        base_splat: 0,
+                        flags: 1,
+                    }
+                } else {
+                    PbrInstanceMetaGpu::default()
+                });
+                gstex_instance_meta.push(if let Some(layer_offset) = shared_gstex_layer_offset {
+                    GstexInstanceMetaGpu {
+                        uv_offset: 0,
+                        splat_count: phys_all_splats as u32,
+                        base_splat: 0,
+                        layer_flags: (layer_offset & 0xFFFF) | (1u32 << 16),
+                    }
+                } else {
+                    GstexInstanceMetaGpu::default()
+                });
+                instance_local_bounds
+                    .push((Vec3::from(hdr.bounds_min), Vec3::from(hdr.bounds_max)));
+                entity_to_instance.insert(eid, inst_idx);
+                instance_refs.push(engine_gpu::splat_pool::InstancedSourceRef {
+                    instance_idx: inst_idx,
+                    share_blas,
+                });
+                let inv_model = if model.determinant().abs() > 1e-6 {
+                    model.inverse()
+                } else {
+                    Mat4::IDENTITY
+                };
+                inv_models.push(inv_model);
+            }
+
+            if instance_refs.is_empty() {
+                continue;
+            }
 
             let boundary_ordered = (hdr.flags & SPXG_V2_FLAG_BOUNDARY_ORDERED) != 0;
             if !boundary_ordered {
                 all_boundary_ordered = false;
             }
 
-            let mut chunk_to_gpu_cluster = vec![u32::MAX; hdr.total_chunks as usize];
+            let splat_offset = coarse_splats.len() as u32;
+            let canonical_inst = instance_refs[0].instance_idx;
             let coarse_c_count = hdr.coarse_chunk_count as usize;
+            let mut coarse_chunk_sizes = Vec::with_capacity(coarse_c_count);
+            let mut coarse_chunk_bounds = Vec::with_capacity(coarse_c_count);
             for c_idx in 0..coarse_c_count {
-                let gpu_cid = coarse_chunk_specs.len() as u32;
-                chunk_to_gpu_cluster[c_idx] = gpu_cid;
-                coarse_chunk_specs.push((inst_idx, streamer.meta.chunks[c_idx].splat_count()));
+                let ce = &streamer.meta.chunks[c_idx];
+                coarse_chunk_sizes.push(ce.splat_count());
+                coarse_chunk_bounds.push((ce.aabb_min, ce.aabb_max));
+                if !any_instanced {
+                    coarse_chunk_specs_flat.push((canonical_inst, ce.splat_count()));
+                }
             }
             coarse_splats.extend_from_slice(&streamer.coarse_splats);
-            coarse_inst_ids.resize(coarse_splats.len(), inst_idx);
+            coarse_inst_ids.resize(coarse_splats.len(), canonical_inst);
             if any_stream_has_pbr {
                 if has_pbr && streamer.pbr_sideband.len() >= streamer.coarse_splats.len() {
                     coarse_pbr_words
@@ -2125,48 +2455,157 @@ impl EngineHost {
                 }
             }
 
-            total_leaf_splats = total_leaf_splats.saturating_add(hdr.leaf_splat_count);
-            total_coarse_chunks = total_coarse_chunks.saturating_add(hdr.coarse_chunk_count);
+            let ref_n = instance_refs.len() as u32;
+            phys_leaf_splats = phys_leaf_splats.saturating_add(hdr.leaf_splat_count);
+            logical_leaf_splats =
+                logical_leaf_splats.saturating_add(hdr.leaf_splat_count.saturating_mul(ref_n));
+            phys_coarse_chunks = phys_coarse_chunks.saturating_add(hdr.coarse_chunk_count);
+            logical_coarse_chunks =
+                logical_coarse_chunks.saturating_add(hdr.coarse_chunk_count.saturating_mul(ref_n));
+            logical_coarse_splats = logical_coarse_splats
+                .saturating_add((streamer.coarse_splats.len() as u32).saturating_mul(ref_n));
             let completed = streamer.is_complete();
-            let inv_model = if model.determinant().abs() > 1e-6 {
-                model.inverse()
-            } else {
-                Mat4::IDENTITY
-            };
-            active_streams.push(ActiveSpxgV2Stream {
-                instance_idx: inst_idx,
-                inv_model,
+            prepared_sources.push(PreparedSourceInit {
                 streamer,
-                chunk_to_gpu_cluster,
+                splat_offset,
+                coarse_chunk_sizes,
+                coarse_chunk_bounds,
+                instance_refs,
+                inv_models,
                 boundary_ordered,
                 completed,
             });
         }
 
-        if instances.is_empty() {
+        if instances.is_empty() || prepared_sources.is_empty() {
             return false;
         }
 
         let (bmin, bmax) = compute_instances_world_bounds(&instances, &instance_local_bounds);
-        self.pool.init_streaming_coarse_pool_multi(
-            device,
-            queue,
-            total_all_splats as u32,
-            total_all_chunks as u32,
-            &coarse_splats,
-            &coarse_inst_ids,
-            &coarse_chunk_specs,
-            &instances,
-            &materials,
-            Some((bmin.to_array(), bmax.to_array())),
-            all_boundary_ordered,
-        );
+        let mut active_streams: Vec<ActiveSpxgV2Stream> = Vec::with_capacity(prepared_sources.len());
+
+        if any_instanced {
+            let specs: Vec<engine_gpu::splat_pool::InstancedCoarseSourceSpec<'_>> = prepared_sources
+                .iter()
+                .map(|p| {
+                    let h = p.streamer.meta.header;
+                    engine_gpu::splat_pool::InstancedCoarseSourceSpec {
+                        splat_offset: p.splat_offset,
+                        total_chunks: h.total_chunks,
+                        source_bounds: (h.bounds_min, h.bounds_max),
+                        chunk_sizes: &p.coarse_chunk_sizes,
+                        chunk_bounds: &p.coarse_chunk_bounds,
+                        instance_refs: &p.instance_refs,
+                        boundary_ordered: p.boundary_ordered,
+                    }
+                })
+                .collect();
+            let visible_slot_cap = (logical_leaf_chunks.saturating_mul(256))
+                .max(phys_all_splats)
+                .min(u32::MAX as u64) as u32;
+            let coarse_bases_per_src = self.pool.init_streaming_coarse_pool_instanced(
+                device,
+                queue,
+                phys_all_splats as u32,
+                logical_all_chunks.min(u32::MAX as u64) as u32,
+                visible_slot_cap,
+                &coarse_splats,
+                &coarse_inst_ids,
+                &specs,
+                &instances,
+                &materials,
+                Some((bmin.to_array(), bmax.to_array())),
+            );
+            let mut coarse_lod_stamps: Vec<(u32, u8, u8, bool, f32, f32, [f32; 4])> = Vec::new();
+            for (p, coarse_bases) in prepared_sources.into_iter().zip(coarse_bases_per_src) {
+                let mut chunk_to_gpu_cluster =
+                    vec![u32::MAX; p.streamer.meta.header.total_chunks as usize];
+                let is_tree_lod = p.streamer.meta.header.max_lod > 0;
+                let ref_n = p.instance_refs.len() as u32;
+                for (ci, base_cid) in coarse_bases.into_iter().enumerate() {
+                    if ci < chunk_to_gpu_cluster.len() {
+                        chunk_to_gpu_cluster[ci] = base_cid;
+                        if base_cid != u32::MAX {
+                            let lod_lvl = p.streamer.meta.chunks[ci].lod_level();
+                            let err = p.streamer.chunk_lod_errors.get(ci).copied().unwrap_or_default();
+                            for r in 0..ref_n {
+                                coarse_lod_stamps.push((
+                                    base_cid + r,
+                                    lod_lvl,
+                                    0,
+                                    is_tree_lod,
+                                    err.self_error,
+                                    err.parent_error,
+                                    err.parent_sphere,
+                                ));
+                            }
+                        }
+                    }
+                }
+                active_streams.push(ActiveSpxgV2Stream {
+                    instance_refs: p.instance_refs,
+                    inv_models: p.inv_models,
+                    streamer: p.streamer,
+                    chunk_to_gpu_cluster,
+                    boundary_ordered: p.boundary_ordered,
+                    completed: p.completed,
+                });
+            }
+            self.pool.stamp_cluster_lod_metadata(queue, &coarse_lod_stamps);
+        } else {
+            self.pool.init_streaming_coarse_pool_multi(
+                device,
+                queue,
+                phys_all_splats as u32,
+                phys_all_chunks as u32,
+                &coarse_splats,
+                &coarse_inst_ids,
+                &coarse_chunk_specs_flat,
+                &instances,
+                &materials,
+                Some((bmin.to_array(), bmax.to_array())),
+                all_boundary_ordered,
+            );
+            let mut coarse_lod_stamps: Vec<(u32, u8, u8, bool, f32, f32, [f32; 4])> = Vec::new();
+            let mut gpu_cid_cursor = 0u32;
+            for p in prepared_sources {
+                let total_c = p.streamer.meta.header.total_chunks as usize;
+                let coarse_c = p.streamer.meta.header.coarse_chunk_count as usize;
+                let is_tree_lod = p.streamer.meta.header.max_lod > 0;
+                let mut chunk_to_gpu_cluster = vec![u32::MAX; total_c];
+                for ci in 0..coarse_c {
+                    chunk_to_gpu_cluster[ci] = gpu_cid_cursor;
+                    let lod_lvl = p.streamer.meta.chunks[ci].lod_level();
+                    let err = p.streamer.chunk_lod_errors.get(ci).copied().unwrap_or_default();
+                    coarse_lod_stamps.push((
+                        gpu_cid_cursor,
+                        lod_lvl,
+                        0,
+                        is_tree_lod,
+                        err.self_error,
+                        err.parent_error,
+                        err.parent_sphere,
+                    ));
+                    gpu_cid_cursor += 1;
+                }
+                active_streams.push(ActiveSpxgV2Stream {
+                    instance_refs: p.instance_refs,
+                    inv_models: p.inv_models,
+                    streamer: p.streamer,
+                    chunk_to_gpu_cluster,
+                    boundary_ordered: p.boundary_ordered,
+                    completed: p.completed,
+                });
+            }
+            self.pool.stamp_cluster_lod_metadata(queue, &coarse_lod_stamps);
+        }
+
         self.pool.upload_sh_sideband(device, queue, &[], &[], 0);
         if any_stream_has_pbr {
             self.pool.init_streaming_pbr_sideband(
                 device,
                 queue,
-                total_all_splats as u32,
+                phys_all_splats as u32,
                 &coarse_pbr_words,
                 &pbr_instance_meta,
             );
@@ -2177,7 +2616,7 @@ impl EngineHost {
             self.pool.init_streaming_gstex_sideband(
                 device,
                 queue,
-                total_all_splats as u32,
+                phys_all_splats as u32,
                 &coarse_gstex_uvs,
                 &gstex_instance_meta,
                 gstex_atlas_dim,
@@ -2198,27 +2637,53 @@ impl EngineHost {
         self.instance_local_bounds = instance_local_bounds;
         self.cached_world_bounds = None;
         self.entity_to_instance = entity_to_instance;
+        self.entity_extra_instances.clear();
         self.sync_semantic_motion_bindings(device);
         self.entity_to_material = entity_to_material;
         self.pending_spxg_milestone_refresh = false;
         self.pending_spxg_gi_burst = 0;
 
+        let ttff_upload_ms = upload_t0.elapsed().as_secs_f32() * 1000.0;
         let ttff_ms = t_start.elapsed().as_secs_f32() * 1000.0;
         let all_complete = active_streams.iter().all(|s| s.completed);
-        let coarse_n = coarse_splats.len() as u32;
-        self.state.set_scene_metrics(bmin, bmax, coarse_n as usize);
+        let phys_coarse_n = coarse_splats.len() as u32;
+        let logical_refs_total: usize = active_streams.iter().map(|s| s.instance_refs.len()).sum();
+        let splat_stride = std::mem::size_of::<SplatGpu>() as u64;
+        let deferred_small_sources = active_streams
+            .iter()
+            .filter(|s| s.streamer.deferred_small_leaf)
+            .count();
+        let direct_leaf_sources = active_streams
+            .iter()
+            .filter(|s| s.streamer.direct_leaf_immediate)
+            .count();
+        self.state.set_scene_metrics(bmin, bmax, logical_coarse_splats as usize);
         self.spxg_stream_stats = SpxgStreamRuntimeStats {
             active: true,
+            instanced_geometry: any_instanced,
             stream_count: active_streams.len(),
+            logical_stream_references: logical_refs_total,
             ttff_ms,
+            ttff_open_ms,
+            ttff_upload_ms,
             total_stream_ms: if all_complete { ttff_ms } else { 0.0 },
-            coarse_splats: coarse_n,
-            resident_splats: coarse_n,
-            total_splats: total_all_splats as u32,
-            leaf_splats: total_leaf_splats,
-            resident_chunks: total_coarse_chunks,
-            total_chunks: total_all_chunks as u32,
+            coarse_splats: phys_coarse_n,
+            logical_coarse_splats,
+            resident_splats: phys_coarse_n,
+            logical_resident_splats: logical_coarse_splats,
+            total_splats: phys_all_splats as u32,
+            logical_total_splats: logical_all_splats.min(u32::MAX as u64) as u32,
+            leaf_splats: logical_leaf_splats,
+            physical_leaf_splats: phys_leaf_splats,
+            resident_chunks: phys_coarse_chunks,
+            logical_resident_chunks: logical_coarse_chunks,
+            total_chunks: phys_all_chunks as u32,
+            logical_total_chunks: logical_all_chunks.min(u32::MAX as u64) as u32,
             subdivided_parents: 0,
+            unique_geometry_bytes: (phys_coarse_n as u64) * splat_stride,
+            coarse_resident_bytes: (phys_coarse_n as u64) * splat_stride,
+            deferred_small_sources,
+            direct_leaf_sources,
             complete: all_complete,
         };
         self.active_spxg_streams = active_streams;
@@ -2227,15 +2692,107 @@ impl EngineHost {
         self.renderer.trigger_gi_burst(2);
 
         log::info!(
-            "SPXG v2 coarse-first startup ready in {:.2} ms ({} coarse / {} full leaf splats across {} stream(s), lazy_live={}, pool_vram={:.1} MB)",
+            "SPXG v2 coarse-first startup ready in {:.2} ms (open={:.2}ms upload={:.2}ms | {} physical coarse / {} logical leaf splats across {} unique source(s) -> {} instance(s), instanced={}, lazy_live={}, pool_vram={:.1} MB)",
             ttff_ms,
-            coarse_n,
-            total_leaf_splats,
+            ttff_open_ms,
+            ttff_upload_ms,
+            phys_coarse_n,
+            logical_leaf_splats,
             self.spxg_stream_stats.stream_count,
+            self.spxg_stream_stats.logical_stream_references,
+            any_instanced,
             !self.pool.is_live_allocated(),
             self.pool.vram_bytes_estimate() as f64 / (1024.0 * 1024.0),
         );
         true
+    }
+
+    /// Resolve and load a world's optional `hlod_manifest_uri` via VFS or direct filesystem path.
+    fn load_hlod_manifest_for_world(
+        &self,
+        world: &engine_ecs::world::GameWorld,
+    ) -> Option<engine_scene::hlod::HlodManifest> {
+        let uri = world.hlod_manifest_uri.as_deref()?.trim();
+        if uri.is_empty() {
+            return None;
+        }
+        if let Ok(m) =
+            engine_scene::hlod::HlodManifest::load_from_vfs(self.project.vfs.as_ref(), uri)
+        {
+            return Some(m);
+        }
+        let path = std::path::Path::new(uri);
+        if path.exists() {
+            return engine_scene::hlod::HlodManifest::load_from_path(path).ok();
+        }
+        if let Some(base) = self.state.assets.base_dir() {
+            let rel = uri.strip_prefix("res://").unwrap_or(uri);
+            let joined = base.join(rel);
+            if joined.exists() {
+                return engine_scene::hlod::HlodManifest::load_from_path(&joined).ok();
+            }
+        }
+        None
+    }
+
+    /// Break out every HLOD cell covering `eid`: hides its HLOD proxy and clears the source
+    /// entities' upper distance cap so moving/destructing entities render cleanly at full fidelity.
+    pub fn break_out_hlod_for_entity(&mut self, queue: &wgpu::Queue, eid: EntityId) -> usize {
+        if self.hlod_cell_bindings.is_empty() {
+            return 0;
+        }
+        let mut newly_broken = Vec::new();
+        for (idx, binding) in self.hlod_cell_bindings.iter().enumerate() {
+            if !self.broken_hlod_cells.contains(&idx) && binding.source_entity_ids.contains(&eid) {
+                newly_broken.push(idx);
+            }
+        }
+        for idx in &newly_broken {
+            self.broken_hlod_cells.insert(*idx);
+            let binding = self.hlod_cell_bindings[*idx].clone();
+            if let Some(mut proxy_inst) = self
+                .pool
+                .instances_cpu
+                .get(binding.proxy_instance_idx as usize)
+                .copied()
+            {
+                proxy_inst.entity_id_flags[2] &= !INSTANCE_FLAG_ACTIVE;
+                self.pool
+                    .update_single_instance(queue, binding.proxy_instance_idx, proxy_inst);
+            }
+            for &src_inst_idx in &binding.source_instance_indices {
+                self.pool.clear_instance_lod_range(queue, src_inst_idx);
+            }
+        }
+        newly_broken.len()
+    }
+
+    /// Apply `AssembledInstanceLodSpec` records onto `GpuSplatPool` so `instance_cull.wgsl`
+    /// executes zero-CPU per-viewport entity LOD and HLOD switching.
+    fn apply_assembled_lod_specs(
+        &mut self,
+        queue: &wgpu::Queue,
+        specs: &[engine_scene::scene_doc::AssembledInstanceLodSpec],
+    ) {
+        if specs.is_empty() {
+            return;
+        }
+        let updates: Vec<engine_gpu::splat_pool::InstanceLodRangeUpdate> = specs
+            .iter()
+            .map(|s| engine_gpu::splat_pool::InstanceLodRangeUpdate {
+                instance_idx: s.instance_idx,
+                min_thresh: s.min_thresh,
+                max_thresh: s.max_thresh,
+                fade_width: s.fade_width,
+                lod_level: s.lod_level,
+                fade_mode: s.fade_mode,
+                hlod_tier: s.hlod_tier,
+                lod_bias: s.lod_bias,
+                is_distance_mode: s.is_distance_mode,
+                hlod_role_flag: s.hlod_role_flag,
+            })
+            .collect();
+        self.pool.apply_instance_lod_ranges(queue, &updates);
     }
 
     /// Incrementally pump up to `max_pages` decoded `SPXG v2` fine-LOD pages into `GpuSplatPool`
@@ -2259,8 +2816,18 @@ impl EngineHost {
         for stream in &mut self.active_spxg_streams {
             if !stream.completed {
                 any_incomplete = true;
-                let local_cam = stream.inv_model.transform_point3(cam_world);
-                stream.streamer.update_camera_focus(local_cam);
+                // Prioritize pages nearest to the closest referencing instance of this unique source.
+                let mut best_local_cam = Vec3::ZERO;
+                let mut best_dist_sq = f32::INFINITY;
+                for inv_m in &stream.inv_models {
+                    let lc = inv_m.transform_point3(cam_world);
+                    let d2 = lc.length_squared();
+                    if d2 < best_dist_sq {
+                        best_dist_sq = d2;
+                        best_local_cam = lc;
+                    }
+                }
+                stream.streamer.update_camera_focus(best_local_cam);
             }
         }
         if !any_incomplete {
@@ -2268,8 +2835,8 @@ impl EngineHost {
             return 0;
         }
 
-        // Round-robin 1 page at a time across active streams so decoded pages are never dropped
-        // if the 2.5 ms wall-clock budget expires mid-pump.
+        let is_instanced = self.pool.is_instanced_geometry();
+        let splat_stride = std::mem::size_of::<SplatGpu>() as u64;
         let mut chunk_sizes: Vec<u16> = Vec::with_capacity(64);
         let mut chunk_bounds: Vec<([f32; 3], [f32; 3])> = Vec::with_capacity(64);
         let mut sub_gpu_cids: Vec<u32> = Vec::with_capacity(64);
@@ -2278,7 +2845,7 @@ impl EngineHost {
                 break;
             }
             let mut made_progress = false;
-            for stream in &mut self.active_spxg_streams {
+            for (stream_idx, stream) in self.active_spxg_streams.iter_mut().enumerate() {
                 if stream.completed || remaining_budget == 0 {
                     continue;
                 }
@@ -2312,17 +2879,93 @@ impl EngineHost {
                         }
                     }
                     let dst_splat_offset = self.pool.splat_count;
-                    let (added_splats, first_new_gpu_cid) =
-                        self.pool.append_streamed_chunks_with_bounds(
+                    let ref_count = stream.instance_refs.len() as u32;
+                    let is_tree_lod = stream.streamer.meta.header.max_lod > 0;
+                    let added_splats = if is_instanced {
+                        let (added, new_bases) = self.pool.append_streamed_chunks_instanced(
                             device,
                             queue,
+                            stream_idx,
                             &batch.splats,
                             &chunk_sizes,
                             &chunk_bounds,
-                            stream.instance_idx,
+                            &stream.instance_refs,
                             &sub_gpu_cids,
                             stream.boundary_ordered,
                         );
+                        if added > 0 {
+                            let mut lod_stamps = Vec::with_capacity(new_bases.len() * ref_count as usize);
+                            for (k, base_cid) in new_bases.into_iter().enumerate() {
+                                let local_c = first_c + k;
+                                if local_c < stream.chunk_to_gpu_cluster.len() {
+                                    stream.chunk_to_gpu_cluster[local_c] = base_cid;
+                                    if base_cid != u32::MAX {
+                                        let lod_lvl = stream.streamer.meta.chunks[local_c].lod_level();
+                                        let err = stream
+                                            .streamer
+                                            .chunk_lod_errors
+                                            .get(local_c)
+                                            .copied()
+                                            .unwrap_or_default();
+                                        for r in 0..ref_count {
+                                            lod_stamps.push((
+                                                base_cid + r,
+                                                lod_lvl,
+                                                0,
+                                                is_tree_lod,
+                                                err.self_error,
+                                                err.parent_error,
+                                                err.parent_sphere,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            self.pool.stamp_cluster_lod_metadata(queue, &lod_stamps);
+                        }
+                        added
+                    } else {
+                        let inst_idx = stream.instance_refs[0].instance_idx;
+                        let (added, first_new_gpu_cid) =
+                            self.pool.append_streamed_chunks_with_bounds(
+                                device,
+                                queue,
+                                &batch.splats,
+                                &chunk_sizes,
+                                &chunk_bounds,
+                                inst_idx,
+                                &sub_gpu_cids,
+                                stream.boundary_ordered,
+                            );
+                        if added > 0 {
+                            let mut lod_stamps = Vec::with_capacity(c_count);
+                            for k in 0..c_count {
+                                let local_c = first_c + k;
+                                if local_c < stream.chunk_to_gpu_cluster.len() {
+                                    let gpu_cid = first_new_gpu_cid + k as u32;
+                                    stream.chunk_to_gpu_cluster[local_c] = gpu_cid;
+                                    let lod_lvl = stream.streamer.meta.chunks[local_c].lod_level();
+                                    let err = stream
+                                        .streamer
+                                        .chunk_lod_errors
+                                        .get(local_c)
+                                        .copied()
+                                        .unwrap_or_default();
+                                    lod_stamps.push((
+                                        gpu_cid,
+                                        lod_lvl,
+                                        0,
+                                        is_tree_lod,
+                                        err.self_error,
+                                        err.parent_error,
+                                        err.parent_sphere,
+                                    ));
+                                }
+                            }
+                            self.pool.stamp_cluster_lod_metadata(queue, &lod_stamps);
+                        }
+                        added
+                    };
                     if added_splats > 0 {
                         if !stream.streamer.pbr_sideband.is_empty() {
                             let mut page_pbr = Vec::with_capacity(added_splats);
@@ -2352,24 +2995,28 @@ impl EngineHost {
                                 self.pool.write_streamed_gstex_slice(queue, dst_splat_offset, &page_uvs);
                             }
                         }
-                        for k in 0..c_count {
-                            let local_c = first_c + k;
-                            if local_c < stream.chunk_to_gpu_cluster.len() {
-                                stream.chunk_to_gpu_cluster[local_c] = first_new_gpu_cid + k as u32;
-                            }
-                        }
                         self.spxg_stream_stats.resident_splats = self
                             .spxg_stream_stats
                             .resident_splats
                             .saturating_add(added_splats as u32);
+                        self.spxg_stream_stats.logical_resident_splats = self
+                            .spxg_stream_stats
+                            .logical_resident_splats
+                            .saturating_add((added_splats as u32).saturating_mul(ref_count));
                         self.spxg_stream_stats.resident_chunks = self
                             .spxg_stream_stats
                             .resident_chunks
                             .saturating_add(c_count as u32);
+                        self.spxg_stream_stats.logical_resident_chunks = self
+                            .spxg_stream_stats
+                            .logical_resident_chunks
+                            .saturating_add((c_count as u32).saturating_mul(ref_count));
                         self.spxg_stream_stats.subdivided_parents = self
                             .spxg_stream_stats
                             .subdivided_parents
                             .saturating_add(sub_gpu_cids.len() as u32);
+                        self.spxg_stream_stats.unique_geometry_bytes =
+                            (self.spxg_stream_stats.resident_splats as u64) * splat_stride;
                         uploaded_pages += 1;
                         remaining_budget = remaining_budget.saturating_sub(1);
                         made_progress = true;
@@ -2392,21 +3039,23 @@ impl EngineHost {
                 self.state.baked_world.bounds_min,
                 self.state.baked_world.bounds_max,
             );
-            self.state
-                .set_scene_metrics(bmin, bmax, self.spxg_stream_stats.resident_splats as usize);
+            self.state.set_scene_metrics(
+                bmin,
+                bmax,
+                self.spxg_stream_stats.logical_resident_splats as usize,
+            );
             if all_done {
                 self.spxg_stream_stats.complete = true;
                 if let Some(t0) = self.spxg_stream_started_at {
                     self.spxg_stream_stats.total_stream_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 }
-                // Defer static shadow + GI burst to the next tick so heavy PCIe uploads and
-                // static shadow map rebuilds never collide on the same frame.
                 self.pending_spxg_milestone_refresh = true;
                 self.pending_spxg_gi_burst = self.pending_spxg_gi_burst.max(2);
                 log::info!(
-                    "SPXG v2 streaming complete: {} leaf splats ({} total, {} parents subdivided) in {:.1} ms (TTFF {:.2} ms)",
+                    "SPXG v2 streaming complete: {} logical leaf splats ({} physical / {} logical total, {} unique parents subdivided) in {:.1} ms (TTFF {:.2} ms)",
                     self.spxg_stream_stats.leaf_splats,
                     self.spxg_stream_stats.resident_splats,
+                    self.spxg_stream_stats.logical_resident_splats,
                     self.spxg_stream_stats.subdivided_parents,
                     self.spxg_stream_stats.total_stream_ms,
                     self.spxg_stream_stats.ttff_ms,
@@ -2909,7 +3558,25 @@ impl EngineHost {
                             .map(|cur| *cur != new_inst)
                             .unwrap_or(true);
                         if changed {
+                            self.break_out_hlod_for_entity(queue, eid);
                             self.pool.update_single_instance(queue, inst_idx, new_inst);
+                            if let Some(extra_list) = self.entity_extra_instances.get(&eid).cloned() {
+                                for extra_idx in extra_list {
+                                    if let Some(cur_ex) = self.pool.instances_cpu.get(extra_idx as usize).copied() {
+                                        let mut updated_ex = cur_ex;
+                                        updated_ex.model = new_inst.model;
+                                        // Preserve per-LOD NO_SHADOW / OCT12 / PBR / GSTEX / PER_SPLAT_MAT bits; sync ACTIVE.
+                                        if (new_inst.entity_id_flags[2] & INSTANCE_FLAG_ACTIVE) != 0 {
+                                            updated_ex.entity_id_flags[2] |= INSTANCE_FLAG_ACTIVE;
+                                        } else {
+                                            updated_ex.entity_id_flags[2] &= !INSTANCE_FLAG_ACTIVE;
+                                        }
+                                        if updated_ex != cur_ex {
+                                            self.pool.update_single_instance(queue, extra_idx, updated_ex);
+                                        }
+                                    }
+                                }
+                            }
                             if self
                                 .state
                                 .world
@@ -3212,7 +3879,11 @@ impl EngineHost {
             .edit_seq_preview_settings
             .as_ref()
             .unwrap_or(&self.state.settings);
-        resolve_effective_render_settings(self.active_world(), base)
+        let mut eff = resolve_effective_render_settings(self.active_world(), base);
+        // Keep Studio Edit picking accurate by default unless the author enables HLOD preview in Edit.
+        eff.lod.hlod_enabled =
+            eff.lod.hlod_enabled && (self.mode.is_playing() || eff.lod.hlod_preview_in_edit);
+        eff
     }
 
     /// Apply active camera shake offset (if any) to a camera pose.
@@ -3526,6 +4197,7 @@ impl EngineHost {
         self.cinematics_events.clear();
         self.edit_seq_preview_camera = None;
         self.edit_seq_preview_settings = None;
+        self.broken_hlod_cells.clear();
         self.video_cache.clear_transient();
         self.renderer.clear_transient_dynamic_textures();
         self.renderer.mark_custom_graphs_persistent_dirty();
@@ -5106,6 +5778,15 @@ impl EngineHost {
                         Err(e) => log::warn!("ctx.render.apply_lighting_preset failed: {e}"),
                     }
                 }
+                ScriptRenderExtCmd::SetLodBias { bias } => {
+                    self.state.settings.lod.lod_bias = bias.clamp(0.1, 4.0);
+                }
+                ScriptRenderExtCmd::SetForcedLod { level } => {
+                    self.state.settings.lod.forced_lod = level.map(|v| v.min(6));
+                }
+                ScriptRenderExtCmd::SetHlodEnabled { enabled } => {
+                    self.state.settings.lod.hlod_enabled = *enabled;
+                }
             }
         }
 
@@ -6415,6 +7096,7 @@ impl EngineHost {
                 &assembled.splat_instance_ids,
                 &assembled.instances,
             );
+            self.apply_assembled_lod_specs(queue, &assembled.instance_lod_specs);
             self.pool
                 .upload_materials(device, queue, &assembled.materials);
             self.pool.upload_sh_sideband(
@@ -7423,6 +8105,14 @@ impl EngineHost {
                 &mut self.state.assets,
                 Some(self.state.bake_resolution),
             );
+            if let Some(ref manifest) = self.active_hlod_manifest {
+                engine_scene::hlod::mount_hlod_manifest_into_assembled(
+                    &mut assembled,
+                    &mut self.state.assets,
+                    manifest,
+                );
+            }
+            self.hlod_cell_bindings = std::mem::take(&mut assembled.hlod_cell_bindings);
             let restored_active_counts = Self::restore_play_dynamic_splats(
                 &saved_dynamic_splats,
                 &mut assembled.local_splats,
@@ -7435,6 +8125,7 @@ impl EngineHost {
                 &assembled.splat_instance_ids,
                 &assembled.instances,
             );
+            self.apply_assembled_lod_specs(queue, &assembled.instance_lod_specs);
             self.pool
                 .upload_materials(device, queue, &assembled.materials);
             self.pool.upload_sh_sideband(
@@ -8529,6 +9220,7 @@ impl EngineHost {
                 &assembled.splat_instance_ids,
                 &assembled.instances,
             );
+            self.apply_assembled_lod_specs(queue, &assembled.instance_lod_specs);
             self.pool
                 .upload_materials(device, queue, &assembled.materials);
             self.pool.upload_sh_sideband(
@@ -13458,6 +14150,385 @@ mod tests {
             "GPU cluster flags must match subdivided parent count"
         );
         assert!(subdivided_on_gpu > 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn instanced_spxg_v2_streaming_shares_geometry_blas_and_renders_all_instances() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        engine_scene::plugins::ensure_builtin_components_registered();
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_splat::types::{FootprintShape, SplatGpu, WorldBuffer};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "splax_instanced_spxg_v2_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let make_tower = |n: usize| -> WorldBuffer {
+            let mut splats = Vec::with_capacity(n);
+            for i in 0..n {
+                let fx = ((i % 16) as f32) * 0.18 - 1.35;
+                let fy = (((i / 16) % 16) as f32) * 0.18;
+                let fz = (((i / 256) % 16) as f32) * 0.18 - 1.35;
+                splats.push(SplatGpu::new(
+                    Vec3::new(fx, fy, fz),
+                    0.96,
+                    [0.04, 0.0, 0.0, 0.04, 0.0, 0.04],
+                    [235, 130, 50],
+                    0,
+                    1,
+                    FootprintShape::HardDisc,
+                    0,
+                    Vec3::Y,
+                    engine_splat::types::AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+            }
+            WorldBuffer::from_splats("tower_mesh", splats)
+        };
+
+        let asset_path = tmp.join("tower.spxg2");
+        let scene_path = tmp.join("instanced_grid.ron");
+        let stats_single = engine_assets::spxg_v2::save_spxg_v2(
+            &asset_path,
+            &make_tower(4096),
+            engine_splat::chunk_lod::ChunkLodConfig::default(),
+        )
+        .unwrap();
+
+        let mut world = GameWorld::new(SceneMeta {
+            name: "InstancedGridTest".into(),
+            ..Default::default()
+        });
+        let uri_str = asset_path.to_string_lossy().replace('\\', "/");
+        let mut first_eid = EntityId(0);
+        for gx in 0..4 {
+            for gz in 0..4 {
+                let eid = world.spawn_blueprint(EntityBlueprint {
+                    name: format!("Tower_{gx}_{gz}"),
+                    transform: Transform {
+                        pos: [(gx as f32 - 1.5) * 8.0, 0.0, (gz as f32 - 1.5) * 8.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                if first_eid.0 == 0 {
+                    first_eid = eid;
+                }
+                let he = world.hecs_entity(eid).unwrap();
+                let _ = world.ecs.insert_one(
+                    he,
+                    SplatAssetRefComp {
+                        source_uri: Some(uri_str.clone()),
+                        stylize_pixel: false,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            180,
+            Some(&scene_path),
+        );
+
+        let st0 = host.spxg_stream_stats().clone();
+        assert!(st0.active && st0.instanced_geometry, "Instanced SPXG v2 streaming must activate");
+        assert_eq!(st0.stream_count, 1, "16 references to 1 asset must open only 1 unique source stream");
+        assert_eq!(st0.logical_stream_references, 16);
+        assert_eq!(st0.coarse_splats, stats_single.coarse_splat_count);
+        assert_eq!(st0.leaf_splats, 4096 * 16);
+        assert_eq!(st0.physical_leaf_splats, 4096);
+        assert!(host.pool.is_instanced_geometry());
+        assert_eq!(host.pool.unique_source_count(), 1);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !host.spxg_stream_stats().complete && std::time::Instant::now() < deadline {
+            host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 320, 180);
+            if !host.spxg_stream_stats().complete {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let st1 = host.spxg_stream_stats().clone();
+        assert!(st1.complete, "Instanced streaming must finish cleanly: {st1:?}");
+        assert_eq!(
+            host.pool.splat_count, stats_single.total_splats_all_lods,
+            "Physical rest_splats_buf must hold ONLY 1 copy of unique source geometry"
+        );
+        assert_eq!(
+            host.pool.logical_splat_count,
+            stats_single.total_splats_all_lods * 16,
+            "Logical splat count must track all 16 instances"
+        );
+        assert_eq!(
+            host.pool.unique_blas_clusters(),
+            stats_single.total_chunks,
+            "Shadow BVH BLAS sub-clusters must be deduplicated 16x across identical instances"
+        );
+
+        // Moving 1 instanced building must do O(1) 96B instance write with ZERO geometry re-upload!
+        let uploads_before = host.pool.splat_upload_count();
+        let writes_before = host.pool.instance_write_count();
+        let _ = host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::PatchEntity {
+                id: first_eid,
+                patch: engine_ecs::world::EntityPatch {
+                    transform: Some(Transform {
+                        pos: [-12.0, 2.0, -12.0],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+            None,
+        );
+        host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+        assert_eq!(host.pool.splat_upload_count(), uploads_before);
+        assert!(host.pool.instance_write_count() > writes_before);
+
+        // Render via headless shot and verify multiple separated instances actually render on screen!
+        host.state.camera.target = glam::Vec3::new(0.0, 1.0, 0.0);
+        host.state.camera.distance = 36.0;
+        host.state.camera.yaw = 0.0;
+        host.state.camera.pitch = 0.75;
+        host.renderer.ensure_virtual_size(&gpu.device, 320, 180, 1);
+        let eff_cam = host.effective_camera();
+        let eff_settings = host.effective_render_settings();
+        let (w, h, rgba) = host.renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &host.pool,
+            &host.pool_splats_cpu,
+            &eff_cam,
+            &eff_settings,
+            0.0,
+            1,
+        );
+        assert!(w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize);
+        let half_w = (w as usize) / 2;
+        let mut left_orange = 0usize;
+        let mut right_orange = 0usize;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                if rgba[i] > 120 && rgba[i] > rgba[i + 2].saturating_add(20) {
+                    if x < half_w {
+                        left_orange += 1;
+                    } else {
+                        right_orange += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            left_orange > 100 && right_orange > 100,
+            "Instanced render must draw towers across both halves of the viewport (w={w}, h={h}, left={left_orange}, right={right_orange})"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn two_level_cull_and_deferred_small_modular_scene_render_cleanly() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        engine_scene::plugins::ensure_builtin_components_registered();
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_splat::types::{FootprintShape, SplatGpu, WorldBuffer};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "splax_phase3_modular_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let make_box = |name: &str, n: usize, rgb: [u8; 3]| -> WorldBuffer {
+            let mut splats = Vec::with_capacity(n);
+            for i in 0..n {
+                let fx = ((i % 16) as f32) * 0.16 - 1.2;
+                let fy = (((i / 16) % 16) as f32) * 0.16;
+                let fz = (((i / 256) % 16) as f32) * 0.16 - 1.2;
+                splats.push(SplatGpu::new(
+                    Vec3::new(fx, fy, fz),
+                    0.96,
+                    [0.04, 0.0, 0.0, 0.04, 0.0, 0.04],
+                    rgb,
+                    0,
+                    1,
+                    FootprintShape::HardDisc,
+                    0,
+                    Vec3::Y,
+                    engine_splat::types::AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+            }
+            WorldBuffer::from_splats(name, splats)
+        };
+
+        // 10 unique SPXG v2 sources: 8 small props (<= 1,536 splats) + 2 larger towers (4,096 splats),
+        // instanced across 20 entities -> triggers DeferredSmallLeaf + Parallel Open + Two-Level Culling!
+        let mut uris = Vec::new();
+        for s in 0..8 {
+            let p = tmp.join(format!("prop_{s}.spxg2"));
+            let n = 512 + (s % 4) * 256; // 512..1280 splats
+            engine_assets::spxg_v2::save_spxg_v2(
+                &p,
+                &make_box(&format!("prop_{s}"), n, [60, 210, 90]),
+                engine_splat::chunk_lod::ChunkLodConfig::default(),
+            )
+            .unwrap();
+            uris.push(p.to_string_lossy().replace('\\', "/"));
+        }
+        for b in 0..2 {
+            let p = tmp.join(format!("tower_{b}.spxg2"));
+            engine_assets::spxg_v2::save_spxg_v2(
+                &p,
+                &make_box(&format!("tower_{b}"), 4096, [235, 130, 50]),
+                engine_splat::chunk_lod::ChunkLodConfig::default(),
+            )
+            .unwrap();
+            uris.push(p.to_string_lossy().replace('\\', "/"));
+        }
+
+        let scene_path = tmp.join("modular_city.ron");
+        let mut world = GameWorld::new(SceneMeta::default());
+        for i in 0..20usize {
+            let uri = &uris[i % uris.len()];
+            let gx = (i % 5) as f32 * 6.0 - 12.0;
+            let gz = (i / 5) as f32 * 6.0 - 9.0;
+            let eid = world.spawn_blueprint(EntityBlueprint {
+                name: format!("Mod_{i}"),
+                transform: Transform {
+                    pos: [gx, 0.0, gz],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let he = world.hecs_entity(eid).unwrap();
+            let _ = world.ecs.insert_one(
+                he,
+                SplatAssetRefComp {
+                    source_uri: Some(uri.clone()),
+                    stylize_pixel: false,
+                    ..Default::default()
+                },
+            );
+        }
+        SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            180,
+            Some(&scene_path),
+        );
+
+        let st0 = host.spxg_stream_stats().clone();
+        assert!(st0.active && st0.instanced_geometry);
+        assert_eq!(st0.stream_count, 10);
+        assert_eq!(st0.logical_stream_references, 20);
+        assert_eq!(
+            st0.deferred_small_sources, 8,
+            "All 8 small SPXG sources in >=8-source scene must use DeferredSmallLeaf"
+        );
+        let coarse_ratio = st0.logical_coarse_splats as f32 / st0.leaf_splats.max(1) as f32;
+        assert!(
+            coarse_ratio < 0.10,
+            "DeferredSmallLeaf must keep Frame-0 coarse/leaf < 10% (got {:.1}%)",
+            coarse_ratio * 100.0
+        );
+        assert!(host.pool.is_instance_cull_ready());
+        assert_eq!(host.pool.instance_cull_count(), 20);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !host.spxg_stream_stats().complete && std::time::Instant::now() < deadline {
+            host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 320, 180);
+            if !host.spxg_stream_stats().complete {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let st1 = host.spxg_stream_stats().clone();
+        assert!(st1.complete, "Modular streaming must complete cleanly: {st1:?}");
+
+        // Render front-facing frame with Two-Level Instance -> Cluster culling active and verify
+        // both green small props AND orange towers appear on screen!
+        host.state.camera.target = glam::Vec3::new(0.0, 1.0, 0.0);
+        host.state.camera.distance = 34.0;
+        host.state.camera.yaw = 0.0;
+        host.state.camera.pitch = 0.72;
+        host.renderer.ensure_virtual_size(&gpu.device, 320, 180, 1);
+        let eff_cam = host.effective_camera();
+        let eff_settings = host.effective_render_settings();
+        let (w, h, rgba) = host.renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &host.pool,
+            &host.pool_splats_cpu,
+            &eff_cam,
+            &eff_settings,
+            0.0,
+            1,
+        );
+        let mut orange_px = 0usize;
+        let mut green_px = 0usize;
+        for px in rgba.chunks_exact(4) {
+            if px[0] > 120 && px[0] > px[2].saturating_add(20) && px[0] > px[1] {
+                orange_px += 1;
+            }
+            if px[1] > 120 && px[1] > px[0].saturating_add(20) && px[1] > px[2].saturating_add(20) {
+                green_px += 1;
+            }
+        }
+        assert!(
+            orange_px > 50 && green_px > 50,
+            "Two-level culled render must show both deferred small green props and orange towers (w={w}, h={h}, orange={orange_px}, green={green_px})"
+        );
+
+        // Offscreen camera must render cleanly with 0 geometry pixels and no GPU validation errors.
+        host.state.camera.target = glam::Vec3::new(5000.0, 1.0, 0.0);
+        let off_cam = host.effective_camera();
+        let (_ow, _oh, off_rgba) = host.renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &host.pool,
+            &host.pool_splats_cpu,
+            &off_cam,
+            &eff_settings,
+            0.0,
+            1,
+        );
+        let off_geo = off_rgba
+            .chunks_exact(4)
+            .filter(|px| {
+                (px[0] > 120 && px[0] > px[2].saturating_add(20) && px[0] > px[1])
+                    || (px[1] > 120 && px[1] > px[0].saturating_add(20) && px[1] > px[2].saturating_add(20))
+            })
+            .count();
+        assert_eq!(off_geo, 0, "Offscreen camera must cull all instances cleanly");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

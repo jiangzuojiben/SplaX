@@ -69,6 +69,15 @@ fn translate_legend_label(en: &'static str) -> &'static str {
         "Char / Ash" => t("render_debug.chem_char") /* Char / Ash */,
         "Electric Arc" => t("render_debug.chem_electric") /* Electric Arc */,
         "Metal Cond." => t("render_debug.chem_metal") /* Metal Cond. */,
+        "LOD 0 (Full)" => t("render_debug.lod_0_full") /* LOD 0 (Full) */,
+        "LOD 1 (4x)" => t("render_debug.lod_1_4x") /* LOD 1 (4x) */,
+        "LOD 2 (16x)" => t("render_debug.lod_2_16x") /* LOD 2 (16x) */,
+        "LOD 3+ (64x)" => t("render_debug.lod_3_64x") /* LOD 3+ (64x) */,
+        "Prefix Sparse" => t("render_debug.lod_prefix_sparse") /* Prefix Sparse */,
+        "Source Entity" => t("render_debug.hlod_source_entity") /* Source Entity */,
+        "HLOD 0 Proxy" => t("render_debug.hlod_0_proxy") /* HLOD 0 Proxy */,
+        "HLOD 1 Proxy" => t("render_debug.hlod_1_proxy") /* HLOD 1 Proxy */,
+        "HLOD 2+ Proxy" => t("render_debug.hlod_2_proxy") /* HLOD 2+ Proxy */,
         other => other,
     }
 }
@@ -626,6 +635,107 @@ pub fn draw_render_debugger_panel(
                                 .color(theme::TEXT_MUTED),
                             );
                         }
+                    }
+                });
+
+            // 6. LOD & HLOD Controls
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new("LOD & HLOD")
+                .id_salt("LOD & HLOD Controls")
+                .default_open(false)
+                .show(ui, |ui| {
+                    let mut lod = settings.lod;
+                    let mut lod_changed = false;
+                    ui.horizontal(|ui| {
+                        lod_changed |= ui.checkbox(&mut lod.enabled, "Enable LOD").changed();
+                        lod_changed |= ui
+                            .checkbox(&mut lod.cluster_tree_lod, "Cluster Tree")
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        lod_changed |= ui.checkbox(&mut lod.hlod_enabled, "Enable HLOD").changed();
+                        lod_changed |= ui
+                            .checkbox(&mut lod.hlod_preview_in_edit, "Edit Preview")
+                            .changed();
+                    });
+                    lod_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut lod.lod_bias, 0.25..=4.0)
+                                .text("LOD Bias")
+                                .fixed_decimals(2),
+                        )
+                        .changed();
+                    lod_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut lod.pixel_error_threshold, 0.5..=16.0)
+                                .text("Pixel Error (px)")
+                                .fixed_decimals(1),
+                        )
+                        .changed();
+                    lod_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut lod.lod_density_mult, 0.25..=2.0)
+                                .text("Density Mult")
+                                .fixed_decimals(2),
+                        )
+                        .changed();
+                    lod_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut lod.hysteresis, 0.0..=0.45)
+                                .text("Hysteresis")
+                                .fixed_decimals(2),
+                        )
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.small("Force LOD:");
+                        let choices: [(Option<u8>, &str); 5] = [
+                            (None, "Auto"),
+                            (Some(0), "0"),
+                            (Some(1), "1"),
+                            (Some(2), "2"),
+                            (Some(3), "3"),
+                        ];
+                        for (val, label) in choices {
+                            if ui
+                                .selectable_label(lod.forced_lod == val, label)
+                                .clicked()
+                                && lod.forced_lod != val
+                            {
+                                lod.forced_lod = val;
+                                lod_changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(
+                                settings.debug_view == DebugView::LodLevel,
+                                "Inspect LOD",
+                            )
+                            .clicked()
+                        {
+                            push_debug_view_cmd(commands_out, DebugView::LodLevel);
+                        }
+                        if ui
+                            .selectable_label(
+                                settings.debug_view == DebugView::HlodClusters,
+                                "Inspect HLOD",
+                            )
+                            .clicked()
+                        {
+                            push_debug_view_cmd(commands_out, DebugView::HlodClusters);
+                        }
+                    });
+                    if lod_changed {
+                        commands_out.push((
+                            EngineCommand::SetRenderSettings {
+                                patch: RenderSettingsPatch {
+                                    lod: Some(lod),
+                                    ..Default::default()
+                                },
+                            },
+                            None,
+                        ));
                     }
                 });
         });
