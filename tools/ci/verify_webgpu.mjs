@@ -101,10 +101,10 @@ async function main() {
     "--disable-gpu-sandbox",
   ];
   if (opts.software) {
-    // A cold SwiftShader pipeline compilation can exceed Chromium's GPU
-    // watchdog. Enforce the smoke deadline and GPU completion explicitly.
+    // ANGLE alone does not select the Vulkan implementation used by the
+    // compositor. A missing system ICD otherwise breaks swap-chain sharing.
     launchArgs.push("--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
-      "--disable-gpu-watchdog");
+      "--use-vulkan=swiftshader", "--use-webgpu-adapter=swiftshader");
   }
 
   let browser;

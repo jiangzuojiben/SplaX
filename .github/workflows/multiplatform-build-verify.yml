@@ -209,6 +209,8 @@ jobs:
         with:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -270,6 +272,7 @@ jobs:
             adb logcat -c
             adb install -r "$APK_PATH"
             adb shell am start -n "${APP_ID}/${APP_ID}.SplaXGameActivity"
+            echo "Waiting for $APP_ID to present five frames"
             # Boot alone does not prove that a frame was presented.
             FOUND=0
             for i in $(seq 1 90); do
@@ -293,6 +296,7 @@ jobs:
           SMOKE
 
       - name: Enable KVM & Boot Android Emulator (SwiftShader Vulkan Smoke)
+        timeout-minutes: 15
         if: env.RUN_EMULATORS == 'true'
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -330,6 +334,8 @@ jobs:
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -366,6 +372,7 @@ jobs:
             build
 
       - name: Boot iOS Simulator (Metal) & Capture Smoke Screenshot
+        timeout-minutes: 15
         if: env.RUN_EMULATORS == 'true'
         run: |
           set -e
@@ -388,6 +395,7 @@ jobs:
           # The Rust logger writes to stderr. simctl launch alone can succeed even
           # if the app exits before presenting its first frame.
           LOG=dist/smoke/ios_sim_log.txt
+          echo "Launching $BUNDLE_ID on $SIM_UDID"
           SIMCTL_CHILD_RUST_BACKTRACE=1 xcrun simctl launch --console "$SIM_UDID" "$BUNDLE_ID" > "$LOG" 2>&1 &
           LAUNCH_PID=$!
           for i in $(seq 1 90); do
