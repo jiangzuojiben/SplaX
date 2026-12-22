@@ -1,0 +1,13 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SplaX · 探针方向实验</title>
+<style>
+body{margin:2vw auto;max-width:1480px;padding:0 2%;font:16px/1.6 "Microsoft YaHei",sans-serif;background:#10141a;color:#eef1f5}h1{font-size:26px;margin:12px 0}p{color:#bec8d8}small,strong{color:#8feacf}main{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}section{background:#1c232d;padding:10px;border-radius:8px;overflow:hidden}img{display:block;width:100%}button{color:inherit;background:#242b36;border:1px solid #53606f;border-radius:6px;font:inherit;padding:4px 14px;margin:4px}button[aria-pressed=true]{background:#80ddc4;color:#10141a}h3{font-size:16px;margin:0 0 8px}.pic{position:relative}.roi{position:absolute;left:33.705%;top:85.18%;width:28.237%;height:13.84%;outline:1px solid #faee96;pointer-events:none}article{margin:14px 0;background:#1c232d;padding:12px;border-radius:6px}a{color:#b9d8ff}@media(max-width:800px){main{grid-template-columns:1fr}}</style>
+<small>SPLAX　/　SPONZA　/　WORLD RC</small><h1>固定相机与光照，只旋转探针采样方向</h1>
+<p>Cam_Atrium_Hero · 896 × 614 · Indirect GI · 每条射线最多访问 128 个 BVH 节点 · 第 8 帧</p>
+<nav>采样方位角　</nav><p>选择角度对比三种方案，点击图片查看原图。黄色框标记相同的中庭地面区域。</p><main></main>
+<article><b>如何看这组数据</b><p>区域均值反映整体明暗。逐像素标准差先对同一像素的四个角度求总体标准差，再在区域内取平均，衡量照明对采样方向的敏感度。单位为 0–255 的 PNG 显示亮度，不能当作线性辐照度、时间闪烁或物理准确度。</p>每个探针单独旋转可以减轻大块偏色，但仍有局部斑块。128 条射线组增加了四倍的射线数，适合用作高采样对照。三组都保留球面分布和同一套 BVH、材质、曝光、缓存及合成逻辑。</article>
+<script>
+const cases=[['yaw','32 条 · 统一方向',[42.28,46.24,22.22,85.89],28.20],['cell','32 条 · 按世界网格旋转',[59.84,60.81,62.45,54.55],16.75],['high','128 条 · 统一方向',[67.37,72.92,67.28,71.93],7.30]];
+const angles=[0,90,180,270],nav=document.querySelector('nav');
+function render(i){document.querySelector('main').innerHTML=cases.map(([id,name,values,v])=>{let pic='hero-'+id+angles[i]+'-indirect-gi.png';return '<section><h3>'+name+'</h3><div class="pic"><a href="'+pic+'"><img src="'+pic+'" alt="'+name+'"></a><div class="roi"></div></div><p>框内均值　<strong>'+values[i].toFixed(2)+'</strong><br>四角度逐像素标准差均值　'+v.toFixed(2)+'</p></section>'}).join('');[...nav.children].forEach((b,j)=>b.setAttribute('aria-pressed',i===j))}
+angles.forEach((a,i)=>{let b=document.createElement('button');b.textContent=a+'°';b.onclick=()=>render(i);nav.appendChild(b)});render(0)
+</script></html>
