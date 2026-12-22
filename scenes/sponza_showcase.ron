@@ -10,7 +10,7 @@
     render_settings: Some((
         pixel_scale: 1,
         sort_mode: gpu_radix,
-        splat_scale: 1.38,
+        splat_scale: 1.19,
         sh_max_degree: 3,
         sh_strength: 1.0,
         footprint_override: None,
@@ -18,8 +18,8 @@
         bayer_alpha_dither: false,
         use_color_ramps: false,
         dither_mode: bayer4x4,
-        dither_strength: 0.16,
-        outline_enabled: true,
+        dither_strength: 0.04,
+        outline_enabled: false,
         outline_depth_thresh: 0.75,
         outline_normal_thresh: -1.0,
         outline_color_srgb: (0.10, 0.08, 0.12),
@@ -60,18 +60,21 @@
         color: (
             working_space: linear_srgb,
             tonemapper: ag_x,
+            global: (contrast: (1.0, 1.0, 1.0, 1.12), saturation: (1.0, 1.0, 1.0, 1.08)),
             white_temp_k: 6300.0,
             white_tint: 0.0,
         ),
         post: (
             exposure_mode: manual,
-            exposure_ev100: 0.65,
+            upscaler_mode: Taa,
+            taa_blend_factor: 0.85,
+            exposure_ev100: 0.32,
             bloom_enabled: true,
             bloom_space: full_res,
             bloom_fft_size: medium512,
             bloom_threshold: 1.20,
             bloom_soft_knee: 0.50,
-            bloom_intensity: 0.14,
+            bloom_intensity: 0.08,
             bloom_radius: 1.0,
             vignette_intensity: 0.08,
             dither_8bit: true,
@@ -142,8 +145,9 @@
         {
             "id": Some((2)),
             "name": "Sponza_Curtains",
+            "parent": Some((1)),
             "active": true,
-            "tags": ["static", "sponza", "curtains"],
+            "tags": ["static", "sponza", "curtains", "cloth"],
             "transform": (
                 pos: (0.0, 0.0, 0.0),
                 rot_deg: (0.0, 0.0, 0.0),
@@ -160,8 +164,9 @@
         {
             "id": Some((3)),
             "name": "Sponza_Ivy",
+            "parent": Some((1)),
             "active": true,
-            "tags": ["static", "sponza", "foliage"],
+            "tags": ["static", "sponza", "foliage", "hanging"],
             "transform": (
                 pos: (0.0, 0.0, 0.0),
                 rot_deg: (0.0, 0.0, 0.0),
@@ -178,6 +183,7 @@
         {
             "id": Some((4)),
             "name": "Sponza_Trees",
+            "parent": Some((1)),
             "active": true,
             "tags": ["static", "sponza", "foliage"],
             "transform": (
@@ -196,8 +202,9 @@
         {
             "id": Some((5)),
             "name": "Sponza_Candles",
+            "parent": Some((1)),
             "active": false,
-            "tags": ["static", "sponza", "candles"],
+            "tags": ["static", "sponza", "candles", "hanging"],
             "transform": (
                 pos: (0.0, 0.0, 0.0),
                 rot_deg: (0.0, 0.0, 0.0),

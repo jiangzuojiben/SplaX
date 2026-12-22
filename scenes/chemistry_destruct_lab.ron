@@ -10,7 +10,6 @@
     render_settings: Some((
         pixel_scale: 2,
         sort_mode: gpu_radix,
-        stochastic_alpha: false,
         use_compact_32b_static: false,
         splat_scale: 1.0,
         sh_max_degree: 3,

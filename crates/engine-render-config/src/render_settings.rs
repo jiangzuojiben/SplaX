@@ -797,54 +797,6 @@ pub struct RenderDebugUniform {
 }
 
 /// Blending & anti-popping mode for Track B Native Volumetric Gaussian Splats.
-#[repr(u32)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum VolSplatBlendMode {
-    /// Automatic per-mode: `StylizedHdrToPixel` -> `Stochastic4Spp` (zero popping);
-    /// `PainterlyImpasto` -> `SortedAlpha` (Vol3DGS analytical Beer-Lambert + erf depth clip).
-    #[default]
-    Auto = 0,
-    /// Back-to-front sorted Vol3DGS analytical Beer-Lambert alpha blending with erf opaque depth clip.
-    SortedAlpha = 1,
-    /// Sorting-free 1-SPP Blue-Noise Stochastic Transparency (StochasticSplats ICCV 2025, crisp 1-bit pixel dither).
-    Stochastic1Spp = 2,
-    /// Sorting-free 4-SPP (2x2 sub-pixel) Blue-Noise Stochastic Transparency with exact t_max Depth32Float.
-    Stochastic4Spp = 3,
-}
-
-impl VolSplatBlendMode {
-    pub const ALL: [VolSplatBlendMode; 4] = [
-        VolSplatBlendMode::Auto,
-        VolSplatBlendMode::SortedAlpha,
-        VolSplatBlendMode::Stochastic1Spp,
-        VolSplatBlendMode::Stochastic4Spp,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto (Pixel=4SPP, Painterly=Sorted)",
-            Self::SortedAlpha => "Sorted Alpha (Vol3DGS)",
-            Self::Stochastic1Spp => "Stochastic 1-SPP (Retro Blue-Noise)",
-            Self::Stochastic4Spp => "Stochastic 4-SPP (2x2 Zero-Pop)",
-        }
-    }
-
-    pub fn resolve(self, pipeline_mode: StylizationPipelineMode) -> VolSplatBlendMode {
-        match self {
-            Self::Auto => match pipeline_mode {
-                StylizationPipelineMode::StylizedHdrToPixel => Self::Stochastic4Spp,
-                StylizationPipelineMode::PainterlyImpasto | StylizationPipelineMode::None => {
-                    Self::SortedAlpha
-                }
-                StylizationPipelineMode::GlyphAscii => Self::Stochastic4Spp,
-            },
-            other => other,
-        }
-    }
-}
-
 /// Global Smolder Volumetric Rendering configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -871,9 +823,7 @@ pub struct VolumeSettings {
     pub use_mip1: bool,
     /// Multi-scattering GI intensity multiplier on volumes.
     pub gi_intensity: f32,
-    /// Blending / anti-popping mode for Track B Native Volumetric Gaussian Splats.
-    pub vol_splat_blend_mode: VolSplatBlendMode,
-    /// Global optical extinction multiplier for Track B Native Volumetric Gaussian Splats.
+    /// Global optical extinction multiplier for Volumetric Gaussian Splats.
     pub vol_splat_density_scale: f32,
 }
 
@@ -891,7 +841,6 @@ impl Default for VolumeSettings {
             shadow_atlas_res: 1024,
             use_mip1: false,
             gi_intensity: 1.0,
-            vol_splat_blend_mode: VolSplatBlendMode::Auto,
             vol_splat_density_scale: 1.0,
         }
     }
@@ -2532,8 +2481,6 @@ impl Default for LodSettings {
 pub struct RenderSettings {
     pub pixel_scale: u32,
     pub sort_mode: SortMode,
-    #[serde(default)]
-    pub stochastic_alpha: bool,
     /// P2: Use 32-byte compact static splat storage (`SplatCompact32B`, 50% VRAM) during GPU projection when available.
     #[serde(default)]
     pub use_compact_32b_static: bool,
@@ -2544,7 +2491,6 @@ pub struct RenderSettings {
     pub sh_strength: f32,
     pub footprint_override: Option<FootprintShape>,
     pub footprint_softness: f32,
-    pub bayer_alpha_dither: bool,
     pub use_color_ramps: bool,
     pub dither_mode: DitherMode,
     pub dither_strength: f32,
@@ -2593,14 +2539,12 @@ impl Default for RenderSettings {
         Self {
             pixel_scale: 3,
             sort_mode: SortMode::GpuRadix,
-            stochastic_alpha: false,
             use_compact_32b_static: false,
             splat_scale: 1.0,
             sh_max_degree: default_sh_max_degree(),
             sh_strength: default_sh_strength(),
             footprint_override: None,
             footprint_softness: 0.04,
-            bayer_alpha_dither: true,
             use_color_ramps: true,
             dither_mode: DitherMode::Bayer4x4,
             dither_strength: 0.72,
@@ -2680,14 +2624,12 @@ impl RenderSettings {
             None => 0.0,
             Some(fp) => (fp as u8 + 1) as f32,
         };
-        let bayer_alpha_active = self.bayer_alpha_dither
-            && self.pipeline_mode == StylizationPipelineMode::StylizedHdrToPixel;
         StyleUniform {
             splat_params: [
                 self.splat_scale,
                 fp_override,
                 self.footprint_softness,
-                if bayer_alpha_active { 1.0 } else { 0.0 },
+                0.0,
             ],
             sun_relight: [sun.x, sun.y, sun.z, self.relight_strength.clamp(0.0, 1.0)],
             bg_ambient: [
@@ -2712,8 +2654,7 @@ impl RenderSettings {
                 total_splats,
                 padded_splats,
                 self.debug_view as u32,
-                (if self.animate { 1u32 } else { 0u32 })
-                    | (if self.stochastic_alpha { 1u32 << 2 } else { 0u32 }),
+                if self.animate { 1u32 } else { 0u32 },
             ],
             sun_color: [
                 srgb_f32_to_linear(self.sun_color_srgb[0]),
@@ -2729,7 +2670,6 @@ impl RenderSettings {
     pub fn apply_none_pbr_preset(&mut self) {
         self.pipeline_mode = StylizationPipelineMode::None;
         self.pixel_scale = 1;
-        self.bayer_alpha_dither = false;
         self.outline_enabled = false;
         self.dither_mode = DitherMode::None;
         self.dither_strength = 0.0;
@@ -2751,7 +2691,6 @@ impl RenderSettings {
     pub fn apply_stylized_pbr_pixel_preset(&mut self) {
         self.pipeline_mode = StylizationPipelineMode::StylizedHdrToPixel;
         self.pixel_scale = 3;
-        self.bayer_alpha_dither = true;
         self.outline_enabled = true;
         self.dither_mode = DitherMode::Bayer4x4;
         self.dither_strength = 0.72;
@@ -2771,7 +2710,6 @@ impl RenderSettings {
     pub fn apply_painterly_oil_preset(&mut self) {
         self.pipeline_mode = StylizationPipelineMode::PainterlyImpasto;
         self.pixel_scale = 1;
-        self.bayer_alpha_dither = false;
         self.outline_enabled = false;
         self.dither_mode = DitherMode::None;
         self.dither_strength = 0.0;
@@ -2861,23 +2799,14 @@ mod tests {
         assert_eq!(s_pixel.dither_mode, DitherMode::Bayer4x4);
         assert_eq!(s_pixel.color.tonemapper, TonemapperKind::PbrNeutral);
         assert_eq!(s_pixel.post.bloom_space, BloomSpace::PixelGrid);
-        assert_eq!(
-            VolSplatBlendMode::Auto.resolve(s_pixel.pipeline_mode),
-            VolSplatBlendMode::Stochastic4Spp
-        );
 
         // 2. Painterly Oil Painting preset
         let mut s_oil = RenderSettings::default();
         s_oil.apply_painterly_oil_preset();
         assert_eq!(s_oil.pipeline_mode, StylizationPipelineMode::PainterlyImpasto);
         assert_eq!(s_oil.pixel_scale, 1);
-        assert!(!s_oil.bayer_alpha_dither);
         assert_eq!(s_oil.color.tonemapper, TonemapperKind::AgX);
         assert_eq!(s_oil.post.bloom_space, BloomSpace::FullRes);
-        assert_eq!(
-            VolSplatBlendMode::Auto.resolve(s_oil.pipeline_mode),
-            VolSplatBlendMode::SortedAlpha
-        );
 
         // 3. Painterly Thick Impasto preset
         let mut s_impasto = RenderSettings::default();
@@ -2931,7 +2860,7 @@ mod tests {
         assert_eq!(bytemuck::bytes_of(&u).len(), 112);
         assert!((u.splat_params[0] - s_pixel.splat_scale).abs() < 1e-6);
         assert_eq!(u.splat_params[1], (FootprintShape::Diamond as u8 + 1) as f32);
-        assert_eq!(u.splat_params[3], 1.0);
+        assert_eq!(u.splat_params[3], 0.0);
         let sun = Vec3::new(u.sun_relight[0], u.sun_relight[1], u.sun_relight[2]);
         assert!((sun.length() - 1.0).abs() < 1e-5, "sun dir must be normalized");
         assert_eq!(u.post_params[0], DitherMode::Bayer4x4 as u32 as f32);
@@ -2940,14 +2869,6 @@ mod tests {
         assert_eq!(u.sun_color[3], 1.0);
 
         assert_eq!(StylizationPipelineMode::ALL.len(), 4);
-        assert_eq!(
-            VolSplatBlendMode::Auto.resolve(StylizationPipelineMode::GlyphAscii),
-            VolSplatBlendMode::Stochastic4Spp
-        );
-        assert_eq!(
-            VolSplatBlendMode::Auto.resolve(StylizationPipelineMode::None),
-            VolSplatBlendMode::SortedAlpha
-        );
         let mut s_none = RenderSettings::default();
         s_none.pixel_scale = 4;
         s_none.pipeline_mode = StylizationPipelineMode::None;
@@ -3155,6 +3076,7 @@ mod tests {
                 sort_mode: gpu_radix,
                 raster_mode: legacy_early_z,
                 normal_filter_mode: object_ewa,
+                stochastic_alpha: true,
                 splat_scale: 1.0,
                 footprint_override: None,
                 footprint_softness: 0.04,
@@ -3176,8 +3098,17 @@ mod tests {
                 debug_view: final,
             )"#,
         )
-        .expect("legacy RON with removed raster_mode/normal_filter_mode fields must deserialize cleanly");
+        .expect("legacy RON with removed raster_mode/normal_filter_mode/stochastic_alpha fields must deserialize cleanly");
         assert_eq!(legacy_full_ron.pixel_scale, 1);
+
+        let mut legacy_json_val = serde_json::to_value(RenderSettings::default()).unwrap();
+        legacy_json_val
+            .as_object_mut()
+            .unwrap()
+            .insert("stochastic_alpha".to_string(), serde_json::json!(true));
+        let legacy_json: RenderSettings = serde_json::from_value(legacy_json_val)
+            .expect("legacy JSON with removed stochastic_alpha field must deserialize cleanly");
+        assert_eq!(legacy_json.pixel_scale, RenderSettings::default().pixel_scale);
     }
 
     #[test]

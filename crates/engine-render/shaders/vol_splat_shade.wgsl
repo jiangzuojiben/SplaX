@@ -87,12 +87,256 @@ struct DualDrawIndirectArgs {
 @group(0) @binding(13) var<uniform> wrc_u: WorldRcUniform;
 @group(0) @binding(14) var<storage, read> bvh_nodes: array<ShadowBvhNodeGpu>;
 
-// Group 1: 4/16 Sampled Textures + 1 Sampler
+// Group 1: 5/16 Sampled Textures + 1 Sampler
 @group(1) @binding(0) var wrc_clipmap_sh: texture_3d<f32>;
 @group(1) @binding(1) var vol_shadow_m0_atlas: texture_2d<f32>;
 @group(1) @binding(2) var vol_shadow_m14_atlas: texture_2d<f32>;
 @group(1) @binding(3) var volfog_integrated_3d: texture_3d<f32>;
+@group(1) @binding(4) var env_pmrem_tex: texture_2d<f32>;
 @group(1) @binding(5) var linear_sampler: sampler;
+
+// Evaluate indirect specular IBL (HDRI Octahedral PMREM or procedural sky gradient) for translucent PBR surfaces.
+fn eval_translucent_env_spec(r_dir: vec3<f32>, roughness: f32, sun_dir_w: vec3<f32>) -> vec3<f32> {
+    let want_sky = (light_u.debug_flags.x & 4u) != 0u && light_u.sky_zenith.w > 1e-4;
+    if (!want_sky) {
+        return vec3<f32>(0.0);
+    }
+    let sky_i = light_u.sky_zenith.w;
+    if (light_u.gi_weights.y > 1e-4) {
+        let yaw = light_u.rc_gi_params.w;
+        let cy = cos(yaw);
+        let sy = sin(yaw);
+        let env_d = vec3<f32>(
+            r_dir.x * cy - r_dir.z * sy,
+            r_dir.y,
+            r_dir.x * sy + r_dir.z * cy
+        );
+        let oct_uv = encode_octahedral_normal(env_d) * 0.5 + vec2<f32>(0.5);
+        let mip = clamp(roughness, 0.0, 1.0) * 5.0;
+        let hdri_col = textureSampleLevel(env_pmrem_tex, linear_sampler, oct_uv, mip).rgb;
+        return max(hdri_col, vec3<f32>(0.0)) * (sky_i * light_u.gi_weights.y);
+    }
+    let y = clamp(r_dir.y, -1.0, 1.0);
+    let blur = clamp(roughness * roughness, 0.0, 1.0);
+    let y_blur = mix(y, y * 0.5, blur);
+    var col: vec3<f32>;
+    if (y_blur >= 0.0) {
+        col = mix(light_u.sky_horizon.rgb, light_u.sky_zenith.rgb, pow(y_blur, mix(0.55, 0.9, blur)));
+    } else {
+        col = mix(light_u.sky_horizon.rgb, light_u.sky_ground.rgb, pow(-y_blur, mix(0.65, 0.9, blur)));
+    }
+    if (light_u.sky_horizon.w > 0.5) {
+        let cos_s = max(dot(r_dir, sun_dir_w), 0.0);
+        let sun_spec = pow(cos_s, mix(96.0, 6.0, blur)) * (0.45 * (1.0 - 0.6 * blur));
+        col = col + vec3<f32>(1.0, 0.96, 0.88) * sun_spec;
+    }
+    return max(col, vec3<f32>(0.0)) * sky_i;
+}
+
+// Reconstruct world-space position from `ProjectedSplat.center_depth_radius` (`cx, cy, depth`) + camera.
+fn reconstruct_surface_world_pos(center_px: vec2<f32>, depth: f32) -> vec3<f32> {
+    let vw = max(cam.viewport_focal.x, 1.0);
+    let vh = max(cam.viewport_focal.y, 1.0);
+    let fx = max(cam.viewport_focal.z, 1e-4);
+    let fy = max(cam.viewport_focal.w, 1e-4);
+    let is_ortho = cam.params.x > 0.5;
+    let jit_ndc = select(-cam.proj[2].xy, cam.proj[3].xy, is_ortho);
+    let ndc_x = (center_px.x / vw) * 2.0 - 1.0 - jit_ndc.x;
+    let ndc_y = 1.0 - (center_px.y / vh) * 2.0 - jit_ndc.y;
+    let scale_d = select(depth, 1.0, is_ortho);
+    let view_pos = vec3<f32>(
+        ndc_x * (0.5 * vw / fx) * scale_d,
+        ndc_y * (0.5 * vh / fy) * scale_d,
+        -depth
+    );
+    let r_cam = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+    let t_cam = cam.view[3].xyz;
+    return transpose(r_cam) * (view_pos - t_cam);
+}
+
+// Unified UE 5.9 Dual-Lobe PBR Pre-Shading for Surface Translucent splats (`PROJ_FLAG_TRANSLUCENT_BLEND`).
+// Writes `L_diff_emit` into `p.color_ramp.rgb` (f32 HDR) and `pack_rgb9e5(L_spec)` into `p.entity_meta.z` (zero extra buffers!).
+fn shade_surface_translucent_splat(splat_idx: u32, p_in: ProjectedSplat) {
+    var p = p_in;
+    let depth = max(p.center_depth_radius.z, 0.05);
+    let world_pos = reconstruct_surface_world_pos(p.center_depth_radius.xy, depth);
+    let uv = clamp(p.center_depth_radius.xy / max(cam.viewport_focal.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+
+    let mat_len = arrayLength(&materials);
+    let mat_id = select(0u, p.entity_meta.y, p.entity_meta.y < mat_len);
+    let mat = materials[mat_id];
+
+    let pbr_packed = p.entity_meta.z;
+    let roughness = clamp(f32(pbr_packed & 0xFFu) / 255.0, 0.04, 1.0);
+    let metallic = clamp(f32((pbr_packed >> 8u) & 0xFFu) / 255.0, 0.0, 1.0);
+    let ao = clamp(f32((pbr_packed >> 16u) & 0xFFu) / 255.0, 0.0, 1.0);
+    let shading_model = (pbr_packed >> 24u) & 0xFu;
+
+    let albedo = max(p.color_ramp.rgb, vec3<f32>(0.0));
+    let emissive = max(mat.emissive_sss.rgb, vec3<f32>(0.0));
+
+    if (shading_model == SHADING_UNLIT) {
+        p.color_ramp = vec4<f32>(albedo + emissive, p.color_ramp.w);
+        p.entity_meta.z = 0u;
+        projected[splat_idx] = p;
+        return;
+    }
+
+    let v_dir = select(
+        normalize(cam.eye_time.xyz - world_pos),
+        normalize(vec3<f32>(cam.view[0].z, cam.view[1].z, cam.view[2].z)),
+        cam.params.x > 0.5
+    );
+    var n_w = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        normalize(p.normal_meta.xyz),
+        dot(p.normal_meta.xyz, p.normal_meta.xyz) > 1e-6
+    );
+    // Double-sided translucent surfaces (glass panes, curtains, foliage) orient normal toward camera.
+    if (dot(n_w, v_dir) < 0.0) {
+        n_w = -n_w;
+    }
+
+    let surf = build_surface_pbr(albedo, roughness, metallic, ao, shading_model, mat);
+    let vc = prepare_surface_view_cache(surf, n_w, v_dir);
+
+    var diff_total = vec3<f32>(0.0);
+    var spec_total = vec3<f32>(0.0);
+    var sun_dir_w = vec3<f32>(0.4, 0.85, 0.35);
+    let local_count = light_u.gi_flags.z;
+
+    // 1. Directional Sun Light (Coarse TLAS BVH Shadow + 4-Moment MBOIT VolShadow)
+    if (local_count < arrayLength(&lights)) {
+        let sun_l = lights[local_count];
+        if (sun_l.color_intensity.w > 1e-4) {
+            sun_dir_w = normalize(sun_l.dir_type_flags.xyz);
+            let vis = sample_dir_bvh_shadow_vs(world_pos, sun_dir_w) * sample_mboit_sun_vol_shadow_vs(world_pos);
+            let dl = eval_ue5_direct_bxdf_cached(surf, vc, n_w, v_dir, sun_dir_w, sun_dir_w, 0.0);
+            let sun_rad = sun_l.color_intensity.rgb * vis;
+            diff_total = diff_total + sun_rad * (dl.diffuse + dl.transmission);
+            spec_total = spec_total + sun_rad * dl.specular;
+        }
+    }
+
+    // 2. Clustered Local Lights + Area Lights (16x9x24 Froxel Grid)
+    let area_count = min(light_u.shadow_flags.w, 128u);
+    if (local_count > 0u || area_count > 0u) {
+        let c_idx = cluster_index_for_vs(uv, depth);
+        let max_per = light_u.cluster_dims.w;
+        let packed_c = cluster_counts[c_idx];
+        let p_count = min(packed_c & 0xFFFFu, max_per);
+        let a_count = min(packed_c >> 16u, max_per - p_count);
+        let base_off = c_idx * max_per;
+
+        for (var k = 0u; k < p_count; k = k + 1u) {
+            let li = cluster_indices[base_off + k];
+            if (li >= local_count) {
+                continue;
+            }
+            let l = lights[li];
+            let to_l = l.pos_inv_radius.xyz - world_pos;
+            let dist_sq = dot(to_l, to_l);
+            let inv_r = l.pos_inv_radius.w;
+            if (dist_sq * inv_r * inv_r >= 1.0) {
+                continue;
+            }
+            let dist = sqrt(max(dist_sq, 1e-4));
+            let l_dir = to_l / dist;
+            var atten = eval_local_light_attenuation(
+                dist_sq,
+                inv_r,
+                l.color_intensity.w,
+                l.spot_params.z,
+                l.spot_params.w > 0.5
+            );
+            let packed_lt = bitcast<u32>(l.dir_type_flags.w);
+            if ((packed_lt & 0xFu) == 1u) {
+                atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
+            }
+            if (atten <= 1e-4) {
+                continue;
+            }
+            var vis_l = 1.0;
+            let vol_slot = (packed_lt >> 12u) & 0xFu;
+            if (vol_slot < 15u) {
+                vis_l = sample_mboit_vol_shadow_slot_direct_vs(vol_slot, world_pos);
+            }
+            let dl = eval_ue5_direct_bxdf_cached(surf, vc, n_w, v_dir, l_dir, l_dir, 0.0);
+            let l_rad = l.color_intensity.rgb * (atten * vis_l);
+            diff_total = diff_total + l_rad * (dl.diffuse + dl.transmission);
+            spec_total = spec_total + l_rad * dl.specular;
+        }
+
+        if (a_count > 0u) {
+            for (var k = 0u; k < a_count; k = k + 1u) {
+                let ai = cluster_indices[base_off + (max_per - 1u - k)];
+                if (ai >= area_count) {
+                    continue;
+                }
+                let al = area_lights[ai];
+                if (al.pos_inv_radius.w <= 0.0) {
+                    continue;
+                }
+                let rep = eval_area_light_rep_point(al, world_pos);
+                if (rep.window_atten <= 1e-5 || rep.facing <= 1e-4) {
+                    continue;
+                }
+                let packed_a = bitcast<u32>(al.normal_packed.w);
+                let shape = packed_a & 0xFu;
+                let hw = al.right_half_w.w;
+                let hh = al.up_half_h.w;
+                let tube_r = al.area_params.x;
+                var eff_area = 4.0 * hw * hh;
+                if (shape == AREA_SHAPE_DISK) {
+                    eff_area = VOL_PI * hw * hh;
+                } else if (shape == AREA_SHAPE_TUBE) {
+                    eff_area = 4.0 * hw * tube_r + VOL_PI * tube_r * tube_r;
+                }
+                let solid_atten = clamp((eff_area * rep.facing) / max(rep.dist * rep.dist + eff_area * 0.25, 0.08), 0.0, 2.0) * rep.window_atten;
+                let dl = eval_ue5_direct_bxdf_cached(surf, vc, n_w, v_dir, rep.dir, rep.dir, 0.0);
+                let a_rad = al.color_intensity.rgb * solid_atten;
+                diff_total = diff_total + a_rad * (dl.diffuse + dl.transmission);
+                spec_total = spec_total + a_rad * dl.specular;
+            }
+        }
+    }
+
+    // 3. Indirect Diffuse GI (World RC Clipmap SH + Sky L2 SH) + Indirect Specular IBL (Fresnel)
+    let gi_irrad = eval_vol_splat_indirect_gi(world_pos);
+    let ao_mb = ao_multi_bounce(surf.base_color, surf.ao);
+    diff_total = diff_total + gi_irrad * surf.diffuse_color * ao_mb * vc.energy_diff_preserve;
+
+    let r_dir = reflect(-v_dir, n_w);
+    let env_spec = eval_translucent_env_spec(r_dir, surf.roughness, sun_dir_w);
+    let env_brdf = env_brdf_approx(surf.f0, surf.roughness, vc.NoV) * vc.energy_w_ms;
+    spec_total = spec_total + env_spec * env_brdf * surf.ao;
+
+    var diff_emit = max(diff_total + emissive, vec3<f32>(0.0));
+    var spec_hdr = max(spec_total, vec3<f32>(0.0));
+
+    // 4. Global Froxel Volumetric Fog Aerial Perspective
+    if ((vol_u.counts.z & 16u) != 0u) {
+        let near_p = max(cam.params.y, 0.05);
+        let eff_near = max(near_p, vol_u.start_params.x);
+        if (depth > eff_near) {
+            let fog_max_d = max(vol_u.params_b.y, eff_near + 0.5);
+            var z_norm: f32;
+            if (cam.params.x > 0.5) {
+                z_norm = clamp((depth - eff_near) / max(fog_max_d - eff_near, 0.5), 0.0, 1.0);
+            } else {
+                z_norm = clamp(log(max(depth, eff_near) / eff_near) / log(fog_max_d / eff_near), 0.0, 1.0);
+            }
+            let fog_sample = textureSampleLevel(volfog_integrated_3d, linear_sampler, vec3<f32>(uv, z_norm), 0.0);
+            let fog_t = clamp(fog_sample.a, 0.0, 1.0);
+            diff_emit = diff_emit * fog_t + fog_sample.rgb;
+            spec_hdr = spec_hdr * fog_t;
+        }
+    }
+
+    p.color_ramp = vec4<f32>(diff_emit, p.color_ramp.w);
+    p.entity_meta.z = pbr_pack_rgb9e5(spec_hdr);
+    projected[splat_idx] = p;
+}
 
 // Unified Sky L2 SH + World RC 4-level Clipmap SH (`wrc_clipmap_sh`) indirect GI evaluation (O(1) hardware trilinear).
 fn eval_vol_splat_indirect_gi(world_pos: vec3<f32>) -> vec3<f32> {
@@ -296,6 +540,11 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var p = projected[splat_idx];
     if (p.center_depth_radius.w <= 0.0) {
+        return;
+    }
+
+    if ((p.entity_meta.w & PROJ_FLAG_TRANSLUCENT_BLEND) != 0u) {
+        shade_surface_translucent_splat(splat_idx, p);
         return;
     }
 

@@ -13,8 +13,9 @@ pub mod text_sdf;
 pub mod types;
 
 pub use components::{
-    CustomNormalMapComp, MaterialComp, MaterialPaletteComp, MaterialPaletteMode, PixelMaterialComp,
-    ProceduralSdfComp, SemanticMotionComp, SemanticMotionRule, ShadingModel, SplatSliceComp,
+    AlphaMode, CustomNormalMapComp, MaterialComp, MaterialPaletteComp, MaterialPaletteMode,
+    PixelMaterialComp, ProceduralSdfComp, SemanticMotionComp, SemanticMotionRule, ShadingModel,
+    SplatSliceComp,
 };
 pub use proc_generators::{
     ArchBuildComp, ArchKind, ArchSocket, CableAndClothComp, CableClothKind, CanopyStyle,

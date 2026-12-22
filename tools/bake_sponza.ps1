@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-    Offline-bakes the 5 official Intel New Sponza (2022) glTF packs into lossless gzip SPXG .bin
-    3DGS bundles within the 4.0M splat high-precision budget (up to ~11.18M on 1 GiB storage adapters).
+    Bake the 5 Intel New Sponza (2022) glTF packs directly to the showcase's
+    SPXG v2 bundles with a combined 2.59M leaf splat budget.
 
 .PARAMETER SourceDir
     Directory containing the extracted Intel New Sponza glTF packages (default: assets/sponza/raw).
 
 .PARAMETER OutDir
-    Destination directory for the 5 baked .bin bundles (default: assets/sponza/baked).
+    Destination directory for the 5 baked .spxg2 bundles (default: assets/sponza/baked).
 
 .PARAMETER MaxTexDim
     Maximum decoded texture resolution per axis during glTF sampling (default: 2048).
@@ -55,38 +55,43 @@ try {
     $packs = @(
         @{
             Name = "Main Sponza"
-            OutFile = "sponza_main.bin"
-            MaxSplats = 2400000
-            AdaptiveDetail = "1.8"
+            OutFile = "sponza_main.spxg2"
+            MaxSplats = 1660000
+            AdaptiveDetail = "1.3"
+            DetailArgs = @("--coverage-floor", "0.76", "--blend-cutoff", "0.4", "--material-weight", "26=0.4", "--material-weight", "2=0.7")
             Patterns = @("*NewSponza_Main*.gltf", "*NewSponza_Main*.glb", "*Main*Sponza*.gltf", "*Sponza_Main*.gltf")
         },
         @{
             Name = "Curtains (Pkg A)"
-            OutFile = "sponza_curtains.bin"
-            MaxSplats = 500000
-            AdaptiveDetail = "1.4"
+            OutFile = "sponza_curtains.spxg2"
+            MaxSplats = 380000
+            AdaptiveDetail = "1.0"
+            DetailArgs = @("--coverage-floor", "0.96", "--no-double-sided", "--no-anisotropic")
             Patterns = @("*Curtains*.gltf", "*Curtains*.glb", "*pkg_a*.gltf")
         },
         @{
             Name = "Ivy (Pkg B)"
-            OutFile = "sponza_ivy.bin"
-            MaxSplats = 550000
-            AdaptiveDetail = "1.6"
+            OutFile = "sponza_ivy.spxg2"
+            MaxSplats = 210000
+            AdaptiveDetail = "0.8"
+            DetailArgs = @("--coverage-floor", "0.98", "--no-double-sided", "--no-anisotropic")
             Patterns = @("*Ivy*.gltf", "*Ivy*.glb", "*pkg_b*.gltf")
         },
         @{
             Name = "Trees (Pkg C)"
-            OutFile = "sponza_trees.bin"
-            MaxSplats = 300000
-            AdaptiveDetail = "1.4"
+            OutFile = "sponza_trees.spxg2"
+            MaxSplats = 230000
+            AdaptiveDetail = "0.6"
+            DetailArgs = @("--coverage-floor", "0.83", "--no-double-sided", "--no-anisotropic", "--blend-cutoff", "0.37", "--material-weight", "1=2")
             Patterns = @("*Trees*.gltf", "*Cypress*.gltf", "*Trees*.glb", "*pkg_c*.gltf")
         },
         @{
             Name = "Candles (Pkg D)"
-            OutFile = "sponza_candles.bin"
-            MaxSplats = 250000
+            OutFile = "sponza_candles.spxg2"
+            MaxSplats = 110000
+            DetailArgs = @("--coverage-floor", "0.7", "--no-double-sided", "--material-weight", "2=1.2")
             AdaptiveDetail = "1.6"
-            Patterns = @("*Candles*.gltf", "*Candles*.glb", "*pkg_d*.gltf")
+            Patterns = @("*NewSponza_4_Combined*.gltf", "*Candles*.gltf", "*Candles*.glb", "*pkg_d*.gltf")
         }
     )
 
@@ -108,13 +113,22 @@ try {
 
     foreach ($p in $packs) {
         $outPath = Join-Path $OutDir $p.OutFile
+        # Keep the cypress sample's albedo and normal instead of projecting
+        # the leaf atlas beyond the alpha silhouette. Candles are untextured.
+        $textureArgs = @()
+        if ($p.OutFile -notin @("sponza_candles.spxg2", "sponza_trees.spxg2")) {
+            $textureArgs = @("--bake-gstex", "--gstex-dim", "512")
+        }
+        # For Intel New Sponza 2022 main, 26 = roof tiles and 2 = metal door.
+        # In the cypress pack, 1 = LeafSpring. The low-alpha dirt overlay is
+        # excluded by the main pack's cutout threshold on the opaque renderer.
+        if ($p.DetailArgs) { $textureArgs += $p.DetailArgs }
         Write-Host ("[bake_sponza] Baking {0} ({1} max splats) -> {2}" -f $p.Name, $p.MaxSplats, $outPath) -ForegroundColor Green
         $jsonOut = & $SplaxExe asset convert $p.InputPath `
             --out $outPath `
-            --format bin `
             --max-splats $p.MaxSplats `
             --adaptive-detail $p.AdaptiveDetail `
-            --max-tex-dim $MaxTexDim
+            --max-tex-dim $MaxTexDim --oct12-normals @textureArgs
         if ($LASTEXITCODE -ne 0) {
             throw "splax asset convert failed for $($p.Name)"
         }
@@ -133,7 +147,7 @@ try {
 
     Write-Host "`n=== Intel New Sponza Bake Summary ===" -ForegroundColor Cyan
     $summary | Format-Table -AutoSize
-    Write-Host ("Total Splats: {0:N0} / 4,000,000 budget ({1:N2} MB SPXG gzip)" -f $totalSplats, ($totalBytes / 1MB)) -ForegroundColor Yellow
+    Write-Host ("Leaf splats: {0:N0} / 2,590,000 budget ({1:N2} MiB SPXG v2)" -f $totalSplats, ($totalBytes / 1MB)) -ForegroundColor Yellow
 }
 finally {
     Pop-Location

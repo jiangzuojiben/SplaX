@@ -2115,6 +2115,30 @@ impl ComponentInspector for PixelMaterialInspector {
         changed |= ui
             .add(egui::Slider::new(&mut m.opacity, 0.05..=1.0).text(t("inspector.pixel_material.opacity") /* Opacity */))
             .changed();
+        ui.horizontal(|ui| {
+            ui.label(t("inspector.pixel_material.alpha_mode") /* Alpha Mode */);
+            egui::ComboBox::from_id_salt(("mat_alpha_mode", id.0))
+                .selected_text(crate::i18n::alpha_mode_label(m.alpha_mode))
+                .show_ui(ui, |ui| {
+                    for am in engine_splat::AlphaMode::ALL {
+                        changed |= ui
+                            .selectable_value(
+                                &mut m.alpha_mode,
+                                am,
+                                crate::i18n::alpha_mode_label(am),
+                            )
+                            .changed();
+                    }
+                });
+        });
+        if m.alpha_mode == engine_splat::AlphaMode::Mask {
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut m.alpha_cutoff, 0.01..=0.99)
+                        .text(t("inspector.pixel_material.alpha_cutoff") /* Alpha Cutoff */),
+                )
+                .changed();
+        }
         changed |= ui
             .add(egui::Slider::new(&mut m.color_noise, 0.0..=0.4).text(t("inspector.pixel_material.color_noise") /* Color Noise */))
             .changed();

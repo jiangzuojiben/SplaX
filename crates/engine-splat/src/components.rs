@@ -43,6 +43,49 @@ fn default_sss_opacity() -> f32 {
 fn default_lit_edge_color() -> [u8; 3] {
     [255, 224, 150]
 }
+fn default_alpha_cutoff() -> f32 {
+    0.5
+}
+
+/// Deterministic per-material / per-entity alpha rendering mode.
+/// - `Auto`: `opacity >= 0.90` -> Track A Early-Z Opaque; `opacity < 0.90` -> Unified Radial-Sorted Forward Alpha Blending (including Pixel Art mode).
+/// - `Opaque`: Force Track A Early-Z Opaque.
+/// - `Mask`: Hard alpha cutoff (`alpha < alpha_cutoff`) in Track A Early-Z.
+/// - `BayerDither`: Explicit 4x4 ordered Bayer alpha dither in Track A Early-Z.
+/// - `Translucent`: Force Unified Radial-Sorted Forward Alpha Blending.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlphaMode {
+    #[default]
+    Auto = 0,
+    Opaque = 1,
+    Mask = 2,
+    BayerDither = 3,
+    Translucent = 4,
+}
+
+impl AlphaMode {
+    pub const ALL: [AlphaMode; 5] = [
+        AlphaMode::Auto,
+        AlphaMode::Opaque,
+        AlphaMode::Mask,
+        AlphaMode::BayerDither,
+        AlphaMode::Translucent,
+    ];
+
+    /// Map this `AlphaMode` to the 2-bit `GpuInstance` alpha override value so multi-submaterial
+    /// external meshes also honor entity-level `AlphaMode` selection uniformly.
+    #[inline]
+    pub fn to_instance_alpha_override(self) -> u8 {
+        match self {
+            AlphaMode::Auto | AlphaMode::Mask => crate::types::INSTANCE_ALPHA_OVERRIDE_DEFAULT,
+            AlphaMode::BayerDither => crate::types::INSTANCE_ALPHA_OVERRIDE_BAYER_DITHER,
+            AlphaMode::Translucent => crate::types::INSTANCE_ALPHA_OVERRIDE_TRANSLUCENT,
+            AlphaMode::Opaque => crate::types::INSTANCE_ALPHA_OVERRIDE_OPAQUE,
+        }
+    }
+}
 
 /// Pure geometric SDF shape source (position/rotation/scale live strictly on `Transform`;
 /// colors/footprint live strictly on `PixelMaterialComp`; animation on `ProceduralAnimComp`).
@@ -243,6 +286,13 @@ pub struct MaterialComp {
     pub pixel_override: bool,
     #[serde(default)]
     pub tint_override: bool,
+    /// Deterministic alpha rendering mode (`Auto` defaults to true translucency for `opacity < 0.90`,
+    /// including in Pixel Art mode; Bayer dithering is opt-in via `BayerDither`).
+    #[serde(default)]
+    pub alpha_mode: AlphaMode,
+    /// Hard alpha cutoff threshold in `[0.0, 1.0]` when `alpha_mode == AlphaMode::Mask`.
+    #[serde(default = "default_alpha_cutoff")]
+    pub alpha_cutoff: f32,
     /// Optional physical surface material tag (`"stone"`, `"metal"`, `"wood"`, `"grass"`, etc.)
     /// consumed by the Contact Response Matrix & Wwise surface switches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +349,8 @@ impl Default for MaterialComp {
             palette_mode: MaterialPaletteMode::SceneDefault,
             pixel_override: false,
             tint_override: false,
+            alpha_mode: AlphaMode::Auto,
+            alpha_cutoff: default_alpha_cutoff(),
             surface_material: None,
             pixel_dither: MaterialDitherRule::SceneDefault,
             pixel_shade_steps: 0,
@@ -326,7 +378,7 @@ impl MaterialComp {
     }
 
     pub fn to_gpu(&self, override_meta: bool) -> MaterialGpu {
-        let mut gpu = MaterialGpu::from_params(
+        let gpu = MaterialGpu::from_params(
             self.color,
             self.opacity,
             self.metallic,
@@ -347,7 +399,9 @@ impl MaterialComp {
             self.pixel_override,
             self.tint_override,
             override_meta,
-        );
+        )
+        .with_alpha_mode(self.alpha_mode as u8, self.alpha_cutoff);
+        let mut gpu = gpu;
         if self.shading_model == ShadingModel::VolumetricMedia {
             gpu.with_volumetric_media_params(
                 self.vol_density,

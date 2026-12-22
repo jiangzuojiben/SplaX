@@ -208,13 +208,38 @@ pub const INSTANCE_FLAG_HAS_GSTEX: u32 = 1 << 10;
 /// When set, this instance is excluded from GI scene bounds and Surfel GI injection
 /// (used for celestial/skybox/distant backdrops so they never inflate GI cascades or trigger Play GI resets).
 pub const INSTANCE_FLAG_NO_GI: u32 = 1 << 11;
+/// 2-bit per-instance deterministic alpha mode override packed into `GpuInstance::entity_id_flags[2]` bits 12..=13:
+/// - `0` = SceneDefault (follow material `alpha_mode` / per-splat opacity)
+/// - `1` = ForceBayerDither (4x4 ordered Bayer alpha dither in Track A Early-Z)
+/// - `2` = ForceTranslucent (unified radial-sorted forward alpha blending)
+/// - `3` = ForceOpaque (force Track A Early-Z opaque / hard cutoff)
+pub const INSTANCE_FLAG_ALPHA_OVERRIDE_SHIFT: u32 = 12;
+pub const INSTANCE_FLAG_ALPHA_OVERRIDE_MASK: u32 = 0x3 << 12;
+pub const INSTANCE_ALPHA_OVERRIDE_DEFAULT: u8 = 0;
+pub const INSTANCE_ALPHA_OVERRIDE_BAYER_DITHER: u8 = 1;
+pub const INSTANCE_ALPHA_OVERRIDE_TRANSLUCENT: u8 = 2;
+pub const INSTANCE_ALPHA_OVERRIDE_OPAQUE: u8 = 3;
+
+/// Deterministic material alpha mode packed into `MaterialGpu::packed_ext[2]` ext_flags bits 1..=3.
+pub const ALPHA_MODE_AUTO: u8 = 0;
+pub const ALPHA_MODE_OPAQUE: u8 = 1;
+pub const ALPHA_MODE_MASK: u8 = 2;
+pub const ALPHA_MODE_BAYER_DITHER: u8 = 3;
+pub const ALPHA_MODE_TRANSLUCENT: u8 = 4;
 
 /// Bit flags packed into `MaterialGpu::packed_ext[0]` bits 30..31.
 pub const MAT_FLAG_PIXEL_OVERRIDE: u32 = 1 << 0;
 pub const MAT_FLAG_TINT_OVERRIDE: u32 = 1 << 1;
 
-/// Extended flags packed into `MaterialGpu::packed_ext[2]` bits 16..31.
+/// Extended flags packed into `MaterialGpu::packed_ext[2]` bits 16..31:
+/// - bit 0: `MAT_EXT_OVERRIDE_META`
+/// - bits 1..=3: `alpha_mode` (`0=Auto, 1=Opaque, 2=Mask, 3=BayerDither, 4=Translucent`)
+/// - bits 4..=11: `alpha_cutoff_u8` (`0..=255`, used by `Mask`)
 pub const MAT_EXT_OVERRIDE_META: u32 = 1 << 0;
+pub const MAT_EXT_ALPHA_MODE_SHIFT: u32 = 1;
+pub const MAT_EXT_ALPHA_MODE_MASK: u32 = 0x7 << 1;
+pub const MAT_EXT_ALPHA_CUTOFF_SHIFT: u32 = 4;
+pub const MAT_EXT_ALPHA_CUTOFF_MASK: u32 = 0xFF << 4;
 
 /// 64-byte (`4 x vec4`) GPU PBR + Pixel-Art material table entry (`materials: array<MaterialGpu>`).
 /// Edited in O(1) via `queue.write_buffer` with ZERO CPU splat re-baking or re-upload!
@@ -303,7 +328,8 @@ impl MaterialGpu {
             | (((footprint as u32) & 0xF) << 16)
             | (((ramp_id as u32) & 0xF) << 20);
 
-        let ext_flags = if override_meta { MAT_EXT_OVERRIDE_META } else { 0 };
+        let ext_flags = (if override_meta { MAT_EXT_OVERRIDE_META } else { 0 })
+            | ((128u32) << MAT_EXT_ALPHA_CUTOFF_SHIFT);
         let p2 = (outline_group_id as u32) | ((ext_flags & 0xFFFF) << 16);
 
         let em_scale = emissive_intensity.max(0.0);
@@ -367,6 +393,43 @@ impl MaterialGpu {
     #[inline]
     pub fn is_volumetric_media(&self) -> bool {
         ((self.packed_ext[0] >> 24) & 0xF) == (SHADING_MODEL_VOLUMETRIC_MEDIA as u32)
+    }
+
+    /// Pack deterministic `alpha_mode` (`ALPHA_MODE_*`) and `alpha_cutoff` (`0.0..=1.0`)
+    /// into `packed_ext[2]` high 16-bit `ext_flags` (zero struct size change).
+    pub fn with_alpha_mode(mut self, alpha_mode: u8, alpha_cutoff: f32) -> Self {
+        let mut ext_flags = (self.packed_ext[2] >> 16) & 0xFFFF;
+        ext_flags &= !(MAT_EXT_ALPHA_MODE_MASK | MAT_EXT_ALPHA_CUTOFF_MASK);
+        let mode_bits = ((alpha_mode.min(ALPHA_MODE_TRANSLUCENT) as u32) & 0x7) << MAT_EXT_ALPHA_MODE_SHIFT;
+        let cut_u8 = (alpha_cutoff.clamp(0.0, 1.0) * 255.0).round() as u32;
+        ext_flags |= mode_bits | ((cut_u8 & 0xFF) << MAT_EXT_ALPHA_CUTOFF_SHIFT);
+        self.packed_ext[2] = (self.packed_ext[2] & 0xFFFF) | ((ext_flags & 0xFFFF) << 16);
+        self
+    }
+
+    #[inline]
+    pub fn alpha_mode(&self) -> u8 {
+        let ext_flags = (self.packed_ext[2] >> 16) & 0xFFFF;
+        ((ext_flags & MAT_EXT_ALPHA_MODE_MASK) >> MAT_EXT_ALPHA_MODE_SHIFT) as u8
+    }
+
+    #[inline]
+    pub fn alpha_cutoff(&self) -> f32 {
+        let ext_flags = (self.packed_ext[2] >> 16) & 0xFFFF;
+        (((ext_flags & MAT_EXT_ALPHA_CUTOFF_MASK) >> MAT_EXT_ALPHA_CUTOFF_SHIFT) as f32) / 255.0
+    }
+
+    /// True if this non-volumetric material may route splats to the unified translucent forward pass.
+    #[inline]
+    pub fn may_route_translucent(&self) -> bool {
+        if self.is_volumetric_media() {
+            return true;
+        }
+        match self.alpha_mode() {
+            ALPHA_MODE_TRANSLUCENT => true,
+            ALPHA_MODE_AUTO => self.base_color_opacity[3] < 0.90,
+            _ => false,
+        }
     }
 
     /// Pack per-material pixel stylization overrides (`dither_rule`, `shade_steps`, `lit_edge_mode`,
@@ -502,6 +565,19 @@ impl GpuInstance {
     #[inline]
     pub fn is_crisp_normals(&self) -> bool {
         (self.entity_id_flags[2] & INSTANCE_FLAG_CRISP_NORMALS) != 0
+    }
+
+    /// Set 2-bit per-instance deterministic alpha mode override (`INSTANCE_ALPHA_OVERRIDE_*`).
+    pub fn with_alpha_override(mut self, mode: u8) -> Self {
+        self.entity_id_flags[2] &= !INSTANCE_FLAG_ALPHA_OVERRIDE_MASK;
+        self.entity_id_flags[2] |= ((mode as u32) & 0x3) << INSTANCE_FLAG_ALPHA_OVERRIDE_SHIFT;
+        self
+    }
+
+    #[inline]
+    pub fn alpha_override(&self) -> u8 {
+        ((self.entity_id_flags[2] & INSTANCE_FLAG_ALPHA_OVERRIDE_MASK)
+            >> INSTANCE_FLAG_ALPHA_OVERRIDE_SHIFT) as u8
     }
 
     /// Attach GPU-side tint & opacity override on this instance (referencing `material_id` for full PBR/pixel overrides).
@@ -1955,5 +2031,50 @@ mod tests {
             "oct10 compact normal error too large"
         );
         assert_eq!(unpack_kind_footprint_mat(restored.cov1_kind[3]).3, 73);
+    }
+
+    #[test]
+    fn alpha_mode_and_instance_override_bit_packing_preserves_all_adjacent_fields() {
+        use crate::components::{AlphaMode, MaterialComp};
+
+        let mut comp = MaterialComp::default();
+        comp.outline_group_id = 0x3456;
+        comp.alpha_mode = AlphaMode::Mask;
+        comp.alpha_cutoff = 0.62;
+        assert!(!comp.requires_cpu_rebake(&MaterialComp::default(), false));
+
+        let gpu = comp.to_gpu(true);
+        assert_eq!(gpu.packed_ext[2] & 0xFFFF, 0x3456);
+        assert_ne!((gpu.packed_ext[2] >> 16) & MAT_EXT_OVERRIDE_META, 0);
+        assert_eq!(gpu.alpha_mode(), ALPHA_MODE_MASK);
+        assert!((gpu.alpha_cutoff() - 0.62).abs() < 0.005);
+        assert!(!gpu.may_route_translucent());
+
+        let gpu_tr = gpu.with_alpha_mode(ALPHA_MODE_TRANSLUCENT, 0.5);
+        assert_eq!(gpu_tr.alpha_mode(), ALPHA_MODE_TRANSLUCENT);
+        assert!(gpu_tr.may_route_translucent());
+        assert_eq!(gpu_tr.packed_ext[2] & 0xFFFF, 0x3456);
+
+        let gpu_bayer = gpu.with_alpha_mode(ALPHA_MODE_BAYER_DITHER, 0.5);
+        assert_eq!(gpu_bayer.alpha_mode(), ALPHA_MODE_BAYER_DITHER);
+        assert!(!gpu_bayer.may_route_translucent());
+
+        let inst = GpuInstance::identity_live(42)
+            .with_no_shadow(true)
+            .with_no_gi(true)
+            .with_alpha_override(AlphaMode::BayerDither.to_instance_alpha_override());
+        assert!(inst.is_active());
+        assert!(inst.is_no_shadow());
+        assert!(inst.is_no_gi());
+        assert_eq!(inst.alpha_override(), INSTANCE_ALPHA_OVERRIDE_BAYER_DITHER);
+
+        // RON & JSON round-trip with default fallback for legacy scenes without `alpha_mode`
+        let legacy: MaterialComp = serde_json::from_str(r#"{"color":[160,210,255],"opacity":0.4}"#).unwrap();
+        assert_eq!(legacy.alpha_mode, AlphaMode::Auto);
+        assert!((legacy.alpha_cutoff - 0.5).abs() < 1e-6);
+        let j = serde_json::to_string(&comp).unwrap();
+        let back: MaterialComp = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.alpha_mode, AlphaMode::Mask);
+        assert!((back.alpha_cutoff - 0.62).abs() < 1e-6);
     }
 }

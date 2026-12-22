@@ -2741,11 +2741,16 @@ pub fn build_entity_gpu_instance_with_mat(
         global = Mat4::from_translation(global.transform_point3(Vec3::ZERO));
     }
     let active = world.is_effective_active(id);
-    let is_vol_mat = world
+    let (is_vol_mat, alpha_override) = world
         .ecs
         .get::<&PixelMaterialComp>(e)
-        .map(|m| m.shading_model == engine_splat::ShadingModel::VolumetricMedia)
-        .unwrap_or(false);
+        .map(|m| {
+            (
+                m.shading_model == engine_splat::ShadingModel::VolumetricMedia,
+                m.alpha_mode.to_instance_alpha_override(),
+            )
+        })
+        .unwrap_or((false, engine_splat::types::INSTANCE_ALPHA_OVERRIDE_DEFAULT));
     let has_crisp_normals = world
         .ecs
         .get::<&CustomNormalMapComp>(e)
@@ -2756,6 +2761,7 @@ pub fn build_entity_gpu_instance_with_mat(
     let mut inst = GpuInstance::from_transform(id.0, global, active)
         .with_material_id(material_id, per_splat_mat)
         .with_volumetric_media(is_vol_mat)
+        .with_alpha_override(alpha_override)
         .with_crisp_normals(has_crisp_normals)
         .with_no_gi(exclude_from_gi)
         .with_no_shadow(exclude_from_shadows);

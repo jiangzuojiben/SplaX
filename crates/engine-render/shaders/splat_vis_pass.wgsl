@@ -8,7 +8,7 @@
 //       into the Vertex Shader (ZERO `raw_splats` / `instances` reads in Fragment Shader!)
 //     * Early screen-space ellipse reject (`q_screen > 12.0`) before ray-plane intersection.
 // - Supports GPU Geometry Instancing via `proj_idx = draw_indices[iid]` and `src_splat_idx = bitcast<u32>(p.color_ramp.w)`.
-// - Strictly 4/8 Storage Buffers, 2/16 Sampled Textures, <= 10/16 inter-stage locations (100% WebGPU Core compliant).
+// - Strictly 4/8 Storage Buffers, 1/16 Sampled Textures, <= 10/16 inter-stage locations (100% WebGPU Core compliant).
 
 struct CameraUniform {
     view: mat4x4<f32>,
@@ -25,15 +25,8 @@ struct StyleUniform {
     bg_ambient: vec4<f32>,
     post_params: vec4<f32>,
     outline_color_norm: vec4<f32>,
-    counts_debug: vec4<u32>,       // w: bit0=anim, bit1=earlyz, bit2=stochastic_alpha, bit3=visbuffer_2dgs
+    counts_debug: vec4<u32>,       // w: bit0=anim, bit1=earlyz
     sun_color: vec4<f32>,
-};
-
-struct TemporalUniform {
-    prev_unjittered_vp: mat4x4<f32>,
-    cur_unjittered_vp: mat4x4<f32>,
-    jitter_params: vec4<f32>,
-    flags: vec4<u32>,              // x=history_valid, y=upscaler_mode, z=frame_index, w=prev_time_bits
 };
 
 struct ProjectedSplat {
@@ -64,10 +57,8 @@ struct GpuInstance {
 @group(0) @binding(3) var<storage, read> draw_indices: array<u32>;
 @group(0) @binding(4) var<storage, read> raw_splats: array<SplatGpu>;
 @group(0) @binding(5) var<storage, read> instances: array<GpuInstance>;
-@group(0) @binding(6) var<uniform> temporal: TemporalUniform;
-@group(0) @binding(7) var footprint_atlas: texture_2d<f32>;
-@group(0) @binding(8) var atlas_sampler: sampler;
-@group(0) @binding(9) var blue_noise: texture_2d<f32>;
+@group(0) @binding(6) var footprint_atlas: texture_2d<f32>;
+@group(0) @binding(7) var atlas_sampler: sampler;
 
 const FAST_VIS_RADIUS_THRESH: f32 = 2.5;
 
@@ -123,29 +114,17 @@ fn eval_non_gaussian_footprint_alpha(
 
 fn should_discard_alpha(
     alpha: f32,
-    opacity: f32,
-    pixel_override: u32,
+    flags_bits: u32,
+    mask_q6: u32,
     analytic_cell: bool,
     clip_xy: vec2<f32>,
-    hash_id: u32,
 ) -> bool {
-    let stochastic_on = (style.counts_debug.w & 4u) != 0u;
-    let bayer_alpha = style.splat_params.w > 0.5 || pixel_override != 0u;
-    if (stochastic_on && opacity < 0.985) {
-        let bn_dims = vec2<u32>(textureDimensions(blue_noise));
-        let frame_f = f32(temporal.flags.z & 1023u);
-        let shift = vec2<u32>(
-            u32(fract(frame_f * 0.754877666) * f32(bn_dims.x)),
-            u32(fract(frame_f * 0.569840291) * f32(bn_dims.y))
-        );
-        let bn_px = (vec2<u32>(clip_xy) + shift) % bn_dims;
-        let bn = textureLoad(blue_noise, vec2<i32>(bn_px), 0).r;
-        let sp_hash = fract(f32(((hash_id * 1664525u + 1013904223u) >> 8u) & 0xFFFFu) / 65536.0);
-        let thresh = clamp(fract(bn + sp_hash), 0.004, 0.999);
-        return alpha < thresh;
-    } else if (bayer_alpha) {
+    if ((flags_bits & PROJ_FLAG_BAYER_ALPHA) != 0u) {
         let px = vec2<u32>(clip_xy);
         return alpha < bayer4x4_vis(px);
+    }
+    if (mask_q6 != 0u) {
+        return alpha < (f32(mask_q6) * (1.0 / 63.0));
     }
     return alpha < select(0.14, 0.10, analytic_cell);
 }
@@ -215,12 +194,15 @@ fn fs_fast_main(in: VsFastOut) -> @location(0) u32 {
     let meta_bits = in.ids_meta.x;
     let flags_bits = in.ids_meta.y;
     let proj_idx = in.ids_meta.z;
-    let src_splat_idx = in.ids_meta.w;
 
     var footprint_id = (meta_bits >> 16u) & 7u;
-    let seed = (meta_bits >> 24u) & 0xFFu;
+    let seed = (meta_bits >> 24u) & 3u;
+    let mask_q6 = (meta_bits >> 26u) & 0x3Fu;
     let pixel_override = (flags_bits >> 18u) & 1u;
     let analytic_cell = (flags_bits & PROJ_FLAG_ANALYTIC_CELL) != 0u;
+    if ((flags_bits & (PROJ_FLAG_TRANSLUCENT_BLEND | PROJ_FLAG_VOLUMETRIC_MEDIA)) != 0u) {
+        discard;
+    }
     let override_fp = u32(style.splat_params.y);
     if (override_fp > 0u && pixel_override == 0u) {
         footprint_id = (override_fp - 1u) & 7u;
@@ -257,7 +239,7 @@ fn fs_fast_main(in: VsFastOut) -> @location(0) u32 {
         }
     }
 
-    if (should_discard_alpha(alpha, opacity, pixel_override, analytic_cell, in.clip_pos.xy, src_splat_idx)) {
+    if (should_discard_alpha(alpha, flags_bits, mask_q6, analytic_cell, in.clip_pos.xy)) {
         discard;
     }
     return proj_idx + 1u;
@@ -380,12 +362,15 @@ fn fs_main(in: VsOut) -> FsVisOut {
     let meta_bits = in.ids_meta.x;
     let flags_bits = in.ids_meta.y;
     let proj_idx = in.ids_meta.z;
-    let src_splat_idx = in.ids_meta.w;
 
     var footprint_id = (meta_bits >> 16u) & 7u;
-    let seed = (meta_bits >> 24u) & 0xFFu;
+    let seed = (meta_bits >> 24u) & 3u;
+    let mask_q6 = (meta_bits >> 26u) & 0x3Fu;
     let pixel_override = (flags_bits >> 18u) & 1u;
     let analytic_cell = (flags_bits & PROJ_FLAG_ANALYTIC_CELL) != 0u;
+    if ((flags_bits & (PROJ_FLAG_TRANSLUCENT_BLEND | PROJ_FLAG_VOLUMETRIC_MEDIA)) != 0u) {
+        discard;
+    }
     let override_fp = u32(style.splat_params.y);
     if (override_fp > 0u && pixel_override == 0u) {
         footprint_id = (override_fp - 1u) & 7u;
@@ -486,7 +471,7 @@ fn fs_main(in: VsOut) -> FsVisOut {
         }
     }
 
-    if (should_discard_alpha(alpha, opacity, pixel_override, analytic_cell, in.clip_pos.xy, src_splat_idx)) {
+    if (should_discard_alpha(alpha, flags_bits, mask_q6, analytic_cell, in.clip_pos.xy)) {
         discard;
     }
 

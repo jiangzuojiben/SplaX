@@ -234,13 +234,14 @@ pub struct DrawIndirectArgs {
     pub first_instance: u32,
 }
 
-/// 80-byte multi-draw indirect + two-phase cluster state sharing a single storage buffer
+/// 96-byte multi-draw indirect + two-phase cluster state + indirect shade dispatch sharing a single storage buffer
 /// (keeps `project_splats` at exact 8/8 WebGPU Core storage buffers!):
-/// - Offset 0:  `opaque`           (`first_instance = 0`, sorted translucent splats or all Track A when Early-Z is off)
-/// - Offset 16: `vol`              (`first_instance = opaque.instance_count`, sorted Track B VolumetricMedia splats)
-/// - Offset 32: `opaque_earlyz`    (`first_instance = 0`, total unsorted Track A opaque splats: P1 + P2)
+/// - Offset 0:  `opaque`           (`first_instance = 0`, legacy sorted opaque when Early-Z is off / CpuCounting)
+/// - Offset 16: `vol`              (`first_instance = opaque.instance_count`, unified sorted Surface Translucent + VolumetricMedia)
+/// - Offset 32: `opaque_earlyz`    (`first_instance = 0`, total unsorted Track A opaque/mask/bayer splats: P1 + P2)
 /// - Offset 48: `opaque_earlyz_p2` (`first_instance = p1_opaque_count`, `instance_count = p2_opaque_count` for Phase 2 depth fill)
 /// - Offset 64: `cluster_state`    (`[p1_clusters, p2_clusters, p1_opaque_count, phase]`)
+/// - Offset 80: `shade_dispatch`   (`[ceil(vol.instance_count / 256), 1, 1, 0]` for indirect unified translucent compute shading)
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct DualDrawIndirectArgs {
@@ -249,6 +250,7 @@ pub struct DualDrawIndirectArgs {
     pub opaque_earlyz: DrawIndirectArgs,
     pub opaque_earlyz_p2: DrawIndirectArgs,
     pub cluster_state: [u32; 4],
+    pub shade_dispatch: [u32; 4],
 }
 
 /// Detailed VRAM breakdown (reserved GPU buffer sizes + active used estimates) for `GpuSplatPool`.
@@ -479,6 +481,13 @@ pub struct GpuSplatPool {
     has_vol_overlay_splats: bool,
     /// Cached result of scanning active instances/materials for Track B `VolumetricMedia` (O(1) `has_vol_media()`).
     has_vol_instances: bool,
+    /// True if any uploaded base splat has baked opacity in `(0.001, 0.90)` (candidate for unified surface translucency).
+    has_low_opacity_base_splats: bool,
+    /// True if any dynamic Play-mode overlay splat has opacity in `(0.001, 0.90)`.
+    has_low_opacity_overlay_splats: bool,
+    /// Cached result of scanning active instances/materials for surface translucency (`AlphaMode::Translucent`,
+    /// `Auto` with `opacity < 0.90`, `ForceTranslucent`, or `tint_material.w < 0.90`).
+    has_translucent_instances_or_mats: bool,
     /// Contiguous base splat ranges carrying per-splat `SPLAT_KIND_VOLUMETRIC_MEDIA` tags.
     vol_tagged_base_ranges: Vec<std::ops::Range<u32>>,
     /// Contiguous overlay splat ranges belonging to Track B `VolumetricMedia`.
@@ -721,6 +730,9 @@ impl GpuSplatPool {
             vol_tagged_bounds: None,
             has_vol_overlay_splats: false,
             has_vol_instances: false,
+            has_low_opacity_base_splats: false,
+            has_low_opacity_overlay_splats: false,
+            has_translucent_instances_or_mats: false,
             vol_tagged_base_ranges: Vec::new(),
             vol_overlay_ranges: Vec::new(),
             vol_splat_ranges: Vec::new(),
@@ -750,6 +762,26 @@ impl GpuSplatPool {
             return false;
         }
         self.has_vol_tagged_splats || self.has_vol_overlay_splats || self.has_vol_instances
+    }
+
+    /// True if any non-volumetric surface splat, active instance, overlay, or material may route
+    /// to the unified translucent forward pipeline.
+    #[inline]
+    pub fn has_surface_translucent_splats(&self) -> bool {
+        if self.splat_count == 0 {
+            return false;
+        }
+        self.has_low_opacity_base_splats
+            || self.has_low_opacity_overlay_splats
+            || self.has_translucent_instances_or_mats
+    }
+
+    /// True if any splat, active instance, overlay, or material may route to the unified translucent
+    /// forward pipeline (Surface Translucent OR VolumetricMedia). O(1) conservative check so 100% opaque
+    /// scenes skip all translucent passes and keep `splat_hw_depth` as `StoreOp::Discard`.
+    #[inline]
+    pub fn has_translucent_splats(&self) -> bool {
+        self.has_vol_media() || self.has_surface_translucent_splats()
     }
 
     /// Coalesced contiguous splat index ranges covering ALL Track B `VolumetricMedia` splats.
@@ -802,25 +834,48 @@ impl GpuSplatPool {
 
     fn recompute_vol_caches(&mut self) {
         let any_vol_mat = self.materials_cpu.iter().any(|m| m.is_volumetric_media());
+        let any_trans_mat = self
+            .materials_cpu
+            .iter()
+            .any(|m| !m.is_volumetric_media() && m.may_route_translucent());
         let mut has_vol_inst = false;
+        let mut has_trans_inst = false;
         for inst in &self.instances_cpu {
             if !inst.is_active() {
                 continue;
             }
             if inst.is_volumetric_media() {
                 has_vol_inst = true;
-                break;
             }
-            if any_vol_mat {
+            let aov = inst.alpha_override();
+            if aov == engine_splat::types::INSTANCE_ALPHA_OVERRIDE_TRANSLUCENT {
+                has_trans_inst = true;
+            } else if aov == engine_splat::types::INSTANCE_ALPHA_OVERRIDE_DEFAULT {
+                if (inst.entity_id_flags[2] & INSTANCE_FLAG_MAT_OVERRIDE) != 0
+                    && inst.tint_material[3] < 0.90
+                {
+                    has_trans_inst = true;
+                }
+                if (inst.entity_id_flags[2] & INSTANCE_FLAG_PER_SPLAT_MAT) != 0 && any_trans_mat {
+                    has_trans_inst = true;
+                }
                 if let Some(m) = self.materials_cpu.get(inst.material_id() as usize) {
                     if m.is_volumetric_media() {
                         has_vol_inst = true;
-                        break;
+                    } else if m.may_route_translucent() {
+                        has_trans_inst = true;
+                    }
+                }
+            } else if any_vol_mat {
+                if let Some(m) = self.materials_cpu.get(inst.material_id() as usize) {
+                    if m.is_volumetric_media() {
+                        has_vol_inst = true;
                     }
                 }
             }
         }
         self.has_vol_instances = has_vol_inst;
+        self.has_translucent_instances_or_mats = has_trans_inst;
 
         self.vol_splat_ranges.clear();
         if self.splat_count == 0
@@ -1658,6 +1713,7 @@ impl GpuSplatPool {
 
         // Scan once on upload for bit-15 volumetric media splats, shader-animated splats & conservative world AABB
         let mut any_vol = false;
+        let mut any_low_op = false;
         let mut any_shader_anim = false;
         let mut vmin = [f32::INFINITY; 3];
         let mut vmax = [f32::NEG_INFINITY; 3];
@@ -1699,6 +1755,9 @@ impl GpuSplatPool {
                 smax[k] = smax[k].max(wp[k]);
             }
             let s_vol = s.is_volumetric_media();
+            if !s_vol && s.pos_density[3] > 0.001 && s.pos_density[3] < 0.90 {
+                any_low_op = true;
+            }
             if s_vol {
                 let idx_u32 = i as u32;
                 match cur_vol_run {
@@ -1723,6 +1782,8 @@ impl GpuSplatPool {
         }
         self.has_vol_tagged_splats = any_vol;
         self.has_vol_overlay_splats = false;
+        self.has_low_opacity_base_splats = any_low_op;
+        self.has_low_opacity_overlay_splats = false;
         self.vol_overlay_bounds = None;
         self.has_shader_anim_splats = any_shader_anim;
         self.vol_tagged_bounds = if any_vol && vmin[0].is_finite() {
@@ -2605,6 +2666,9 @@ impl GpuSplatPool {
                             max_opacity = max_opacity.max(op);
                             if op < 0.90 {
                                 all_opaque = false;
+                                if op > 0.001 {
+                                    self.has_low_opacity_base_splats = true;
+                                }
                             }
                             if s.is_volumetric_media() {
                                 any_vol = true;
@@ -2820,6 +2884,8 @@ impl GpuSplatPool {
         }
         self.has_vol_tagged_splats = false;
         self.has_vol_overlay_splats = false;
+        self.has_low_opacity_base_splats = false;
+        self.has_low_opacity_overlay_splats = false;
         self.vol_tagged_bounds = None;
         self.vol_overlay_bounds = None;
         self.vol_tagged_base_ranges.clear();
@@ -3059,6 +3125,8 @@ impl GpuSplatPool {
         }
         self.has_vol_tagged_splats = false;
         self.has_vol_overlay_splats = false;
+        self.has_low_opacity_base_splats = false;
+        self.has_low_opacity_overlay_splats = false;
         self.vol_tagged_bounds = None;
         self.vol_overlay_bounds = None;
         self.vol_tagged_base_ranges.clear();
@@ -4055,8 +4123,9 @@ impl GpuSplatPool {
         self.splat_count = total_splats as u32;
         self.padded_count = total_padded;
 
-        // Scan dynamic overlay splats for Track B volumetric media tags & bounds
+        // Scan dynamic overlay splats for Track B volumetric media & surface low-opacity tags
         let mut has_vol = false;
+        let mut has_low_op = false;
         let mut vmin = [f32::INFINITY; 3];
         let mut vmax = [f32::NEG_INFINITY; 3];
         for sp in overlay_splats {
@@ -4069,9 +4138,12 @@ impl GpuSplatPool {
                         vmax[a] = vmax[a].max(v + 0.5);
                     }
                 }
+            } else if sp.pos_density[3] > 0.001 && sp.pos_density[3] < 0.90 {
+                has_low_op = true;
             }
         }
         self.has_vol_overlay_splats = has_vol;
+        self.has_low_opacity_overlay_splats = has_low_op;
         self.vol_overlay_bounds = if has_vol && vmin[0].is_finite() {
             Some((vmin, vmax))
         } else {
@@ -4287,6 +4359,7 @@ impl GpuSplatPool {
         self.cluster_count = self.base_cluster_count;
         self.clusters_cpu.truncate(self.base_cluster_count as usize);
         self.has_vol_overlay_splats = false;
+        self.has_low_opacity_overlay_splats = false;
         self.vol_overlay_bounds = None;
         self.vol_overlay_ranges.clear();
         self.splat_instance_ids_cpu
@@ -4318,6 +4391,26 @@ impl GpuSplatPool {
             realloc = true;
         }
         let needed_sort_slots = self.sort_slot_count();
+        let max_proj = Self::max_splat_capacity(device);
+        let needed_proj_slots = if max_proj > 0 {
+            needed_sort_slots.min(max_proj)
+        } else {
+            needed_sort_slots
+        };
+        if !self.instanced_geometry && needed_proj_slots > self.projected_slot_capacity {
+            let mut new_proj = needed_proj_slots.next_power_of_two().max(POOL_BLOCK_ALIGN);
+            if max_proj > 0 {
+                new_proj = new_proj.min(max_proj);
+            }
+            self.projected_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_projected_splats"),
+                size: (new_proj as u64) * (std::mem::size_of::<ProjectedSplat>() as u64),
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            self.projected_slot_capacity = new_proj;
+            realloc = true;
+        }
         if needed_sort_slots > self.sort_slot_capacity {
             let new_slots = needed_sort_slots.next_power_of_two().max(POOL_BLOCK_ALIGN);
             self.sort_keys_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -4376,6 +4469,7 @@ impl GpuSplatPool {
                 first_instance: 0,
             },
             cluster_state: [0, 0, 0, 0],
+            shade_dispatch: [0, 1, 1, 0],
         };
         queue.write_buffer(&self.draw_indirect_buf, 0, bytemuck::bytes_of(&reset_args));
     }

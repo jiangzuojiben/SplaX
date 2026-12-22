@@ -114,13 +114,10 @@ pub struct RenderSettingsPatch {
     pub pixel_scale: Option<u32>,
     pub sort_mode: Option<SortMode>,
     #[serde(default)]
-    pub stochastic_alpha: Option<bool>,
-    #[serde(default)]
     pub use_compact_32b_static: Option<bool>,
     pub splat_scale: Option<f32>,
     pub footprint_override: Option<Option<FootprintShape>>,
     pub footprint_softness: Option<f32>,
-    pub bayer_alpha_dither: Option<bool>,
     pub use_color_ramps: Option<bool>,
     pub dither_mode: Option<DitherMode>,
     pub dither_strength: Option<f32>,
@@ -206,9 +203,6 @@ impl RenderSettingsPatch {
         if let Some(v) = self.sort_mode {
             s.sort_mode = v;
         }
-        if let Some(v) = self.stochastic_alpha {
-            s.stochastic_alpha = v;
-        }
         if let Some(v) = self.use_compact_32b_static {
             s.use_compact_32b_static = v;
         }
@@ -226,9 +220,6 @@ impl RenderSettingsPatch {
         }
         if let Some(v) = self.footprint_softness {
             s.footprint_softness = v.clamp(0.005, 0.5);
-        }
-        if let Some(v) = self.bayer_alpha_dither {
-            s.bayer_alpha_dither = v;
         }
         if let Some(v) = self.use_color_ramps {
             s.use_color_ramps = v;
@@ -794,7 +785,6 @@ mod tests {
 
         let dirty = RenderSettingsPatch {
             pipeline_mode: Some(StylizationPipelineMode::None),
-            stochastic_alpha: Some(true),
             edge_supersample: Some(EdgeSupersampleMode::EdgeCoverage2x2),
             ..Default::default()
         }
@@ -804,7 +794,6 @@ mod tests {
         assert_eq!(s.pipeline_mode, StylizationPipelineMode::None);
         assert_eq!(s.effective_pixel_scale(), 1);
         assert_eq!(s.pixel_scale, 4, "switching to None must preserve saved pixel_scale");
-        assert!(s.stochastic_alpha);
         assert_eq!(s.edge_supersample, EdgeSupersampleMode::EdgeCoverage2x2);
 
         let preset_dirty = RenderSettingsPatch {
@@ -815,7 +804,6 @@ mod tests {
         assert!(preset_dirty.contains(DirtyFlags::VIRTUAL_SIZE));
         assert_eq!(s.pipeline_mode, StylizationPipelineMode::None);
         assert!(!s.outline_enabled);
-        assert!(!s.bayer_alpha_dither);
     }
 
     #[test]

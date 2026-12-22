@@ -633,7 +633,7 @@ pub struct UpscalerUniform {
     pub params: [f32; 4],
     /// `[cur_jitter_x / render_w, cur_jitter_y / render_h, prev_jitter_x / render_w, prev_jitter_y / render_h]`
     pub jitter_uv: [f32; 4],
-    /// `[history_valid (0|1), upscaler_mode, flags (bit0=rcas, bit1=stochastic_alpha), frame_index]`
+    /// `[history_valid (0|1), upscaler_mode, flags (bit0=rcas), frame_index]`
     pub flags: [u32; 4],
     /// Analytical sky/background reprojection: `prev_unjittered_vp * cur_unjittered_vp.inverse()`.
     pub sky_reproj: [[f32; 4]; 4],

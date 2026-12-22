@@ -3,7 +3,7 @@
 //! Centralizes the Dynamic Relightable PBR Splat rendering switches & platform presets:
 //! - Target Profile & 1-Click Presets (Desktop Realistic PBR / Stylized Pixel / Painterly / WebGPU & Mobile)
 //! - P2 Ray-Traced Glossy Reflections (Cluster-BVH 1-spp + Max Roughness) & MegaLights ReSTIR DI Reuse
-//! - P1 2DGS Visibility Buffer, StochasticSplats Alpha Testing & P2 32B Compact Static Splats
+//! - P1 2DGS Visibility Buffer & P2 32B Compact Static Splats
 //! - P0 PBR Shading Normals, Kaplanyan Specular AA, GI Tier, Shadows/AO & Upscaler (TAA / FSR)
 
 use crate::i18n::{draw_language_selector_row, gi_tier_label, pipeline_mode_label, render_quality_tier_label, sort_mode_label, upscaler_mode_label, t};
@@ -307,25 +307,6 @@ pub fn draw_graphics_settings_panel(
                         );
                     });
 
-                    if ui
-                        .checkbox(
-                            &mut s.stochastic_alpha,
-                            t("graphics.stochastic_alpha_blue_noise_oit") /* Stochastic Alpha (Blue-Noise OIT) */,
-                        )
-                        .on_hover_text(t("graphics.order_independent_spatiotemporal_r2_blue") /* Order-independent spatiotemporal R2 blue-noise alpha testing for translucent splats (opacity < 0.985). Works best with TAA or FSR 2. */)
-                        .changed()
-                    {
-                        commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    stochastic_alpha: Some(s.stochastic_alpha),
-                                    ..Default::default()
-                                },
-                            },
-                            None,
-                        ));
-                    }
-
                     ui.horizontal(|ui| {
                         ui.label(t("graphics.sorter") /* Sorter: */);
                         if ui
@@ -512,12 +493,10 @@ mod tests {
         // Desktop Realistic preset enables RT Glossy within 0.35..=0.42
         let p_desk = RenderSettingsPatch {
             style_preset: Some("desktop_realistic".into()),
-            stochastic_alpha: Some(true),
             ..Default::default()
         };
         p_desk.apply_to(&mut s);
         assert_eq!(s.pipeline_mode, StylizationPipelineMode::None);
-        assert!(s.stochastic_alpha);
         assert!(s.lighting.rt_glossy_reflections);
         assert!((0.35..=0.42).contains(&s.lighting.rt_glossy_max_roughness));
         assert!(s.lighting.restir_di_enabled);

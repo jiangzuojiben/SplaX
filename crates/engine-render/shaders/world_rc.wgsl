@@ -594,6 +594,9 @@ fn cs_wrc_prepare_indirect() {
 // ─── Pass 4: Zero-`raw_splats` `BucketSurfel8B` Per-Probe Warp Ray Tracer ────
 // Layout: `@workgroup_size(32, 2, 1)` -> 32 consecutive lanes = 1 NVIDIA warp = 1 probe (peak BVH cache locality!).
 // Bindings: STRICTLY 8/8 WebGPU Core Storage Buffers (NO raw_splats, NO sub_perm, NO materials!).
+const WRC_STACK_CAPACITY = 24u;
+const WRC_MAX_STEPS = 128u;
+
 @compute @workgroup_size(32, 2, 1)
 fn cs_wrc_probe_trace(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -629,7 +632,7 @@ fn cs_wrc_probe_trace(
         let t_min_ray = 0.005;
         let t_max_ray = max(wrc_u.trace_params.w, 64.0);
         let d_cheb_cap = 2.5 * s_c;
-        let max_steps = select(32u, 24u, use_macro_only);
+        var incomplete = false;
         let show_emissive = (light_u.debug_flags.x & 128u) != 0u;
         let show_gi_bounce = (light_u.debug_flags.x & 1024u) != 0u;
 
@@ -663,12 +666,14 @@ fn cs_wrc_probe_trace(
                     vec3<f32>(0.0, 0.0, 1.0)
                 );
 
-                var stack: array<u32, 24>;
+                var stack: array<u32, WRC_STACK_CAPACITY>;
                 var sp = 1u;
                 stack[0u] = 0u;
                 var steps = 0u;
 
-                while (sp > 0u && steps < max_steps && trans > 0.08) {
+                // Both card resolutions traverse the same TLAS. In dense interiors
+                // even 64 visits can stop before the roof.
+                while (sp > 0u && steps < WRC_MAX_STEPS && trans > 0.08) {
                     steps = steps + 1u;
                     sp = sp - 1u;
                     let ni = stack[sp];
@@ -694,19 +699,19 @@ fn cs_wrc_probe_trace(
                             ok_r = rh.x <= rh.y;
                             hr_x = rh.x;
                         }
+                        // Popping the parent guarantees room for the near child.
+                        // If we drop the far child, this ray cannot certify a sky miss.
+                        let left_first = ok_l && (!ok_r || hl_x < hr_x);
                         if (ok_l && ok_r) {
-                            if (hl_x < hr_x) {
-                                if (sp < 23u) { stack[sp] = r_idx; sp = sp + 1u; }
-                                if (sp < 23u) { stack[sp] = l_idx; sp = sp + 1u; }
+                            if (sp + 1u < WRC_STACK_CAPACITY) {
+                                stack[sp] = select(l_idx, r_idx, left_first);
+                                sp = sp + 1u;
                             } else {
-                                if (sp < 23u) { stack[sp] = l_idx; sp = sp + 1u; }
-                                if (sp < 23u) { stack[sp] = r_idx; sp = sp + 1u; }
+                                incomplete = true;
                             }
-                        } else if (ok_l && sp < 23u) {
-                            stack[sp] = l_idx;
-                            sp = sp + 1u;
-                        } else if (ok_r && sp < 23u) {
-                            stack[sp] = r_idx;
+                        }
+                        if (ok_l || ok_r) {
+                            stack[sp] = select(r_idx, l_idx, left_first);
                             sp = sp + 1u;
                         }
                         continue;
@@ -913,6 +918,7 @@ fn cs_wrc_probe_trace(
                         }
                     }
                 }
+                incomplete = incomplete || sp > 0u;
             }
         }
 
@@ -1034,7 +1040,9 @@ fn cs_wrc_probe_trace(
         // Remap residual early-out transmittance (`trans <= 0.08`) to exact `0.0` so opaque wall hits
         // that terminate the BVH loop early NEVER leak 5-8% phantom sky through solid walls!
         // Preserves `trans_sky == 1.0` on miss (exact White Furnace) and `trans_sky <= trans` everywhere.
-        let trans_sky = clamp((trans - 0.08) * (1.0 / 0.92), 0.0, 1.0);
+        // Unvisited nodes may still block the sky. Preserve accumulated surface
+        // radiance, but reject unverified transmission in both RGB and the SH sky term.
+        let trans_sky = select(clamp((trans - 0.08) * (1.0 / 0.92), 0.0, 1.0), 0.0, incomplete);
         let sky_rad = eval_wrc_sky_radiance(ray_d);
         let final_rad = max(rad_hit + trans_sky * sky_rad, vec3<f32>(0.0));
         wg_ray_rad[lid.y][lid.x] = vec4<f32>(final_rad, trans_sky);

@@ -166,7 +166,7 @@ use std::path::PathBuf;
     #[test]
     fn phase_d_dual_track_showcase_mpm_smoke_and_gaussian_cloud_comparison() {
         use engine_command::command::RenderSettingsPatch;
-        use engine_render_config::render_settings::{DebugView, VolSplatBlendMode};
+        use engine_render_config::render_settings::DebugView;
 
         let gpu = match GpuContext::new_headless() {
             Ok(g) => g,
@@ -206,18 +206,16 @@ use std::path::PathBuf;
         assert_eq!(stats.nan_count, 0, "Dual-track MPM Smoke simulation must have 0 NaNs");
         assert!(stats.avg_speed > 0.05, "Wind + buoyancy must drive live MPM Smoke");
 
-        // 2. Render across presets, blend modes, and diagnostic views cleanly
+        // 2. Render across presets and diagnostic views cleanly (all deterministic sorted alpha)
         let configs = [
-            ("painterly_oil", VolSplatBlendMode::SortedAlpha, DebugView::Final),
-            ("stylized_pbr_pixel", VolSplatBlendMode::Stochastic4Spp, DebugView::Final),
-            ("stylized_pbr_pixel", VolSplatBlendMode::Stochastic1Spp, DebugView::Final),
-            ("painterly_impasto", VolSplatBlendMode::SortedAlpha, DebugView::Final),
-            ("painterly_oil", VolSplatBlendMode::SortedAlpha, DebugView::VolumeShadows),
-            ("painterly_oil", VolSplatBlendMode::SortedAlpha, DebugView::VolSplatTransmittance),
+            ("painterly_oil", DebugView::Final),
+            ("stylized_pbr_pixel", DebugView::Final),
+            ("painterly_impasto", DebugView::Final),
+            ("painterly_oil", DebugView::VolumeShadows),
+            ("painterly_oil", DebugView::VolSplatTransmittance),
         ];
-        for (preset, blend, dv) in configs {
-            let mut vcfg = host.state.settings.volume.clone();
-            vcfg.vol_splat_blend_mode = blend;
+        for (preset, dv) in configs {
+            let vcfg = host.state.settings.volume.clone();
             host.execute_command(
                 &gpu.device,
                 &gpu.queue,

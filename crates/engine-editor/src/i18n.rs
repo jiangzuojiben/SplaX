@@ -25,7 +25,7 @@ use engine_render_config::render_settings::{
     BloomFftSize, BloomSpace, ChromaticAberrationMode, CustomLutDomain, DebugQuadPreset, DebugView,
     DebugViewCategory, DitherMode, DofMode, DofStage, EdgeSupersampleMode, ExposureMode, GiTier,
     GlyphCharsetMode, GlyphColorMode, PainterlyMedium, PainterlyReliefLightMode, ShadowFilterMode,
-    SortMode, StylizationPipelineMode, TonemapperKind, UpscalerMode, VolSplatBlendMode,
+    SortMode, StylizationPipelineMode, TonemapperKind, UpscalerMode,
     WorkingColorSpace,
 };
 use std::collections::HashMap;
@@ -563,19 +563,22 @@ pub fn dof_stage_label(s: DofStage) -> &'static str {
     }
 }
 
-pub fn vol_splat_blend_label(m: VolSplatBlendMode) -> &'static str {
+pub fn alpha_mode_label(m: engine_splat::AlphaMode) -> &'static str {
     match m {
-        VolSplatBlendMode::Auto => {
-            t("enum.vol_splat_blend.auto_pixel_4spp_painterly_sorted") /* Auto (Pixel=4SPP, Painterly=Sorted) */
+        engine_splat::AlphaMode::Auto => {
+            t("inspector.pixel_material.alpha_mode_auto") /* Auto (Translucent) */
         }
-        VolSplatBlendMode::SortedAlpha => {
-            t("enum.vol_splat_blend.sorted_alpha_vol3dgs") /* Sorted Alpha (Vol3DGS) */
+        engine_splat::AlphaMode::Opaque => {
+            t("inspector.pixel_material.alpha_mode_opaque") /* Opaque */
         }
-        VolSplatBlendMode::Stochastic1Spp => {
-            t("enum.vol_splat_blend.stochastic_1_spp_retro_blue") /* Stochastic 1-SPP (Retro Blue-Noise) */
+        engine_splat::AlphaMode::Mask => {
+            t("inspector.pixel_material.alpha_mode_mask") /* Alpha Mask */
         }
-        VolSplatBlendMode::Stochastic4Spp => {
-            t("enum.vol_splat_blend.stochastic_4_spp_2x2_zero") /* Stochastic 4-SPP (2x2 Zero-Pop) */
+        engine_splat::AlphaMode::BayerDither => {
+            t("inspector.pixel_material.alpha_mode_bayer_dither") /* Bayer 4x4 Alpha Dither */
+        }
+        engine_splat::AlphaMode::Translucent => {
+            t("inspector.pixel_material.alpha_mode_translucent") /* Translucent Blend */
         }
     }
 }

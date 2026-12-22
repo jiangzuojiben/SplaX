@@ -4,7 +4,7 @@
 use crate::codecs::mesh_to_splats::{
     AlphaMode, ExportedMeshBuffers, MeshPrimitive, MrMaterialSlotResolver, TextureBinding,
     TextureImage, TextureWrap, UvTransform, bake_mesh_primitives_with_materials, linear_to_srgb_u8,
-    splats_to_export_mesh, srgb_u8_to_linear,
+    spec_gloss_to_mr, splats_to_export_mesh, srgb_u8_to_linear,
 };
 use crate::codecs::spz_codec::{decode_spz, encode_spz};
 use crate::codecs::{
@@ -293,7 +293,7 @@ fn decode_gltf_document(
             // 3. TRIANGLES (4), TRIANGLE_STRIP (5), TRIANGLE_FAN (6), LINES (1/2/3), POINTS (0)
             let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
             if matches!(mode, 1 | 2 | 3 | 4 | 5 | 6) {
-                if let Some(mp) = decode_gltf_triangle_primitive(
+                if let Some(mut mp) = decode_gltf_triangle_primitive(
                     prim,
                     mode,
                     &buffers,
@@ -304,6 +304,16 @@ fn decode_gltf_document(
                     &mut mat_table,
                     world_m,
                 )? {
+                    if mp.alpha_mode == AlphaMode::Blend {
+                        if let Some(cutoff) = opts.blend_cutoff.filter(|v| (0.01..=0.99).contains(v)) {
+                            // Skip uniformly rejected layers before distributing the sample budget.
+                            if mp.colors.is_empty() && mp.base_color[3] < cutoff {
+                                continue;
+                            }
+                            mp.alpha_mode = AlphaMode::Mask;
+                            mp.alpha_cutoff = cutoff;
+                        }
+                    }
                     mesh_primitives.push(mp);
                 }
             } else if mode == 0 {
@@ -507,6 +517,20 @@ struct LoadedGltfTexture {
     wrap_t: TextureWrap,
 }
 
+fn spec_gloss_factors(sg: &Value) -> ([f32; 3], f32) {
+    let specular = sg
+        .get("specularFactor")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() >= 3)
+        .map(|a| std::array::from_fn(|i| (a[i].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0)))
+        .unwrap_or([1.0; 3]);
+    let glossiness = sg
+        .get("glossinessFactor")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0) as f32;
+    (specular, glossiness.clamp(0.0, 1.0))
+}
+
 struct GltfMaterialTable {
     materials: Vec<MaterialGpu>,
     /// glTF material index -> (base_slot, optional_emissive_slot)
@@ -614,33 +638,8 @@ impl GltfMaterialTable {
                 .unwrap_or(if has_mr_tex { 1.0 } else { 0.72 });
             (m, r, 0.5f32)
         } else if let Some(sg) = sg_ext {
-            let has_sg_tex = sg.get("specularGlossinessTexture").is_some();
-            let gloss = sg
-                .get("glossinessFactor")
-                .and_then(|v| v.as_f64())
-                .map(|v| (v as f32).clamp(0.0, 1.0))
-                .unwrap_or(1.0);
-            let max_spec = sg
-                .get("specularFactor")
-                .and_then(|v| v.as_array())
-                .filter(|a| a.len() >= 3)
-                .map(|a| {
-                    let r = a[0].as_f64().unwrap_or(1.0) as f32;
-                    let g = a[1].as_f64().unwrap_or(1.0) as f32;
-                    let b = a[2].as_f64().unwrap_or(1.0) as f32;
-                    r.max(g).max(b).clamp(0.0, 1.0)
-                })
-                .unwrap_or(1.0);
-            let m = if has_sg_tex || max_spec <= 0.20 {
-                0.0
-            } else {
-                ((max_spec - 0.04) / 0.96).clamp(0.0, 1.0)
-            };
-            let r = if has_sg_tex {
-                0.55
-            } else {
-                (1.0 - gloss).clamp(0.04, 1.0)
-            };
+            let (specular, glossiness) = spec_gloss_factors(sg);
+            let (m, r) = spec_gloss_to_mr(specular, glossiness, [1.0; 4]);
             (m, r, 0.5f32)
         } else {
             (0.0f32, 0.72f32, 0.5f32)
@@ -1785,18 +1784,7 @@ fn decode_gltf_triangle_primitive(
                 if let Some(sg_tex) = sg.get("specularGlossinessTexture") {
                     specular_glossiness_texture = parse_texture_binding(sg_tex, textures);
                 }
-                if let Some(sf) = sg.get("specularFactor").and_then(|v| v.as_array()) {
-                    if sf.len() >= 3 {
-                        specular_factor = [
-                            (sf[0].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
-                            (sf[1].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
-                            (sf[2].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
-                        ];
-                    }
-                }
-                if let Some(gf) = sg.get("glossinessFactor").and_then(|v| v.as_f64()) {
-                    glossiness_factor = (gf as f32).clamp(0.0, 1.0);
-                }
+                (specular_factor, glossiness_factor) = spec_gloss_factors(sg);
             }
             if let Some(exts) = mat.get("extensions") {
                 if let Some(cc) = exts.get("KHR_materials_clearcoat") {
@@ -1865,6 +1853,13 @@ fn decode_gltf_triangle_primitive(
             );
             material_slot = slot;
             emissive_material_slot = em_slot;
+            // One mapped primitive enables the PBR sideband for the whole mesh.
+            // Unmapped materials must still use their resolved slot values there.
+            if metallic_roughness_texture.is_none() && specular_glossiness_texture.is_none() {
+                let params = mat_table.materials[slot as usize].pbr_params;
+                metallic_factor = params[0];
+                roughness_factor = params[1];
+            }
         }
     }
 

@@ -4,7 +4,6 @@
 //   - Trig-free inner loop: uses exact slice-plane projection identity sin(theta - n_angle) = dot(H, t_n)
 //   - Zero blue-noise / zero temporal jitter -> 100% deterministic (Endesga-32 / Painterly MAE < 0.1)
 //   - Works identically in Perspective and Orthographic projections
-//   - Stability guard on `stochastic_alpha` edges (`(light_u.gi_flags.w & 4u) != 0u`)
 //   - Dual MRT outputs:
 //       @location(0) ao_bent  (Rgba16Float: .xyz = World BentNormal, .w = ContactAO)
 //       @location(1) ssil_rad (Rgba16Float: .rgb = Near-field SSIL bounce radiance, .w = near-field coverage)
@@ -26,7 +25,7 @@ struct LightingUniform {
     shadow_tint_voxel: vec4<f32>,
     ao_gi_params: vec4<f32>, // x = ao_radius, y = ao_intensity, z = ao_min_floor, w = gi_bounce_sat
     gi_weights: vec4<f32>,   // x = surfel_gi, y = env_hdri, z = ssr, w = sky_intensity
-    gi_flags: vec4<u32>,     // x = ao_enabled, y = gi_tier, z = local_count, w = bit1:rt_glossy | bit2:stochastic_alpha | bit3:ssil_active
+    gi_flags: vec4<u32>,     // x = ao_enabled, y = gi_tier, z = local_count, w = bit1:rt_glossy | bit3:ssil_active
     cluster_dims: vec4<u32>,
     surfel_bounds: vec4<f32>,
     sky_sh: array<vec4<f32>, 7>,
@@ -153,7 +152,6 @@ fn fs_main(in: VsOut) -> SsilvbOut {
     }
 
     let is_ortho = cam.params.x > 0.5;
-    let stochastic_on = (light_u.gi_flags.w & 4u) != 0u;
 
     // Precompute linear UV -> view-space projection scale constants once per pixel
     let vw = cam.viewport_focal.x;
@@ -188,22 +186,7 @@ fn fs_main(in: VsOut) -> SsilvbOut {
 
     let max_hiz_mip = max(i32(textureNumLevels(hiz_depth)) - 1, 0);
 
-    // Stochastic-alpha stability guard: damp AO/SSIL on translucent fringes with Hi-Z depth chatter
-    // so Endesga-32 / Painterly quantization strictly holds final_temporal_mae_255 < 0.1.
-    var stability_weight = smoothstep(0.12, 0.92, alb_a.a);
-    if (stochastic_on && max_hiz_mip >= 1) {
-        let m1_dims = max(dims >> vec2<u32>(1u, 1u), vec2<i32>(1));
-        let m1_px = clamp(px >> vec2<u32>(1u, 1u), vec2<i32>(0), m1_dims - vec2<i32>(1));
-        let h1 = textureLoad(hiz_depth, m1_px, 1).rg;
-        if (h1.y < 50000.0) {
-            let spread = max(h1.y - h1.x, 0.0);
-            let thresh = max(depth * 0.08, px_world * 4.0);
-            let fg_gap = max(h1.y - depth, 0.0);
-            if (spread > thresh && fg_gap > thresh * 0.5) {
-                stability_weight = stability_weight * (1.0 - smoothstep(thresh, thresh * 2.5, fg_gap));
-            }
-        }
-    }
+    let stability_weight = smoothstep(0.12, 0.92, alb_a.a);
     if (stability_weight <= 1e-3) {
         return out;
     }
@@ -248,9 +231,7 @@ fn fs_main(in: VsOut) -> SsilvbOut {
     var total_bent_v = vec3<f32>(0.0);
     var total_w = 0.0;
 
-    let min_mip = select(0, min(1, max_hiz_mip), stochastic_on);
     let px_center = vec2<f32>(px) + vec2<f32>(0.5);
-    let stoch_spread_thresh = max(depth * 0.12, 0.25);
 
     for (var s = 0; s < 3; s = s + 1) {
         let dir_2d = slice_dirs[s];
@@ -293,7 +274,7 @@ fn fs_main(in: VsOut) -> SsilvbOut {
                 }
 
                 // Fast power-of-2 Hi-Z mip selection without log2/textureDimensions in the inner loop
-                var mip = min_mip;
+                var mip = 0;
                 if (r_px >= 24.0) {
                     mip = min(3, max_hiz_mip);
                 } else if (r_px >= 12.0) {
@@ -301,7 +282,6 @@ fn fs_main(in: VsOut) -> SsilvbOut {
                 } else if (r_px >= 6.0) {
                     mip = min(1, max_hiz_mip);
                 }
-                mip = max(mip, min_mip);
 
                 let mip_u = u32(mip);
                 let mip_dims = max(dims >> vec2<u32>(mip_u, mip_u), vec2<i32>(1));
@@ -312,9 +292,7 @@ fn fs_main(in: VsOut) -> SsilvbOut {
                 var sample_d = hiz.x;
                 if (mip >= 1 && hiz.y < 50000.0) {
                     let hiz_span = max(hiz.y - hiz.x, 0.0);
-                    if (stochastic_on && hiz_span > stoch_spread_thresh) {
-                        sample_d = hiz.y;
-                    } else if (hiz_span <= thick * 1.5) {
+                    if (hiz_span <= thick * 1.5) {
                         // On continuous sloped/grazing surfaces, average min/max depth matches
                         // the Hi-Z cell center `(mpx + 0.5)` with zero mip-staircase self-occlusion!
                         sample_d = 0.5 * (hiz.x + hiz.y);
@@ -413,16 +391,13 @@ fn fs_main(in: VsOut) -> SsilvbOut {
                                 // jumped over between radial steps without hurting concave corners.
                                 var unoccluded = true;
                                 if (st >= 1 && r_px >= 6.0) {
-                                    let mid_mip = max(min_mip, mip - 1);
+                                    let mid_mip = max(0, mip - 1);
                                     let mid_u = u32(mid_mip);
                                     let mid_dims = max(dims >> vec2<u32>(mid_u, mid_u), vec2<i32>(1));
                                     let mid_uv = 0.5 * (px_uv + sample_uv);
                                     let mpx_mid = clamp(vec2<i32>(floor(mid_uv * vec2<f32>(mid_dims))), vec2<i32>(0), mid_dims - vec2<i32>(1));
                                     let mh = textureLoad(hiz_depth, mpx_mid, mid_mip).rg;
-                                    var md = mh.x;
-                                    if (stochastic_on && mid_mip >= 1 && mh.y < 50000.0 && (mh.y - mh.x) > stoch_spread_thresh) {
-                                        md = mh.y;
-                                    }
+                                    let md = mh.x;
                                     let ray_d = 0.5 * (depth + sample_d);
                                     if (md > 1e-5 && md < ray_d - max(plane_bias * 2.0, 0.04)) {
                                         unoccluded = false;

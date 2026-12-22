@@ -245,7 +245,7 @@ fn test_splat_touches_edge(idx: u32, earlyz_n: u32, total_vis: u32) -> u32 {
 
     let p = flt_projected[splat_idx];
     let rad = p.center_depth_radius.w;
-    if (rad <= 0.0) {
+    if (rad <= 0.0 || (p.entity_meta.w & (0x00080000u | 0x80000000u)) != 0u) {
         return 0u;
     }
 

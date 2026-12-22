@@ -21,8 +21,22 @@ const INSTANCE_FLAG_VOLUMETRIC_MEDIA: u32 = 32u;
 const INSTANCE_FLAG_NO_SHADOW: u32 = 128u;
 const INSTANCE_FLAG_OCT12_NORMALS: u32 = 256u;
 const INSTANCE_FLAG_NO_GI: u32 = 2048u;
+const INSTANCE_FLAG_ALPHA_OVERRIDE_SHIFT: u32 = 12u;
+const INSTANCE_ALPHA_OVERRIDE_DEFAULT: u32 = 0u;
+const INSTANCE_ALPHA_OVERRIDE_BAYER_DITHER: u32 = 1u;
+const INSTANCE_ALPHA_OVERRIDE_TRANSLUCENT: u32 = 2u;
+const INSTANCE_ALPHA_OVERRIDE_OPAQUE: u32 = 3u;
+
+const ALPHA_MODE_AUTO: u32 = 0u;
+const ALPHA_MODE_OPAQUE: u32 = 1u;
+const ALPHA_MODE_MASK: u32 = 2u;
+const ALPHA_MODE_BAYER_DITHER: u32 = 3u;
+const ALPHA_MODE_TRANSLUCENT: u32 = 4u;
+
+const PROJ_FLAG_BAYER_ALPHA: u32 = 1u << 15u;
 const PROJ_FLAG_VOLUMETRIC_MEDIA: u32 = 1u << 19u;
 const PROJ_FLAG_TINT_OVERRIDDEN: u32 = 1u << 20u;
+const PROJ_FLAG_TRANSLUCENT_BLEND: u32 = 1u << 31u;
 
 struct MaterialGpu {
     base_color_opacity: vec4<f32>, // xyz = linear base_color, w = opacity
@@ -74,6 +88,79 @@ fn unpack_material_shading_model(mat: MaterialGpu) -> u32 {
 
 fn unpack_material_palette_mode(mat: MaterialGpu) -> u32 {
     return (mat.packed_ext.x >> 28u) & 0x3u;
+}
+
+fn unpack_material_alpha_mode(mat: MaterialGpu) -> u32 {
+    let ext_flags = (mat.packed_ext.z >> 16u) & 0xFFFFu;
+    return (ext_flags >> 1u) & 0x7u;
+}
+
+fn unpack_material_alpha_cutoff(mat: MaterialGpu) -> f32 {
+    let ext_flags = (mat.packed_ext.z >> 16u) & 0xFFFFu;
+    return f32((ext_flags >> 4u) & 0xFFu) * (1.0 / 255.0);
+}
+
+fn resolve_splat_alpha_mode(
+    inst_flags: u32,
+    mat: MaterialGpu,
+    raw_opacity: f32,
+    pixel_override: u32
+) -> u32 {
+    let inst_ov = (inst_flags >> INSTANCE_FLAG_ALPHA_OVERRIDE_SHIFT) & 0x3u;
+    if (inst_ov == INSTANCE_ALPHA_OVERRIDE_BAYER_DITHER) {
+        return ALPHA_MODE_BAYER_DITHER;
+    }
+    if (inst_ov == INSTANCE_ALPHA_OVERRIDE_TRANSLUCENT) {
+        return ALPHA_MODE_TRANSLUCENT;
+    }
+    if (inst_ov == INSTANCE_ALPHA_OVERRIDE_OPAQUE) {
+        return ALPHA_MODE_OPAQUE;
+    }
+    let mat_mode = unpack_material_alpha_mode(mat);
+    if (mat_mode != ALPHA_MODE_AUTO) {
+        return mat_mode;
+    }
+    if (pixel_override != 0u) {
+        return ALPHA_MODE_BAYER_DITHER;
+    }
+    if (raw_opacity < 0.90) {
+        return ALPHA_MODE_TRANSLUCENT;
+    }
+    return ALPHA_MODE_OPAQUE;
+}
+
+// IEEE RGB9E5 shared-exponent HDR packing (9-bit mantissa/channel, 5-bit exponent, range [0, 65408]).
+// Used to store pre-shaded specular HDR radiance inside `ProjectedSplat.entity_meta.z` with zero extra buffers.
+fn pbr_pack_rgb9e5(rgb_in: vec3<f32>) -> u32 {
+    let rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(65408.0));
+    let max_c = max(max(rgb.r, rgb.g), rgb.b);
+    if (max_c <= 1e-7) {
+        return 0u;
+    }
+    let exp_raw = i32(floor(log2(max_c))) + 16;
+    var exp_s = clamp(exp_raw, 0, 31);
+    let denom = exp2(f32(exp_s - 24));
+    let max_m = floor(max_c / denom + 0.5);
+    if (max_m >= 512.0 && exp_s < 31) {
+        exp_s = exp_s + 1;
+    }
+    let scale = 1.0 / exp2(f32(exp_s - 24));
+    let r9 = min(u32(floor(rgb.r * scale + 0.5)), 511u);
+    let g9 = min(u32(floor(rgb.g * scale + 0.5)), 511u);
+    let b9 = min(u32(floor(rgb.b * scale + 0.5)), 511u);
+    return r9 | (g9 << 9u) | (b9 << 18u) | (u32(exp_s) << 27u);
+}
+
+fn pbr_unpack_rgb9e5(bits: u32) -> vec3<f32> {
+    if (bits == 0u) {
+        return vec3<f32>(0.0);
+    }
+    let exp_s = i32((bits >> 27u) & 31u);
+    let scale = exp2(f32(exp_s - 24));
+    let r = f32(bits & 511u) * scale;
+    let g = f32((bits >> 9u) & 511u) * scale;
+    let b = f32((bits >> 18u) & 511u) * scale;
+    return vec3<f32>(r, g, b);
 }
 
 fn unpack_material_clear_coat(mat: MaterialGpu) -> vec2<f32> {

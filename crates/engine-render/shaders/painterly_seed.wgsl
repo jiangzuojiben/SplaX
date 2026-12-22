@@ -144,7 +144,7 @@ fn eval_candidate(tid: u32) -> SeedCandidate {
 
     let p = projected[splat_idx];
     let radius = p.center_depth_radius.w;
-    if (radius <= 0.0 || p.conic_opacity.w < 0.12) {
+    if (radius <= 0.0 || p.conic_opacity.w < 0.12 || (p.entity_meta.w & (0x00080000u | 0x80000000u)) != 0u) {
         return out;
     }
 

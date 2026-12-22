@@ -318,15 +318,16 @@ pub fn cpu_counting_sort_back_to_front(
     let near = camera.near;
     let far = camera.far;
 
+    let is_ortho = u.params[0] > 0.5;
     let mut keys_op: Vec<(u32, u32)> = Vec::with_capacity(splats.len());
-    let mut keys_vol: Vec<(u32, u32)> = Vec::new();
+    let mut keys_trans: Vec<(u32, u32)> = Vec::new();
 
     for (idx, s) in splats.iter().enumerate() {
-        if s.pos_density[3] <= 0.001 {
-            continue;
-        }
         let mut world_p = Vec4::new(s.pos_density[0], s.pos_density[1], s.pos_density[2], 1.0);
         let mut is_vol = s.is_volumetric_media();
+        let mut inst_flags = 0u32;
+        let mut mat_id = 0u32;
+        let mut opacity = s.pos_density[3];
         if let Some(&inst_idx) = splat_instance_ids.get(idx) {
             if inst_idx == u32::MAX {
                 continue;
@@ -335,27 +336,88 @@ pub fn cpu_counting_sort_back_to_front(
                 if !inst.is_active() {
                     continue;
                 }
+                inst_flags = inst.entity_id_flags[2];
+                mat_id = inst.material_id();
+                if (inst_flags & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT) != 0 {
+                    let meta_bits = s.cov1_kind[3].to_bits();
+                    let local_slot =
+                        ((meta_bits >> 19) & 0x1F) | (((meta_bits >> 26) & 0x3F) << 5);
+                    mat_id = mat_id.wrapping_add(local_slot);
+                }
                 if inst.is_volumetric_media() {
                     is_vol = true;
-                } else if let Some(mat) = materials.get(inst.material_id() as usize) {
-                    if mat.is_volumetric_media() {
-                        is_vol = true;
-                    }
                 }
                 if !inst.is_world_space_live() {
                     let m = Mat4::from_cols_array_2d(&inst.model);
                     world_p = m * world_p;
                 }
+                if (inst_flags & engine_splat::types::INSTANCE_FLAG_MAT_OVERRIDE) != 0 {
+                    opacity = (opacity * inst.tint_material[3]).clamp(0.0, 1.0);
+                }
             }
         }
+        let mat = materials.get(mat_id as usize);
+        if let Some(m) = mat {
+            if m.is_volumetric_media() {
+                is_vol = true;
+            }
+            let override_meta = ((m.packed_ext[2] >> 16) & engine_splat::types::MAT_EXT_OVERRIDE_META) != 0;
+            if (inst_flags & engine_splat::types::INSTANCE_FLAG_MAT_OVERRIDE) == 0 && override_meta {
+                opacity = m.base_color_opacity[3].clamp(0.0, 1.0);
+            }
+        }
+        if opacity <= 0.001 {
+            continue;
+        }
+        let is_unified_translucent = if is_vol {
+            true
+        } else {
+            let inst_ov = ((inst_flags & engine_splat::types::INSTANCE_FLAG_ALPHA_OVERRIDE_MASK)
+                >> engine_splat::types::INSTANCE_FLAG_ALPHA_OVERRIDE_SHIFT) as u8;
+            let resolved_mode = match inst_ov {
+                engine_splat::types::INSTANCE_ALPHA_OVERRIDE_BAYER_DITHER => {
+                    engine_splat::types::ALPHA_MODE_BAYER_DITHER
+                }
+                engine_splat::types::INSTANCE_ALPHA_OVERRIDE_TRANSLUCENT => {
+                    engine_splat::types::ALPHA_MODE_TRANSLUCENT
+                }
+                engine_splat::types::INSTANCE_ALPHA_OVERRIDE_OPAQUE => {
+                    engine_splat::types::ALPHA_MODE_OPAQUE
+                }
+                _ => {
+                    let mat_mode = mat.map_or(engine_splat::types::ALPHA_MODE_AUTO, |m| m.alpha_mode());
+                    if mat_mode != engine_splat::types::ALPHA_MODE_AUTO {
+                        mat_mode
+                    } else {
+                        let pixel_ov = mat.is_some_and(|m| {
+                            ((m.packed_ext[0] >> 30) & engine_splat::types::MAT_FLAG_PIXEL_OVERRIDE) != 0
+                        });
+                        if pixel_ov {
+                            engine_splat::types::ALPHA_MODE_BAYER_DITHER
+                        } else if opacity < 0.90 {
+                            engine_splat::types::ALPHA_MODE_TRANSLUCENT
+                        } else {
+                            engine_splat::types::ALPHA_MODE_OPAQUE
+                        }
+                    }
+                }
+            };
+            resolved_mode == engine_splat::types::ALPHA_MODE_TRANSLUCENT
+        };
+
         let p = view * world_p;
         let depth = -p.z;
         if !(depth > near && depth < far) {
             continue;
         }
-        let key = encode_back_to_front_depth_key_31(depth);
-        if is_vol {
-            keys_vol.push((key, idx as u32));
+        let metric = if is_ortho {
+            depth
+        } else {
+            p.truncate().length()
+        };
+        let key = encode_back_to_front_depth_key_31(metric);
+        if is_unified_translucent {
+            keys_trans.push((key, idx as u32));
         } else {
             keys_op.push((key, idx as u32));
         }
@@ -363,16 +425,16 @@ pub fn cpu_counting_sort_back_to_front(
 
     let mut scratch: Vec<(u32, u32)> = Vec::new();
     radix_sort_31bit_pairs(&mut keys_op, &mut scratch);
-    radix_sort_31bit_pairs(&mut keys_vol, &mut scratch);
+    radix_sort_31bit_pairs(&mut keys_trans, &mut scratch);
 
     let op_count = keys_op.len();
-    let vol_count = keys_vol.len();
+    let trans_count = keys_trans.len();
     out_indices.clear();
-    out_indices.reserve(op_count + vol_count);
+    out_indices.reserve(op_count + trans_count);
     out_indices.extend(keys_op.iter().map(|&(_, idx)| idx));
-    out_indices.extend(keys_vol.iter().map(|&(_, idx)| idx));
+    out_indices.extend(keys_trans.iter().map(|&(_, idx)| idx));
 
-    (op_count as u32, vol_count as u32)
+    (op_count as u32, trans_count as u32)
 }
 
 /// Full-GPU 4-pass 8-bit LSD Radix Sort (32-bit exact float depth keys + partition bit, 256 buckets, 100% stable).

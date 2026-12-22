@@ -3499,7 +3499,7 @@ impl EngineHost {
                         new_inst.entity_id_flags[2] |=
                             cur.entity_id_flags[2] & PLAY_SYNC_PRESERVED_INSTANCE_FLAGS;
                     }
-                    let is_vol = self
+                    let (is_vol, alpha_override) = self
                         .state
                         .world
                         .hecs_entity(eid)
@@ -3509,10 +3509,17 @@ impl EngineHost {
                                 .ecs
                                 .get::<&PixelMaterialComp>(e)
                                 .ok()
-                                .map(|m| m.shading_model == engine_splat::ShadingModel::VolumetricMedia)
+                                .map(|m| {
+                                    (
+                                        m.shading_model == engine_splat::ShadingModel::VolumetricMedia,
+                                        m.alpha_mode.to_instance_alpha_override(),
+                                    )
+                                })
                         })
-                        .unwrap_or(false);
-                    new_inst = new_inst.with_volumetric_media(is_vol);
+                        .unwrap_or((false, engine_splat::types::INSTANCE_ALPHA_OVERRIDE_DEFAULT));
+                    new_inst = new_inst
+                        .with_volumetric_media(is_vol)
+                        .with_alpha_override(alpha_override);
                     let changed = self
                         .pool
                         .instances_cpu

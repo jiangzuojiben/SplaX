@@ -77,6 +77,7 @@ const PROJ_FLAG_WORLD_LIVE: u32 = 1u << 23u;
 
 var<workgroup> wg_cnt_earlyz: atomic<u32>;
 var<workgroup> wg_cnt_translucent: atomic<u32>;
+var<workgroup> wg_cnt_vol: atomic<u32>;
 
 fn c32_srgb_to_linear(s: f32) -> f32 {
     if (s <= 0.04045) {
@@ -101,9 +102,11 @@ fn c32_unpack_oct10_normal(bits: u32) -> vec3<f32> {
     return select(vec3<f32>(0.0, 1.0, 0.0), normalize(n), dot(n, n) > 1e-6);
 }
 
-fn c32_encode_depth_key(depth: f32) -> u32 {
-    let depth_bits = bitcast<u32>(max(depth, 1e-6));
-    return min((~depth_bits) & 0x7FFFFFFFu, 0x7FFFFFFDu);
+fn c32_encode_radial_key(view_pos: vec3<f32>, is_ortho: bool, is_unified_translucent: bool) -> u32 {
+    let metric = select(length(view_pos), -view_pos.z, is_ortho);
+    let dist_bits = bitcast<u32>(max(metric, 1e-6));
+    let inv_31 = min((~dist_bits) & 0x7FFFFFFFu, 0x7FFFFFFDu);
+    return select(inv_31, 0x80000000u | inv_31, is_unified_translucent);
 }
 
 fn project_one_compact32(idx: u32) -> u32 {
@@ -231,7 +234,11 @@ fn project_one_compact32(idx: u32) -> u32 {
     }
 
     let raw_opacity = opacity;
-    let bayer_alpha = style.splat_params.w > 0.5 || pixel_override != 0u;
+    let alpha_mode = resolve_splat_alpha_mode(inst_flags, mat, raw_opacity, pixel_override);
+    let bayer_alpha = alpha_mode == ALPHA_MODE_BAYER_DITHER;
+    let is_surface_translucent = alpha_mode == ALPHA_MODE_TRANSLUCENT;
+    let is_mask_mode = alpha_mode == ALPHA_MODE_MASK;
+    let mask_cutoff = select(0.14, clamp(unpack_material_alpha_cutoff(mat), 0.01, 0.99), is_mask_mode);
     let lowpass_var = select(0.3, 0.08333333, eff_footprint == 0u);
     let a = a0 + lowpass_var;
     let c = c0 + lowpass_var;
@@ -243,7 +250,8 @@ fn project_one_compact32(idx: u32) -> u32 {
     if (!bayer_alpha) {
         let mip_comp = sqrt(clamp(det_raw / max(det, 1e-6), 0.05, 1.0));
         opacity = opacity * mip_comp;
-        if (opacity < 0.14) {
+        let op_cull = select(mask_cutoff, 0.004, is_surface_translucent);
+        if (opacity < op_cull) {
             projected[idx].center_depth_radius = vec4<f32>(0.0);
             return 0u;
         }
@@ -260,7 +268,11 @@ fn project_one_compact32(idx: u32) -> u32 {
     if (eff_footprint > 0u) {
         radius_px = clamp(ceil(1.22 * max(1.85 * sqrt(lambda1), 0.5)), 1.0, 96.0);
     } else {
-        let alpha_min = select(0.135, 0.030, bayer_alpha);
+        let alpha_min = select(
+            select(select(0.135, mask_cutoff * 0.95, is_mask_mode), 0.030, bayer_alpha),
+            0.004,
+            is_surface_translucent
+        );
         let sigma_cut = clamp(sqrt(2.0 * log(max(opacity / alpha_min, 1.0))), 0.65, 3.0);
         radius_px = clamp(ceil(sigma_cut * sqrt(lambda1)), 1.0, 96.0);
     }
@@ -300,7 +312,8 @@ fn project_one_compact32(idx: u32) -> u32 {
 
     let outline_group_u = select(0u, mat.packed_ext.z & 0xFFFFu, override_meta);
     let footprint_u = eff_footprint;
-    let packed_raster_meta = (outline_group_u & 0x7FFFu) | (footprint_u << 16u);
+    let mask_q6 = select(0u, clamp(u32(round(mask_cutoff * 63.0)), 1u, 63u), is_mask_mode);
+    let packed_raster_meta = (outline_group_u & 0x7FFFu) | (footprint_u << 16u) | (mask_q6 << 26u);
 
     let rough_u8 = u32(round(clamp(mat.pbr_params.y, 0.04, 1.0) * 255.0)) & 0xFFu;
     let metal_u8 = u32(round(clamp(mat.pbr_params.x, 0.0, 1.0) * 255.0)) & 0xFFu;
@@ -309,11 +322,15 @@ fn project_one_compact32(idx: u32) -> u32 {
     let pbr_packed = rough_u8 | (metal_u8 << 8u) | (ao_u8 << 16u) | (shading_model << 24u);
     let tint_flag = select(0u, PROJ_FLAG_TINT_OVERRIDDEN, ((inst_flags & 4u) != 0u) || mat_tint_override);
     let world_live_flag = select(0u, PROJ_FLAG_WORLD_LIVE, is_world_live);
+    let bayer_flag = select(0u, PROJ_FLAG_BAYER_ALPHA, bayer_alpha);
+    let trans_flag = select(0u, PROJ_FLAG_TRANSLUCENT_BLEND, is_surface_translucent);
     let outline_flags = (outline_group_u & 0x7FFFu)
+        | bayer_flag
         | (palette_mode << 16u)
         | (pixel_override << 18u)
         | tint_flag
-        | world_live_flag;
+        | world_live_flag
+        | trans_flag;
     let crisp_nrm_bit = select(0u, 0x40000000u, (inst_flags & 64u) != 0u);
 
     projected[idx] = ProjectedSplat(
@@ -325,13 +342,18 @@ fn project_one_compact32(idx: u32) -> u32 {
         vec4<u32>((inst_idx + 1u) | crisp_nrm_bit, mat_id, pbr_packed, outline_flags)
     );
 
+    if (is_surface_translucent) {
+        sort_keys[idx] = c32_encode_radial_key(view_pos.xyz, is_ortho, true);
+        sort_vals[idx] = idx;
+        return 3u;
+    }
     let earlyz_enabled = (style.counts_debug.w & 2u) != 0u;
-    if (earlyz_enabled && (bayer_alpha || raw_opacity >= 0.90)) {
+    if (earlyz_enabled) {
         sort_keys[idx] = 0xFFFFFFFEu;
         sort_vals[idx] = idx;
         return 1u;
     }
-    sort_keys[idx] = c32_encode_depth_key(depth);
+    sort_keys[idx] = c32_encode_radial_key(view_pos.xyz, is_ortho, false);
     sort_vals[idx] = idx;
     return 2u;
 }
@@ -345,6 +367,7 @@ fn cs_main(
     if (lid == 0u) {
         atomicStore(&wg_cnt_earlyz, 0u);
         atomicStore(&wg_cnt_translucent, 0u);
+        atomicStore(&wg_cnt_vol, 0u);
     }
     workgroupBarrier();
 
@@ -362,6 +385,8 @@ fn cs_main(
         atomicAdd(&wg_cnt_earlyz, 1u);
     } else if (kind == 2u) {
         atomicAdd(&wg_cnt_translucent, 1u);
+    } else if (kind == 3u) {
+        atomicAdd(&wg_cnt_vol, 1u);
     }
     workgroupBarrier();
 
@@ -373,6 +398,10 @@ fn cs_main(
         let n_tr = atomicLoad(&wg_cnt_translucent);
         if (n_tr > 0u) {
             atomicAdd(&draw_indirect.opaque.instance_count, n_tr);
+        }
+        let n_vol = atomicLoad(&wg_cnt_vol);
+        if (n_vol > 0u) {
+            atomicAdd(&draw_indirect.vol.instance_count, n_vol);
         }
     }
 }

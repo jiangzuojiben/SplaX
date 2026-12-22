@@ -103,15 +103,17 @@ fn unpack_oct12_normal(bits: u32) -> vec3<f32> {
     return select(vec3<f32>(0.0, 1.0, 0.0), normalize(n), dot(n, n) > 1e-6);
 }
 
-fn encode_back_to_front_depth_key(depth: f32, is_vol_media: bool) -> u32 {
-    // Positive finite IEEE-754 f32 has sign bit 0, so bitcast<u32>(depth) is strictly monotonic
-    // with depth at full 31-bit float precision (~1e-7 relative resolution, independent of near/far).
-    // Bitwise NOT reverses order to back-to-front (farther -> smaller key).
-    // Bit 31 partitions Track A sorted [0..opaque_count) from VolumetricMedia [opaque_count..total),
-    // clamping to 0x7FFFFFFDu reserves 0xFFFFFFFEu for Opaque-EarlyZ and 0xFFFFFFFFu for culled!
-    let depth_bits = bitcast<u32>(max(depth, 1e-6));
-    let inv_depth_31 = min((~depth_bits) & 0x7FFFFFFFu, 0x7FFFFFFDu);
-    return select(inv_depth_31, 0x80000000u | inv_depth_31, is_vol_media);
+fn encode_back_to_front_radial_key(view_pos: vec3<f32>, is_ortho: bool, is_unified_translucent: bool) -> u32 {
+    // Perspective: radial Euclidean distance `length(view_pos)` is strictly invariant under pure camera
+    // rotation, eliminating view-rotation popping without stochastic jitter or temporal accumulation.
+    // Orthographic: parallel view depth `-view_pos.z`.
+    // Bit 31 = 0: legacy opaque sorted [0..opaque_count) (only when Early-Z is disabled / CpuCounting).
+    // Bit 31 = 1: unified back-to-front translucent bucket (Surface Translucent + VolumetricMedia together!),
+    // clamping to 0x7FFFFFFDu keeps keys <= 0xFFFFFFFDu (0xFFFFFFFEu = Opaque-EarlyZ, 0xFFFFFFFFu = culled).
+    let metric = select(length(view_pos), -view_pos.z, is_ortho);
+    let dist_bits = bitcast<u32>(max(metric, 1e-6));
+    let inv_dist_31 = min((~dist_bits) & 0x7FFFFFFFu, 0x7FFFFFFDu);
+    return select(inv_dist_31, 0x80000000u | inv_dist_31, is_unified_translucent);
 }
 
 const PROJ_FLAG_HAS_SPLAT_ANIM: u32 = 1u << 22u;
@@ -306,7 +308,15 @@ fn project_one_splat(idx: u32) -> u32 {
     let s2_raw = sqrt(max(1e-6, mid_raw - disc_raw));
 
     let raw_opacity = opacity;
-    let bayer_alpha = style.splat_params.w > 0.5 || pixel_override != 0u;
+    let alpha_mode = select(
+        resolve_splat_alpha_mode(inst_flags, mat, raw_opacity, pixel_override),
+        ALPHA_MODE_TRANSLUCENT,
+        is_vol_media
+    );
+    let bayer_alpha = (!is_vol_media) && (alpha_mode == ALPHA_MODE_BAYER_DITHER);
+    let is_surface_translucent = (!is_vol_media) && (alpha_mode == ALPHA_MODE_TRANSLUCENT);
+    let is_mask_mode = (!is_vol_media) && (alpha_mode == ALPHA_MODE_MASK);
+    let mask_cutoff = select(0.14, clamp(unpack_material_alpha_cutoff(mat), 0.01, 0.99), is_mask_mode);
     // Analytic pixel-cell coverage integral for elongated / sub-pixel SoftGaussians (s2_raw < 0.65 px):
     // preserves true un-bloated width & energy without +0.3 px^2 fattening or diagonal bead breakup!
     let analytic_cell = (!is_vol_media) && (eff_footprint == 0u) && (s2_raw < 0.65);
@@ -318,7 +328,11 @@ fn project_one_splat(idx: u32) -> u32 {
     if (analytic_cell) {
         let peak_cov = min(1.0, 2.5066283 * s2_raw) * min(1.0, 2.5066283 * s1_raw);
         let eff_peak = raw_opacity * peak_cov;
-        let cull_min = select(0.10, 0.025, bayer_alpha);
+        let cull_min = select(
+            select(select(0.10, mask_cutoff * 0.85, is_mask_mode), 0.025, bayer_alpha),
+            0.004,
+            is_surface_translucent
+        );
         if (eff_peak < cull_min) {
             projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
             return 0u;
@@ -333,7 +347,7 @@ fn project_one_splat(idx: u32) -> u32 {
         let inv_s2 = 1.0 / max(1.85 * s2_raw, 1e-3);
         inv_axes = vec4<f32>(eig_v1 * inv_s1, eig_v2 * inv_s2);
 
-        let alpha_min = select(0.10, 0.025, bayer_alpha);
+        let alpha_min = cull_min;
         let sigma_cut = clamp(sqrt(2.0 * log(max(eff_peak / alpha_min, 1.0))), 0.75, 3.0);
         radius_px = clamp(ceil(sigma_cut * s1_raw + 0.71), 1.0, 96.0);
 
@@ -356,8 +370,8 @@ fn project_one_splat(idx: u32) -> u32 {
         if (!is_vol_media && !bayer_alpha) {
             let mip_comp = sqrt(clamp(det_raw / max(det, 1e-6), 0.05, 1.0));
             opacity = opacity * mip_comp;
-            // Exact lossless cull: splat_raster discards all fragments with alpha < 0.14
-            if (opacity < 0.14) {
+            let op_cull = select(mask_cutoff, 0.004, is_surface_translucent);
+            if (opacity < op_cull) {
                 projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
                 return 0u;
             }
@@ -377,8 +391,12 @@ fn project_one_splat(idx: u32) -> u32 {
             // HardDisc / SDF footprint atlas discards outside |u_local| > 1.2 (where u_local = d / max(1.85*sqrt(lambda), 0.5))
             radius_px = clamp(ceil(1.22 * max(1.85 * sqrt(lambda1), 0.5)), 1.0, 96.0);
         } else {
-            // Exact opacity-adaptive Gaussian cutoff matching splat_raster's alpha discard threshold
-            let alpha_min = select(0.135, 0.030, bayer_alpha);
+            // Exact opacity-adaptive Gaussian cutoff matching fragment alpha discard threshold
+            let alpha_min = select(
+                select(select(0.135, mask_cutoff * 0.95, is_mask_mode), 0.030, bayer_alpha),
+                0.004,
+                is_surface_translucent
+            );
             let sigma_cut = clamp(sqrt(2.0 * log(max(opacity / alpha_min, 1.0))), 0.65, 3.0);
             radius_px = clamp(ceil(sigma_cut * sqrt(lambda1)), 1.0, 96.0);
         }
@@ -483,13 +501,17 @@ fn project_one_splat(idx: u32) -> u32 {
             vec4<u32>(inst_idx + 1u, mat_id, 0u, outline_flags)
         );
 
-        // Bit 31 = 1 partitions VolumetricMedia splats after all opaque splats in a single 32-bit Radix Sort!
-        sort_keys[idx] = encode_back_to_front_depth_key(depth, true);
+        // Bit 31 = 1 routes VolumetricMedia & Surface Translucent into ONE unified radial-sorted pass!
+        sort_keys[idx] = encode_back_to_front_radial_key(view_pos.xyz, is_ortho, true);
         sort_vals[idx] = idx;
         return 3u;
     }
 
-    let packed_raster_meta = (outline_group_u & 0x7FFFu) | (footprint_u << 16u) | (seed_row << 24u);
+    let mask_q6 = select(0u, clamp(u32(round(mask_cutoff * 63.0)), 1u, 63u), is_mask_mode);
+    let packed_raster_meta = (outline_group_u & 0x7FFFu)
+        | (footprint_u << 16u)
+        | ((seed_row & 3u) << 24u)
+        | (mask_q6 << 26u);
 
     // Pack PBR attributes into 1 u32 for zero-MaterialGpu-lookup fragment G-Buffer write
     let rough_u8 = u32(round(clamp(mat.pbr_params.y, 0.04, 1.0) * 255.0)) & 0xFFu;
@@ -504,13 +526,17 @@ fn project_one_splat(idx: u32) -> u32 {
     let has_splat_anim = ((style.counts_debug.w & 1u) != 0u) && (anim_mode != 0u) && (anim_mode < 64u);
     let anim_flag = select(0u, PROJ_FLAG_HAS_SPLAT_ANIM, has_splat_anim);
     let world_live_flag = select(0u, PROJ_FLAG_WORLD_LIVE, is_world_live);
+    let bayer_flag = select(0u, PROJ_FLAG_BAYER_ALPHA, bayer_alpha);
+    let trans_flag = select(0u, PROJ_FLAG_TRANSLUCENT_BLEND, is_surface_translucent);
     let outline_flags = (outline_group_u & 0x7FFFu)
+        | bayer_flag
         | (palette_mode << 16u)
         | (pixel_override << 18u)
         | tint_flag
         | analytic_flag
         | anim_flag
-        | world_live_flag;
+        | world_live_flag
+        | trans_flag;
 
     let crisp_nrm_bit = select(0u, 0x40000000u, (inst_flags & 64u) != 0u);
     projected[idx] = ProjectedSplat(
@@ -522,18 +548,22 @@ fn project_one_splat(idx: u32) -> u32 {
         vec4<u32>((inst_idx + 1u) | crisp_nrm_bit, mat_id, pbr_packed, outline_flags)
     );
 
-    // Partition Track A: Opaque-EarlyZ (0xFFFFFFFEu, unsorted hardware depth pre-pass) vs
-    // Translucent / legacy sorted (bit 31 = 0, sorted back-to-front in [0..opaque_count)).
-    // Classify using pre-Mip-Splatting `raw_opacity` so sub-pixel AA attenuation on opaque
-    // architectural splats never demotes them into the slow sorted translucent pass.
+    // Deterministic unified routing:
+    // - Surface Translucent -> unified radial-sorted forward pass (kind 3, bit 31 = 1)
+    // - Opaque / Mask / BayerDither -> Early-Z VisBuffer (kind 1, 0xFFFFFFFEu) when Early-Z is enabled,
+    //   or legacy sorted opaque (kind 2, bit 31 = 0) when CpuCounting / Early-Z disabled.
+    if (is_surface_translucent) {
+        sort_keys[idx] = encode_back_to_front_radial_key(view_pos.xyz, is_ortho, true);
+        sort_vals[idx] = idx;
+        return 3u;
+    }
     let earlyz_enabled = (style.counts_debug.w & 2u) != 0u;
-    let is_opaque_earlyz = earlyz_enabled && (bayer_alpha || raw_opacity >= 0.90);
-    if (is_opaque_earlyz) {
+    if (earlyz_enabled) {
         sort_keys[idx] = 0xFFFFFFFEu;
         sort_vals[idx] = idx;
         return 1u;
     } else {
-        sort_keys[idx] = encode_back_to_front_depth_key(depth, false);
+        sort_keys[idx] = encode_back_to_front_radial_key(view_pos.xyz, is_ortho, false);
         sort_vals[idx] = idx;
         return 2u;
     }

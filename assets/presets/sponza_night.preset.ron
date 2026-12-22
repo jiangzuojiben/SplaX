@@ -37,6 +37,8 @@
     )),
     post: Some((
         exposure_mode: manual,
+        upscaler_mode: Taa,
+        taa_blend_factor: 0.85,
         exposure_ev100: 0.55,
         bloom_enabled: true,
         bloom_space: full_res,

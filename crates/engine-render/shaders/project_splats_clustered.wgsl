@@ -112,10 +112,11 @@ fn unpack_oct12_normal(bits: u32) -> vec3<f32> {
     return select(vec3<f32>(0.0, 1.0, 0.0), normalize(n), dot(n, n) > 1e-6);
 }
 
-fn encode_back_to_front_depth_key(depth: f32, is_vol_media: bool) -> u32 {
-    let depth_bits = bitcast<u32>(max(depth, 1e-6));
-    let inv_depth_31 = min((~depth_bits) & 0x7FFFFFFFu, 0x7FFFFFFDu);
-    return select(inv_depth_31, 0x80000000u | inv_depth_31, is_vol_media);
+fn encode_back_to_front_radial_key(view_pos: vec3<f32>, is_ortho: bool, is_unified_translucent: bool) -> u32 {
+    let metric = select(length(view_pos), -view_pos.z, is_ortho);
+    let dist_bits = bitcast<u32>(max(metric, 1e-6));
+    let inv_dist_31 = min((~dist_bits) & 0x7FFFFFFFu, 0x7FFFFFFDu);
+    return select(inv_dist_31, 0x80000000u | inv_dist_31, is_unified_translucent);
 }
 
 const PROJ_FLAG_HAS_SPLAT_ANIM: u32 = 1u << 22u;
@@ -348,7 +349,15 @@ fn project_cluster_splat(
     let s2_raw = sqrt(max(1e-6, mid_raw - disc_raw));
 
     let raw_opacity = opacity;
-    let bayer_alpha = style.splat_params.w > 0.5 || pixel_override != 0u;
+    let alpha_mode = select(
+        resolve_splat_alpha_mode(inst_flags, mat, raw_opacity, pixel_override),
+        ALPHA_MODE_TRANSLUCENT,
+        is_vol_media
+    );
+    let bayer_alpha = (!is_vol_media) && (alpha_mode == ALPHA_MODE_BAYER_DITHER);
+    let is_surface_translucent = (!is_vol_media) && (alpha_mode == ALPHA_MODE_TRANSLUCENT);
+    let is_mask_mode = (!is_vol_media) && (alpha_mode == ALPHA_MODE_MASK);
+    let mask_cutoff = select(0.14, clamp(unpack_material_alpha_cutoff(mat), 0.01, 0.99), is_mask_mode);
     let analytic_cell = (!is_vol_media) && (eff_footprint == 0u) && (s2_raw < 0.65);
 
     var conic = vec3<f32>(0.0);
@@ -358,7 +367,11 @@ fn project_cluster_splat(
     if (analytic_cell) {
         let peak_cov = min(1.0, 2.5066283 * s2_raw) * min(1.0, 2.5066283 * s1_raw);
         let eff_peak = raw_opacity * peak_cov;
-        let cull_min = select(0.10, 0.025, bayer_alpha);
+        let cull_min = select(
+            select(select(0.10, mask_cutoff * 0.85, is_mask_mode), 0.025, bayer_alpha),
+            0.004,
+            is_surface_translucent
+        );
         if (eff_peak < cull_min) {
             projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
             return 0u;
@@ -373,7 +386,7 @@ fn project_cluster_splat(
         let inv_s2 = 1.0 / max(1.85 * s2_raw, 1e-3);
         inv_axes = vec4<f32>(eig_v1 * inv_s1, eig_v2 * inv_s2);
 
-        let alpha_min = select(0.10, 0.025, bayer_alpha);
+        let alpha_min = cull_min;
         let sigma_cut = clamp(sqrt(2.0 * log(max(eff_peak / alpha_min, 1.0))), 0.75, 3.0);
         radius_px = clamp(ceil(sigma_cut * s1_raw + 0.71), 1.0, 96.0);
 
@@ -393,7 +406,8 @@ fn project_cluster_splat(
         if (!is_vol_media && !bayer_alpha) {
             let mip_comp = sqrt(clamp(det_raw / max(det, 1e-6), 0.05, 1.0));
             opacity = opacity * mip_comp;
-            if (opacity < 0.14) {
+            let op_cull = select(mask_cutoff, 0.004, is_surface_translucent);
+            if (opacity < op_cull) {
                 projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
                 return 0u;
             }
@@ -412,7 +426,11 @@ fn project_cluster_splat(
         } else if (eff_footprint > 0u) {
             radius_px = clamp(ceil(1.22 * max(1.85 * sqrt(lambda1), 0.5)), 1.0, 96.0);
         } else {
-            let alpha_min = select(0.135, 0.030, bayer_alpha);
+            let alpha_min = select(
+                select(select(0.135, mask_cutoff * 0.95, is_mask_mode), 0.030, bayer_alpha),
+                0.004,
+                is_surface_translucent
+            );
             let sigma_cut = clamp(sqrt(2.0 * log(max(opacity / alpha_min, 1.0))), 0.65, 3.0);
             radius_px = clamp(ceil(sigma_cut * sqrt(lambda1)), 1.0, 96.0);
         }
@@ -513,12 +531,16 @@ fn project_cluster_splat(
             vec4<u32>(inst_idx + 1u, mat_id, 0u, outline_flags)
         );
 
-        sort_keys[slot] = encode_back_to_front_depth_key(depth, true);
+        sort_keys[slot] = encode_back_to_front_radial_key(view_pos.xyz, is_ortho, true);
         sort_vals[slot] = slot;
         return 3u;
     }
 
-    let packed_raster_meta = (outline_group_u & 0x7FFFu) | (footprint_u << 16u) | (seed_row << 24u);
+    let mask_q6 = select(0u, clamp(u32(round(mask_cutoff * 63.0)), 1u, 63u), is_mask_mode);
+    let packed_raster_meta = (outline_group_u & 0x7FFFu)
+        | (footprint_u << 16u)
+        | ((seed_row & 3u) << 24u)
+        | (mask_q6 << 26u);
 
     let rough_u8 = u32(round(clamp(mat.pbr_params.y, 0.04, 1.0) * 255.0)) & 0xFFu;
     let metal_u8 = u32(round(clamp(mat.pbr_params.x, 0.0, 1.0) * 255.0)) & 0xFFu;
@@ -538,14 +560,18 @@ fn project_cluster_splat(
     let hlod_tier_u = (cluster.count_opacity_flags >> 29u) & 7u;
     let prefix_sparse_u = select(0u, 1u, lod_k < f32(count) * 0.85);
     let lod_dbg_byte = (lod_lvl_u | (prefix_sparse_u << 3u) | (hlod_tier_u << 4u)) << 24u;
+    let bayer_flag = select(0u, PROJ_FLAG_BAYER_ALPHA, bayer_alpha);
+    let trans_flag = select(0u, PROJ_FLAG_TRANSLUCENT_BLEND, is_surface_translucent);
     let outline_flags = (outline_group_u & 0x7FFFu)
+        | bayer_flag
         | (palette_mode << 16u)
         | (pixel_override << 18u)
         | tint_flag
         | analytic_flag
         | anim_flag
         | world_live_flag
-        | lod_dbg_byte;
+        | lod_dbg_byte
+        | trans_flag;
 
     let crisp_nrm_bit = select(0u, 0x40000000u, (inst_flags & 64u) != 0u);
     // Pack physical source splat index `idx` into `color_ramp.w` (`ramp_u` is already in `pbr_packed[28..32]`),
@@ -559,14 +585,18 @@ fn project_cluster_splat(
         vec4<u32>((inst_idx + 1u) | crisp_nrm_bit, mat_id, pbr_packed, outline_flags)
     );
 
+    if (is_surface_translucent) {
+        sort_keys[slot] = encode_back_to_front_radial_key(view_pos.xyz, is_ortho, true);
+        sort_vals[slot] = slot;
+        return 3u;
+    }
     let earlyz_enabled = (style.counts_debug.w & 2u) != 0u;
-    let is_opaque_earlyz = earlyz_enabled && (bayer_alpha || raw_opacity >= 0.90);
-    if (is_opaque_earlyz) {
+    if (earlyz_enabled) {
         sort_keys[slot] = 0xFFFFFFFEu;
         sort_vals[slot] = slot;
         return 1u;
     } else {
-        sort_keys[slot] = encode_back_to_front_depth_key(depth, false);
+        sort_keys[slot] = encode_back_to_front_radial_key(view_pos.xyz, is_ortho, false);
         sort_vals[slot] = slot;
         return 2u;
     }

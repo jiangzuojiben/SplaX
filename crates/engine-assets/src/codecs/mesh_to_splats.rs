@@ -944,8 +944,16 @@ pub fn bake_mesh_primitives_with_materials(
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
     let mut total_tris = 0usize;
     let mut total_double_slots = 0usize;
+    let density = |prim: &MeshPrimitive| {
+        prim.gltf_material_idx
+            .and_then(|i| s_opts.material_weights.get(&i).copied())
+            .unwrap_or(1.0)
+    };
+    let mut gstex_weights = s_opts.bake_gstex.then(|| vec![0.0; primitives.len()]);
 
     for (prim_idx, prim) in primitives.iter().enumerate() {
+        let weight_start = total_weight;
+        let material_weight = density(prim);
         let tri_count = prim.indices.len() / 3;
         let has_nrm = prim.normals.len() == prim.positions.len();
         let has_uv0 = prim.uvs.len() == prim.positions.len();
@@ -1007,7 +1015,8 @@ pub fn bake_mesh_primitives_with_materials(
                         + (s_opts.adaptive_detail as f64) * ((curv as f64) + 0.85 * (tex_grad as f64))
                         + crease_add)
                     * mask_boost
-                    * ds_mult;
+                    * ds_mult
+                    * f64::from(material_weight);
                 total_area += area;
                 total_weight += w;
                 if is_mask {
@@ -1016,6 +1025,9 @@ pub fn bake_mesh_primitives_with_materials(
                 total_tris += 1;
                 total_double_slots += if is_double { 2 } else { 1 };
             }
+        }
+        if let Some(weights) = &mut gstex_weights {
+            weights[prim_idx] = total_weight - weight_start;
         }
     }
 
@@ -1071,8 +1083,13 @@ pub fn bake_mesh_primitives_with_materials(
         u32,
         Vec<GstexMaterialLayer>,
         Vec<Option<(u32, u32, f32)>>,
-    ) = if s_opts.bake_gstex {
-        build_gstex_material_layers(primitives, s_opts.gstex_atlas_dim, s_opts.ignore_normal_map)
+    ) = if let Some(weights) = gstex_weights {
+        build_gstex_material_layers(
+            primitives,
+            &weights,
+            s_opts.gstex_atlas_dim,
+            s_opts.ignore_normal_map,
+        )
     } else {
         (0, Vec::new(), vec![None; primitives.len()])
     };
@@ -1120,7 +1137,9 @@ pub fn bake_mesh_primitives_with_materials(
             let remaining = (desired_total.saturating_sub(splats.len())).max(1);
             masked_total_weight / (remaining as f64)
         };
-        let mut weight_remainder = 0.0f64;
+        // Charge both splats of a front/back pair together. A single spare
+        // slot must carry over, not buy a pair and starve later primitives.
+        let mut weight_remainders = [0.0f64; 2];
 
         for (prim_idx, prim) in primitives.iter().enumerate() {
             if pass_idx > 0 && prim.alpha_mode != AlphaMode::Mask {
@@ -1150,6 +1169,10 @@ pub fn bake_mesh_primitives_with_materials(
             let use_normal_map =
                 !s_opts.ignore_normal_map && !gstex_has_normal && prim.normal_texture.is_some() && nrm_scale > 1e-5;
             let is_double = s_opts.bake_double_sided && prim.double_sided;
+            let weight_remainder = &mut weight_remainders[usize::from(is_double)];
+            let material_weight = density(prim);
+            let detail_scale = material_weight.max(1.0).sqrt().recip();
+            let sample_cost = target_weight_per_splat * if is_double { 2.0 } else { 1.0 };
             let is_mask = prim.alpha_mode == AlphaMode::Mask && prim.texture.is_some();
             let occ_strength = prim.occlusion_strength.clamp(0.0, 1.0);
             let alpha_cutoff = if prim.alpha_cutoff.is_finite() {
@@ -1245,34 +1268,30 @@ pub fn bake_mesh_primitives_with_materials(
                         + (s_opts.adaptive_detail as f64) * ((curv as f64) + 0.85 * (tex_grad as f64))
                         + crease_add)
                     * mask_boost
-                    * ds_mult;
+                    * ds_mult
+                    * f64::from(material_weight);
 
-                weight_remainder += w;
-                let slots_needed = (weight_remainder / target_weight_per_splat).floor() as usize;
-                let (emit_samples, forced_one) = if slots_needed == 0
+                *weight_remainder += w;
+                let samples = (*weight_remainder / sample_cost).floor() as usize;
+                let (emit_samples, forced_one) = if samples == 0
                     && pass_idx == 0
                     && total_double_slots <= max_splats
                     && splats.len() < max_splats
                 {
-                    weight_remainder = (weight_remainder - target_weight_per_splat).max(0.0);
+                    *weight_remainder = 0.0;
                     (1usize, true)
-                } else if slots_needed == 0
+                } else if samples == 0
                     && pass_idx == 0
                     && is_crease
-                    && crease_rescue_budget > 0
+                    && crease_rescue_budget >= 1 + usize::from(is_double)
                     && splats.len() < max_splats
                 {
-                    crease_rescue_budget -= 1;
-                    weight_remainder = (weight_remainder - target_weight_per_splat).max(0.0);
+                    crease_rescue_budget -= 1 + usize::from(is_double);
+                    *weight_remainder = 0.0;
                     (1usize, true)
                 } else {
-                    weight_remainder -= (slots_needed as f64) * target_weight_per_splat;
-                    let sample_n = if is_double {
-                        (slots_needed / 2).max(usize::from(slots_needed > 0))
-                    } else {
-                        slots_needed
-                    };
-                    (sample_n, false)
+                    *weight_remainder -= samples as f64 * sample_cost;
+                    (samples, false)
                 };
                 if emit_samples == 0 {
                     continue;
@@ -1307,11 +1326,16 @@ pub fn bake_mesh_primitives_with_materials(
                     (area.sqrt() as f32).clamp(0.001, effective_res * 0.85)
                 } else {
                     ((area / (emit_samples as f64)).sqrt() as f32)
-                        .clamp(base_res * 0.22, effective_res * 1.65)
+                        .clamp(base_res * 0.22 * detail_scale, effective_res * 1.65)
                 };
                 // Never inflate tiny feature triangles (e.g. candle wicks, twigs) far past their triangle extent.
                 let tri_scale_cap = (area.sqrt() as f32 * 1.45).max(0.001);
-                let local_res = raw_local_res.min(tri_scale_cap);
+                // When many microtriangles share one sample, the emitting face alone
+                // underestimates the represented surface. Limit growth on isolated
+                // features and respect denser material sampling on cutout surfaces.
+                let min_spacing = (effective_res * s_opts.coverage_floor * detail_scale)
+                    .min(tri_scale_cap * 2.5);
+                let local_res = raw_local_res.min(tri_scale_cap).max(min_spacing);
                 let tri_radius_tangent = local_res * tangent_scale_factor;
                 let tri_radius_normal = (local_res * 0.20).clamp(1e-4, radius_normal_cap);
 
@@ -1553,17 +1577,8 @@ pub fn bake_mesh_primitives_with_materials(
                         }
                     } else if let Some(sg_tex) = prim.specular_glossiness_texture.as_ref() {
                         let sg = sg_tex.sample(uv_0, uv_1);
-                        let gloss = (sg[3] * prim.glossiness_factor).clamp(0.0, 1.0);
-                        let rough = (1.0 - gloss).clamp(0.04, 1.0);
-                        let max_spec = (sg[0] * prim.specular_factor[0])
-                            .max(sg[1] * prim.specular_factor[1])
-                            .max(sg[2] * prim.specular_factor[2])
-                            .clamp(0.0, 1.0);
-                        let metal = if max_spec > 0.20 {
-                            ((max_spec - 0.04) / 0.96).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
+                        let (metal, rough) =
+                            spec_gloss_to_mr(prim.specular_factor, prim.glossiness_factor, sg);
                         cont_rough = rough;
                         cont_metal = metal;
                         if let (Some(mat_idx), Some(resolver)) =
@@ -1807,6 +1822,7 @@ pub fn bake_mesh_primitives_with_materials(
 /// `GstexMaterialLayer` arrays (up to 64 layers) in parallel on native targets.
 fn build_gstex_material_layers(
     primitives: &[MeshPrimitive],
+    weights: &[f64],
     atlas_dim: u32,
     ignore_normal_map: bool,
 ) -> (u32, Vec<GstexMaterialLayer>, Vec<Option<(u32, u32, f32)>>) {
@@ -1842,9 +1858,6 @@ fn build_gstex_material_layers(
             prim_info[pi] = Some(existing);
             continue;
         }
-        if layer_src_prims.len() >= MAX_GSTEX_LAYERS {
-            continue;
-        }
         let layer_idx = layer_src_prims.len() as u32;
         let mut fl = 0u32;
         if has_alb {
@@ -1871,6 +1884,33 @@ fn build_gstex_material_layers(
 
     if layer_src_prims.is_empty() {
         return (0, Vec::new(), prim_info);
+    }
+
+    // Large glTF scenes can list tiny props before the street and facades.
+    // Rank shared layers by their combined sampling weight before allocating textures.
+    if layer_src_prims.len() > MAX_GSTEX_LAYERS {
+        let mut totals = vec![0.0; layer_src_prims.len()];
+        for (info, &weight) in prim_info.iter().zip(weights) {
+            if let Some((layer, _, _)) = info {
+                totals[*layer as usize] += weight;
+            }
+        }
+        let mut order: Vec<_> = (0..totals.len()).collect();
+        order.sort_by(|&a, &b| totals[b].total_cmp(&totals[a]));
+        let mut remap = vec![None; totals.len()];
+        for (new, &old) in order.iter().take(MAX_GSTEX_LAYERS).enumerate() {
+            remap[old] = Some(new as u32);
+        }
+        layer_src_prims = order
+            .iter()
+            .take(MAX_GSTEX_LAYERS)
+            .map(|&old| layer_src_prims[old])
+            .collect();
+        for info in &mut prim_info {
+            *info = info.and_then(|(old, flags, scale)| {
+                remap[old as usize].map(|layer| (layer, flags, scale))
+            });
+        }
     }
 
     let build_one_layer = |prim_idx: usize| -> GstexMaterialLayer {
@@ -1942,12 +1982,8 @@ fn build_gstex_material_layers(
                     m_val = (s[2] * metal_fac).clamp(0.0, 1.0);
                 } else if let Some(ref sg) = prim.specular_glossiness_texture {
                     let s = sg.image.sample_uv_wrapped(uv, sg.wrap_s, sg.wrap_t);
-                    let gloss = (s[3] * prim.glossiness_factor).clamp(0.0, 1.0);
-                    r_val = (1.0 - gloss).clamp(0.04, 1.0);
-                    let max_spec = (srgb_f32_to_linear(s[0]) * prim.specular_factor[0])
-                        .max(srgb_f32_to_linear(s[1]) * prim.specular_factor[1])
-                        .max(srgb_f32_to_linear(s[2]) * prim.specular_factor[2]);
-                    m_val = ((max_spec - 0.04) / 0.96).clamp(0.0, 1.0);
+                    (m_val, r_val) =
+                        spec_gloss_to_mr(prim.specular_factor, prim.glossiness_factor, s);
                 }
                 if let Some(ref occ) = prim.occlusion_texture {
                     let s = occ.image.sample_uv_wrapped(uv, occ.wrap_s, occ.wrap_t);
@@ -2003,6 +2039,94 @@ fn build_gstex_material_layers(
     (dim, layers, prim_info)
 }
 
+#[test]
+fn material_weights_redistribute_a_fixed_budget_and_bound_coverage() {
+    let panel = |i| MeshPrimitive {
+        positions: vec![Vec3::ZERO, Vec3::Y, Vec3::Z],
+        indices: [0, 1, 2].repeat(128),
+        gltf_material_idx: Some(i),
+        ..Default::default()
+    };
+    let panels = [panel(0), panel(1)];
+    let mut opts = AssetImportOptions {
+        max_splats: 64,
+        adaptive_detail: 0.0,
+        anisotropic_fit: false,
+        material_weights: [(1, 3.0)].into(),
+        ..Default::default()
+    };
+    let bake = |opts: &AssetImportOptions| {
+        bake_mesh_primitives_to_splats("panels", &panels, opts).unwrap()
+    };
+    let base = bake(&opts);
+    opts.coverage_floor = 0.8;
+    let covered = bake(&opts);
+    assert_eq!(covered.splats.len(), 64);
+    assert_eq!(base.splats.len(), covered.splats.len());
+    // The first 16 samples are from material 0. Denser material 1 has a
+    // smaller coverage floor and already meets it without dilation.
+    for (i, (a, b)) in base.splats.iter().zip(&covered.splats).enumerate() {
+        assert_eq!(a.position(), b.position());
+        assert_eq!(b.cov1_kind[0] > a.cov1_kind[0], i < 16);
+    }
+}
+
+#[test]
+fn double_sided_sampling_reaches_both_halves_of_a_dense_mesh() {
+    let panel = |x| MeshPrimitive {
+        positions: vec![Vec3::X * x, Vec3::X * x + Vec3::Y, Vec3::X * x + Vec3::Z],
+        indices: [0, 1, 2].repeat(64),
+        double_sided: true,
+        ..Default::default()
+    };
+    let opts = AssetImportOptions {
+        max_splats: 64,
+        adaptive_detail: 0.0,
+        bake_double_sided: true,
+        ..Default::default()
+    };
+    let world = bake_mesh_primitives_to_splats("panels", &[panel(0.0), panel(10.0)], &opts).unwrap();
+    assert_eq!(world.splats.len(), 64);
+    let right = world.splats.iter().filter(|s| s.pos_density[0] > 5.0).count();
+    assert_eq!(right, 32);
+    for pair in world.splats.chunks_exact(2) {
+        let (front, _) = unpack_normal_anim(pair[0].anim_extra[3]);
+        let (back, _) = unpack_normal_anim(pair[1].anim_extra[3]);
+        assert!(front.dot(back) < -0.99);
+    }
+}
+
+#[test]
+fn gstex_prioritizes_shared_surfaces_over_early_small_props() {
+    let texture = TextureBinding::from_image(TextureImage {
+        width: 1,
+        height: 1,
+        rgba: vec![255; 4],
+    });
+    let primitives: Vec<_> = (0..66)
+        .map(|i| MeshPrimitive {
+            texture: Some(texture.clone()),
+            gltf_material_idx: Some(i.min(64)),
+            ..Default::default()
+        })
+        .collect();
+    let mut weights = [1.0; 66];
+    weights[64..].fill(0.75);
+    let (_, layers, info) = build_gstex_material_layers(&primitives, &weights, 64, false);
+    assert_eq!(layers.len(), 64);
+    assert_eq!(info[64].unwrap().0, 0);
+    assert_eq!(info[64], info[65]);
+    assert_eq!(info[0].unwrap().0, 1);
+    assert!(info[63].is_none());
+}
+
+#[test]
+fn spec_gloss_linearizes_rgb_but_preserves_linear_alpha() {
+    let (metal, rough) = spec_gloss_to_mr([1.0; 3], 0.8, [0.4, 0.4, 0.4, 0.75]);
+    assert_eq!(metal, 0.0);
+    assert!((rough - 0.4).abs() < 1e-6);
+}
+
 /// Decode mip 0 of a DDS buffer (including DX10 BC1-BC7 compressed textures) into an `image::DynamicImage`.
 fn decode_dds_to_dynamic_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     let mut decoder = dds::Decoder::new(std::io::Cursor::new(bytes))
@@ -2023,6 +2147,25 @@ fn decode_dds_to_dynamic_image(bytes: &[u8]) -> Result<image::DynamicImage, Stri
     let buf = image::RgbaImage::from_raw(size.width, size.height, rgba)
         .ok_or_else(|| "Failed to wrap decoded DDS pixels".to_string())?;
     Ok(image::DynamicImage::ImageRgba8(buf))
+}
+
+/// Keep the material table, per-splat PBR values and GStex atlas on the same
+/// dielectric threshold. Only texture RGB is sRGB, factors and alpha are linear.
+#[inline]
+pub(super) fn spec_gloss_to_mr(
+    specular: [f32; 3],
+    glossiness: f32,
+    texel: [f32; 4],
+) -> (f32, f32) {
+    let peak = (srgb_f32_to_linear(texel[0]) * specular[0])
+        .max(srgb_f32_to_linear(texel[1]) * specular[1])
+        .max(srgb_f32_to_linear(texel[2]) * specular[2]);
+    let metal = if peak > 0.20 {
+        ((peak - 0.04) / 0.96).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (metal, (1.0 - glossiness * texel[3]).clamp(0.04, 1.0))
 }
 
 #[inline]

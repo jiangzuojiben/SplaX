@@ -812,22 +812,39 @@ fn coarsen_child_chunks(
             if start < end {
                 let slice_in = &sorted_splats[start..end];
                 let pbr_slice = if has_pbr { Some(&sorted_pbr[start..end]) } else { None };
-                let (m_splat, m_pbr) = moment_match_merge_with_pbr(
+                let (mut m_splat, mut m_pbr) = moment_match_merge_with_pbr(
                     slice_in,
                     pbr_slice,
                     oct12_normals,
                     toksvig_strength,
                 );
-                // Measure spatial + radiometric approximation error of this merged representative.
+                // Morton order can jump across empty space (e.g. opposite sides of
+                // a courtyard). A moment match across that gap produces a long
+                // opaque streak. Allow up to 3x the RMS child radius per level,
+                // otherwise keep an actual surface sample and its matching PBR.
+                let trace = |s: &SplatGpu| {
+                    (s.cov0_color[0] + s.cov1_kind[0] + s.cov1_kind[2]).max(0.0)
+                };
+                let avg_tr = slice_in.iter().map(trace).sum::<f32>() / slice_in.len() as f32;
+                if trace(&m_splat) > 9.0 * avg_tr.max(1e-7) {
+                    let center = m_splat.position();
+                    let nearest = |i: usize| slice_in[i].position().distance_squared(center);
+                    let mut best = 0;
+                    for i in 1..slice_in.len() {
+                        if nearest(i) < nearest(best) {
+                            best = i;
+                        }
+                    }
+                    m_splat = slice_in[best];
+                    m_pbr = pbr_slice.map_or(0, |words| words[best]);
+                }
+                // Include all children in the error even when the merge was rejected.
                 let m_pos = m_splat.position();
                 let (m_rgb, _) = unpack_rgb_ramp(m_splat.cov0_color[3]);
-                let m_tr = (m_splat.cov0_color[0] + m_splat.cov1_kind[0] + m_splat.cov1_kind[2]).max(0.0);
-                let mut avg_tr = 0.0f32;
+                let m_tr = trace(&m_splat);
                 let mut max_disp = 0.0f32;
                 let mut max_col_d = 0.0f32;
                 for s in slice_in {
-                    let tr = (s.cov0_color[0] + s.cov1_kind[0] + s.cov1_kind[2]).max(0.0);
-                    avg_tr += tr;
                     let dp = (s.position() - m_pos).length();
                     if dp.is_finite() {
                         max_disp = max_disp.max(dp);
@@ -838,7 +855,6 @@ fn coarsen_child_chunks(
                     let db = (rgb[2] as f32 - m_rgb[2] as f32) / 255.0;
                     max_col_d = max_col_d.max((dr * dr + dg * dg + db * db).sqrt());
                 }
-                avg_tr /= slice_in.len().max(1) as f32;
                 let var_growth = (m_tr - avg_tr).max(0.0).sqrt();
                 let geom_err = max_disp.max(var_growth);
                 let rad_err = 0.25 * max_col_d * m_tr.sqrt().max(geom_err);
@@ -1409,6 +1425,30 @@ mod tests {
             shell_in_top_100 >= 95,
             "boundary-aware ordering must keep >=95% outer silhouette splats in prefix (got {shell_in_top_100}/100)"
         );
+    }
+
+    #[test]
+    fn coarse_lod_does_not_bridge_disconnected_surfaces() {
+        // After preserving 8 samples, a bucket of five straddles the gap.
+        let mut splats = Vec::new();
+        let mut words = Vec::new();
+        for i in 0..128 {
+            let (x, roughness) = if i < 62 { (0.0, 0.25) } else { (10.0, 0.8) };
+            splats.push(make_splat(Vec3::X * x, Vec3::Y, [200, 100, 50], 0.02, 1.0));
+            words.push(SplatPbrData::pack(roughness, 0.0, 1.0, 1.0));
+        }
+        let (parents, pbr, ..) = coarsen_child_chunks(
+            &[(&splats, &words, &[0.0; 128])], 0.25, true, false, 0.5, 32,
+        );
+        assert_eq!(parents.len(), 32);
+        assert_eq!(pbr.len(), parents.len());
+        for (s, word) in parents.iter().zip(pbr) {
+            let x = s.position().x;
+            assert!(x.abs() < 0.001 || (x - 10.0).abs() < 0.001);
+            assert!(s.cov0_color[0] < 0.001);
+            let expected = if x < 5.0 { 0.25 } else { 0.8 };
+            assert!((SplatPbrData::unpack(word).0 - expected).abs() < 0.01);
+        }
     }
 
     #[test]

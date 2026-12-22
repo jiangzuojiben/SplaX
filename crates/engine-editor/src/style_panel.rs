@@ -214,24 +214,6 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                             ));
                         }
 
-                        if ui
-                            .checkbox(
-                                &mut s.bayer_alpha_dither,
-                                t("style.bayer_alpha_dither") /* Bayer Alpha Dither */,
-                            )
-                            .changed()
-                        {
-                            commands.push((
-                                EngineCommand::SetRenderSettings {
-                                    patch: RenderSettingsPatch {
-                                        bayer_alpha_dither: Some(s.bayer_alpha_dither),
-                                        ..Default::default()
-                                    },
-                                },
-                                None,
-                            ));
-                        }
-
                         let mut es_changed = false;
                         egui::ComboBox::from_label(t("style.edge_supersample") /* Edge Supersample */)
                             .selected_text(edge_supersample_label(s.edge_supersample))

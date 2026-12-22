@@ -1,7 +1,7 @@
 use crate::host::EngineHost;
 use engine_command::command::{CommandSource, EngineCommand, EngineQuery, RenderSettingsPatch};
 use engine_render_config::render_settings::{
-    DitherMode, ExposureMode, LightingSettings, PostProcessSettings, SortMode, VolSplatBlendMode,
+    DitherMode, ExposureMode, LightingSettings, PostProcessSettings, SortMode,
 };
 use engine_ecs::components::Transform;
 use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
@@ -174,7 +174,6 @@ fn render_sort_mode_parity_and_pbr_volumetric_scenes() {
         );
 
         let mut vol_cfg = host.state.settings.volume.clone();
-        vol_cfg.vol_splat_blend_mode = VolSplatBlendMode::SortedAlpha;
         vol_cfg.blue_noise_jitter = false;
         let mut post_cfg = PostProcessSettings::default();
         post_cfg.dither_8bit = false;

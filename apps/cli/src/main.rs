@@ -1879,6 +1879,15 @@ enum AssetAction {
         /// Curvature & hard-crease adaptive sampling boost (0.0 = pure area-uniform, default: 1.0, max: 8.0).
         #[arg(long)]
         adaptive_detail: Option<f32>,
+        /// Relative sampling weight per glTF material, INDEX=WEIGHT (0.01..256, repeatable).
+        #[arg(long, value_parser = parse_material_weight)]
+        material_weight: Vec<(usize, f32)>,
+        /// Minimum relative footprint spacing for undersampled triangles (0..1).
+        #[arg(long, default_value_t = 0.0)]
+        coverage_floor: f32,
+        /// Treat glTF BLEND surfaces as alpha cutouts at this threshold (0.01..0.99).
+        #[arg(long)]
+        blend_cutoff: Option<f32>,
         /// Disable emitting paired back-facing splats for glTF materials with doubleSided=true.
         #[arg(long)]
         no_double_sided: bool,
@@ -2335,9 +2344,6 @@ enum RenderAction {
         /// Optional render style preset: pixel | oil | impasto | watercolor | anime
         #[arg(long)]
         style_preset: Option<String>,
-        /// Optional Track B Volumetric Gaussian blend mode: auto | sorted | stoch1 | stoch4
-        #[arg(long)]
-        vol_splat_blend: Option<String>,
     },
     Turn {
         #[arg(long, default_value = "turnaround.png")]
@@ -5407,6 +5413,9 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                 vox_voxel_size,
                 max_tex_dim,
                 adaptive_detail,
+                material_weight,
+                coverage_floor,
+                blend_cutoff,
                 no_double_sided,
                 unit_scale,
                 normalize_extent,
@@ -5430,6 +5439,12 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     return Err(CliErr::validation("--max-splats must be >= 1"));
                 }
                 validate_cli_asset_export_args(*res, *vox_voxel_size, *spz_version)?;
+                if blend_cutoff.is_some_and(|v| !(0.01..=0.99).contains(&v)) {
+                    return Err(CliErr::validation("--blend-cutoff must be in 0.01..=0.99"));
+                }
+                if !(0.0..=1.0).contains(coverage_floor) {
+                    return Err(CliErr::validation("--coverage-floor must be in 0..=1"));
+                }
                 validate_cli_asset_convert_numeric_args(
                     *unit_scale,
                     *normalize_extent,
@@ -5469,6 +5484,9 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     if let Some(det) = *adaptive_detail {
                         imp_opts.adaptive_detail = det;
                     }
+                    imp_opts.material_weights = material_weight.iter().copied().collect();
+                    imp_opts.coverage_floor = *coverage_floor;
+                    imp_opts.blend_cutoff = *blend_cutoff;
                     imp_opts.bake_double_sided = !*no_double_sided;
                     imp_opts.unit_scale = *unit_scale;
                     imp_opts.normalize_extent = *normalize_extent;
@@ -7055,7 +7073,6 @@ fn dispatch_offline_part2(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     palette,
                     dither,
                     style_preset,
-                    vol_splat_blend,
                 } => {
                     let w = (*width).max(1);
                     let h = (*height).max(1);
@@ -7077,22 +7094,6 @@ fn dispatch_offline_part2(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                         })?),
                         None => None,
                     };
-                    let vol_override = vol_splat_blend.as_deref().map(|bm| {
-                        let mut vcfg = state.settings.volume.clone();
-                        vcfg.vol_splat_blend_mode = match bm.to_ascii_lowercase().as_str() {
-                            "sorted" | "sorted_alpha" => {
-                                engine_render_config::render_settings::VolSplatBlendMode::SortedAlpha
-                            }
-                            "stoch1" | "stochastic1" | "stochastic_1spp" => {
-                                engine_render_config::render_settings::VolSplatBlendMode::Stochastic1Spp
-                            }
-                            "stoch4" | "stochastic4" | "stochastic_4spp" => {
-                                engine_render_config::render_settings::VolSplatBlendMode::Stochastic4Spp
-                            }
-                            _ => engine_render_config::render_settings::VolSplatBlendMode::Auto,
-                        };
-                        vcfg
-                    });
                     bus.execute(
                         &mut state,
                         CommandSource::Cli,
@@ -7102,7 +7103,6 @@ fn dispatch_offline_part2(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                                 pixel_scale: Some(sc),
                                 debug_view: Some((*pass).into()),
                                 dither_mode,
-                                volume: vol_override,
                                 ..Default::default()
                             },
                         },
@@ -11889,6 +11889,14 @@ mod tests {
     use super::*;
     use engine_anim::{AnimNotifyEvent, AnimNotifyKind};
 
+    #[test]
+    fn material_weight_requires_index_and_bounded_positive_density() {
+        assert_eq!(parse_material_weight("218=96").unwrap(), (218, 96.0));
+        for bad in ["-1=1", "3", "2=0", "4=NaN", "0=257", "0=1=2"] {
+            assert!(parse_material_weight(bad).is_err());
+        }
+    }
+
     fn mk_notify(time: f32, tag: &str) -> AnimNotifyEvent {
         AnimNotifyEvent {
             time,
@@ -14691,6 +14699,16 @@ fn parse_cli_up_axis(s: &str) -> Result<engine_assets::codecs::UpAxis, CliErr> {
             "Invalid --up-axis '{other}' (expected: auto, y_up, or z_up)"
         ))),
     }
+}
+
+fn parse_material_weight(value: &str) -> Result<(usize, f32), String> {
+    let (index, weight) = value.split_once('=').ok_or("expected INDEX=WEIGHT")?;
+    let index = index.parse().map_err(|_| "invalid material index")?;
+    let weight = weight.parse().map_err(|_| "invalid sampling weight")?;
+    if !(0.01..=256.0).contains(&weight) {
+        return Err("sampling weight must be in 0.01..=256".into());
+    }
+    Ok((index, weight))
 }
 
 fn validate_cli_asset_convert_numeric_args(

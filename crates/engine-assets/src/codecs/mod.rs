@@ -238,6 +238,15 @@ pub struct AssetImportOptions {
     /// Curvature-adaptive triangle sampling boost (`0.0` = pure area uniform, default `1.0`).
     #[serde(default = "default_adaptive_detail")]
     pub adaptive_detail: f32,
+    /// Relative sample density per glTF material index, within the global budget.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub material_weights: std::collections::BTreeMap<usize, f32>,
+    /// Minimum spacing fraction on undersampled triangles. Zero disables dilation.
+    #[serde(default)]
+    pub coverage_floor: f32,
+    /// Treat glTF BLEND surfaces as alpha cutouts for opaque visibility buffers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_cutoff: Option<f32>,
     /// Emit paired opposing-normal splats for `doubleSided` glTF materials (default `true`).
     #[serde(default = "default_true")]
     pub bake_double_sided: bool,
@@ -304,6 +313,9 @@ impl std::fmt::Debug for AssetImportOptions {
             .field("coord_system", &self.coord_system)
             .field("max_texture_dim", &self.max_texture_dim)
             .field("adaptive_detail", &self.adaptive_detail)
+            .field("coverage_floor", &self.coverage_floor)
+            .field("blend_cutoff", &self.blend_cutoff)
+            .field("material_weights", &self.material_weights)
             .field("bake_double_sided", &self.bake_double_sided)
             .field("material_outline_groups", &self.material_outline_groups)
             .field("unit_scale", &self.unit_scale)
@@ -334,6 +346,9 @@ impl PartialEq for AssetImportOptions {
             && self.coord_system == other.coord_system
             && self.max_texture_dim == other.max_texture_dim
             && self.adaptive_detail == other.adaptive_detail
+            && self.coverage_floor == other.coverage_floor
+            && self.blend_cutoff == other.blend_cutoff
+            && self.material_weights == other.material_weights
             && self.bake_double_sided == other.bake_double_sided
             && self.material_outline_groups == other.material_outline_groups
             && self.unit_scale == other.unit_scale
@@ -382,6 +397,9 @@ impl Default for AssetImportOptions {
             coord_system: CoordSystem::Auto,
             max_texture_dim: default_max_texture_dim(),
             adaptive_detail: default_adaptive_detail(),
+            material_weights: Default::default(),
+            coverage_floor: 0.0,
+            blend_cutoff: None,
             bake_double_sided: true,
             material_outline_groups: true,
             unit_scale: default_unit_scale(),
@@ -423,6 +441,14 @@ impl AssetImportOptions {
             } else {
                 1.0
             },
+            material_weights: self
+                .material_weights
+                .iter()
+                .filter(|(_, w)| w.is_finite() && **w > 0.0)
+                .map(|(&idx, &w)| (idx, w.clamp(0.01, 256.0)))
+                .collect(),
+            coverage_floor: self.coverage_floor.max(0.0).min(1.0),
+            blend_cutoff: self.blend_cutoff.filter(|v| (0.01..=0.99).contains(v)),
             bake_double_sided: self.bake_double_sided,
             material_outline_groups: self.material_outline_groups,
             unit_scale: if self.unit_scale.is_finite() && self.unit_scale > 0.0 {
@@ -2379,6 +2405,25 @@ end_header\n".to_vec();
         let mut wb = gltf_codec::decode_glb("sponza_features.glb", &glb, &opts).unwrap();
         assert!(wb.splats.len() <= 1600 && wb.splats.len() > 200);
 
+        // Equivalent BLEND foliage should match the authored MASK at the same
+        // threshold, but transparent overlays must not consume the point budget.
+        use base64::Engine as _;
+        let mut blend = root.clone();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bin);
+        blend["buffers"][0]["uri"] = format!("data:application/octet-stream;base64,{encoded}").into();
+        blend["materials"][1]["alphaMode"] = "BLEND".into();
+        let bake = |source: &serde_json::Value, blend_cutoff| {
+            let options = AssetImportOptions { blend_cutoff, ..opts.clone() };
+            gltf_codec::decode_gltf("leaf.gltf", &serde_json::to_vec(source).unwrap(), &options)
+                .unwrap()
+        };
+        let cutout = bake(&blend, Some(0.5));
+        assert_eq!(cutout.splats.len(), wb.splats.len());
+        blend["materials"][1]["pbrMetallicRoughness"]["baseColorFactor"] =
+            serde_json::json!([1.0, 1.0, 1.0, 0.35]);
+        assert!(bake(&blend, None).splats.iter().any(|s| s.position().x > 2.0));
+        assert!(bake(&blend, Some(0.4)).splats.iter().all(|s| s.position().x < 2.0));
+
         let mut panel_pos_z = 0usize;
         let mut panel_neg_z = 0usize;
         let mut mr_slots_seen: HashSet<u16> = HashSet::new();
@@ -2721,6 +2766,37 @@ end_header\n".to_vec();
         }
         assert!(saw_tilted_2ch_n, "2-channel normal map (`B=0`) must reconstruct +nz and tilt normal");
         assert!(saw_dds_warm, "MSFT_texture_dds fallback must supply warm orange-gold diffuse color");
+
+        // Bistro mixes textured SpecGloss and factor-only brick. The texture on
+        // primitive 0 enables a PBR sideband for both, including primitive 1.
+        let mut mixed = root;
+        mixed["materials"][1] = serde_json::json!({
+            "extensions": {"KHR_materials_pbrSpecularGlossiness": {
+                "specularFactor": [0.046665, 0.046665, 0.046665],
+                "glossinessFactor": 0.717647,
+                "diffuseTexture": {"index": 0}
+            }}
+        });
+        let mixed = gltf_codec::decode_gltf(
+            "mixed.gltf",
+            &serde_json::to_vec(&mixed).unwrap(),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(mixed.pbr.splat_count(), mixed.splats.len());
+        let mut brick_count = 0;
+        for (sp, &word) in mixed.splats.iter().zip(&mixed.pbr.packed_u32) {
+            let (kind, _, _, slot) = engine_splat::types::unpack_kind_footprint_mat(sp.cov1_kind[3]);
+            if kind == 2 {
+                let (rough, metal, _, valid, _) = engine_splat::types::SplatPbrData::unpack(word);
+                let table = mixed.materials[slot as usize].pbr_params;
+                assert!(valid && metal == 0.0 && (rough - 0.282353).abs() < 0.002);
+                assert_eq!(metal, table[0]);
+                assert!((rough - table[1]).abs() < 0.002);
+                brick_count += 1;
+            }
+        }
+        assert!(brick_count > 0);
     }
 
     #[test]

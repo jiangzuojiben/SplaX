@@ -5,7 +5,7 @@ use crate::lighting::GpuLight;
 use crate::volume_sim::SceneVolumeForce;
 use bytemuck::{Pod, Zeroable};
 use engine_render_config::render_settings::{
-    DebugView, RenderSettings, VolSplatBlendMode, VolumeSettings,
+    DebugView, RenderSettings, VolumeSettings,
     VolumeStylizeMode, VolumetricFogSettings,
 };
 use engine_volume::format::{BRICK_DATA_U32S_4BIT, SparseVolumeFrame};
@@ -303,7 +303,6 @@ impl VolSplatUniform {
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         vol_cfg: &VolumeSettings,
-        resolved_blend: VolSplatBlendMode,
         debug_view: DebugView,
         cpu_counts: Option<(u32, u32)>,
         virtual_w: u32,
@@ -315,21 +314,16 @@ impl VolSplatUniform {
             Some((o, v)) => (o, v, 1u32),
             None => (0, 0, 0),
         };
-        let stoch_scale = if resolved_blend == VolSplatBlendMode::Stochastic4Spp {
-            2u32
-        } else {
-            1u32
-        };
         let flags = if smolder_active { 1u32 } else { 0u32 };
         Self {
             params: [
                 vol_cfg.vol_splat_density_scale.clamp(0.05, 16.0),
-                resolved_blend as u32 as f32,
+                1.0,
                 (frame_idx & 0xFFFF) as f32,
                 0.0,
             ],
             counts: [cpu_op, cpu_vol, use_cpu, debug_view as u32],
-            dims: [virtual_w, virtual_h, stoch_scale, flags],
+            dims: [virtual_w, virtual_h, 1u32, flags],
         }
     }
 }

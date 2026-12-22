@@ -4,10 +4,10 @@
 //! shadows & hybrid AO, multi-tier Global Illumination & reflections, and volumetrics / froxel fog,
 //! with strict toggle/mode conditional visibility.
 
-use crate::i18n::{gi_tier_label, shadow_filter_label, vol_splat_blend_label, t, tf};
+use crate::i18n::{gi_tier_label, shadow_filter_label, t, tf};
 use crate::theme;
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_render_config::render_settings::{GiTier, ShadowFilterMode, VolSplatBlendMode};
+use engine_render_config::render_settings::{GiTier, ShadowFilterMode};
 use engine_ecs::components::{DirectionalLightComp, EntityId, SkyLightComp, Transform};
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
 use engine_runtime::host::EngineHost;
@@ -691,19 +691,6 @@ pub fn draw_environment_panel(
 
                                 ui.separator();
                                 ui.strong(t("env.native_volumetric_gaussians_track_b") /* Native Volumetric Gaussians (Track B) */);
-                                egui::ComboBox::from_id_salt("env_vol_splat_blend_mode")
-                                    .selected_text(vol_splat_blend_label(v.vol_splat_blend_mode))
-                                    .show_ui(ui, |ui| {
-                                        for bm in VolSplatBlendMode::ALL {
-                                            v_changed |= ui
-                                                .selectable_value(
-                                                    &mut v.vol_splat_blend_mode,
-                                                    bm,
-                                                    vol_splat_blend_label(bm),
-                                                )
-                                                .changed();
-                                        }
-                                    });
                                 v_changed |= ui
                                     .add(
                                         egui::Slider::new(
