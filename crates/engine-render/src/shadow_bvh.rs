@@ -23,7 +23,7 @@ pub const SUB_CLUSTER_BUCKET_STRIDE: u32 = 36;
 pub const SUB_CLUSTER_PERM_WORDS: u32 = 64;
 /// WebGPU Core `maxComputeWorkgroupsPerDimension` limit (`65,535`) for 2D `cs_subcluster_build` dispatch.
 pub const SUB_CLUSTER_MAX_WG_X: u32 = 65_535;
-const SAH_BINS: usize = 8;
+const SAH_BINS: usize = 16;
 
 /// Leaf flags packed into `ShadowBvhNodeGpu::meta` bits `[8..16]` (exact match with `common/ray_gaussian.wgsl`).
 pub const BVH_LEAF_FLAG_WORLD_LIVE: u32 = 1 << 0;
@@ -535,6 +535,14 @@ fn build_cluster_tlas_sah_inner(
             if i > 0 && i < slice.len() {
                 mid_rel = i;
             }
+        } else {
+            // Degenerate coincident centroids: separate small/tight leaves from large overlapping leaves
+            // by surface half-area (then min-corner) so rays prune tight leaves before bloated containers.
+            slice.sort_unstable_by(|a, b| {
+                aabb_half_area(a.aabb_min, a.aabb_max)
+                    .total_cmp(&aabb_half_area(b.aabb_min, b.aabb_max))
+                    .then_with(|| a.aabb_min.x.total_cmp(&b.aabb_min.x))
+            });
         }
 
         let mid = task.start + mid_rel;

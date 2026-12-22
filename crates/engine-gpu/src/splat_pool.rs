@@ -3867,25 +3867,48 @@ impl GpuSplatPool {
                 } else {
                     ([0.0; 3], [0.0; 3])
                 };
+                let is_multi_subcluster = len > CLUSTER_SIZE as usize;
                 let mut sub_off = 0usize;
                 while sub_off < len {
                     let sub_len = (len - sub_off).min(CLUSTER_SIZE as usize);
-                    // Tight per-splat `max_scale` from L1-resident slice (avoids `sphere_radius * 0.25` bloat!)
+                    // Compute tight `max_scale` from L1-resident slice; tighten per-subcluster AABB ONLY when a
+                    // chunk splits across multiple 256-splat subclusters so single-node SPXG v2 LOD chunks preserve
+                    // exact parent/child hierarchy bounds (`cluster_cull.wgsl` crack-free Cluster-Tree Cut!).
                     let mut max_scale = 1e-3f32;
+                    let mut sub_min = [f32::INFINITY; 3];
+                    let mut sub_max = [f32::NEG_INFINITY; 3];
                     let sub_slice = &slice[off + sub_off..off + sub_off + sub_len];
                     for sp in sub_slice {
-                        let s_rad = sp.cov0_color[0]
-                            .max(sp.cov1_kind[0])
-                            .max(sp.cov1_kind[2])
-                            .max(0.0)
-                            .sqrt();
+                        let rx = sp.cov0_color[0].max(0.0).sqrt();
+                        let ry = sp.cov1_kind[0].max(0.0).sqrt();
+                        let rz = sp.cov1_kind[2].max(0.0).sqrt();
+                        let s_rad = rx.max(ry).max(rz);
                         max_scale = max_scale.max(s_rad);
+                        if is_multi_subcluster {
+                            let p = [sp.pos_density[0], sp.pos_density[1], sp.pos_density[2]];
+                            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                                let inf = [(3.0 * rx).max(1e-3), (3.0 * ry).max(1e-3), (3.0 * rz).max(1e-3)];
+                                for k in 0..3 {
+                                    sub_min[k] = sub_min[k].min(p[k] - inf[k]);
+                                    sub_max[k] = sub_max[k].max(p[k] + inf[k]);
+                                }
+                            }
+                        }
                     }
-                    let own_sphere = SplatClusterGpu::own_sphere(aabb_min, aabb_max);
+                    let (cl_min, cl_max) = if is_multi_subcluster
+                        && sub_min[0].is_finite()
+                        && sub_max[0].is_finite()
+                        && sub_min[0] <= sub_max[0]
+                    {
+                        (sub_min, sub_max)
+                    } else {
+                        (aabb_min, aabb_max)
+                    };
+                    let own_sphere = SplatClusterGpu::own_sphere(cl_min, cl_max);
                     self.clusters_cpu.push(SplatClusterGpu {
-                        aabb_min,
+                        aabb_min: cl_min,
                         max_scale,
-                        aabb_max,
+                        aabb_max: cl_max,
                         instance_idx,
                         first_splat: (base_s + off + sub_off) as u32,
                         count_opacity_flags: SplatClusterGpu::pack_meta(
