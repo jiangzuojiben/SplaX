@@ -18,9 +18,18 @@ use crate::lighting::{
     CLUSTER_TOTAL, CLUSTER_X, CLUSTER_Y, CachedSceneFarBounds, GpuAreaLight, GpuLight,
     LightingUniform, MAX_LIGHTS_PER_CLUSTER,
     WRC_ATLAS_DIM, WRC_CLIPMAP_DIM, WRC_CLIPMAP_LEVELS, WRC_MAX_DIRECT_AREA_LIGHTS,
-    WRC_MAX_DIRECT_LOCAL_LIGHTS, WRC_MAX_PROBES, WRC_MAX_TRACE_PROBES, WRC_RAYS_PER_PROBE,
-    WorldRcUniform, WrcDirectLightsUniform, compute_wrc_clipmap_levels,
+    WRC_MAX_DIRECT_LOCAL_LIGHTS, WRC_MAX_PROBES, WRC_MAX_TRACE_PROBES, WRC_PROBE_VEC4_STRIDE,
+    WRC_RAYS_PER_PROBE, WRC_TRACE_QUEUE_WORDS, WorldRcUniform, WrcDirectLightsUniform,
+    WrcEmissiveClustersUniform, compute_wrc_clipmap_levels, extract_emissive_clusters_from_pool,
     prepare_frame_lighting_full, set_gpu_light_vol_shadow_slot,
+};
+use crate::surface_cache::{
+    SC_MAX_PATCHES, SC_MAX_TRACE_PATCHES, SC_RAYS_PER_PATCH, SurfaceCachePipelines,
+    SurfaceCacheTargets, SurfaceCacheUniform, compute_surface_cache_levels, make_sc_alloc_vis_bg,
+    make_sc_patch_trace_bg,
+};
+use crate::wrc_reconstruct::{
+    WrcReconstructPipelines, make_wrc_atrous_bg, make_wrc_reconstruct_bg, make_wrc_upsample_bg,
 };
 use crate::light_tex_array::{LightTexSlotTracker, LightTextureArray};
 use crate::ltc_lut::create_ltc_lut_texture;
@@ -34,7 +43,9 @@ use crate::postfx::{
 use crate::radix_sort::{
     GpuRadixSorter, RADIX_BLOCK_SIZE, cpu_counting_sort_back_to_front,
 };
-use crate::settings::{DebugCompareMode, DebugView, GiTier, RenderSettings, SortMode, StyleUniform};
+use crate::settings::{
+    DebugCompareMode, DebugView, GiQualityPreset, GiTier, RenderSettings, SortMode, StyleUniform,
+};
 use crate::shadow_bvh::{ShadowBvhSystem, ShadowViewTargets};
 use crate::targets::VirtualTargets;
 use crate::viewport_state::{
@@ -85,6 +96,7 @@ const VOL_SPLAT_MATH_WGSL: &str = include_str!("../shaders/common/vol_splat_math
 const OCTAHEDRAL_COMMON_WGSL: &str = include_str!("../shaders/common/octahedral.wgsl");
 const HIZ_TRACE_COMMON_WGSL: &str = include_str!("../shaders/common/hiz_trace.wgsl");
 const WORLD_RC_COMMON_WGSL: &str = include_str!("../shaders/common/world_rc.wgsl");
+const SURFACE_CACHE_COMMON_WGSL: &str = include_str!("../shaders/common/surface_cache.wgsl");
 const GAUSSIAN_CELL_COMMON_WGSL: &str =
     include_str!("../shaders/common/gaussian_cell_integral.wgsl");
 const SPLAT_2DGS_COMMON_WGSL: &str = include_str!("../shaders/common/splat_2dgs.wgsl");
@@ -306,8 +318,9 @@ fn compose_world_rc_wgsl(body: &str) -> String {
             + RAY_GAUSSIAN_COMMON_WGSL.len()
             + OCTAHEDRAL_COMMON_WGSL.len()
             + WORLD_RC_COMMON_WGSL.len()
+            + SURFACE_CACHE_COMMON_WGSL.len()
             + body.len()
-            + 12,
+            + 14,
     );
     s.push_str(PBR_COMMON_WGSL);
     s.push('\n');
@@ -321,13 +334,40 @@ fn compose_world_rc_wgsl(body: &str) -> String {
     s.push('\n');
     s.push_str(WORLD_RC_COMMON_WGSL);
     s.push('\n');
+    s.push_str(SURFACE_CACHE_COMMON_WGSL);
+    s.push('\n');
     s.push_str(body);
     s
+}
+
+fn compose_surface_cache_wgsl(body: &str) -> String {
+    compose_world_rc_wgsl(body)
 }
 
 fn compose_ssilvb_wgsl(body: &str) -> String {
     let mut s = String::with_capacity(PBR_COMMON_WGSL.len() + body.len() + 2);
     s.push_str(PBR_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(body);
+    s
+}
+
+fn compose_wrc_reconstruct_wgsl(body: &str) -> String {
+    let mut s = String::with_capacity(
+        PBR_COMMON_WGSL.len()
+            + OCTAHEDRAL_COMMON_WGSL.len()
+            + WORLD_RC_COMMON_WGSL.len()
+            + SURFACE_CACHE_COMMON_WGSL.len()
+            + body.len()
+            + 8,
+    );
+    s.push_str(PBR_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(OCTAHEDRAL_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(WORLD_RC_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(SURFACE_CACHE_COMMON_WGSL);
     s.push('\n');
     s.push_str(body);
     s
@@ -761,6 +801,8 @@ struct WorldRcTargets {
     _clipmap_sh_b_tex: wgpu::Texture,
     clipmap_sh_b_view: wgpu::TextureView,
     clipmap_sh_b_pid: PhysicalId,
+    _atlas_native_tex: wgpu::Texture,
+    atlas_native_view: wgpu::TextureView,
     indirection_buf: wgpu::Buffer,
     probe_meta_buf: wgpu::Buffer,
     probe_sh_buf: wgpu::Buffer,
@@ -768,6 +810,7 @@ struct WorldRcTargets {
     pool_state_buf: wgpu::Buffer,
     trace_queue_buf: wgpu::Buffer,
     indirect_args_buf: wgpu::Buffer,
+    sc: SurfaceCacheTargets,
 }
 
 impl WorldRcTargets {
@@ -802,6 +845,8 @@ impl WorldRcTargets {
             Self::create_3d(device, "wrc_clipmap_sh_a", atlas_w, atlas_h, atlas_d);
         let (clipmap_sh_b_tex, clipmap_sh_b_view) =
             Self::create_3d(device, "wrc_clipmap_sh_b", atlas_w, atlas_h, atlas_d);
+        let (atlas_native_tex, atlas_native_view) =
+            Self::create_3d(device, "wrc_atlas_native", atlas_w, atlas_h, atlas_d);
 
         let total_cells =
             (WRC_CLIPMAP_LEVELS * WRC_CLIPMAP_DIM * WRC_CLIPMAP_DIM * WRC_CLIPMAP_DIM) as usize;
@@ -823,7 +868,7 @@ impl WorldRcTargets {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             },
         );
-        let probe_sh_zero = vec![0u8; (WRC_MAX_PROBES as usize) * 64];
+        let probe_sh_zero = vec![0u8; (WRC_MAX_PROBES as usize) * (WRC_PROBE_VEC4_STRIDE as usize) * 16];
         let probe_sh_buf = wgpu::util::DeviceExt::create_buffer_init(
             device,
             &wgpu::util::BufferInitDescriptor {
@@ -850,7 +895,7 @@ impl WorldRcTargets {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             },
         );
-        let trace_queue_init = vec![0u32; (WRC_MAX_TRACE_PROBES as usize) + 1];
+        let trace_queue_init = vec![0u32; WRC_TRACE_QUEUE_WORDS as usize];
         let trace_queue_buf = wgpu::util::DeviceExt::create_buffer_init(
             device,
             &wgpu::util::BufferInitDescriptor {
@@ -875,6 +920,8 @@ impl WorldRcTargets {
             _clipmap_sh_b_tex: clipmap_sh_b_tex,
             clipmap_sh_b_view,
             clipmap_sh_b_pid: PhysicalId::next(),
+            _atlas_native_tex: atlas_native_tex,
+            atlas_native_view,
             indirection_buf,
             probe_meta_buf,
             probe_sh_buf,
@@ -882,6 +929,7 @@ impl WorldRcTargets {
             pool_state_buf,
             trace_queue_buf,
             indirect_args_buf,
+            sc: SurfaceCacheTargets::new(device),
         }
     }
 }
@@ -900,6 +948,10 @@ struct WorldRcPipelines {
     probe_trace_bgl: wgpu::BindGroupLayout,
     probe_trace_layout_key: LayoutKey,
     probe_trace_pipeline: wgpu::ComputePipeline,
+    alloc_bounce_pipeline: wgpu::ComputePipeline,
+    alloc_bounce_bg: wgpu::BindGroup,
+    bake_atlas_native_pipeline: wgpu::ComputePipeline,
+    bake_atlas_native_bg: wgpu::BindGroup,
     bake_atlas_bgl: wgpu::BindGroupLayout,
     bake_atlas_layout_key: LayoutKey,
     bake_atlas_pipeline: wgpu::ComputePipeline,
@@ -907,17 +959,29 @@ struct WorldRcPipelines {
     u_pid: PhysicalId,
     lights_u_buf: wgpu::Buffer,
     lights_u_pid: PhysicalId,
+    emissive_u_buf: wgpu::Buffer,
+    emissive_u_pid: PhysicalId,
 }
 
 #[inline(never)]
-fn create_world_rc_pipelines(device: &wgpu::Device, targets: &WorldRcTargets) -> WorldRcPipelines {
-    create_world_rc_pipelines_from_source(device, targets, include_str!("../shaders/world_rc.wgsl"))
+fn create_world_rc_pipelines(
+    device: &wgpu::Device,
+    targets: &WorldRcTargets,
+    sc_u_buf: &wgpu::Buffer,
+) -> WorldRcPipelines {
+    create_world_rc_pipelines_from_source(
+        device,
+        targets,
+        sc_u_buf,
+        include_str!("../shaders/world_rc.wgsl"),
+    )
 }
 
 #[inline(never)]
 fn create_world_rc_pipelines_from_source(
     device: &wgpu::Device,
     targets: &WorldRcTargets,
+    sc_u_buf: &wgpu::Buffer,
     body: &str,
 ) -> WorldRcPipelines {
     let src = compose_world_rc_wgsl(body);
@@ -938,6 +1002,14 @@ fn create_world_rc_pipelines_from_source(
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let emissive_u_buf = wgpu::util::DeviceExt::create_buffer_init(
+        device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some("wrc_emissive_clusters_u"),
+            contents: bytemuck::bytes_of(&WrcEmissiveClustersUniform::default()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        },
+    );
 
     // Pass 1: Evict out-of-bounds toroidal probes (5/8 SB)
     let evict_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1006,7 +1078,7 @@ fn create_world_rc_pipelines_from_source(
         cache: None,
     });
 
-    // Pass 3A & 3B: Schedule dirty (priority) + round-robin refresh probes (3/8 SB)
+    // Pass 3A & 3B: Schedule dirty (priority) + variance-guided round-robin refresh probes (4/8 SB)
     let schedule_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("wrc_schedule_bgl"),
         entries: &[
@@ -1014,6 +1086,7 @@ fn create_world_rc_pipelines_from_source(
             storage_entry(10, wgpu::ShaderStages::COMPUTE, false),
             storage_entry(13, wgpu::ShaderStages::COMPUTE, false),
             storage_entry(14, wgpu::ShaderStages::COMPUTE, false),
+            storage_entry(24, wgpu::ShaderStages::COMPUTE, true),
         ],
     });
     let schedule_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1045,6 +1118,7 @@ fn create_world_rc_pipelines_from_source(
             wgpu::BindGroupEntry { binding: 10, resource: targets.probe_meta_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 13, resource: targets.pool_state_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 14, resource: targets.trace_queue_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 24, resource: targets.probe_sh_buf.as_entire_binding() },
         ],
     });
 
@@ -1091,15 +1165,16 @@ fn create_world_rc_pipelines_from_source(
             uniform_entry(3, wgpu::ShaderStages::COMPUTE),
             tex_3d_filterable_entry(6, wgpu::ShaderStages::COMPUTE),
             sampler_filter_entry(7, wgpu::ShaderStages::COMPUTE),
-            storage_entry(11, wgpu::ShaderStages::COMPUTE, false), // 1: probe_sh_rw
-            storage_entry(16, wgpu::ShaderStages::COMPUTE, true),  // 2: bvh_nodes
-            storage_entry(17, wgpu::ShaderStages::COMPUTE, true),  // 3: clusters
-            storage_entry(18, wgpu::ShaderStages::COMPUTE, true),  // 4: sub_buckets
-            storage_entry(19, wgpu::ShaderStages::COMPUTE, true),  // 5: sub_surfel_cards
-            storage_entry(20, wgpu::ShaderStages::COMPUTE, true),  // 6: instances
-            storage_entry(21, wgpu::ShaderStages::COMPUTE, true),  // 7: trace_queue_ro
-            storage_entry(22, wgpu::ShaderStages::COMPUTE, true),  // 8: probe_meta_ro (8/8 SB!)
+            storage_entry(11, wgpu::ShaderStages::COMPUTE, false), // 1: probe_sh_rw (80B/probe w/ variance)
+            storage_entry(14, wgpu::ShaderStages::COMPUTE, false), // 2: trace_queue_rw (+ Rank-1 bounce tail)
+            storage_entry(16, wgpu::ShaderStages::COMPUTE, true),  // 3: bvh_nodes
+            storage_entry(17, wgpu::ShaderStages::COMPUTE, true),  // 4: clusters
+            storage_entry(18, wgpu::ShaderStages::COMPUTE, true),  // 5: sub_buckets
+            storage_entry(19, wgpu::ShaderStages::COMPUTE, true),  // 6: sub_surfel_cards
+            storage_entry(20, wgpu::ShaderStages::COMPUTE, true),  // 7: instances
+            storage_entry(22, wgpu::ShaderStages::COMPUTE, true),  // 8: probe_meta_ro (STRICTLY 8/8 SB!)
             uniform_entry(25, wgpu::ShaderStages::COMPUTE),        // 4/12 Uniform: top 16 Punctual + 16 Area lights
+            uniform_entry(30, wgpu::ShaderStages::COMPUTE),        // 5/12 Uniform: top 32 Emissive clusters (0 new SB!)
         ],
     });
     let probe_trace_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1116,30 +1191,110 @@ fn create_world_rc_pipelines_from_source(
         cache: None,
     });
 
-    // Pass 5: Bake 4 x 16^3 (`64x16x64`) packed 3D SH atlas `wrc_clipmap_sh` (2/8 SB)
-    let bake_atlas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("wrc_bake_atlas_bgl"),
+    // Pass 4B: Budgeted Off-Screen Rank-1 Bounce Allocation (6/8 SB)
+    let alloc_bounce_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("wrc_alloc_bounce_bgl"),
         entries: &[
-            uniform_entry(1, wgpu::ShaderStages::COMPUTE),
-            uniform_entry(2, wgpu::ShaderStages::COMPUTE),
+            uniform_entry(3, wgpu::ShaderStages::COMPUTE),
+            storage_entry(9, wgpu::ShaderStages::COMPUTE, false),
+            storage_entry(10, wgpu::ShaderStages::COMPUTE, false),
+            storage_entry(11, wgpu::ShaderStages::COMPUTE, false),
+            storage_entry(12, wgpu::ShaderStages::COMPUTE, false),
+            storage_entry(13, wgpu::ShaderStages::COMPUTE, false),
+            storage_entry(21, wgpu::ShaderStages::COMPUTE, true),
+        ],
+    });
+    let alloc_bounce_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("wrc_alloc_bounce_pl"),
+        bind_group_layouts: &[&alloc_bounce_bgl],
+        push_constant_ranges: &[],
+    });
+    let alloc_bounce_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("wrc_alloc_bounce_pipeline"),
+        layout: Some(&alloc_bounce_pl),
+        module: &shader,
+        entry_point: Some("cs_wrc_alloc_bounce"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let alloc_bounce_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wrc_alloc_bounce_bg"),
+        layout: &alloc_bounce_bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 3, resource: u_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 9, resource: targets.indirection_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 10, resource: targets.probe_meta_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 11, resource: targets.probe_sh_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 12, resource: targets.free_list_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 13, resource: targets.pool_state_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 21, resource: targets.trace_queue_buf.as_entire_binding() },
+        ],
+    });
+
+    // Pass 5A: Hierarchical Bake Step 1 — Native 4x4x4 Probe + Surface Cache Aggregation into `atlas_native` (4/8 SB, 0 Tex, 1 Storage Tex)
+    let bake_atlas_native_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("wrc_bake_atlas_native_bgl"),
+        entries: &[
+            uniform_entry(3, wgpu::ShaderStages::COMPUTE),
+            storage_tex_3d_write_entry(8, wgpu::ShaderStages::COMPUTE),
+            storage_entry(23, wgpu::ShaderStages::COMPUTE, true),
+            storage_entry(24, wgpu::ShaderStages::COMPUTE, true),
+            uniform_entry(27, wgpu::ShaderStages::COMPUTE),
+            storage_entry(28, wgpu::ShaderStages::COMPUTE, true),
+            storage_entry(29, wgpu::ShaderStages::COMPUTE, true),
+        ],
+    });
+    let bake_atlas_native_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("wrc_bake_atlas_native_pl"),
+        bind_group_layouts: &[&bake_atlas_native_bgl],
+        push_constant_ranges: &[],
+    });
+    let bake_atlas_native_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("wrc_bake_atlas_native_pipeline"),
+        layout: Some(&bake_atlas_native_pl),
+        module: &shader,
+        entry_point: Some("cs_wrc_bake_atlas_native"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let bake_atlas_native_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wrc_bake_atlas_native_bg"),
+        layout: &bake_atlas_native_bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 3, resource: u_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(&targets.atlas_native_view),
+            },
+            wgpu::BindGroupEntry { binding: 23, resource: targets.indirection_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 24, resource: targets.probe_sh_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 27, resource: sc_u_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 28, resource: targets.sc.indirection_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 29, resource: targets.sc.patch_irrad_buf.as_entire_binding() },
+        ],
+    });
+
+    // Pass 5B: Hierarchical Bake Step 2 — Finer-Atlas Downsample + Temporal Reprojection (0/8 SB, 2/16 Tex, 1 Storage Tex)
+    let bake_atlas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("wrc_bake_atlas_cascade_bgl"),
+        entries: &[
             uniform_entry(3, wgpu::ShaderStages::COMPUTE),
             tex_3d_filterable_entry(6, wgpu::ShaderStages::COMPUTE),
             sampler_filter_entry(7, wgpu::ShaderStages::COMPUTE),
             storage_tex_3d_write_entry(8, wgpu::ShaderStages::COMPUTE),
-            storage_entry(23, wgpu::ShaderStages::COMPUTE, true),
-            storage_entry(24, wgpu::ShaderStages::COMPUTE, true),
+            tex_3d_filterable_entry(26, wgpu::ShaderStages::COMPUTE),
         ],
     });
     let bake_atlas_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("wrc_bake_atlas_pl"),
+        label: Some("wrc_bake_atlas_cascade_pl"),
         bind_group_layouts: &[&bake_atlas_bgl],
         push_constant_ranges: &[],
     });
     let bake_atlas_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("wrc_bake_atlas_pipeline"),
+        label: Some("wrc_bake_atlas_cascade_pipeline"),
         layout: Some(&bake_atlas_pl),
         module: &shader,
-        entry_point: Some("cs_wrc_bake_atlas"),
+        entry_point: Some("cs_wrc_bake_atlas_cascade"),
         compilation_options: Default::default(),
         cache: None,
     });
@@ -1158,6 +1313,10 @@ fn create_world_rc_pipelines_from_source(
         probe_trace_bgl,
         probe_trace_layout_key: LayoutKey::next(),
         probe_trace_pipeline,
+        alloc_bounce_pipeline,
+        alloc_bounce_bg,
+        bake_atlas_native_pipeline,
+        bake_atlas_native_bg,
         bake_atlas_bgl,
         bake_atlas_layout_key: LayoutKey::next(),
         bake_atlas_pipeline,
@@ -1165,6 +1324,8 @@ fn create_world_rc_pipelines_from_source(
         u_pid: PhysicalId::next(),
         lights_u_buf,
         lights_u_pid: PhysicalId::next(),
+        emissive_u_buf,
+        emissive_u_pid: PhysicalId::next(),
     }
 }
 
@@ -1200,6 +1361,12 @@ fn needs_custom_gi_branch(v: DebugView) -> bool {
             | DebugView::SkyIbl
             | DebugView::SurfelVct
             | DebugView::WorldRc
+            | DebugView::GiSkyTransmittance
+            | DebugView::GiProbeConfidence
+            | DebugView::GiVariance
+            | DebugView::GiBvhExhaustion
+            | DebugView::GiBounceCacheMiss
+            | DebugView::GiSurfacePatchId
             | DebugView::Ssr
             | DebugView::LightingOnly
             | DebugView::DetailLighting
@@ -1603,6 +1770,7 @@ struct FramePrep {
     run_world_rc: bool,
     wrc_update_active: bool,
     wrc_ping: bool,
+    gi_atrous_iterations: u32,
     splat_count: u32,
     cluster_count: u32,
     lut_dirty: bool,
@@ -1994,6 +2162,8 @@ struct StaticPipelines {
     area_light_vis_pipeline: wgpu::RenderPipeline,
     water: crate::water::WaterRenderer,
     world_rc: WorldRcPipelines,
+    surface_cache: SurfaceCachePipelines,
+    wrc_reconstruct: WrcReconstructPipelines,
     gpu_profiler: GpuTimestampProfiler,
 
     // Phase 4 pipelines (Color Management 32^3 LUT, EV100 Auto-Exposure, FFT Convolution Bloom, 2-Mode Composite)
@@ -2206,6 +2376,8 @@ pub struct SplatRenderer {
     wrc_ping: bool,
     prev_wrc_clip_bounds: [[f32; 4]; 4],
     prev_wrc_clip_origin: [[i32; 4]; 4],
+    prev_sc_clip_bounds: [[f32; 4]; 2],
+    prev_sc_clip_origin: [[i32; 4]; 2],
     wrc_ready: bool,
     wrc_force_reset: bool,
     wrc_frame_tick: u32,
@@ -2216,6 +2388,7 @@ pub struct SplatRenderer {
     last_gi_scene_sig: u64,
     last_gi_light_sig: u64,
     last_gi_pool_gen: u64,
+    last_emissive_sig: (u64, u64, bool),
     frame_counter: u64,
 
     // Phase 4 dirty-cached 32^3 Color LUT, external .cube 3D LUT, & FFT Convolution Bloom kernel state
@@ -3865,8 +4038,7 @@ impl SplatRenderer {
                 sampler_filter_entry(13, wgpu::ShaderStages::FRAGMENT),
                 tex_unfilterable_entry(14),
                 tex_3d_filterable_entry(15, wgpu::ShaderStages::FRAGMENT), // wrc_clipmap_sh (unified 4x16^3 atlas)
-                storage_entry(16, wgpu::ShaderStages::FRAGMENT, true),     // wrc_indirection (4x64^3 = 4 MiB)
-                storage_entry(17, wgpu::ShaderStages::FRAGMENT, true),     // wrc_probe_sh (65,536 x 64B = 4 MiB)
+                tex_unfilterable_entry(16),                                // wrc_diffuse_tex (Phase 2 À-Trous reconstructed diffuse; 15/16 Tex!)
                 uniform_entry(18, wgpu::ShaderStages::FRAGMENT),           // wrc_u
                 tex_unfilterable_entry(20), // gbuf_shade_normal (P0 Geometric/Shading normal split)
                 tex_2d_filterable_entry(21, wgpu::ShaderStages::FRAGMENT), // env_pmrem_tex (P0 HDRI Oct PMREM)
@@ -3906,7 +4078,11 @@ impl SplatRenderer {
         });
 
         let wrc_targets = WorldRcTargets::new(device, queue);
-        let world_rc = create_world_rc_pipelines(device, &wrc_targets);
+        let sc_src = compose_surface_cache_wgsl(include_str!("../shaders/surface_cache.wgsl"));
+        let surface_cache = SurfaceCachePipelines::new(device, &wrc_targets.sc, &sc_src);
+        let world_rc = create_world_rc_pipelines(device, &wrc_targets, &surface_cache.u_buf);
+        let wrc_rec_src = compose_wrc_reconstruct_wgsl(include_str!("../shaders/wrc_reconstruct.wgsl"));
+        let wrc_reconstruct = WrcReconstructPipelines::new(device, &wrc_rec_src);
 
         // ─── Phase 4A: UE 5.9 32^3 3D Color Grading + Tonemap LUT Baker (Dirty-Cached) ─
         let combine_lut_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -5961,6 +6137,8 @@ impl SplatRenderer {
                 area_light_vis_pipeline,
                 water: crate::water::WaterRenderer::new(device),
                 world_rc,
+                surface_cache,
+                wrc_reconstruct,
                 gpu_profiler: GpuTimestampProfiler::new(device),
                 combine_lut_bgl,
                 combine_lut_layout_key: LayoutKey::next(),
@@ -6112,6 +6290,8 @@ impl SplatRenderer {
             wrc_ping: false,
             prev_wrc_clip_bounds: [[0.0; 4]; 4],
             prev_wrc_clip_origin: [[0; 4]; 4],
+            prev_sc_clip_bounds: [[0.0; 4]; 2],
+            prev_sc_clip_origin: [[0; 4]; 2],
             wrc_ready: false,
             wrc_force_reset: true,
             wrc_frame_tick: 1,
@@ -6122,6 +6302,7 @@ impl SplatRenderer {
             last_gi_scene_sig: 0,
             last_gi_light_sig: 0,
             last_gi_pool_gen: 0,
+            last_emissive_sig: (u64::MAX, u64::MAX, false),
             frame_counter: 0,
             lut_never_baked: true,
             last_lut_signature: 0,
@@ -7286,6 +7467,8 @@ impl SplatRenderer {
             wrc_published_bounds: self.prev_wrc_clip_bounds,
             wrc_published_origin: self.prev_wrc_clip_origin,
             wrc_published_ready: self.wrc_ready,
+            sc_published_bounds: self.prev_sc_clip_bounds,
+            sc_published_origin: self.prev_sc_clip_origin,
         }
     }
 
@@ -8116,9 +8299,18 @@ impl SplatRenderer {
             let wrc_size_changed = self.wrc_ready
                 && (0..4)
                     .any(|c| (wrc_clip.clip_bounds[c][3] - self.prev_wrc_clip_bounds[c][3]).abs() > 1e-4);
+            let c0_b_sc = wrc_clip.clip_bounds[0];
+            let sc_focus = glam::Vec3::new(
+                c0_b_sc[0] + 0.5 * c0_b_sc[3],
+                c0_b_sc[1] + 0.5 * c0_b_sc[3],
+                c0_b_sc[2] + 0.5 * c0_b_sc[3],
+            );
+            let sc_clip = compute_surface_cache_levels(wrc_clip.clip_bounds[0][3], sc_focus);
+            let sc_shifted = !self.wrc_ready || sc_clip.clip_origin != self.prev_sc_clip_origin;
             let wrc_shifted = !self.wrc_ready
                 || wrc_clip.clip_origin != self.prev_wrc_clip_origin
-                || wrc_size_changed;
+                || wrc_size_changed
+                || sc_shifted;
             let any_dynamic_gi = dyn_changed
                 || shader_anim_shadow_tick
                 || bvh_rebuilt_this_frame
@@ -8133,6 +8325,9 @@ impl SplatRenderer {
                 self.gi_burst_frames = self.gi_burst_frames.max(2);
                 self.gi_static_frames = 0;
             } else if any_dynamic_gi {
+                if gi_light_changed {
+                    self.gi_burst_frames = self.gi_burst_frames.max(2);
+                }
                 self.gi_static_frames = 0;
             } else if run_world_rc {
                 self.gi_static_frames = self.gi_static_frames.saturating_add(1);
@@ -8156,17 +8351,59 @@ impl SplatRenderer {
             } else {
                 wrc_clip.clip_bounds
             };
-            let max_probes_per_frame = if is_burst || !self.wrc_ready {
-                WRC_MAX_TRACE_PROBES
-            } else {
-                2_048
+            // Phase 6: Cross-Platform GI Quality Tier budget & ray policy (DesktopHigh default keeps
+            // combined SC + WRC peak <= 65,536 rays on burst and <= 49,152 rays on scroll/settled!).
+            let (
+                sc_max_pool,
+                sc_burst_b,
+                sc_scroll_b,
+                sc_settled_b,
+                wrc_burst_b,
+                wrc_scroll_b,
+                wrc_settled_b,
+                force_16_ray,
+                tier_allow_bounce,
+                tier_allow_mis,
+            ) = match settings.lighting.gi_quality_preset {
+                GiQualityPreset::Mobile => (8_192u32, 768u32, 512u32, 512u32, 512u32, 384u32, 256u32, true, false, false),
+                GiQualityPreset::WebGpu => (16_384u32, 1_536u32, 1_024u32, 768u32, 768u32, 512u32, 384u32, false, true, true),
+                GiQualityPreset::DesktopHigh => (SC_MAX_PATCHES, 3_072u32, 2_048u32, 1_024u32, 1_024u32, 1_024u32, 512u32, false, true, true),
+                GiQualityPreset::DesktopUltra => (SC_MAX_PATCHES, SC_MAX_TRACE_PATCHES, 3_072u32, 2_048u32, 2_048u32, 1_536u32, 1_024u32, false, true, true),
             };
+            let is_fast_turn = is_burst || !self.wrc_ready || wrc_shifted;
+            let max_probes_per_frame = if is_burst || !self.wrc_ready {
+                wrc_burst_b
+            } else if wrc_shifted {
+                wrc_scroll_b
+            } else {
+                wrc_settled_b
+            };
+            let wrc_rays_req = if force_16_ray || is_fast_turn {
+                WRC_RAYS_PER_PROBE
+            } else {
+                WRC_RAYS_PER_PROBE * 2
+            };
+            let max_sc_patches_per_frame = if is_burst || !self.wrc_ready {
+                sc_burst_b
+            } else if wrc_shifted {
+                sc_scroll_b
+            } else {
+                sc_settled_b
+            };
+            let sc_rays_req = if force_16_ray || is_fast_turn {
+                SC_RAYS_PER_PATCH
+            } else {
+                SC_RAYS_PER_PATCH * 2
+            };
+            let bounce_on = settings.lighting.gi_bounce_alloc_enabled && tier_allow_bounce;
             let wrc_flags = (if run_world_rc { 1u32 } else { 0u32 })
                 | (if prev_atlas_valid { 2u32 } else { 0u32 })
                 | 4u32
                 | (if force_reset_now { 8u32 } else { 0u32 })
                 | (if !wrc_update { 16u32 } else { 0u32 })
-                | (if gi_light_changed { 32u32 } else { 0u32 });
+                | (if gi_light_changed { 32u32 } else { 0u32 })
+                | (if bounce_on { 64u32 } else { 0u32 })
+                | (if force_16_ray { 128u32 } else { 0u32 });
 
             let wrc_u = WorldRcUniform {
                 clip_bounds: wrc_clip.clip_bounds,
@@ -8179,7 +8416,7 @@ impl SplatRenderer {
                     self.wrc_frame_tick,
                     self.shadow_bvh.bvh_node_count,
                     WRC_MAX_PROBES,
-                    WRC_RAYS_PER_PROBE,
+                    wrc_rays_req,
                 ],
                 trace_params: [
                     settings.splat_scale.max(0.2),
@@ -8189,6 +8426,48 @@ impl SplatRenderer {
                 ],
             };
             queue.write_buffer(&self.res.world_rc.u_buf, 0, bytemuck::bytes_of(&wrc_u));
+
+            let sc_flags = (if run_world_rc { 1u32 } else { 0u32 })
+                | (if prev_atlas_valid { 2u32 } else { 0u32 })
+                | (if force_reset_now { 4u32 } else { 0u32 })
+                | (if !wrc_update { 8u32 } else { 0u32 })
+                | (if gi_light_changed { 16u32 } else { 0u32 })
+                | (if bounce_on { 32u32 } else { 0u32 })
+                | (if force_16_ray { 64u32 } else { 0u32 });
+            let sc_u = SurfaceCacheUniform {
+                clip_bounds: sc_clip.clip_bounds,
+                clip_origin: sc_clip.clip_origin,
+                screen_meta: [render_w, render_h, max_sc_patches_per_frame, sc_flags],
+                trace_meta: [
+                    self.wrc_frame_tick,
+                    self.shadow_bvh.bvh_node_count,
+                    sc_max_pool,
+                    sc_rays_req,
+                ],
+                trace_params: [
+                    settings.splat_scale.max(0.2),
+                    settings.lighting.surfel_gi_intensity,
+                    wrc_clip.ray_t_max[0],
+                    wrc_clip.far_field_t_max,
+                ],
+            };
+            queue.write_buffer(&self.res.surface_cache.u_buf, 0, bytemuck::bytes_of(&sc_u));
+
+            // Phase 5A: Dirty-cached top-32 Emissive Cluster Uniform upload (0.000 ms/frame when unchanged!)
+            let mis_active = settings.lighting.gi_emissive_mis_enabled && tier_allow_mis;
+            let em_sig = (
+                pool.generation,
+                static_shadow_ver.0
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ static_shadow_ver.1
+                    ^ dynamic_shadow_ver.rotate_left(17),
+                mis_active,
+            );
+            if em_sig != self.last_emissive_sig {
+                let em_u = extract_emissive_clusters_from_pool(pool, sc_focus, mis_active);
+                queue.write_buffer(&self.res.world_rc.emissive_u_buf, 0, bytemuck::bytes_of(&em_u));
+                self.last_emissive_sig = em_sig;
+            }
 
             // Upload top 16 importance-sorted Punctual + top 16 Area lights for WRC probe tracing
             let mut wrc_lights_u = WrcDirectLightsUniform::default();
@@ -8279,6 +8558,8 @@ impl SplatRenderer {
                     self.wrc_ping = !self.wrc_ping;
                     self.prev_wrc_clip_bounds = wrc_clip.clip_bounds;
                     self.prev_wrc_clip_origin = wrc_clip.clip_origin;
+                    self.prev_sc_clip_bounds = sc_clip.clip_bounds;
+                    self.prev_sc_clip_origin = sc_clip.clip_origin;
                     self.wrc_ready = true;
                     self.wrc_force_reset = false;
                     self.wrc_frame_tick = self.wrc_frame_tick.wrapping_add(1).max(1);
@@ -8291,26 +8572,33 @@ impl SplatRenderer {
                 snap.wrc_published_bounds = self.prev_wrc_clip_bounds;
                 snap.wrc_published_origin = self.prev_wrc_clip_origin;
                 snap.wrc_published_ready = self.wrc_ready;
+                snap.sc_published_bounds = self.prev_sc_clip_bounds;
+                snap.sc_published_origin = self.prev_sc_clip_origin;
             }
             (wrc_update, pre_flip_ping)
         } else {
             // Non-anchor view (secondary viewport or RTT sub-camera): strictly read-only against the
             // published anchor clipmap (or previous valid WRC before anchor runs, with clean cold fallback).
-            let (pub_ping, pub_bounds, pub_origin, pub_ready) = if let Some(ref snap) = world_snap {
-                (
-                    snap.wrc_published_ping,
-                    snap.wrc_published_bounds,
-                    snap.wrc_published_origin,
-                    snap.wrc_published_ready,
-                )
-            } else {
-                (
-                    self.wrc_ping,
-                    self.prev_wrc_clip_bounds,
-                    self.prev_wrc_clip_origin,
-                    self.wrc_ready,
-                )
-            };
+            let (pub_ping, pub_bounds, pub_origin, pub_ready, pub_sc_bounds, pub_sc_origin) =
+                if let Some(ref snap) = world_snap {
+                    (
+                        snap.wrc_published_ping,
+                        snap.wrc_published_bounds,
+                        snap.wrc_published_origin,
+                        snap.wrc_published_ready,
+                        snap.sc_published_bounds,
+                        snap.sc_published_origin,
+                    )
+                } else {
+                    (
+                        self.wrc_ping,
+                        self.prev_wrc_clip_bounds,
+                        self.prev_wrc_clip_origin,
+                        self.wrc_ready,
+                        self.prev_sc_clip_bounds,
+                        self.prev_sc_clip_origin,
+                    )
+                };
             let wrc_clip = compute_wrc_clipmap_levels(camera, &far_bounds);
             let wrc_active_flag = run_world_rc && pub_ready;
             let eff_bounds = if pub_ready { pub_bounds } else { wrc_clip.clip_bounds };
@@ -8340,6 +8628,27 @@ impl SplatRenderer {
                 ],
             };
             queue.write_buffer(&self.res.world_rc.u_buf, 0, bytemuck::bytes_of(&wrc_u));
+            let sc_flags = (if wrc_active_flag { 1u32 } else { 0u32 })
+                | (if pub_ready { 2u32 } else { 0u32 })
+                | 8u32; // bit3 = frozen / read-only
+            let sc_u = SurfaceCacheUniform {
+                clip_bounds: pub_sc_bounds,
+                clip_origin: pub_sc_origin,
+                screen_meta: [render_w, render_h, 0, sc_flags],
+                trace_meta: [
+                    self.wrc_frame_tick,
+                    self.shadow_bvh.bvh_node_count,
+                    SC_MAX_PATCHES,
+                    SC_RAYS_PER_PATCH,
+                ],
+                trace_params: [
+                    settings.splat_scale.max(0.2),
+                    settings.lighting.surfel_gi_intensity,
+                    wrc_clip.ray_t_max[0],
+                    wrc_clip.far_field_t_max,
+                ],
+            };
+            queue.write_buffer(&self.res.surface_cache.u_buf, 0, bytemuck::bytes_of(&sc_u));
             (false, pub_ping)
         };
 
@@ -8347,6 +8656,35 @@ impl SplatRenderer {
         prepared.uniform.surfel_meta[3] = (frame_idx as u32) & 7;
         view.last_lighting_uniform = Some(prepared.uniform);
         queue.write_buffer(&self.res.lighting_buf, 0, bytemuck::bytes_of(&prepared.uniform));
+
+        // Phase 2: Write World RC SH Reconstruction + À-Trous uniforms
+        let gi_atrous_iterations = settings.lighting.gi_atrous_iterations.min(3);
+        if run_world_rc {
+            let (rec_half_w, rec_half_h) = if light_w <= 192 && light_h <= 192 {
+                (light_w.max(1), light_h.max(1))
+            } else {
+                (light_w.div_ceil(2).max(1), light_h.div_ceil(2).max(1))
+            };
+            let rec_debug_mode = if effective_compare == DebugCompareMode::Single {
+                settings.debug_view as u32
+            } else {
+                0u32
+            };
+            let rec_ao_on = settings.lighting.ao_enabled && settings.debug_config.show_flags.hybrid_ao;
+            let rec_show_sky = settings.debug_config.show_flags.sky_ibl;
+            let rec_jitter = gi_atrous_iterations > 0 && rec_debug_mode < 50;
+            self.res.wrc_reconstruct.write_uniforms(
+                queue,
+                rec_half_w,
+                rec_half_h,
+                light_w.max(1),
+                light_h.max(1),
+                rec_debug_mode,
+                rec_ao_on,
+                rec_show_sky,
+                rec_jitter,
+            );
+        }
 
         // Phase 4: Dirty-cached 32^3 Color LUT, Per-View Exposure, Bloom & FinalComposite uniforms
         let lut_u = CombineLutUniform::from_settings_with_ext(&settings.color, self.ext_lut_active);
@@ -8851,6 +9189,7 @@ impl SplatRenderer {
             run_world_rc,
             wrc_update_active,
             wrc_ping,
+            gi_atrous_iterations,
             splat_count: pool.splat_count,
             cluster_count: pool.cluster_count,
             lut_dirty,
@@ -12360,6 +12699,138 @@ impl SplatRenderer {
                             .storage_tex_write(wrc_clipmap_sh_active_rg);
                     },
                     move |ctx| {
+                        // ─── Phase 4: Near-Field Surface Cache (SC0 12m + SC1 24m, 32^3 x 16 oct4x4 normal bins) ─
+                        // Runs strictly before `world_rc_bake_atlas_native` and `wrc_reconstruct_pass`.
+                        {
+                            let mut cpass =
+                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("surface_cache_evict"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("surface_cache_evict"),
+                                });
+                            cpass.set_pipeline(&res.surface_cache.evict_pipeline);
+                            cpass.set_bind_group(0, &res.surface_cache.evict_bg, &[]);
+                            cpass.dispatch_workgroups(SC_MAX_PATCHES.div_ceil(64), 1, 1);
+                        }
+                        {
+                            let sc_alloc_keys = [
+                                PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                                PhysicalBindingKey::buffer(res.surface_cache.u_pid, 0),
+                                ctx.resources.tex_binding_key(gbuf.depth),
+                                ctx.resources.tex_binding_key(gbuf.normal),
+                            ];
+                            let sc_alloc_bg = ctx.bind_cache.get_or_create(
+                                res.surface_cache.alloc_vis_layout_key,
+                                &sc_alloc_keys,
+                                || {
+                                    make_sc_alloc_vis_bg(
+                                        ctx.device,
+                                        &res.surface_cache.alloc_vis_bgl,
+                                        &res.cam_buf,
+                                        &res.surface_cache.u_buf,
+                                        ctx.resources.texture_view(gbuf.depth),
+                                        ctx.resources.texture_view(gbuf.normal),
+                                        &wrc_targets.sc,
+                                    )
+                                },
+                            );
+                            let mut cpass =
+                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("surface_cache_alloc_visible"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("surface_cache_alloc"),
+                                });
+                            cpass.set_pipeline(&res.surface_cache.alloc_vis_pipeline);
+                            cpass.set_bind_group(0, sc_alloc_bg.as_ref(), &[]);
+                            cpass.dispatch_workgroups(rw.div_ceil(16), rh.div_ceil(16), 1);
+                        }
+                        {
+                            let mut cpass =
+                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("surface_cache_schedule_dirty"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("surface_cache_schedule_dirty"),
+                                });
+                            cpass.set_pipeline(&res.surface_cache.schedule_dirty_pipeline);
+                            cpass.set_bind_group(0, &res.surface_cache.schedule_bg, &[]);
+                            cpass.dispatch_workgroups(SC_MAX_PATCHES.div_ceil(64), 1, 1);
+                        }
+                        {
+                            let mut cpass =
+                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("surface_cache_schedule_refresh"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("surface_cache_schedule_refresh"),
+                                });
+                            cpass.set_pipeline(&res.surface_cache.schedule_refresh_pipeline);
+                            cpass.set_bind_group(0, &res.surface_cache.schedule_bg, &[]);
+                            cpass.dispatch_workgroups(SC_MAX_PATCHES.div_ceil(64), 1, 1);
+                        }
+                        {
+                            let mut cpass =
+                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("surface_cache_prepare_indirect"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("surface_cache_prep_ind"),
+                                });
+                            cpass.set_pipeline(&res.surface_cache.prep_ind_pipeline);
+                            cpass.set_bind_group(0, &res.surface_cache.prep_ind_bg, &[]);
+                            cpass.dispatch_workgroups(1, 1, 1);
+                        }
+                        {
+                            let sc_trace_keys = [
+                                PhysicalBindingKey::buffer(res.ids.style_buf, 0),
+                                PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
+                                PhysicalBindingKey::buffer(res.surface_cache.u_pid, 0),
+                                PhysicalBindingKey::buffer(res.world_rc.u_pid, 0),
+                                PhysicalBindingKey::texture(wrc_clipmap_sh_prev_pid, 0),
+                                PhysicalBindingKey::sampler(res.ids.linear_sampler),
+                                ctx.resources.buf_binding_key(bvh_nodes_rg),
+                                ctx.resources.buf_binding_key(imp.clusters),
+                                ctx.resources.buf_binding_key(sub_buckets_rg),
+                                ctx.resources.buf_binding_key(sub_surfel_cards_rg),
+                                ctx.resources.buf_binding_key(imp.instances),
+                                PhysicalBindingKey::buffer(res.world_rc.lights_u_pid, 0),
+                                PhysicalBindingKey::buffer(res.world_rc.emissive_u_pid, 0),
+                            ];
+                            let sc_trace_bg = ctx.bind_cache.get_or_create(
+                                res.surface_cache.patch_trace_layout_key,
+                                &sc_trace_keys,
+                                || {
+                                    make_sc_patch_trace_bg(
+                                        ctx.device,
+                                        &res.surface_cache.patch_trace_bgl,
+                                        &res.style_buf,
+                                        &res.lighting_buf,
+                                        &res.surface_cache.u_buf,
+                                        &res.world_rc.u_buf,
+                                        wrc_clipmap_sh_prev_view,
+                                        &res.linear_sampler,
+                                        &wrc_targets.sc,
+                                        ctx.resources.buffer(bvh_nodes_rg),
+                                        ctx.resources.buffer(imp.clusters),
+                                        ctx.resources.buffer(sub_buckets_rg),
+                                        ctx.resources.buffer(sub_surfel_cards_rg),
+                                        ctx.resources.buffer(imp.instances),
+                                        &res.world_rc.lights_u_buf,
+                                        &res.world_rc.emissive_u_buf,
+                                    )
+                                },
+                            );
+                            let mut cpass =
+                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("surface_cache_patch_trace"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("surface_cache_patch_trace"),
+                                });
+                            cpass.set_pipeline(&res.surface_cache.patch_trace_pipeline);
+                            cpass.set_bind_group(0, sc_trace_bg.as_ref(), &[]);
+                            cpass.dispatch_workgroups_indirect(&wrc_targets.sc.indirect_args_buf, 0);
+                        }
+                        {
+                            let mut cpass =
+                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("surface_cache_alloc_bounce"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("surface_cache_alloc_bounce"),
+                                });
+                            cpass.set_pipeline(&res.surface_cache.alloc_bounce_pipeline);
+                            cpass.set_bind_group(0, &res.surface_cache.alloc_bounce_bg, &[]);
+                            cpass.dispatch_workgroups(SC_MAX_TRACE_PATCHES.div_ceil(64), 1, 1);
+                        }
 
                         // 1. Toroidal out-of-bounds scroll eviction (+ force reset / high-water LRU)
                         {
@@ -12460,6 +12931,7 @@ impl SplatRenderer {
                                 ctx.resources.buf_binding_key(sub_surfel_cards_rg),
                                 ctx.resources.buf_binding_key(imp.instances),
                                 PhysicalBindingKey::buffer(res.world_rc.lights_u_pid, 0),
+                                PhysicalBindingKey::buffer(res.world_rc.emissive_u_pid, 0),
                             ];
                             let trace_bg = ctx.bind_cache.get_or_create(
                                 res.world_rc.probe_trace_layout_key,
@@ -12482,6 +12954,7 @@ impl SplatRenderer {
                                         &wrc_targets.trace_queue_buf,
                                         &wrc_targets.probe_meta_buf,
                                         &res.world_rc.lights_u_buf,
+                                        &res.world_rc.emissive_u_buf,
                                     )
                                 },
                             );
@@ -12495,11 +12968,37 @@ impl SplatRenderer {
                             cpass.dispatch_workgroups_indirect(&wrc_targets.indirect_args_buf, 0);
                         }
 
-                        // 5. Bake lightweight 4 x 16^3 (`64x16x64` Rgba16Float) packed 3D SH atlas `wrc_clipmap_sh`
+                        // 4B. Budgeted Off-Screen Rank-1 Bounce Allocation (6/8 SB, <= 25% pool cap)
+                        {
+                            let mut cpass =
+                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("world_rc_alloc_bounce"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("world_rc_alloc_bounce"),
+                                });
+                            cpass.set_pipeline(&res.world_rc.alloc_bounce_pipeline);
+                            cpass.set_bind_group(0, &res.world_rc.alloc_bounce_bg, &[]);
+                            cpass.dispatch_workgroups(WRC_MAX_TRACE_PROBES.div_ceil(64), 1, 1);
+                        }
+
+                        // 5A. Hierarchical Bake Step 1: Aggregate native 4x4x4 cells into `atlas_native` (2/8 SB, <0.02 ms)
+                        {
+                            let mut cpass =
+                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("world_rc_bake_atlas_native"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("world_rc_bake_atlas_native"),
+                                });
+                            cpass.set_pipeline(&res.world_rc.bake_atlas_native_pipeline);
+                            cpass.set_bind_group(0, &res.world_rc.bake_atlas_native_bg, &[]);
+                            cpass.dispatch_workgroups(
+                                WRC_ATLAS_DIM.div_ceil(4),
+                                WRC_ATLAS_DIM.div_ceil(4),
+                                (WRC_ATLAS_DIM * WRC_CLIPMAP_LEVELS).div_ceil(4),
+                            );
+                        }
+
+                        // 5B. Hierarchical Bake Step 2: O(1) Finer-Atlas Downsample + Temporal Reprojection (0/8 SB)
                         {
                             let bake_keys = [
-                                PhysicalBindingKey::buffer(res.ids.style_buf, 0),
-                                PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
                                 PhysicalBindingKey::buffer(res.world_rc.u_pid, 0),
                                 PhysicalBindingKey::texture(wrc_clipmap_sh_prev_pid, 0),
                                 PhysicalBindingKey::sampler(res.ids.linear_sampler),
@@ -12512,14 +13011,11 @@ impl SplatRenderer {
                                     make_wrc_bake_atlas_bg(
                                         ctx.device,
                                         &res.world_rc.bake_atlas_bgl,
-                                        &res.style_buf,
-                                        &res.lighting_buf,
                                         &res.world_rc.u_buf,
                                         wrc_clipmap_sh_prev_view,
                                         &res.linear_sampler,
                                         wrc_clipmap_sh_curr_view,
-                                        &wrc_targets.indirection_buf,
-                                        &wrc_targets.probe_sh_buf,
+                                        &wrc_targets.atlas_native_view,
                                     )
                                 },
                             );
@@ -12801,6 +13297,299 @@ impl SplatRenderer {
             }
         }
 
+        // ─── Pass 4B-Rec: Phase 2 Half-Res Jittered World RC SH Lookup + À-Trous + Bilateral Upsample ─
+        let wrc_diffuse_rg = if prep.run_world_rc {
+            let out_w = light_w.max(1);
+            let out_h = light_h.max(1);
+            let (half_w, half_h) = if out_w <= 192 && out_h <= 192 {
+                (out_w, out_h)
+            } else {
+                (out_w.div_ceil(2).max(1), out_h.div_ceil(2).max(1))
+            };
+            let is_gi_diag = (debug_view as u32) >= 50 && (debug_view as u32) <= 55;
+            let atrous_iters = if is_gi_diag {
+                0
+            } else {
+                prep.gi_atrous_iterations.min(3)
+            };
+
+            let sh0_r = graph.create_texture(RgTextureDesc::d2(
+                "wrc_sh0_r",
+                half_w,
+                half_h,
+                wgpu::TextureFormat::Rgba16Float,
+            ));
+            let sh0_g = graph.create_texture(RgTextureDesc::d2(
+                "wrc_sh0_g",
+                half_w,
+                half_h,
+                wgpu::TextureFormat::Rgba16Float,
+            ));
+            let sh0_b = graph.create_texture(RgTextureDesc::d2(
+                "wrc_sh0_b",
+                half_w,
+                half_h,
+                wgpu::TextureFormat::Rgba16Float,
+            ));
+            let sh0_meta = graph.create_texture(RgTextureDesc::d2(
+                "wrc_sh0_meta",
+                half_w,
+                half_h,
+                wgpu::TextureFormat::Rgba16Float,
+            ));
+
+            graph.add_pass(
+                "wrc_reconstruct_pass",
+                RgPassFlags::NONE,
+                |pb| {
+                    pb.sample_tex(gbuf.depth)
+                        .sample_tex(gbuf.normal)
+                        .sample_tex(wrc_clipmap_sh_active_rg)
+                        .storage_tex_write(sh0_r)
+                        .storage_tex_write(sh0_g)
+                        .storage_tex_write(sh0_b)
+                        .storage_tex_write(sh0_meta);
+                },
+                move |ctx| {
+                    let keys = [
+                        PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                        PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
+                        PhysicalBindingKey::buffer(res.world_rc.u_pid, 0),
+                        PhysicalBindingKey::buffer(res.wrc_reconstruct.u_pids[0], 0),
+                        ctx.resources.tex_binding_key(gbuf.depth),
+                        ctx.resources.tex_binding_key(gbuf.normal),
+                        ctx.resources.tex_binding_key(wrc_clipmap_sh_active_rg),
+                        PhysicalBindingKey::sampler(res.ids.linear_sampler),
+                        PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
+                        ctx.resources.tex_binding_key(sh0_r),
+                        ctx.resources.tex_binding_key(sh0_g),
+                        ctx.resources.tex_binding_key(sh0_b),
+                        ctx.resources.tex_binding_key(sh0_meta),
+                        PhysicalBindingKey::buffer(res.surface_cache.u_pid, 0),
+                    ];
+                    let bg = ctx.bind_cache.get_or_create(
+                        res.wrc_reconstruct.reconstruct_layout_key,
+                        &keys,
+                        || {
+                            make_wrc_reconstruct_bg(
+                                ctx.device,
+                                &res.wrc_reconstruct.reconstruct_bgl,
+                                &res.cam_buf,
+                                &res.lighting_buf,
+                                &res.world_rc.u_buf,
+                                &res.wrc_reconstruct.u_bufs[0],
+                                ctx.resources.texture_view(gbuf.depth),
+                                ctx.resources.texture_view(gbuf.normal),
+                                ctx.resources.texture_view(wrc_clipmap_sh_active_rg),
+                                &res.linear_sampler,
+                                &res.blue_noise_view,
+                                &wrc_targets.indirection_buf,
+                                &wrc_targets.probe_sh_buf,
+                                ctx.resources.texture_view(sh0_r),
+                                ctx.resources.texture_view(sh0_g),
+                                ctx.resources.texture_view(sh0_b),
+                                ctx.resources.texture_view(sh0_meta),
+                                &res.surface_cache.u_buf,
+                                &wrc_targets.sc.indirection_buf,
+                                &wrc_targets.sc.patch_geom_buf,
+                                &wrc_targets.sc.patch_irrad_buf,
+                            )
+                        },
+                    );
+                    let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("wrc_reconstruct_pass"),
+                        timestamp_writes: res.gpu_profiler.compute_writes("wrc_reconstruct"),
+                    });
+                    cpass.set_pipeline(&res.wrc_reconstruct.reconstruct_pipeline);
+                    cpass.set_bind_group(0, bg.as_ref(), &[]);
+                    cpass.dispatch_workgroups(half_w.div_ceil(8), half_h.div_ceil(8), 1);
+                },
+            );
+
+            let mut cur_r = sh0_r;
+            let mut cur_g = sh0_g;
+            let mut cur_b = sh0_b;
+            let mut cur_m = sh0_meta;
+            let atrous_pass_names = ["wrc_atrous_0_pass", "wrc_atrous_1_pass", "wrc_atrous_2_pass"];
+            let atrous_prof_names = ["wrc_atrous_0", "wrc_atrous_1", "wrc_atrous_2"];
+            for iter in 0..(atrous_iters as usize) {
+                let nxt_r = graph.create_texture(RgTextureDesc::d2(
+                    "wrc_sh_atrous_r",
+                    half_w,
+                    half_h,
+                    wgpu::TextureFormat::Rgba16Float,
+                ));
+                let nxt_g = graph.create_texture(RgTextureDesc::d2(
+                    "wrc_sh_atrous_g",
+                    half_w,
+                    half_h,
+                    wgpu::TextureFormat::Rgba16Float,
+                ));
+                let nxt_b = graph.create_texture(RgTextureDesc::d2(
+                    "wrc_sh_atrous_b",
+                    half_w,
+                    half_h,
+                    wgpu::TextureFormat::Rgba16Float,
+                ));
+                let nxt_m = graph.create_texture(RgTextureDesc::d2(
+                    "wrc_sh_atrous_meta",
+                    half_w,
+                    half_h,
+                    wgpu::TextureFormat::Rgba16Float,
+                ));
+                let in_r = cur_r;
+                let in_g = cur_g;
+                let in_b = cur_b;
+                let in_m = cur_m;
+                let u_idx = iter + 1;
+                let pass_name = atrous_pass_names[iter];
+                let prof_name = atrous_prof_names[iter];
+                graph.add_pass(
+                    pass_name,
+                    RgPassFlags::NONE,
+                    |pb| {
+                        pb.sample_tex(gbuf.depth)
+                            .sample_tex(gbuf.normal)
+                            .sample_tex(in_r)
+                            .sample_tex(in_g)
+                            .sample_tex(in_b)
+                            .sample_tex(in_m)
+                            .storage_tex_write(nxt_r)
+                            .storage_tex_write(nxt_g)
+                            .storage_tex_write(nxt_b)
+                            .storage_tex_write(nxt_m);
+                    },
+                    move |ctx| {
+                        let keys = [
+                            PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                            PhysicalBindingKey::buffer(res.wrc_reconstruct.u_pids[u_idx], 0),
+                            ctx.resources.tex_binding_key(gbuf.depth),
+                            ctx.resources.tex_binding_key(gbuf.normal),
+                            ctx.resources.tex_binding_key(nxt_r),
+                            ctx.resources.tex_binding_key(nxt_g),
+                            ctx.resources.tex_binding_key(nxt_b),
+                            ctx.resources.tex_binding_key(nxt_m),
+                            ctx.resources.tex_binding_key(in_r),
+                            ctx.resources.tex_binding_key(in_g),
+                            ctx.resources.tex_binding_key(in_b),
+                            ctx.resources.tex_binding_key(in_m),
+                        ];
+                        let bg = ctx.bind_cache.get_or_create(
+                            res.wrc_reconstruct.atrous_layout_key,
+                            &keys,
+                            || {
+                                make_wrc_atrous_bg(
+                                    ctx.device,
+                                    &res.wrc_reconstruct.atrous_bgl,
+                                    &res.cam_buf,
+                                    &res.wrc_reconstruct.u_bufs[u_idx],
+                                    ctx.resources.texture_view(gbuf.depth),
+                                    ctx.resources.texture_view(gbuf.normal),
+                                    ctx.resources.texture_view(nxt_r),
+                                    ctx.resources.texture_view(nxt_g),
+                                    ctx.resources.texture_view(nxt_b),
+                                    ctx.resources.texture_view(nxt_m),
+                                    ctx.resources.texture_view(in_r),
+                                    ctx.resources.texture_view(in_g),
+                                    ctx.resources.texture_view(in_b),
+                                    ctx.resources.texture_view(in_m),
+                                )
+                            },
+                        );
+                        let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some(pass_name),
+                            timestamp_writes: res.gpu_profiler.compute_writes(prof_name),
+                        });
+                        cpass.set_pipeline(&res.wrc_reconstruct.atrous_pipeline);
+                        cpass.set_bind_group(0, bg.as_ref(), &[]);
+                        cpass.dispatch_workgroups(half_w.div_ceil(8), half_h.div_ceil(8), 1);
+                    },
+                );
+                cur_r = nxt_r;
+                cur_g = nxt_g;
+                cur_b = nxt_b;
+                cur_m = nxt_m;
+            }
+
+            let wrc_diff_tex = graph.create_texture(RgTextureDesc::d2(
+                "wrc_diffuse_tex",
+                out_w,
+                out_h,
+                wgpu::TextureFormat::Rgba16Float,
+            ));
+            graph.add_pass(
+                "wrc_upsample_eval_pass",
+                RgPassFlags::NONE,
+                |pb| {
+                    pb.sample_tex(gbuf.depth)
+                        .sample_tex(gbuf.normal)
+                        .sample_tex(cur_r)
+                        .sample_tex(cur_g)
+                        .sample_tex(cur_b)
+                        .sample_tex(cur_m)
+                        .sample_tex(ao_bent)
+                        .storage_tex_write(wrc_diff_tex);
+                },
+                move |ctx| {
+                    let keys = [
+                        PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                        PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
+                        PhysicalBindingKey::buffer(res.world_rc.u_pid, 0),
+                        PhysicalBindingKey::buffer(res.wrc_reconstruct.u_pids[0], 0),
+                        ctx.resources.tex_binding_key(gbuf.depth),
+                        ctx.resources.tex_binding_key(gbuf.normal),
+                        ctx.resources.tex_binding_key(cur_r),
+                        ctx.resources.tex_binding_key(cur_g),
+                        ctx.resources.tex_binding_key(cur_b),
+                        ctx.resources.tex_binding_key(cur_m),
+                        ctx.resources.tex_binding_key(ao_bent),
+                        ctx.resources.tex_binding_key(wrc_diff_tex),
+                    ];
+                    let bg = ctx.bind_cache.get_or_create(
+                        res.wrc_reconstruct.upsample_layout_key,
+                        &keys,
+                        || {
+                            make_wrc_upsample_bg(
+                                ctx.device,
+                                &res.wrc_reconstruct.upsample_bgl,
+                                &res.cam_buf,
+                                &res.lighting_buf,
+                                &res.world_rc.u_buf,
+                                &res.wrc_reconstruct.u_bufs[0],
+                                ctx.resources.texture_view(gbuf.depth),
+                                ctx.resources.texture_view(gbuf.normal),
+                                ctx.resources.texture_view(cur_r),
+                                ctx.resources.texture_view(cur_g),
+                                ctx.resources.texture_view(cur_b),
+                                ctx.resources.texture_view(cur_m),
+                                ctx.resources.texture_view(ao_bent),
+                                ctx.resources.texture_view(wrc_diff_tex),
+                            )
+                        },
+                    );
+                    let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("wrc_upsample_eval_pass"),
+                        timestamp_writes: res.gpu_profiler.compute_writes("wrc_upsample_eval"),
+                    });
+                    cpass.set_pipeline(&res.wrc_reconstruct.upsample_pipeline);
+                    cpass.set_bind_group(0, bg.as_ref(), &[]);
+                    cpass.dispatch_workgroups(out_w.div_ceil(8), out_h.div_ceil(8), 1);
+                },
+            );
+            wrc_diff_tex
+        } else {
+            graph.import_texture(
+                "wrc_diffuse_zero_fallback",
+                ExternalTexture::view_only(
+                    &res.zero_rgba16f_view,
+                    res.ids.zero_rgba16f_tex,
+                    1,
+                    1,
+                    wgpu::TextureFormat::Rgba16Float,
+                ),
+            )
+        };
+
         // ─── Pass 4C: Multi-Tier Indirect GI (Sky SH + Surfel Clipmap + World 3D RC) & Hi-Z SSR ─
         let gi_target = graph.create_texture(RgTextureDesc::d2(
             if use_bilateral_upsample {
@@ -12832,6 +13621,7 @@ impl SplatRenderer {
                     .sample_tex(gbuf.mat_kind)
                     .sample_tex(hiz_depth)
                     .sample_tex(wrc_clipmap_sh_active_rg)
+                    .sample_tex(wrc_diffuse_rg)
                     .sample_tex(gbuf.shade_normal)
                     .sample_tex(rt_glossy_out_rg)
                     .sample_tex(ssil_rad)
@@ -12854,6 +13644,7 @@ impl SplatRenderer {
                     PhysicalBindingKey::sampler(res.ids.linear_sampler),
                     PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
                     ctx.resources.tex_binding_key(wrc_clipmap_sh_active_rg),
+                    ctx.resources.tex_binding_key(wrc_diffuse_rg),
                     PhysicalBindingKey::buffer(res.world_rc.u_pid, 0),
                     ctx.resources.tex_binding_key(gbuf.shade_normal),
                     PhysicalBindingKey::texture(res.ids.env_pmrem_tex, res.env_ibl.generation()),
@@ -12882,8 +13673,7 @@ impl SplatRenderer {
                             &res.linear_sampler,
                             &res.blue_noise_view,
                             ctx.resources.texture_view(wrc_clipmap_sh_active_rg),
-                            &wrc_targets.indirection_buf,
-                            &wrc_targets.probe_sh_buf,
+                            ctx.resources.texture_view(wrc_diffuse_rg),
                             &res.world_rc.u_buf,
                             ctx.resources.texture_view(gbuf.shade_normal),
                             res.env_ibl.view(),
@@ -13346,6 +14136,7 @@ impl SplatRenderer {
                         .sample_tex(gbuf.mat_kind)
                         .sample_tex(hiz_depth)
                         .sample_tex(wrc_clipmap_sh_active_rg)
+                        .sample_tex(wrc_diffuse_rg)
                         .sample_tex(gbuf.shade_normal)
                         .sample_tex(ssil_rad)
                         .color_target(split_gi);
@@ -13367,6 +14158,7 @@ impl SplatRenderer {
                         PhysicalBindingKey::sampler(res.ids.linear_sampler),
                         PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
                         ctx.resources.tex_binding_key(wrc_clipmap_sh_active_rg),
+                        ctx.resources.tex_binding_key(wrc_diffuse_rg),
                         PhysicalBindingKey::buffer(res.world_rc.u_pid, 0),
                         ctx.resources.tex_binding_key(gbuf.shade_normal),
                         PhysicalBindingKey::texture(res.ids.env_pmrem_tex, res.env_ibl.generation()),
@@ -13395,8 +14187,7 @@ impl SplatRenderer {
                                 &res.linear_sampler,
                                 &res.blue_noise_view,
                                 ctx.resources.texture_view(wrc_clipmap_sh_active_rg),
-                                &wrc_targets.indirection_buf,
-                                &wrc_targets.probe_sh_buf,
+                                ctx.resources.texture_view(wrc_diffuse_rg),
                                 &res.world_rc.u_buf,
                                 ctx.resources.texture_view(gbuf.shade_normal),
                                 res.env_ibl.view(),
@@ -18328,6 +19119,7 @@ impl SplatRenderer {
             run_world_rc: false,
             wrc_update_active: false,
             wrc_ping: self.wrc_ping,
+            gi_atrous_iterations: 0,
             splat_count: self.last_splat_counts.0,
             cluster_count: 0,
             lut_dirty: self.lut_never_baked,
@@ -19510,8 +20302,7 @@ fn make_gi_ssr_bg(
     linear_sampler: &wgpu::Sampler,
     blue_noise: &wgpu::TextureView,
     wrc_clipmap_sh: &wgpu::TextureView,
-    wrc_indirection: &wgpu::Buffer,
-    wrc_probe_sh: &wgpu::Buffer,
+    wrc_diffuse: &wgpu::TextureView,
     wrc_u: &wgpu::Buffer,
     shade_normal: &wgpu::TextureView,
     env_pmrem: &wgpu::TextureView,
@@ -19537,8 +20328,7 @@ fn make_gi_ssr_bg(
             wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(linear_sampler) },
             wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(blue_noise) },
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(wrc_clipmap_sh) },
-            wgpu::BindGroupEntry { binding: 16, resource: wrc_indirection.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 17, resource: wrc_probe_sh.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(wrc_diffuse) },
             wgpu::BindGroupEntry { binding: 18, resource: wrc_u.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(shade_normal) },
             wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(env_pmrem) },
@@ -19597,6 +20387,7 @@ fn make_wrc_probe_trace_bg(
     trace_queue: &wgpu::Buffer,
     probe_meta: &wgpu::Buffer,
     wrc_lights_u: &wgpu::Buffer,
+    wrc_emissive_u: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("wrc_probe_trace_bg"),
@@ -19608,14 +20399,15 @@ fn make_wrc_probe_trace_bg(
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(prev_clipmap_sh) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(linear_sampler) },
             wgpu::BindGroupEntry { binding: 11, resource: probe_sh_rw.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 14, resource: trace_queue.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 16, resource: bvh_nodes.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 17, resource: clusters.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 18, resource: sub_buckets.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 19, resource: sub_surfel_cards.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 20, resource: instances.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 21, resource: trace_queue.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 22, resource: probe_meta.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 25, resource: wrc_lights_u.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 30, resource: wrc_emissive_u.as_entire_binding() },
         ],
     })
 }
@@ -19624,27 +20416,21 @@ fn make_wrc_probe_trace_bg(
 fn make_wrc_bake_atlas_bg(
     device: &wgpu::Device,
     bgl: &wgpu::BindGroupLayout,
-    style: &wgpu::Buffer,
-    light_u: &wgpu::Buffer,
     wrc_u: &wgpu::Buffer,
     prev_clipmap_sh: &wgpu::TextureView,
     linear_sampler: &wgpu::Sampler,
     out_clipmap_sh: &wgpu::TextureView,
-    indirection_ro: &wgpu::Buffer,
-    probe_sh_ro: &wgpu::Buffer,
+    native_clipmap_sh: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("wrc_bake_atlas_bg"),
+        label: Some("wrc_bake_atlas_cascade_bg"),
         layout: bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 1, resource: style.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: light_u.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 3, resource: wrc_u.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(prev_clipmap_sh) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(linear_sampler) },
             wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(out_clipmap_sh) },
-            wgpu::BindGroupEntry { binding: 23, resource: indirection_ro.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 24, resource: probe_sh_ro.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(native_clipmap_sh) },
         ],
     })
 }
@@ -23400,8 +24186,12 @@ mod tests {
         let source = include_str!("../shaders/world_rc.wgsl");
         let body = source.replace("steps < WRC_MAX_STEPS", "steps < 1u");
         assert_ne!(body, source, "failed to limit probe traversal to the root");
-        renderer.res.world_rc =
-            create_world_rc_pipelines_from_source(&gpu.device, &renderer.wrc_targets, &body);
+        renderer.res.world_rc = create_world_rc_pipelines_from_source(
+            &gpu.device,
+            &renderer.wrc_targets,
+            &renderer.res.surface_cache.u_buf,
+            &body,
+        );
         renderer.wrc_force_reset = true;
         renderer.wrc_ready = false;
         let _ = renderer.render_frame_to_rgba8(
@@ -29500,7 +30290,8 @@ mod tests {
 
         // Verify opaque left half stays strictly deterministic (< 0.1 MAE) even when a translucent
         // fringe (`opacity = 0.55`) is present on the right side!
-        for _ in 0..6 {
+        // Switching `pool_opaque -> pool_fringe` triggers `wrc_force_reset`, so warm up the full 8-frame window.
+        for _ in 0..8 {
             let _ = renderer_end.render_frame_to_rgba8(
                 &gpu.device, &gpu.queue, &pool_fringe, &splats_fringe, &camera, &settings, 0.0, 1,
             );
@@ -29518,8 +30309,10 @@ mod tests {
         );
 
         // Verify PainterlyImpasto compatibility + temporal determinism
+        // Switching `pool_fringe -> pool_opaque` triggers `wrc_force_reset`, so warm up the full
+        // 8-frame progressive rotated-ray convergence window (matching line 29924 above).
         settings.pipeline_mode = StylizationPipelineMode::PainterlyImpasto;
-        for _ in 0..4 {
+        for _ in 0..8 {
             let _ = renderer_end.render_frame_to_rgba8(
                 &gpu.device, &gpu.queue, &pool_opaque, &splats_opaque, &camera, &settings, 0.0, 1,
             );
@@ -30085,7 +30878,7 @@ mod tests {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         renderer: &SplatRenderer,
-    ) -> ([i32; 4], Vec<[i32; 4]>, Vec<[f32; 16]>) {
+    ) -> ([i32; 4], Vec<[i32; 4]>, Vec<[f32; 20]>) {
         let state_staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wrc_state_staging"),
             size: 16,
@@ -30099,7 +30892,7 @@ mod tests {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let sh_size = (WRC_MAX_PROBES as u64) * 64;
+        let sh_size = (WRC_MAX_PROBES as u64) * (WRC_PROBE_VEC4_STRIDE as u64) * 16;
         let sh_staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wrc_sh_staging"),
             size: sh_size,
@@ -30131,7 +30924,7 @@ mod tests {
         let sh_bytes = read_buf(&sh_staging);
         let state: [i32; 4] = *bytemuck::from_bytes(&state_bytes);
         let metas: Vec<[i32; 4]> = bytemuck::cast_slice(&meta_bytes).to_vec();
-        let shs: Vec<[f32; 16]> = bytemuck::cast_slice(&sh_bytes).to_vec();
+        let shs: Vec<[f32; 20]> = bytemuck::cast_slice(&sh_bytes).to_vec();
         (state, metas, shs)
     }
 
@@ -32352,5 +33145,764 @@ mod tests {
             cr_cpu > 40 && cb_cpu > 40,
             "CpuCounting unified translucent pass must blend both channels (got R={cr_cpu}, B={cb_cpu})"
         );
+    }
+
+    #[test]
+    fn stage_a_gi_diagnostics_variance_atrous_and_bounce_alloc_gpu() {
+        use engine_core::camera::ProjectionMode;
+        use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
+        use engine_render_config::render_settings::{
+            ColorManagementSettings, ExposureMode, FootprintShape,
+            StylizationPipelineMode, TonemapperKind,
+        };
+        use engine_splat::types::{
+            AnimMode, GpuInstance, MaterialGpu, SplatGpu, covariance_from_quat_scale,
+        };
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let true_color_pal = builtin_palettes()
+            .into_iter()
+            .find(|p| p.bypass)
+            .expect("True Color palette");
+
+        // Narrow-skylight atrium with a sunlit off-screen upper wall behind the camera so:
+        // - Phase 1 exercises rotated low-discrepancy skylight aperture sampling & Welford variance
+        // - Phase 2 exercises half-res SH reconstruction + 2-pass À-Trous spatial smoothing
+        // - Phase 3 exercises Rank-1 off-screen bounce allocation on the wall behind the camera
+        // - Phase 0 exercises all 5 new GI diagnostic DebugView modes & RenderGraph pass culling
+        let mut splats = Vec::new();
+        let mut inst_ids = Vec::new();
+        let cov_xz = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.28, 0.06, 0.28));
+        let cov_xy = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.28, 0.28, 0.06));
+        let cov_yz = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.06, 0.28, 0.28));
+
+        // Atrium floor at y = 0, x in [-3.2, 3.2], z in [-3.2, 3.2]
+        for ix in -12..=12 {
+            for iz in -12..=12 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(ix as f32 * 0.26, 0.0, iz as f32 * 0.26),
+                    1.0, cov_xz, [210, 205, 195], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::Y, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                inst_ids.push(0u32);
+                // Slotted roof at y = 3.0 with a narrow skylight slit x in [-0.6, +0.6]
+                let x = ix as f32 * 0.26;
+                if x.abs() > 0.65 {
+                    splats.push(SplatGpu::new(
+                        glam::Vec3::new(x, 3.0, iz as f32 * 0.26),
+                        1.0, cov_xz, [140, 135, 130], 0, 0, FootprintShape::HardDisc, 0,
+                        glam::Vec3::NEG_Y, AnimMode::Static, 0.0, 0.0, 0.0,
+                    ));
+                    inst_ids.push(0u32);
+                }
+            }
+        }
+        // Back visible wall z = -3.2 & off-screen bounce wall behind camera at z = +3.2
+        for ix in -12..=12 {
+            for iy in 0..=11 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(ix as f32 * 0.26, iy as f32 * 0.26, -3.2),
+                    1.0, cov_xy, [205, 195, 185], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::Z, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                inst_ids.push(0u32);
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(ix as f32 * 0.26, iy as f32 * 0.26, 3.2),
+                    1.0, cov_xy, [225, 185, 135], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::NEG_Z, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                inst_ids.push(0u32);
+            }
+        }
+        // Side walls at x = -3.2 and x = +3.2
+        for iz in -12..=12 {
+            for iy in 0..=11 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(-3.2, iy as f32 * 0.26, iz as f32 * 0.26),
+                    1.0, cov_yz, [190, 175, 165], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::X, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                inst_ids.push(0u32);
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(3.2, iy as f32 * 0.26, iz as f32 * 0.26),
+                    1.0, cov_yz, [190, 175, 165], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::NEG_X, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                inst_ids.push(0u32);
+            }
+        }
+
+        let instances = [GpuInstance::identity_live(1).with_material_id(0, false)];
+        let mat = MaterialGpu::from_params(
+            [210, 205, 195], 1.0, 0.0, 0.90, 0.0, 1.0, [0.0; 3], 0.0, 1, 0.0, 0.1,
+            [255, 255, 255], 0.0, FootprintShape::HardDisc, 0, 0, 0, false, true, false,
+        );
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &instances);
+        pool.upload_materials(&gpu.device, &gpu.queue, &[mat]);
+
+        let mut settings = RenderSettings {
+            pipeline_mode: StylizationPipelineMode::None,
+            pixel_scale: 1,
+            sun_intensity: 2.2,
+            sun_elevation_deg: 72.0,
+            sun_azimuth_deg: 20.0,
+            relight_strength: 1.0,
+            debug_view: DebugView::IndirectGi,
+            color: ColorManagementSettings {
+                tonemapper: TonemapperKind::None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        settings.lighting.gi_tier = GiTier::WorldRcVctSsr;
+        settings.lighting.ao_enabled = false;
+        settings.lighting.sky_intensity = 1.1;
+        settings.lighting.gi_atrous_iterations = 2;
+        settings.lighting.gi_bounce_alloc_enabled = true;
+        settings.debug_config.show_flags.surfel_vct = false;
+        settings.post.bloom_intensity = 0.0;
+        settings.post.exposure_mode = ExposureMode::Manual;
+        settings.post.exposure_ev100 = 0.0;
+
+        let mut cam = OrbitCamera::new_isometric();
+        cam.projection = ProjectionMode::Perspective;
+        cam.target = glam::Vec3::new(0.0, 0.6, -2.2);
+        cam.distance = 3.2; // eye at (0, ~1.2, +1.0) looking -Z; z=+3.2 wall is strictly off-screen behind camera!
+        cam.pitch = 0.22;
+        cam.yaw = 0.0;
+
+        // 256x192 exercises true half-res (128x96) SH reconstruction + 2x2 bilateral upsample!
+        let mut renderer = SplatRenderer::new(
+            &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, 256, 192, 1, &true_color_pal, &settings,
+        );
+        renderer.set_scene_lighting(SceneLightingInput {
+            scene_bounds_min: [-3.5, -0.5, -3.5],
+            scene_bounds_max: [3.5, 3.5, 3.5],
+            sun_cast_shadows: true,
+            sky: SceneSkyLight {
+                enabled: true,
+                intensity: 1.1,
+                zenith_srgb: [0.65, 0.80, 1.0],
+                horizon_srgb: [0.85, 0.90, 0.96],
+                ground_srgb: [0.22, 0.20, 0.18],
+                procedural_atmosphere: false,
+            },
+            ..Default::default()
+        });
+
+        let mut f9 = Vec::new();
+        let mut f10 = Vec::new();
+        for frame in 0..11usize {
+            let (_, _, rgba) = renderer.render_frame_to_rgba8(
+                &gpu.device, &gpu.queue, &pool, &splats, &cam, &settings, 0.0, 1,
+            );
+            if frame == 0 {
+                let live = &renderer.last_graph_stats().live_pass_names;
+                assert!(live.contains(&"wrc_reconstruct_pass"), "Phase 2 reconstruct pass must be live: {live:?}");
+                assert!(live.contains(&"wrc_atrous_0_pass"), "Phase 2 atrous_0 pass must be live: {live:?}");
+                assert!(live.contains(&"wrc_atrous_1_pass"), "Phase 2 atrous_1 pass must be live: {live:?}");
+                assert!(live.contains(&"wrc_upsample_eval_pass"), "Phase 2 upsample pass must be live: {live:?}");
+            }
+            if frame == 9 {
+                f9 = rgba;
+            } else if frame == 10 {
+                f10 = rgba;
+            }
+        }
+        assert_eq!(f9, f10, "Static frames after convergence freeze must be 100% bit-identical (zero shimmer)");
+
+        // Readback probe pool: verify Phase 1 Welford variance history & Phase 3 Rank-1 bounce allocations!
+        let (state, metas, shs) = readback_wrc_pool_state(&gpu.device, &gpu.queue, &renderer);
+        let free_top = state[0];
+        assert!(
+            free_top >= (WRC_MAX_PROBES as i32) / 4,
+            "Bounce allocation must strictly preserve >= 75%/25% pool headroom: free_top={free_top}"
+        );
+        let mut rank0_multi_batch = 0usize;
+        let mut rank1_count = 0usize;
+        for (slot, m) in metas.iter().enumerate() {
+            let flags = m[3] as u32;
+            if (flags & 4u32) == 0 {
+                continue;
+            }
+            let batches = shs[slot][16];
+            let lum_mean = shs[slot][17];
+            if (flags & 0x4000_0000u32) != 0 {
+                rank1_count += 1;
+            } else if batches >= 2.0 && lum_mean > 0.0 {
+                rank0_multi_batch += 1;
+            }
+        }
+        assert!(
+            rank0_multi_batch >= 32,
+            "Phase 1 must accumulate multiple rotated low-discrepancy batches & Welford stats on visible probes (got {rank0_multi_batch})"
+        );
+        assert!(
+            rank1_count > 0,
+            "Phase 3 bounce allocation must allocate Rank-1 probes for off-screen surfaces (got {rank1_count})"
+        );
+
+        // Phase 2 smoothness check: 2-pass À-Trous must yield equal-or-lower floor patch-to-patch roughness than 0-pass
+        let floor_grad = |rgba: &[u8]| -> f64 {
+            let mut sum = 0.0f64;
+            let mut cnt = 0.0f64;
+            for y in 135..175usize {
+                for x in 80..176usize {
+                    let i0 = (y * 256 + x) * 4;
+                    let i1 = (y * 256 + x + 1) * 4;
+                    let l0 = 0.2126 * rgba[i0] as f64 + 0.7152 * rgba[i0 + 1] as f64 + 0.0722 * rgba[i0 + 2] as f64;
+                    let l1 = 0.2126 * rgba[i1] as f64 + 0.7152 * rgba[i1 + 1] as f64 + 0.0722 * rgba[i1 + 2] as f64;
+                    sum += (l1 - l0).abs();
+                    cnt += 1.0;
+                }
+            }
+            sum / cnt.max(1.0)
+        };
+        let grad_atrous2 = floor_grad(&f10);
+        settings.lighting.gi_atrous_iterations = 0;
+        let (_, _, rgba_no_atrous) = renderer.render_frame_to_rgba8(
+            &gpu.device, &gpu.queue, &pool, &splats, &cam, &settings, 0.0, 1,
+        );
+        let grad_atrous0 = floor_grad(&rgba_no_atrous);
+        assert!(
+            grad_atrous2 <= grad_atrous0 + 0.25,
+            "Phase 2 À-Trous filter must not amplify floor roughness (atrous2={grad_atrous2:.3}, atrous0={grad_atrous0:.3})"
+        );
+
+        // Phase 0: Verify all 5 new GI diagnostic DebugView modes render valid non-black pixels
+        settings.lighting.gi_atrous_iterations = 2;
+        for diag_view in [
+            DebugView::GiSkyTransmittance,
+            DebugView::GiProbeConfidence,
+            DebugView::GiVariance,
+            DebugView::GiBvhExhaustion,
+            DebugView::GiBounceCacheMiss,
+        ] {
+            settings.debug_view = diag_view;
+            let (_, _, diag_px) = renderer.render_frame_to_rgba8(
+                &gpu.device, &gpu.queue, &pool, &splats, &cam, &settings, 0.0, 1,
+            );
+            let non_zero = diag_px
+                .chunks_exact(4)
+                .filter(|c| c[0] > 0 || c[1] > 0 || c[2] > 0)
+                .count();
+            assert!(
+                non_zero > 500,
+                "Phase 0 diagnostic view {diag_view:?} must render visible pixels (non_zero={non_zero})"
+            );
+            // Diagnostic views skip À-Trous blurring for raw ground-truth inspection
+            let live = &renderer.last_graph_stats().live_pass_names;
+            assert!(
+                !live.contains(&"wrc_atrous_0_pass"),
+                "Diagnostic view {diag_view:?} should skip À-Trous blur: {live:?}"
+            );
+        }
+
+        // Verify dead-pass culling: G-Buffer BaseColor must cull all Phase 2 World RC reconstruction passes!
+        settings.debug_view = DebugView::BaseColor;
+        let _ = renderer.render_frame_to_rgba8(
+            &gpu.device, &gpu.queue, &pool, &splats, &cam, &settings, 0.0, 1,
+        );
+        let live_gbuf = &renderer.last_graph_stats().live_pass_names;
+        assert!(
+            !live_gbuf.contains(&"wrc_reconstruct_pass")
+                && !live_gbuf.contains(&"wrc_upsample_eval_pass")
+                && !live_gbuf.contains(&"gi_ssr_composite_pass"),
+            "BaseColor G-Buffer view must cull all World RC reconstruction & GI composite passes: {live_gbuf:?}"
+        );
+    }
+
+    #[test]
+    fn stage_b_surface_cache_thin_wall_and_hemisphere_furnace_gpu() {
+        use engine_core::camera::ProjectionMode;
+        use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
+        use engine_render_config::render_settings::{
+            ColorManagementSettings, ExposureMode, FootprintShape, StylizationPipelineMode,
+            TonemapperKind,
+        };
+        use engine_splat::types::{
+            AnimMode, GpuInstance, MaterialGpu, SplatGpu, covariance_from_quat_scale,
+        };
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let readback_sc = |device: &wgpu::Device,
+                           queue: &wgpu::Queue,
+                           renderer: &SplatRenderer|
+         -> ([u32; 4], Vec<[f32; 20]>) {
+            let state_staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sc_state_rb"),
+                size: 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let irrad_bytes = (SC_MAX_PATCHES as u64) * 80;
+            let irrad_staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sc_irrad_rb"),
+                size: irrad_bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sc_rb_enc"),
+            });
+            enc.copy_buffer_to_buffer(&renderer.wrc_targets.sc.pool_state_buf, 0, &state_staging, 0, 16);
+            enc.copy_buffer_to_buffer(&renderer.wrc_targets.sc.patch_irrad_buf, 0, &irrad_staging, 0, irrad_bytes);
+            queue.submit([enc.finish()]);
+            let (tx1, rx1) = std::sync::mpsc::channel();
+            state_staging.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx1.send(r); });
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            irrad_staging.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx2.send(r); });
+            device.poll(wgpu::Maintain::Wait);
+            rx1.recv().unwrap().unwrap();
+            rx2.recv().unwrap().unwrap();
+            let st: [u32; 4] = *bytemuck::from_bytes(&state_staging.slice(..).get_mapped_range());
+            let irr_raw = irrad_staging.slice(..).get_mapped_range();
+            let irrs: Vec<[f32; 20]> = bytemuck::cast_slice(&irr_raw).to_vec();
+            drop(irr_raw);
+            state_staging.unmap();
+            irrad_staging.unmap();
+            (st, irrs)
+        };
+
+        let true_color_pal = builtin_palettes()
+            .into_iter()
+            .find(|p| p.bypass)
+            .expect("True Color palette");
+        let instances = [GpuInstance::identity_live(1).with_material_id(0, false)];
+        let mat_matte = MaterialGpu::from_params(
+            [240, 240, 240], 1.0, 0.0, 0.92, 0.0, 1.0, [0.0; 3], 0.0, 1, 0.0, 0.1,
+            [255, 255, 255], 0.0, FootprintShape::HardDisc, 0, 0, 0, false, true, false,
+        );
+
+        // 1. Open matte white plane under uniform unit sky -> White Furnace exactness (`L0 == 1.0`)
+        let cov_flat = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.28, 0.04, 0.28));
+        let mut furnace_splats = Vec::new();
+        for ix in -10..=10 {
+            for iz in -10..=10 {
+                furnace_splats.push(SplatGpu::new(
+                    glam::Vec3::new(ix as f32 * 0.35, 0.0, iz as f32 * 0.35),
+                    1.0, cov_flat, [242, 242, 242], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::Y, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+            }
+        }
+        let furnace_inst_ids = vec![0u32; furnace_splats.len()];
+        let mut pool = GpuSplatPool::new(&gpu.device, 16_384);
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &furnace_splats, &furnace_inst_ids, &instances);
+        pool.upload_materials(&gpu.device, &gpu.queue, &[mat_matte]);
+
+        let mut settings = RenderSettings {
+            pipeline_mode: StylizationPipelineMode::None,
+            pixel_scale: 1,
+            sun_intensity: 0.0,
+            relight_strength: 1.0,
+            debug_view: DebugView::IndirectGi,
+            color: ColorManagementSettings {
+                tonemapper: TonemapperKind::None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        settings.lighting.gi_tier = GiTier::WorldRcVctSsr;
+        settings.lighting.ao_enabled = false;
+        settings.lighting.sky_intensity = 1.0;
+        settings.lighting.gi_atrous_iterations = 2;
+        settings.debug_config.show_flags.surfel_vct = false;
+        settings.post.bloom_intensity = 0.0;
+        settings.post.exposure_mode = ExposureMode::Manual;
+        settings.post.exposure_ev100 = 0.0;
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, 256, 192, 1, &true_color_pal, &settings,
+        );
+        renderer.set_scene_lighting(SceneLightingInput {
+            scene_bounds_min: [-4.0, -0.5, -4.0],
+            scene_bounds_max: [4.0, 4.0, 4.0],
+            sun_cast_shadows: false,
+            sky: SceneSkyLight {
+                enabled: true,
+                intensity: 1.0,
+                zenith_srgb: [1.0, 1.0, 1.0],
+                horizon_srgb: [1.0, 1.0, 1.0],
+                ground_srgb: [1.0, 1.0, 1.0],
+                procedural_atmosphere: false,
+            },
+            ..Default::default()
+        });
+
+        let mut cam = OrbitCamera::new_isometric();
+        cam.projection = ProjectionMode::Perspective;
+        cam.target = glam::Vec3::new(0.0, 0.0, 0.0);
+        cam.distance = 4.5;
+        cam.yaw = 0.0;
+        cam.pitch = 0.65;
+
+        for _ in 0..4 {
+            let _ = renderer.render_frame_to_rgba8(&gpu.device, &gpu.queue, &pool, &furnace_splats, &cam, &settings, 0.0, 1);
+        }
+        let (sc_st, sc_irrs) = readback_sc(&gpu.device, &gpu.queue, &renderer);
+        let allocated_sc = SC_MAX_PATCHES.saturating_sub(sc_st[0]);
+        assert!(
+            allocated_sc >= 24,
+            "Phase 4 Surface Cache must allocate >= 24 patches on visible plane (got {allocated_sc})"
+        );
+        let mut l0_sum = 0.0f64;
+        let mut l0_cnt = 0usize;
+        for irr in &sc_irrs {
+            if irr[15] > 0.5 && irr[16] >= 1.0 {
+                let lum = (irr[0] + irr[1] + irr[2]) as f64 / 3.0;
+                l0_sum += lum;
+                l0_cnt += 1;
+            }
+        }
+        assert!(l0_cnt >= 16, "Expected >= 16 traced SC patches (got {l0_cnt})");
+        let l0_mean = l0_sum / l0_cnt as f64;
+        assert!(
+            (l0_mean - 1.0).abs() < 0.04,
+            "Surface Cache White Furnace L0 conservation violated: mean={l0_mean:.4} (expected 1.0 +/- 0.04)"
+        );
+
+        // Verify GiSurfacePatchId debug view produces distinct non-slate patch colors & skips À-Trous
+        settings.debug_view = DebugView::GiSurfacePatchId;
+        let (_, _, patch_px) = renderer.render_frame_to_rgba8(
+            &gpu.device, &gpu.queue, &pool, &furnace_splats, &cam, &settings, 0.0, 1,
+        );
+        let live_pid = &renderer.last_graph_stats().live_pass_names;
+        assert!(
+            !live_pid.contains(&"wrc_atrous_0_pass"),
+            "GiSurfacePatchId must skip À-Trous blur: {live_pid:?}"
+        );
+        let mut unique_colors = std::collections::HashSet::new();
+        for c in patch_px.chunks_exact(4) {
+            if c[0] > 70 || c[1] > 70 || c[2] > 70 {
+                unique_colors.insert((c[0] >> 3, c[1] >> 3, c[2] >> 3));
+            }
+        }
+        assert!(
+            unique_colors.len() >= 8,
+            "GiSurfacePatchId must render >= 8 distinct surface patch colors (got {})",
+            unique_colors.len()
+        );
+
+        // 2. Same-voxel opposite-side thin wall isolation + static 8-frame bit-exact determinism
+        let cov_wall = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.03, 0.24, 0.24));
+        let cov_ceil = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.24, 0.04, 0.24));
+        let cov_side = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.24, 0.24, 0.04));
+        let mut wall_splats = Vec::new();
+        // Paper-thin wall at x=0 (two opposite faces at x=-0.03 and x=+0.03, strictly inside one SC0 voxel!)
+        for iy in 0..=10 {
+            for iz in -8..=8 {
+                let y = iy as f32 * 0.25;
+                let z = iz as f32 * 0.25;
+                wall_splats.push(SplatGpu::new(
+                    glam::Vec3::new(-0.03, y, z), 1.0, cov_wall, [230, 230, 230], 0, 0,
+                    FootprintShape::HardDisc, 0, glam::Vec3::NEG_X, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                wall_splats.push(SplatGpu::new(
+                    glam::Vec3::new(0.03, y, z), 1.0, cov_wall, [255, 16, 16], 0, 0,
+                    FootprintShape::HardDisc, 0, glam::Vec3::X, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+            }
+        }
+        // Dark box enclosure on -X side so -X chamber receives zero direct sun/sky
+        for ix in -10..=0 {
+            for iz in -8..=8 {
+                let x = ix as f32 * 0.25;
+                let z = iz as f32 * 0.25;
+                wall_splats.push(SplatGpu::new(
+                    glam::Vec3::new(x, 0.0, z), 1.0, cov_ceil, [215, 215, 215], 0, 0,
+                    FootprintShape::HardDisc, 0, glam::Vec3::Y, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                wall_splats.push(SplatGpu::new(
+                    glam::Vec3::new(x, 2.5, z), 1.0, cov_ceil, [215, 215, 215], 0, 0,
+                    FootprintShape::HardDisc, 0, glam::Vec3::NEG_Y, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+            }
+        }
+        for ix in -10..=0 {
+            for iy in 0..=10 {
+                let x = ix as f32 * 0.25;
+                let y = iy as f32 * 0.25;
+                wall_splats.push(SplatGpu::new(
+                    glam::Vec3::new(x, y, -2.0), 1.0, cov_side, [215, 215, 215], 0, 0,
+                    FootprintShape::HardDisc, 0, glam::Vec3::Z, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                wall_splats.push(SplatGpu::new(
+                    glam::Vec3::new(x, y, 2.0), 1.0, cov_side, [215, 215, 215], 0, 0,
+                    FootprintShape::HardDisc, 0, glam::Vec3::NEG_Z, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+            }
+        }
+        for iy in 0..=10 {
+            for iz in -8..=8 {
+                wall_splats.push(SplatGpu::new(
+                    glam::Vec3::new(-2.5, iy as f32 * 0.25, iz as f32 * 0.25), 1.0, cov_wall,
+                    [215, 215, 215], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::X, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+            }
+        }
+        // Sunlit +X crimson floor
+        for ix in 1..=10 {
+            for iz in -8..=8 {
+                wall_splats.push(SplatGpu::new(
+                    glam::Vec3::new(ix as f32 * 0.25, 0.0, iz as f32 * 0.25), 1.0, cov_ceil,
+                    [255, 20, 20], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::Y, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+            }
+        }
+
+        let wall_inst_ids = vec![0u32; wall_splats.len()];
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &wall_splats, &wall_inst_ids, &instances);
+        settings.sun_intensity = 8.0;
+        settings.sun_elevation_deg = 32.0;
+        settings.sun_azimuth_deg = 90.0;
+        settings.sun_color_srgb = [1.0, 0.25, 0.15];
+        settings.debug_view = DebugView::IndirectGi;
+        renderer.set_scene_lighting(SceneLightingInput {
+            scene_bounds_min: [-3.0, -0.5, -2.5],
+            scene_bounds_max: [3.0, 3.0, 2.5],
+            sun_cast_shadows: true,
+            sky: SceneSkyLight {
+                enabled: true,
+                intensity: 0.4,
+                zenith_srgb: [0.3, 0.5, 1.0],
+                horizon_srgb: [0.5, 0.65, 0.9],
+                ground_srgb: [0.1, 0.1, 0.1],
+                procedural_atmosphere: false,
+            },
+            ..Default::default()
+        });
+
+        // First render from +X lit side so +X crimson patches are hot in the Surface Cache!
+        cam.target = glam::Vec3::new(0.0, 1.2, 0.0);
+        cam.distance = 2.0;
+        cam.yaw = std::f32::consts::FRAC_PI_2;
+        cam.pitch = 0.0;
+        for _ in 0..4 {
+            let _ = renderer.render_frame_to_rgba8(&gpu.device, &gpu.queue, &pool, &wall_splats, &cam, &settings, 0.0, 1);
+        }
+
+        // Now move camera inside the dark -X chamber facing the -X side of the SAME 6 cm thin wall!
+        cam.target = glam::Vec3::new(0.0, 1.2, 0.0);
+        cam.distance = 1.6;
+        cam.yaw = -std::f32::consts::FRAC_PI_2;
+        cam.pitch = 0.0;
+        let mut f9 = Vec::new();
+        let mut f10 = Vec::new();
+        for f in 0..11 {
+            let (_, _, rgba) = renderer.render_frame_to_rgba8(
+                &gpu.device, &gpu.queue, &pool, &wall_splats, &cam, &settings, 0.0, 1,
+            );
+            if f == 9 { f9 = rgba; }
+            else if f == 10 { f10 = rgba; }
+        }
+        assert_eq!(f9, f10, "Surface Cache must achieve 0-ULP bit-exact static freeze after 8 frames");
+
+        let mut r_sum = 0.0f64;
+        let mut g_sum = 0.0f64;
+        let mut b_sum = 0.0f64;
+        let mut cnt = 0.0f64;
+        for y in 72..120usize {
+            for x in 96..160usize {
+                let i = (y * 256 + x) * 4;
+                r_sum += f10[i] as f64;
+                g_sum += f10[i + 1] as f64;
+                b_sum += f10[i + 2] as f64;
+                cnt += 1.0;
+            }
+        }
+        let (r_m, g_m, b_m) = (r_sum / cnt, g_sum / cnt, b_sum / cnt);
+        assert!(
+            (r_m - g_m).abs() <= 14.0 && r_m < 40.0,
+            "Same-voxel 6cm thin wall leaked +X crimson radiance onto -X dark face: RGB=({r_m:.1}, {g_m:.1}, {b_m:.1})"
+        );
+    }
+
+    #[test]
+    fn stage_c_emissive_mis_and_quality_tiers_gpu() {
+        use engine_core::camera::ProjectionMode;
+        use engine_core::lighting::{SceneLightingInput, SceneLocalLight, SceneSkyLight};
+        use engine_render_config::render_settings::{
+            ColorManagementSettings, ExposureMode, FootprintShape, GiQualityPreset,
+            StylizationPipelineMode, TonemapperKind,
+        };
+        use engine_splat::types::{
+            AnimMode, GpuInstance, MaterialGpu, SplatGpu, covariance_from_quat_scale,
+        };
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let true_color_pal = builtin_palettes()
+            .into_iter()
+            .find(|p| p.bypass)
+            .expect("True Color palette");
+
+        let cov_xz = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.26, 0.04, 0.26));
+        let cov_em = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.14, 0.14, 0.14));
+        let mut splats = Vec::new();
+        let mut inst_ids = Vec::new();
+        // Matte white floor at y = 0
+        for ix in -8..=8 {
+            for iz in -8..=8 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(ix as f32 * 0.28, 0.0, iz as f32 * 0.28),
+                    1.0, cov_xz, [235, 235, 235], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::Y, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                inst_ids.push(0u32);
+            }
+        }
+        // Small compact glowing orange neon cluster hovering at (0.0, 1.5, -0.5)
+        for ix in -1..=1 {
+            for iz in -1..=1 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(ix as f32 * 0.12, 1.5, -0.5 + iz as f32 * 0.12),
+                    1.0, cov_em, [255, 160, 80], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::NEG_Y, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                inst_ids.push(1u32);
+            }
+        }
+
+        let instances = [
+            GpuInstance::identity_live(1).with_material_id(0, false),
+            GpuInstance::identity_live(2).with_material_id(1, false),
+        ];
+        let mat_floor = MaterialGpu::from_params(
+            [235, 235, 235], 1.0, 0.0, 0.92, 0.0, 1.0, [0.0; 3], 0.0, 1, 0.0, 0.1,
+            [255, 255, 255], 0.0, FootprintShape::HardDisc, 0, 0, 0, false, true, false,
+        );
+        let mat_neon = MaterialGpu::from_params(
+            [255, 160, 80], 1.0, 0.0, 0.5, 0.0, 1.0, [1.0, 0.45, 0.12], 18.0, 1, 0.0, 0.1,
+            [255, 255, 255], 0.0, FootprintShape::HardDisc, 0, 0, 0, false, true, false,
+        );
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &instances);
+        pool.upload_materials(&gpu.device, &gpu.queue, &[mat_floor, mat_neon]);
+
+        let em_u = extract_emissive_clusters_from_pool(&pool, glam::Vec3::ZERO, true);
+        assert!(
+            em_u.counts[0] >= 1,
+            "extract_emissive_clusters_from_pool must detect the neon cluster (got {})",
+            em_u.counts[0]
+        );
+
+        let mut settings = RenderSettings {
+            pipeline_mode: StylizationPipelineMode::None,
+            pixel_scale: 1,
+            sun_intensity: 0.0,
+            relight_strength: 1.0,
+            debug_view: DebugView::IndirectGi,
+            color: ColorManagementSettings {
+                tonemapper: TonemapperKind::None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        settings.lighting.gi_tier = GiTier::WorldRcVctSsr;
+        settings.lighting.ao_enabled = false;
+        settings.lighting.sky_intensity = 0.0;
+        settings.lighting.gi_atrous_iterations = 2;
+        settings.lighting.gi_emissive_mis_enabled = true;
+        settings.debug_config.show_flags.surfel_vct = false;
+        settings.post.bloom_intensity = 0.0;
+        settings.post.exposure_mode = ExposureMode::Manual;
+        settings.post.exposure_ev100 = 0.0;
+
+        let mut cam = OrbitCamera::new_isometric();
+        cam.projection = ProjectionMode::Perspective;
+        cam.target = glam::Vec3::new(0.0, 0.2, 0.0);
+        cam.distance = 3.8;
+        cam.yaw = 0.0;
+        cam.pitch = 0.52;
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, 256, 192, 1, &true_color_pal, &settings,
+        );
+        // Zero sky + zero sun + 8 weak fill point lights (exercises Phase 5B 4-candidate RIS too!)
+        let mut local_lights = Vec::new();
+        for i in 0..8usize {
+            let ang = (i as f32) * std::f32::consts::TAU / 8.0;
+            local_lights.push(SceneLocalLight {
+                position: [ang.cos() * 2.5, 1.8, ang.sin() * 2.5],
+                radius: 4.5,
+                color_srgb: [0.3, 0.5, 1.0],
+                intensity: 0.15,
+                ..Default::default()
+            });
+        }
+        renderer.set_scene_lighting(SceneLightingInput {
+            scene_bounds_min: [-3.0, -0.5, -3.0],
+            scene_bounds_max: [3.0, 3.0, 3.0],
+            sun_cast_shadows: false,
+            sky: SceneSkyLight {
+                enabled: false,
+                intensity: 0.0,
+                procedural_atmosphere: false,
+                ..Default::default()
+            },
+            local_lights,
+            ..Default::default()
+        });
+
+        let mut last_rgba = Vec::new();
+        for _ in 0..6 {
+            let (_, _, rgba) = renderer.render_frame_to_rgba8(
+                &gpu.device, &gpu.queue, &pool, &splats, &cam, &settings, 0.0, 1,
+            );
+            last_rgba = rgba;
+        }
+        let mut r_sum = 0.0f64;
+        let mut g_sum = 0.0f64;
+        let mut b_sum = 0.0f64;
+        let mut cnt = 0.0f64;
+        for y in 110..165usize {
+            for x in 80..176usize {
+                let i = (y * 256 + x) * 4;
+                r_sum += last_rgba[i] as f64;
+                g_sum += last_rgba[i + 1] as f64;
+                b_sum += last_rgba[i + 2] as f64;
+                cnt += 1.0;
+            }
+        }
+        let (r_m, g_m, b_m) = (r_sum / cnt, g_sum / cnt, b_sum / cnt);
+        assert!(
+            r_m > 35.0 && r_m > b_m + 15.0,
+            "Emissive MIS must warmly illuminate the floor beneath the orange neon cluster: RGB=({r_m:.1}, {g_m:.1}, {b_m:.1})"
+        );
+
+        // Verify all 4 cross-platform GiQualityPreset tiers execute cleanly without NaN/Inf or errors!
+        for preset in [
+            GiQualityPreset::Mobile,
+            GiQualityPreset::WebGpu,
+            GiQualityPreset::DesktopHigh,
+            GiQualityPreset::DesktopUltra,
+        ] {
+            settings.lighting.gi_quality_preset = preset;
+            settings.debug_view = DebugView::NanInfDetector;
+            let (_, _, nan_px) = renderer.render_frame_to_rgba8(
+                &gpu.device, &gpu.queue, &pool, &splats, &cam, &settings, 0.0, 1,
+            );
+            let nan_hits = nan_px
+                .chunks_exact(4)
+                .filter(|c| c[0] > 220 && c[1] < 40 && c[2] > 220)
+                .count();
+            assert_eq!(
+                nan_hits, 0,
+                "GiQualityPreset::{preset:?} produced {nan_hits} NaN/Inf pixels!"
+            );
+        }
     }
 }

@@ -71,7 +71,12 @@ pub const WRC_CLIPMAP_DIM: u32 = 64;
 pub const WRC_ATLAS_DIM: u32 = 16;
 pub const WRC_MAX_PROBES: u32 = 65_536;
 pub const WRC_MAX_TRACE_PROBES: u32 = 4_096;
-pub const WRC_RAYS_PER_PROBE: u32 = 32;
+pub const WRC_RAYS_PER_PROBE: u32 = 16;
+/// 5 x vec4<f32> = 80 bytes/probe: [sh0, sh1, sh2, sh3, hist(batches, lum_mean, lum_m2, diag_packed)]
+pub const WRC_PROBE_VEC4_STRIDE: u32 = 5;
+/// Tail region of `trace_queue_buf` reused by `cs_wrc_probe_trace` (strictly 8/8 SB!) for Rank-1 bounce requests.
+pub const WRC_BOUNCE_REQ_OFFSET: u32 = WRC_MAX_TRACE_PROBES + 1;
+pub const WRC_TRACE_QUEUE_WORDS: u32 = WRC_MAX_TRACE_PROBES + 1 + WRC_MAX_TRACE_PROBES;
 pub const WRC_MAX_DIRECT_LOCAL_LIGHTS: usize = 16;
 pub const WRC_MAX_DIRECT_AREA_LIGHTS: usize = 16;
 pub const WRC_C0_DIM: u32 = 64;
@@ -202,12 +207,123 @@ pub struct WorldRcUniform {
     /// Tier-1 `surf8` -> Tier-2 `mac64` switch / primary ray `t_max` per clipmap level `[t_c0, t_c1, t_c2, t_c3]`.
     pub ray_t_max: [f32; 4],
     /// `[render_w, render_h, max_probes_per_frame, flags]`
-    /// `flags`: bit0=rc_active, bit1=prev_atlas_valid, bit2=mark_2x2_stride, bit3=force_reset, bit4=static_freeze
+    /// `flags`: bit0=rc_active, bit1=prev_atlas_valid, bit2=mark_2x2_stride, bit3=force_reset,
+    ///          bit4=static_freeze, bit5=lighting_changed, bit6=bounce_alloc_enabled
     pub screen_meta: [u32; 4],
     /// `[frame_tick, bvh_node_count, max_pool_probes, rays_per_probe]`
     pub trace_meta: [u32; 4],
     /// `[splat_scale, gi_bounce_gain, c0_fill_scale, far_field_t_max]`
     pub trace_params: [f32; 4],
+}
+
+/// Maximum top flux-sorted emissive clusters uploaded to GI tracers for explicit NEE + MIS.
+pub const WRC_MAX_EMISSIVE_CLUSTERS: usize = 32;
+
+/// 32-byte world-space emissive cluster proxy for explicit NEE + Balance-Heuristic MIS.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct GpuEmissiveCluster {
+    /// `[center_x, center_y, center_z, bounding_radius]`
+    pub center_radius: [f32; 4],
+    /// `[emissive_lin_r, emissive_lin_g, emissive_lin_b, effective_area_m2]`
+    pub radiance_area: [f32; 4],
+}
+
+/// 1,040-byte uniform carrying up to 32 flux-sorted emissive clusters (`0` new Storage Buffers!).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct WrcEmissiveClustersUniform {
+    /// `[emissive_count (<= 32), flags (bit0=mis_enabled), 0, 0]`
+    pub counts: [u32; 4],
+    pub clusters: [GpuEmissiveCluster; WRC_MAX_EMISSIVE_CLUSTERS],
+}
+
+const _: () = assert!(std::mem::size_of::<WrcEmissiveClustersUniform>() == 16 + 32 * 32);
+
+impl Default for WrcEmissiveClustersUniform {
+    fn default() -> Self {
+        Self {
+            counts: [0; 4],
+            clusters: [GpuEmissiveCluster::default(); WRC_MAX_EMISSIVE_CLUSTERS],
+        }
+    }
+}
+
+/// Extract the top flux-ranked world-space emissive clusters from `GpuSplatPool` CPU mirrors.
+/// Fast-paths in O(materials) (~10 ns) when the scene contains zero emissive materials.
+pub fn extract_emissive_clusters_from_pool(
+    pool: &engine_gpu::splat_pool::GpuSplatPool,
+    focus: Vec3,
+    mis_enabled: bool,
+) -> WrcEmissiveClustersUniform {
+    let mut out = WrcEmissiveClustersUniform::default();
+    if !mis_enabled || pool.materials_cpu.is_empty() || pool.clusters_cpu.is_empty() {
+        return out;
+    }
+    let any_em = pool.materials_cpu.iter().any(|m| {
+        m.emissive_sss[0] > 0.02 || m.emissive_sss[1] > 0.02 || m.emissive_sss[2] > 0.02
+    });
+    if !any_em {
+        return out;
+    }
+
+    let mut candidates: Vec<(f32, GpuEmissiveCluster)> = Vec::new();
+    for c in &pool.clusters_cpu {
+        if c.count() == 0 || (c.flags() & engine_gpu::splat_pool::CLUSTER_FLAG_SUBDIVIDED) != 0 {
+            continue;
+        }
+        let Some(inst) = pool.instances_cpu.get(c.instance_idx as usize) else {
+            continue;
+        };
+        if !inst.is_active() || inst.is_no_gi() {
+            continue;
+        }
+        let Some(mat) = pool.materials_cpu.get(inst.material_id() as usize) else {
+            continue;
+        };
+        let em = Vec3::new(mat.emissive_sss[0], mat.emissive_sss[1], mat.emissive_sss[2]);
+        let lum = 0.2126 * em.x + 0.7152 * em.y + 0.0722 * em.z;
+        if lum <= 0.02 {
+            continue;
+        }
+        let lmin = Vec3::from_array(c.aabb_min);
+        let lmax = Vec3::from_array(c.aabb_max);
+        let lcenter = (lmin + lmax) * 0.5;
+        let lext = ((lmax - lmin) * 0.5).max(Vec3::splat(0.02));
+        let model = glam::Mat4::from_cols_array_2d(&inst.model);
+        let wcenter = model.transform_point3(lcenter);
+        let sx = model.x_axis.truncate().length();
+        let sy = model.y_axis.truncate().length();
+        let sz = model.z_axis.truncate().length();
+        let wext = Vec3::new(lext.x * sx, lext.y * sy, lext.z * sz).max(Vec3::splat(0.02));
+        let radius = wext.length().max(0.04);
+        // Projected effective emitter area (half the AABB surface area -> average projected hemisphere cross-section)
+        let area = (2.0 * (wext.x * wext.y + wext.y * wext.z + wext.z * wext.x)).clamp(0.02, 64.0);
+        let dist2 = wcenter.distance_squared(focus);
+        let score = (lum * area) / (1.0 + dist2 * 0.04);
+        candidates.push((
+            score,
+            GpuEmissiveCluster {
+                center_radius: [wcenter.x, wcenter.y, wcenter.z, radius],
+                radiance_area: [em.x, em.y, em.z, area],
+            },
+        ));
+    }
+
+    if candidates.is_empty() {
+        return out;
+    }
+    let keep = candidates.len().min(WRC_MAX_EMISSIVE_CLUSTERS);
+    if candidates.len() > keep {
+        candidates.select_nth_unstable_by(keep - 1, |a, b| b.0.total_cmp(&a.0));
+        candidates.truncate(keep);
+    }
+    candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    for (i, (_, ec)) in candidates.into_iter().enumerate() {
+        out.clusters[i] = ec;
+    }
+    out.counts = [keep as u32, 1u32, 0u32, 0u32];
+    out
 }
 
 /// 2,832-byte uniform carrying the top 16 importance-sorted Punctual lights + top 16 Area lights

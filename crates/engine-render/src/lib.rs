@@ -19,12 +19,14 @@ pub mod recorder;
 pub mod rt_glossy;
 pub mod settings;
 pub mod shadow_bvh;
+pub mod surface_cache;
 pub mod targets;
 pub mod ui_overlay;
 pub mod viewport_state;
 pub mod volume;
 pub mod volume_sim;
 pub mod water;
+pub mod wrc_reconstruct;
 
 pub use viewport_state::{
     ExtractPolicy, VIEWPORT_IDLE_EVICT_FRAMES, ViewportDiagnostics, ViewportId,

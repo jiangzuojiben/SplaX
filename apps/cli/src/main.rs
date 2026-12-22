@@ -2247,6 +2247,12 @@ enum CliPass {
     ChemistryField,
     LodLevel,
     HlodClusters,
+    GiSkyTransmittance,
+    GiProbeConfidence,
+    GiVariance,
+    GiBvhExhaustion,
+    GiBounceCacheMiss,
+    GiSurfacePatchId,
 }
 
 impl From<CliPass> for DebugView {
@@ -2301,6 +2307,12 @@ impl From<CliPass> for DebugView {
             CliPass::ChemistryField => DebugView::ChemistryField,
             CliPass::LodLevel => DebugView::LodLevel,
             CliPass::HlodClusters => DebugView::HlodClusters,
+            CliPass::GiSkyTransmittance => DebugView::GiSkyTransmittance,
+            CliPass::GiProbeConfidence => DebugView::GiProbeConfidence,
+            CliPass::GiVariance => DebugView::GiVariance,
+            CliPass::GiBvhExhaustion => DebugView::GiBvhExhaustion,
+            CliPass::GiBounceCacheMiss => DebugView::GiBounceCacheMiss,
+            CliPass::GiSurfacePatchId => DebugView::GiSurfacePatchId,
         }
     }
 }
