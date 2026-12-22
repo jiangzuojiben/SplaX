@@ -42,7 +42,7 @@ return M
 2. **Global Autoloads**: Configured in `splax.project.ron` under `autoloads`; persist across `ctx.scene.load(uri)` transitions while receiving `on_scene_changing` / `on_scene_loaded`.
 3. **Gameplay Abilities (`AbilityDef.script_module`)**: Coroutine-capable Luau modules with `ctx.commit_ability()` and async `ctx.task.*` (wait delay, montage event, wait gameplay event).
 4. **Gameplay Cue Handlers**: Registered cue modules reacting to `on_active` / `while_active` / `executed` / `removed` cues.
-5. **Editor Hooks (`scripts/editor/*.luau`)**: Studio-only authoring helpers executed in `EditorScriptHost` (e.g., [scene_doc_sync.luau](../scripts/editor/scene_doc_sync.luau) keeps `Asset Viewer` synced to the active `Labs` scene guide).
+5. **Editor Hooks (`scripts/editor/*.luau`)**: Studio-only authoring helpers executed in `EditorScriptHost` (for example, [scene_doc_sync.luau](../scripts/editor/scene_doc_sync.luau) demonstrates syncing related Markdown docs in `Asset Viewer` when switching scenes).
 
 ---
 
@@ -64,7 +64,7 @@ The complete strict type definition file lives at [scripts/types/splax.d.luau](.
 | `ctx.camera` / `ctx.sequence` | Virtual camera priority/blend/shake/trauma/dolly, `set_virtual_pose` (`CameraBodyMode::External`) & `set_move_basis_yaw`; Level Sequencer `play`, `pause`, `stop`, `seek` |
 | `ctx.audio` | Wwise-semantic `post_event`, `play_file`, `stop_playing`, `set_rtpc`, `set_switch`, `set_state`, `post_trigger`, `load_bank`, `set_bus`, live bus peak telemetry |
 | `ctx.ui` / `ctx.scene` / `ctx.bus` / `ctx.storage` | Retained pixel UI text/progress/visibility updates & click polling; runtime scene transitions; decoupled topic pub/sub bus (bridged to C-ABI native plugins); `user://` JSON save/load |
-| `ctx.render` | Declarative custom RenderGraph control (`load_graph`, `set_enabled`, `set_param`) over Splat-First `.rgraph.ron` passes, plus zero-rebake `apply_lighting_preset(uri_or_table)` (`LightingAtmospherePreset` supporting `lighting` PCSS/cookies, `volumetric_fog.start_distance`, `post.upscaler_mode` / TAA / FSR 1.0 & 2 / `post.dof` PhysicalLens & TiltShift) |
+| `ctx.render` | Declarative custom RenderGraph control (`load_graph`, `set_enabled`, `set_param`) over Splat-First `.rgraph.ron` passes, zero-rebake `apply_lighting_preset(uri_or_table)` (`LightingAtmospherePreset` supporting `lighting` PCSS/cookies, `volumetric_fog.start_distance`, `post.upscaler_mode` / TAA / FSR 1.0 & 2 / `post.dof` PhysicalLens & TiltShift), plus runtime LOD/HLOD control (`set_lod_bias`, `set_forced_lod`, `set_hlod_enabled`) |
 | `ctx.texture` | Runtime `DynamicTexturePool` slot authoring (`create`, `upload_rgba8`, `draw_text_grid`) for directional & `SpotLightComp` Gobo/cookie projections, textured/video LTC Area Lights (`RectLightComp.texture_uri` via `LightTextureArray`), native `GlyphAscii` custom atlases, & custom WGSL bindings (`dyn://<slot>`, per-frame `upload_rgba8` budget warns `>256×256` and rejects `>512×512` pixels) |
 | `ctx.splat` | Frame-0 deterministic GPU splat patching (`update_range` up to `16,384` points/frame with anisotropic quaternion `rot`, `footprint`, `outline_group_id`, `ramp_id`, and `mat_slot` indexing `MaterialPaletteComp`, plus `set_active_count(entity, count)`) with `Stop` rollback; offline `splax scene bake-splats` and `.spz`/`.ply` preserve multi-material `.matslot.bin` palettes and SH1–3 coefficients |
 | `ctx.debug` | 3D debug draw (`line`, `sphere`, `box`, `arrow`, `text`), CVar get/set, console command dispatch, scoped profiler markers |

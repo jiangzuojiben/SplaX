@@ -24,17 +24,23 @@ splax --preset floating_island render debug-sheet --sheet-preset lighting --out 
 splax --preset floating_island render debug-sheet --sheet-preset material --out sheet_material.png
 splax --preset floating_island render debug-sheet --sheet-preset gi --out sheet_gi.png
 
-# Film + Game Cinematic Lighting Tools (v0.6.3)
+# Film + Game Cinematic Lighting & DI Color Grading Tools
 splax --attach auto lighting lookdev-rig spawn
 splax --attach auto lighting audit --hero HeroStoneArch
 splax --attach auto lighting rig save --id courtyard_dusk --name "Courtyard Dusk Master"
 splax --attach auto lighting rig list
+splax --attach auto color scopes --out scopes.png
+splax --attach auto color audit
+splax --attach auto color lut export --path show_grade_33.cube --title "ShowMasterGrade"
+
+# Scene HLOD Baking (incremental content-hashed proxy generation)
+splax scene build-hlod --scene scenes/bistro_showcase.ron --out-dir assets/hlod/bistro --cell-size 64 --switch-distance 120 --layers 2 --out-scene scenes/bistro_showcase.ron
 
 # Quantitative PNG Regression Diff (RMSE, PSNR, changed pixel %, bounding box)
 splax --json render diff baseline.png candidate.png --out-diff diff.png --max-rmse 0.01
 
-# Asset Conversion, PBR/GStex Baking, Dirty-Mesh Repair, .skp Whitebox, RGB-D & MagicaVoxel Import (v0.6.1–v0.7.6)
-splax asset convert scene.gltf --out scene_gstex.spxg2 --oct12-normals --bake-gstex --gstex-dim 512
+# Asset Conversion, PBR/GStex Baking, Dirty-Mesh Repair, .skp Whitebox, RGB-D & MagicaVoxel Import
+splax asset convert scene.gltf --out scene_gstex.spxg2 --oct12-normals --bake-gstex --gstex-dim 512 --material-weight 0=2.0 --coverage-floor 0.25 --blend-cutoff 0.5
 splax asset convert blockout.skp --out blockout.spz
 splax asset convert dirty_mesh.glb --out clean.spxg2 --fix-winding --recompute-normals
 splax asset depth-to-splat --rgb photo.png --depth depth.png --normal-map normals.png --semantic-mask mask.png --out diorama.spz
@@ -61,9 +67,9 @@ splax --json --attach auto render record clip --play --fps 24 --frames 72 --audi
 
 ---
 
-## 2. 47 Categorized Render Debug Views
+## 2. 49 Categorized Render Debug Views
 
-All 47 `DebugView` modes are accessible via:
+All 49 `DebugView` modes are accessible via:
 - **Studio Viewport**: UE5-style 6-category **`View Mode ▾`** menu + hotkeys (`Alt+1` Final, `Alt+2` BaseColor, `Alt+3` DirectLighting, `Alt+4` IndirectLighting, `Alt+5` LightingOnly, `Alt+6` Normals)
 - **Studio `Render Debugger` Panel**: `Window → Render Debugger`
 - **CVar**: `r.debug_view <name>` (accepts canonical names & aliases such as `direct`, `indirect`, `unlit`, `vct`, `ev`, `nan`)
@@ -76,15 +82,15 @@ All 47 `DebugView` modes are accessible via:
 | **Indirect & GI** | `IndirectLighting(23)`, `IndirectGi(9)`, `Reflections(10)`, `SkyIbl(24)`, `SurfelVct(25)` *(v0.7.5: `NEAR GI (SSIL)`)*, `WorldRc(42)` *(4-level sparse Clipmap World RC, aliases `ssrc`/`ssgi`)*, `Ssr(27)`, `Ao(8)` *(2DGS SSILVB)*, `BentNormals(28)` | `Ao`/`BentNormals` cull Froxel, Direct PBR, GI/SSR |
 | **Lookdev** | `Clay(17)`, `LightingOnly(29)`, `DetailLighting(30)` | Neutral lighting & normal-detail verification |
 | **G-Buffer & Material** | `BaseColor(31)`, `Normals(2)`, `Roughness(32)`, `Metallic(33)`, `MaterialAo(34)`, `Emissive(35)`, `ShadingModel(36)`, `PbrValidator(37)`, `Depth(3)`, `KindId(4)` | **Auto-culls all 5 lighting/AO/GI passes** (except `Emissive`) |
-| **Diagnostics & Volume** | `FalseColorExposure(40)`, `NanInfDetector(41)`, `MpmVelocity(5)`, `MpmStress(6)`, `VolumeSegments(11)`..`VolSplatOverdraw(16)`, `WaterDepth(43)`..`WaterReflection(46)`, `ChemistryField(47)` | 6-stop EV meter (`ev_bias`), NaN/Inf magenta alert, MPM, volumetric, water & 8-state chemistry overlays |
+| **Diagnostics & Volume** | `FalseColorExposure(40)`, `NanInfDetector(41)`, `MpmVelocity(5)`, `MpmStress(6)`, `VolumeSegments(11)`..`VolSplatOverdraw(16)`, `WaterDepth(43)`..`WaterReflection(46)`, `ChemistryField(47)`, `LodLevel(48)`, `HlodClusters(49)` | 6-stop EV meter (`ev_bias`), NaN/Inf magenta alert, MPM, volumetric, water, 8-state chemistry & LOD/HLOD cluster overlays |
 
 ---
 
 ## 3. Studio `Render Debugger` Features
 
-- **10 Real-Time Lighting Show Flags**: Independently toggle `Direct Sun`, `Local Lights`, `Sky IBL`, `Near GI (SSIL)` (`Surfel VCT` flag), `World RC`, `SSR`, `SSILVB AO` (`Hybrid AO` flag), `Emissive`, `Bloom`, and `Volumetrics` — plus 1-click **`All On`**, **`Direct Only`**, and **`Indirect Only`** isolation presets.
+- **10 Real-Time Lighting Show Flags & LOD/HLOD Controls**: Independently toggle `Direct Sun`, `Local Lights`, `Sky IBL`, `Near GI (SSIL)` (`Surfel VCT` flag), `World RC`, `SSR`, `SSILVB AO` (`Hybrid AO` flag), `Emissive`, `Bloom`, and `Volumetrics` — plus 1-click **`All On`**, **`Direct Only`**, and **`Indirect Only`** isolation presets, and live GPU Cluster-Tree LOD / HLOD settings (`lod_bias`, `pixel_error_threshold`, `forced_lod`, `hlod_enabled`, `hlod_preview_in_edit`).
 - **Material & Exposure Overrides**: Neutral 18% mid-grey albedo override, forced roughness (`0.04..1.0`), forced metallic (`0.0..1.0`), and False Color EV Bias (`-4..+4 EV`, gated to `FalseColorExposure` mode).
-- **Dedicated `Graphics Settings` & Mode-Gated Studio Panels** *(v0.6.1–v0.7.0)*: `Graphics Settings` (`Window → Scene & Lookdev → Graphics Settings`) centralizes 1-click platform/style profiles (`Desktop Realistic (PBR + RT)` with `rt_glossy_reflections = true` / `max_roughness = 0.38`, `Stylized Pixel`, `Painterly Oil`, `WebGPU / Mobile Balanced` with `rt_glossy_reflections = false`), Cluster-BVH Glossy RT Reflections, MegaLights ReSTIR DI, 2DGS Visibility Buffer, Stochastic Alpha, experimental 32B Compact Static Splats, and PBR/GI/Upscaler controls; `Style`, `Environment`, `Post-Process`, and `World Settings` dynamically gate controls to the active `StylizationPipelineMode`, paired with a quick Viewport `Cam ▾` camera/preset menu.
+- **Dedicated `Graphics Settings` & Mode-Gated Studio Panels** *(v0.6.1–v0.7.0)*: `Graphics Settings` (`Window → Scene & Lookdev → Graphics Settings`) centralizes 1-click platform/style profiles (`Desktop Realistic (PBR + RT)` with `rt_glossy_reflections = true` / `max_roughness = 0.38`, `Stylized Pixel`, `Painterly Oil`, `WebGPU / Mobile Balanced` with `rt_glossy_reflections = false`), Cluster-BVH Glossy RT Reflections, MegaLights ReSTIR DI, 2DGS Visibility Buffer, experimental 32B Compact Static Splats, and PBR/GI/Upscaler controls; `Style`, `Environment`, `Post-Process`, and `World Settings` dynamically gate controls to the active `StylizationPipelineMode`, paired with a quick Viewport `Cam ▾` camera/preset menu.
 - **Single-Frame GPU Compare Modes**:
   - **Split-Screen A/B**: Left half renders pixel-exact `Final Lit`, right half renders any selected `DebugView`, with an interactive draggable vertical divider handle directly in the Studio Viewport.
   - **2×2 Quad Overview**: Zero double-rasterization 4-quadrant live viewport with 3 presets (`Lighting`, `Material`, `GI Breakdown`) and corner badges.
@@ -124,19 +130,21 @@ splax pipeline lock-entity 2
 splax pipeline pin-add --entity 2 --note "Check keystone bevel alignment"
 splax pipeline memory-search --query "floating support"
 
-# 5. Extensible 2D Canvas Workflows, Sandboxed Luau PTC, Cinematic Lighting & Standalone Harness (v0.6.2–v0.6.3)
+# 5. Extensible 2D Canvas Workflows, Sandboxed Luau PTC, Cinematic Lighting, DI Color Grading & Standalone Harness
 splax workflow init --template modeling_strict --goal "Hero stone arch" --req "Grounded cleanly"
 splax workflow init --template lighting_cinematic --goal "Warm dusk courtyard lighting" --req "Zero clipping on 18% Grey Ball"
+splax workflow init --template color_grading_di --goal "Warm filmic dusk grade" --req "Balanced RGB parade & zero gamut clip"
 splax workflow status
 splax --scene my_scene.ron ptc run --code "return ptc.verify('integrity')" --dry-run
 splax --attach auto lighting lookdev-rig spawn
 splax --attach auto lighting audit
 splax --attach auto lighting rig apply --id courtyard_dusk
+splax --attach auto color scopes --out scopes.png
 splax harness open --attach auto
 
-# 6. Model-agnostic Stdio MCP Server (29 SSOT tools + 6 resources incl. splax://skill/lighting; live Studio or offline headless with auto project-root VFS discovery)
+# 6. Model-agnostic Stdio MCP Server (33 SSOT tools + 7 resources incl. splax://skill/lighting & splax://skill/color-grading; live Studio or offline headless with auto project-root VFS discovery)
 splax --attach auto mcp serve
 splax --scene my_scene.ron mcp serve
 ```
 
-Launch the decoupled standalone **`splax-harness`** desktop window from SplaX Studio's top bar (**`Tools → Launch Agent Harness`**) or via `splax harness open --attach auto` for Unreal-Canvas 2D Node Workflows (Design → Reference → Modeling → Verify/Rework and 6-stage `lighting_cinematic` with `CapabilityScope::LightingAuthor` geometry lock, Dailies Lighting QC thumbnails & Master Light Rigs), real-time Live Monitor KPIs, Emergency `ReadOnly` Freeze toggle, Studio `LightingAuthor` scope badge sync, clickable `#EntityId` Studio deep-linking, 🔒 Human Entity Locks, and 3-tier memory search.
+Launch the decoupled standalone **`splax-harness`** desktop window from SplaX Studio's top bar (**`Tools → Launch Agent Harness`**) or via `splax harness open --attach auto` for Unreal-Canvas 2D Node Workflows (`modeling_strict`, `gameplay_feature`, 6-stage `lighting_cinematic` with `CapabilityScope::LightingAuthor` geometry lock, Dailies Lighting QC thumbnails & Master Light Rigs, and 7-stage `color_grading_di` with broadcast Video Scopes & bidirectional `.cube` 3D LUT deck), real-time Live Monitor KPIs, Emergency `ReadOnly` Freeze toggle, Studio `LightingAuthor` scope badge sync, clickable `#EntityId` Studio deep-linking, 🔒 Human Entity Locks, and 3-tier memory search.

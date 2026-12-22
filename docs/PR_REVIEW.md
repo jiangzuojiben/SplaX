@@ -18,7 +18,6 @@ require a maintainer to approve a run from a fork.
 | Draft created or updated | No runner work. The skipped draft job has a different name. |
 | Ready, reopened, or updated PR | Test the selector and compare the whole PR to its merge base. Cancel superseded runs, including on conversion back to draft. |
 | Only [listed documentation](../tools/ci/pr-scope.mjs), including the root README and AGENTS.md | Report the selection without installing or compiling Rust. |
-| Scene index or guides under `Contents/` | Check scene documentation, the editor sync hook, and preset round trips. |
 | `docs/AGENT_MODELING_SKILL.md` | Validate the MCP fallback as UTF-8 with a heading and body. Run core checks. |
 | Code | Check the workspace on the host and the runtime without default features. Run Core, ECS and Luau unit tests, architecture constraints and SDK declaration sync. |
 | Scenes, scripts, other assets and engine crates | Add scene tests because component definitions can change serialization. |
@@ -62,7 +61,7 @@ CORE=true SCENES=true EDITOR=true bash tools/ci/pr-tests.sh
 4. Verify with a non-admin account that a failed required check blocks merging
    and a subsequent successful commit clears the block. Check that a draft
    starts no build, marking it ready starts one, and a README-only change
-   finishes without Cargo. Test a scene guide change separately.
+   finishes without Cargo.
 
 ## Enable native Codex review
 

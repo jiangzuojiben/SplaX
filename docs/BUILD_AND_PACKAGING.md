@@ -31,7 +31,7 @@ cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.7.8/t
 ```
 
 ### Cargo Release Profiles (`Cargo.toml`)
-- `release`: `opt-level = 3`, `lto = "thin"` — fast Studio/CLI/desktop iteration builds.
+- `release`: `opt-level = 3`, `lto = false`, `incremental = true`, `codegen-units = 64` — fast Studio/CLI/desktop iteration builds.
 - `shipping`: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"` — minimal native/mobile player binaries.
 - `wasm-shipping`: `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"` — smallest WebGPU `.wasm` download size.
 

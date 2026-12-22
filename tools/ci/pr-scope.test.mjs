@@ -24,10 +24,7 @@ test('MCP modeling instructions are checked as runtime input', () => {
   assert.throws(() => validateModelingGuide(Buffer.from([0xff])));
 });
 
-test('scene guides require the scene tests even without Rust changes', () => {
-  for (const path of ['Contents/README.md', 'Contents/scenes/demo.md']) {
-    assert.deepEqual(selectChecks([path]), { ...docs, scenes: true, rust: true });
-  }
+test('scene and script changes require the scene tests', () => {
   for (const path of ['scenes/demo.ron', 'scripts/editor/sync.luau', 'crates/engine-scene/src/lib.rs']) {
     assert.deepEqual(selectChecks([path]), { ...core, scenes: true });
   }
@@ -38,7 +35,6 @@ test('UI changes select the editor suite and mixed PRs take the union', () => {
     'apps/harness/src/main.rs', 'crates/engine-editor/src/layout.rs',
     'assets/i18n/zh_cn/common.json']) {
     assert.deepEqual(selectChecks([path]), { ...core, editor: true });
-    assert.deepEqual(selectChecks([path, 'Contents/README.md']), all);
     assert.deepEqual(selectChecks([path, 'scenes/demo.ron']), all);
   }
   for (const path of ['crates/engine-core/src/i18n.rs',

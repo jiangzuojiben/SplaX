@@ -6,8 +6,9 @@ const modelingGuide = 'docs/AGENT_MODELING_SKILL.md';
 const ordinaryDocs = new Set([
   'README.md', 'AGENTS.md', 'native/wwise_capi/README.md',
   'docs/API_REFERENCE.md', 'docs/ARCHITECTURE.md', 'docs/BUILD_AND_PACKAGING.md',
-  'docs/CLI_AND_DEBUGGING.md', 'docs/I18N_GUIDE.md', 'docs/PR_REVIEW.md',
-  'docs/SCRIPTING_GUIDE.md',
+  'docs/CHANGELOG.md', 'docs/CLI_AND_DEBUGGING.md',
+  'docs/DUAL_VIEWPORT_RUNTIME_GUIDE.md', 'docs/I18N_GUIDE.md',
+  'docs/PR_REVIEW.md', 'docs/SCRIPTING_GUIDE.md',
 ]);
 
 // Use the merge base, including earlier commits in the PR. Renames count on both
@@ -25,10 +26,6 @@ export function selectChecks(paths) {
   let core = false, scenes = false, editor = false;
   for (const path of paths) {
     if (ordinaryDocs.has(path)) continue;
-    if (path === 'Contents/README.md' || path.startsWith('Contents/scenes/')) {
-      scenes = true;
-      continue;
-    }
     core = true;
     if (/(^|\/)Cargo\.(toml|lock)$/.test(path) ||
         /^(\.cargo|\.github|tools\/ci)\//.test(path)) {

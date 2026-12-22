@@ -30,7 +30,7 @@ SplaX 采用 **L0 状态持久化与 L4 表驱动词表分离（方案 A）+ 语
 
 | 模块文件 | 职责范围与前缀 | 对应 Rust 源码 |
 | :--- | :--- | :--- |
-| **`common.json`** | 跨 3+ 作用域复用的高频通用词（`common.*`）、语言选择器（`i18n.*`）、渲染/平台枚举标签（`enum.*`）、全部 47 个渲染调试视图与四分屏预设（`debug_view.*`，含 `chemistry_field`）、全部 64 个注册 ECS 组件 + `transform` 标题（`component.<type_id>`） | `crates/engine-editor/src/i18n.rs` + 全工作区高频通用词 |
+| **`common.json`** | 跨 3+ 作用域复用的高频通用词（`common.*`）、语言选择器（`i18n.*`）、渲染/平台枚举标签（`enum.*`）、全部 49 个渲染调试视图与四分屏预设（`debug_view.*`，含 `chemistry_field`、`lod_level`、`hlod_clusters`）、全部 66 个注册 ECS 组件 + `transform` 标题（`component.<type_id>`） | `crates/engine-editor/src/i18n.rs` + 全工作区高频通用词 |
 | **`studio.json`** | Studio 主外壳与启动闪屏（`studio.*`）、停靠标签页与工作区预设（`layout.*`）、菜单栏/工具栏/实验室/命令面板/快捷键（`menu.*`、`toolbar.*`、`lab.*`、`palette_cmd.*`、`shortcuts.*`）、工程设置（`project.*`）、对象列表与场景列表（`outliner.*`、`scene_list.*`）、Actor 放置目录与面板（`actor.*`、`place_actors.*`）、导入向导（`import.*`）、主壳状态栏与视口工具栏（`shell.*`、`viewport_tools.*`） | `apps/studio/src/{main,splash}.rs`、`layout.rs`、`menubar.rs`、`project_panel.rs`、`outliner.rs`、`scene_list/*.rs`、`actor_catalog.rs`、`place_actors.rs`、`import_dialog.rs`、`shell.rs`、`viewport_tools/*.rs` |
 | **`panels.json`** | 独立编辑器功能面板、GM 控制台、角色 3C 面板与模块化 Gizmo：`graphics.*`、`world.*`、`style.*`、`env.*`、`post.*`、`render_debug.*`、`content.*`、`preview.*`、`audio.*`、`input.*`、`debug.*`、`timeline.*`、`sequencer.*`、`curve.*`、`profiler.*`、`gizmo.*`、`paint.*`、`terrain_tool.*`、`living_world.*`、`character_3c.*`、`gm.*` | `crates/engine-editor/src/*_panel.rs`、`character_3c_panel.rs`、`gm_console.rs`、`gizmos/*.rs`、`asset_preview/*.rs` 等 |
 | **`inspector.json`** | 属性面板头部与分类（`inspector.header.*`、`inspector.cat.*`）、共享检视辅助（`inspector.shared.*`）与组件属性字段（`inspector.<component_type_id>.*`） | `crates/engine-editor/src/inspector/*.rs` |
@@ -179,5 +179,5 @@ egui::Window::new(t("shortcuts.keyboard_shortcuts") /* Keyboard Shortcuts */)
 3. **`engine-editor::i18n::tests::i18n_embedded_json_tables_are_valid_symmetric_and_collision_free`**（`EDITOR=true` `run_exact`）：原始字节 LF/无 BOM/规范格式化、拒绝同文件重键、模块内 `zh_cn ↔ en_us` 键集与占位符 1:1 对称、跨模块唯一、黑名单拦截。
 4. **`engine-editor::i18n::tests::i18n_locale_table_integrity_gate`**（`EDITOR=true` `run_exact`）：基于 `syn 2` AST 遍历全部 UI 源码，精确排除 `#[cfg(test)]`，拦截旧版 `tr*`（含宏内）、别名导入、缺失键、占位符失配、空/缺失 `/* English wording */` 注释、Harness 跨模块越权以及任意孤立键。
 5. **`engine-editor::i18n::tests::i18n_integrity_scanner_catches_ast_and_edge_cases`**（`EDITOR=true` `run_exact`）：验证扫描器本身对中间测试块、UTF-8 中文、宏内调用、原始字符串、`tf` 嵌套 `t`、注释假参数、空注释与重复参数的边界鲁棒性。
-6. **`engine-editor::i18n::tests::editor_i18n_defaults_to_zh_and_switches_live_across_core_tables`**（`EDITOR=true` `run_exact`）：遍历 `DebugView::ALL`（47 项含 `ChemistryField`）与真实 64+1 ECS 组件注册表 + 5 处 Inspector 显示别名（缺失哨兵强校验）及实时语言切换。
+6. **`engine-editor::i18n::tests::editor_i18n_defaults_to_zh_and_switches_live_across_core_tables`**（`EDITOR=true` `run_exact`）：遍历 `DebugView::ALL`（49 项含 `ChemistryField` / `LodLevel` / `HlodClusters`）与真实 66+1 ECS 组件注册表 + 5 处 Inspector 显示别名（缺失哨兵强校验）及实时语言切换。
 7. **`engine-editor::fonts::tests::*`**（`EDITOR=true` `run_exact`）：验证 Smiley Sans / 系统 CJK 回退 / `Hack` / `Ubuntu-Light` / Emoji 链顺序以及缺失/损坏候选项可控降级。

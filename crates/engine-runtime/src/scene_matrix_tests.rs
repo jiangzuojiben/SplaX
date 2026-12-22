@@ -14,27 +14,13 @@ fn repo_scenes_dir() -> PathBuf {
     repo_root_dir().join("scenes")
 }
 
-/// CPU-only documentation regression gate:
-/// Ensures every test scene in `scenes/` has a corresponding non-empty Markdown guide
-/// under `Contents/scenes/<stem>.md`, is indexed in `Contents/README.md`, and the
-/// decoupled Luau sync script `scripts/editor/scene_doc_sync.luau` exists and loads cleanly.
+/// CPU-only scene & editor-hook regression gate:
+/// Ensures the repository ships the expected scene files under `scenes/` and that the
+/// decoupled Luau editor hook script `scripts/editor/scene_doc_sync.luau` exists and loads cleanly.
 #[test]
-fn all_scenes_have_matching_contents_docs() {
+fn all_scenes_discoverable_and_editor_scripts_load() {
     let root = repo_root_dir();
     let scenes_dir = root.join("scenes");
-    let contents_readme = root.join("Contents").join("README.md");
-    let contents_scenes_dir = root.join("Contents").join("scenes");
-
-    let readme_text = std::fs::read_to_string(&contents_readme).unwrap_or_else(|e| {
-        panic!(
-            "missing or unreadable index {}: {e}",
-            contents_readme.display()
-        )
-    });
-    assert!(
-        readme_text.trim_start().starts_with("# "),
-        "Contents/README.md must begin with a Markdown heading"
-    );
 
     let mut scene_files: Vec<PathBuf> = std::fs::read_dir(&scenes_dir)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", scenes_dir.display()))
@@ -58,29 +44,10 @@ fn all_scenes_have_matching_contents_docs() {
             .file_stem()
             .and_then(|s| s.to_str())
             .expect("scene file must have valid UTF-8 stem");
-        let doc_path = contents_scenes_dir.join(format!("{stem}.md"));
-        let doc_text = std::fs::read_to_string(&doc_path).unwrap_or_else(|e| {
-            panic!(
-                "scene '{}' is missing matching doc '{}': {e}",
-                scene_path.display(),
-                doc_path.display()
-            )
-        });
         assert!(
-            doc_text.trim_start().starts_with("# "),
-            "doc '{}' must begin with a Markdown H1 heading",
-            doc_path.display()
-        );
-        assert!(
-            doc_text.len() >= 200,
-            "doc '{}' looks unexpectedly short ({} bytes)",
-            doc_path.display(),
-            doc_text.len()
-        );
-        let expected_index_ref = format!("Contents/scenes/{stem}.md");
-        assert!(
-            readme_text.contains(&expected_index_ref),
-            "Contents/README.md must index '{expected_index_ref}'"
+            !stem.is_empty(),
+            "scene '{}' must have a non-empty stem",
+            scene_path.display()
         );
     }
 

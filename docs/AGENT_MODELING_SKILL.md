@@ -6,7 +6,7 @@
 ## Architecture Overview
 
 1. **Model-Agnostic MCP & CLI Control Plane**
-   - `splax --attach auto mcp serve` exposes **29 SSOT `ToolRegistry`-backed JSON-RPC 2.0 Stdio MCP tools + 6 resources** (Prefix-Cache stable, with progressive discovery via `splax_tool_search` & `splax_describe`, Sandboxed Luau Authoring PTC via `splax_ptc_luau`, strict extensible workflows via `splax_workflow_*`, and Film+Game Lookdev/Lighting QC via `splax_lighting_*` / `splax_render_debug_sheet` + `splax://skill/lighting`) synced live with SplaX Studio.
+   - `splax --attach auto mcp serve` exposes **33 SSOT `ToolRegistry`-backed JSON-RPC 2.0 Stdio MCP tools + 7 resources** (Prefix-Cache stable, with progressive discovery via `splax_tool_search` & `splax_describe`, Sandboxed Luau Authoring PTC via `splax_ptc_luau`, strict extensible workflows via `splax_workflow_*`, Film+Game Lookdev/Lighting QC via `splax_lighting_*` / `splax_render_debug_sheet` + `splax://skill/lighting`, and DI Color Grading via `splax_color_*` + `splax://skill/color-grading`) synced live with SplaX Studio.
    - `splax --scene <file.ron> mcp serve` or `splax --preset <name> mcp serve` runs the exact same tools headlessly against a unified in-memory scene state (`splax_save_scene` persists on demand).
 2. **Declarative Spatial Layout Solver (`splax layout solve` / `splax_layout_solve`)**
    - Converts high-level relations (`OnTopOf`, `GroundSnap`, `FlushAgainst`, `SnapSocket`, `Facing`, `MinClearance`, `KeepInsideBounds`, `DistributeAlongSpline`) into undoable `EntityPatch` transforms while strictly honoring `locked_entities` enforced inside `CommandBus`.
@@ -23,7 +23,7 @@
 5. **Unified Agent Harness, Extensible 2D Canvas Workflows & Standalone `splax-harness` (`splax workflow` / `splax harness open` / `splax ptc run`)**
    - Persists sessions to `.splax/runs/<run_id>/session.json`, append-only call trajectories to `trajectory.jsonl`, durable checkpoints to `checkpoints/*.ron`, and custom workflow templates to `.splax/workflows/*.workflow.json`.
    - Controlled from the decoupled standalone **`splax-harness`** desktop app (launched via `splax harness open` or Studio `Tools → Launch Agent Harness`): Unreal-Canvas 2D Node Workflow (strict exit gates, reference image thumbnails, automatic `OnFailRework` loops), `Live Monitor` (KPIs, Emergency `ReadOnly` Freeze toggle, `#EntityId` deep-linking to Studio), Dailies Lighting QC Inspector, and `Templates & Memory`.
-   - Includes the built-in 6-stage **`lighting_cinematic`** Film + Game Cinematic Lighting Workflow (`color_script` → `baseline_lookdev` → `master_key` → `atmosphere_grading` → `verify_dailies` → `finalize_rig`) with engine-enforced `CapabilityScope::LightingAuthor` geometry guard (across RPC, MCP, and `splax_ptc_luau`), 18% Matte Grey + Mirror Chrome Lookdev Calibration Rig (`splax_lighting_lookdev_rig`), style-agnostic Lighting QC (`splax_lighting_audit`), 3×3 AOV Dailies (`splax_render_debug_sheet`), and geometry-safe `MasterLightRigPreset` persistence (`.splax/memory/light_rigs/*.lightrig.json` via `splax_lighting_rig_preset`).
+   - Includes the built-in 6-stage **`lighting_cinematic`** Film + Game Cinematic Lighting Workflow (`color_script` → `baseline_lookdev` → `master_key` → `atmosphere_grading` → `verify_dailies` → `finalize_rig`) with engine-enforced `CapabilityScope::LightingAuthor` geometry guard (across RPC, MCP, and `splax_ptc_luau`), 18% Matte Grey + Mirror Chrome Lookdev Calibration Rig (`splax_lighting_lookdev_rig`), style-agnostic Lighting QC (`splax_lighting_audit`), 3×3 AOV Dailies (`splax_render_debug_sheet`), and geometry-safe `MasterLightRigPreset` persistence (`.splax/memory/light_rigs/*.lightrig.json` via `splax_lighting_rig_preset`), plus the 7-stage **`color_grading_di`** DI Color Grading Workflow (`look_brief` → `color_pipeline_base` → `primary_balance` → `creative_look` → `optical_finishing` → `scopes_qc_screening` → `finalize_look`) with 2×2 broadcast Video Scopes (`splax_color_scopes`), style-agnostic Color Grading QC (`splax_color_grading_audit`), bidirectional `.cube` 3D LUTs (`splax_color_lut`), and Look Presets (`splax_color_look_preset`).
    - Persists verified recipes in `.splax/memory/recipes/*.recipe.json`, Master Light Rigs in `.splax/memory/light_rigs/*.lightrig.json`, and diagnostic lessons in `.splax/memory/lessons.jsonl`.
 
 ## CLI Quick Reference
@@ -50,9 +50,12 @@ splax pipeline lock-entity 1
 splax pipeline pin-add --entity 1 --note "Add subtle moss wear near keystone"
 splax workflow init --template modeling_strict --goal "Hero stone arch" --req "Grounded cleanly"
 splax workflow init --template lighting_cinematic --goal "Dusk courtyard key & fill rig" --req "Key-to-fill ~3:1 on 18% Grey Ball"
+splax workflow init --template color_grading_di --goal "Warm dusk filmic DI grade" --req "Zero gamut clipping on scopes"
 splax --attach auto lighting lookdev-rig spawn --target-entity HeroStoneArch
 splax --attach auto lighting audit --hero HeroStoneArch
 splax --attach auto lighting rig save --id courtyard_dusk --name "Courtyard Dusk Master"
+splax --attach auto color scopes --out scopes.png
+splax --attach auto color audit
 splax harness open --attach auto
 
 # 6. Long-term procedural memory

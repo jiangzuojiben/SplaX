@@ -24,7 +24,7 @@ if [[ $CORE == true ]]; then
   node --test tools/ci/luau-bridge.test.mjs
 fi
 if [[ $SCENES == true ]]; then
-  runtime+=(scene_matrix_tests::all_scenes_have_matching_contents_docs
+  runtime+=(scene_matrix_tests::all_scenes_discoverable_and_editor_scripts_load
             scene_matrix_tests::all_builtin_presets_load_and_ron_roundtrip)
 fi
 if (( ${#runtime[@]} )); then
