@@ -190,7 +190,9 @@ pub struct RtShadowUniform {
     /// `[spp, frame_index, bvh_node_count, flags]`
     /// `flags`: bit0=shadows_enabled, bit1=history_valid, bit2=hiz_pretrace, bit3=is_deterministic_hard,
     ///          bits[4..6]=quadrant_phase (fixed 0), bits[8..11]=footprint_override,
-    ///          bit11=animate_enabled, bit12=shadows_dynamic
+    ///          bit11=animate_enabled, bit12=shadows_dynamic,
+    ///          bit13=adaptive_rays_enabled, bits[14..18]=max_adaptive_spp (1..=8),
+    ///          bit18=debug_spp_heatmap
     pub counts_flags: [u32; 4],
     /// `[atrous_step, temporal_blend_min, depth_sigma, normal_power]`
     pub denoise_params: [f32; 4],
@@ -665,6 +667,61 @@ fn storage_tex_rgba16f_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// Pack `RtShadowUniform::counts_flags[3]` bitmask shared by `rt_shadow_trace.wgsl` and `rt_shadow_denoise.wgsl`.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_dir_shadow_flags(
+    shadows_enabled: bool,
+    hist_valid: bool,
+    hiz_pretrace: bool,
+    hard_mode: bool,
+    quad_phase: u32,
+    footprint_override: u32,
+    animate_enabled: bool,
+    shadows_dynamic: bool,
+    adaptive_rays: bool,
+    base_spp: u32,
+    max_adaptive_spp: u32,
+    debug_spp_heatmap: bool,
+) -> u32 {
+    let mut flags = 0u32;
+    if shadows_enabled {
+        flags |= 1 << 0;
+    }
+    if hist_valid {
+        flags |= 1 << 1;
+    }
+    if hiz_pretrace {
+        flags |= 1 << 2;
+    }
+    if hard_mode {
+        flags |= 1 << 3;
+    }
+    flags |= (quad_phase & 3) << 4;
+    flags |= (footprint_override & 7) << 8;
+    if animate_enabled {
+        flags |= 1 << 11;
+    }
+    if shadows_dynamic {
+        flags |= 1 << 12;
+    }
+    let eff_adaptive = adaptive_rays && !hard_mode;
+    if eff_adaptive {
+        flags |= 1 << 13;
+    }
+    let eff_max_spp = if hard_mode {
+        1
+    } else if eff_adaptive {
+        max_adaptive_spp.clamp(base_spp.max(1), 8)
+    } else {
+        base_spp.clamp(1, 8)
+    };
+    flags |= (eff_max_spp & 0xF) << 14;
+    if debug_spp_heatmap {
+        flags |= 1 << 18;
+    }
+    flags
+}
+
 /// Option A SPP selection policy:
 /// - Crisp mode: always 1 spp (sharp zero-radius sun ray).
 /// - Temporal history valid (including cinematics warmup frame >= 1): 1 spp temporal accumulation.
@@ -909,6 +966,10 @@ impl ShadowBvhSystem {
                 tex_2d_unfilterable_entry(11),
                 tex_2d_unfilterable_entry(12),
                 storage_tex_rgba16f_entry(13),
+                tex_2d_unfilterable_entry(14), // prev_shadow_hist
+                tex_2d_unfilterable_entry(15), // prev_geom_tex
+                tex_2d_unfilterable_entry(16), // gbuf_velocity
+                tex_2d_uint_entry(17),         // gbuf_instance
             ],
         });
         let trace_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1361,6 +1422,9 @@ impl ShadowBvhSystem {
         hiz_pretrace: bool,
         animate_enabled: bool,
         shadows_dynamic: bool,
+        adaptive_rays: bool,
+        max_realtime_adaptive_spp: u32,
+        debug_spp_heatmap: bool,
         params_sig: u64,
         jitter_delta_px: [f32; 2],
         jitter_active: bool,
@@ -1397,30 +1461,28 @@ impl ShadowBvhSystem {
         let hist_valid = view.history_valid && allow_temporal_history;
         let eff_shadows_dynamic = shadows_dynamic || (sun_moved && hist_valid);
         let spp = select_dir_shadow_spp(hard_mode, hist_valid, is_offline_single_frame);
+        let max_adaptive_spp = if hist_valid {
+            max_realtime_adaptive_spp.clamp(spp, 8)
+        } else {
+            spp
+        };
 
         // Fixed quadrant (0, 0) eliminates 4-frame cross-quadrant temporal disocclusion & period-4 flicker
         let quad_phase = 0u32;
-        let mut flags = 0u32;
-        if shadows_enabled {
-            flags |= 1 << 0;
-        }
-        if hist_valid {
-            flags |= 1 << 1;
-        }
-        if hiz_pretrace {
-            flags |= 1 << 2;
-        }
-        if hard_mode {
-            flags |= 1 << 3;
-        }
-        flags |= (quad_phase & 3) << 4;
-        flags |= (footprint_override & 7) << 8;
-        if animate_enabled {
-            flags |= 1 << 11;
-        }
-        if eff_shadows_dynamic {
-            flags |= 1 << 12;
-        }
+        let flags = pack_dir_shadow_flags(
+            shadows_enabled,
+            hist_valid,
+            hiz_pretrace,
+            hard_mode,
+            quad_phase,
+            footprint_override,
+            animate_enabled,
+            eff_shadows_dynamic,
+            adaptive_rays,
+            spp,
+            max_adaptive_spp,
+            debug_spp_heatmap,
+        );
 
         let max_d = max_trace_dist.max(12.0);
         view.last_quad_offset = [0, 0];
@@ -1943,6 +2005,31 @@ mod tests {
         // Crisp mode -> always 1 spp
         assert_eq!(select_dir_shadow_spp(true, false, true), 1);
         assert_eq!(select_dir_shadow_spp(true, false, false), 1);
+    }
+
+    #[test]
+    fn adaptive_flags_packing_and_hard_shadow_override() {
+        // Realtime soft shadow with adaptive rays enabled (1 spp base -> 4 spp max boost)
+        let f_rt = pack_dir_shadow_flags(true, true, false, false, 0, 0, false, false, true, 1, 4, false);
+        assert_ne!(f_rt & (1 << 13), 0, "adaptive bit 13 must be set");
+        assert_eq!((f_rt >> 14) & 0xF, 4, "max_adaptive_spp must encode 4");
+        assert_eq!(f_rt & (1 << 18), 0, "debug heatmap bit 18 must be off");
+
+        // Offline burst soft shadow with adaptive tile early-out + SPP heatmap debug enabled
+        let f_off = pack_dir_shadow_flags(true, false, false, false, 0, 0, false, false, true, 8, 8, true);
+        assert_ne!(f_off & (1 << 13), 0);
+        assert_eq!((f_off >> 14) & 0xF, 8);
+        assert_ne!(f_off & (1 << 18), 0);
+
+        // Hard shadow mode forces adaptive bit off and max_adaptive_spp == 1
+        let f_hard = pack_dir_shadow_flags(true, true, false, true, 0, 0, false, false, true, 1, 4, false);
+        assert_eq!(f_hard & (1 << 13), 0, "hard shadow must force adaptive off");
+        assert_eq!((f_hard >> 14) & 0xF, 1, "hard shadow must clamp max spp to 1");
+
+        // Adaptive disabled clamps max_adaptive_spp to base_spp
+        let f_no_ad = pack_dir_shadow_flags(true, true, false, false, 0, 0, false, false, false, 1, 4, false);
+        assert_eq!(f_no_ad & (1 << 13), 0);
+        assert_eq!((f_no_ad >> 14) & 0xF, 1);
     }
 
     #[test]

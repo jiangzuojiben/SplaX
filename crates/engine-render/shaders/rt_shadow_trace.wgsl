@@ -8,7 +8,7 @@
 //       .r = raw visibility [0..1]
 //       .g = normalized hit distance [0..1] (1.0 on miss; drives penumbra-aware À-Trous filter radius)
 //       .b = linear view depth of traced full-res pixel
-//       .a = valid foreground mask (1.0 = lit/shaded surface, 0.0 = sky/background)
+//       .a = foreground & traced SPP mask (0.0 = sky, 0.5 = valid foreground 0-spp culled, 1.0..8.0 = actual traced SPP)
 
 struct CameraUniform {
     view: mat4x4<f32>,
@@ -54,7 +54,7 @@ struct RtShadowUniform {
     bias_params: vec4<f32>,   // x = shadow_bias (depth_bias), y = shadow_alpha_cutoff, z = 0, w = 0
 };
 
-// 6/8 Storage Buffers, 5/16 Sampled Textures, 1 Storage Texture
+// 6/8 Storage Buffers, 9/16 Sampled Textures, 1 Storage Texture (100% WebGPU Core Limits::default() compliant)
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> rt_u: RtShadowUniform;
 @group(0) @binding(2) var<storage, read> bvh_nodes: array<ShadowBvhNodeGpu>;
@@ -69,6 +69,149 @@ struct RtShadowUniform {
 @group(0) @binding(11) var hiz_depth: texture_2d<f32>;
 @group(0) @binding(12) var blue_noise: texture_2d<f32>;
 @group(0) @binding(13) var out_raw_shadow: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(14) var prev_shadow_hist: texture_2d<f32>;
+@group(0) @binding(15) var prev_geom_tex: texture_2d<f32>;
+@group(0) @binding(16) var gbuf_velocity: texture_2d<f32>;
+@group(0) @binding(17) var gbuf_instance: texture_2d<u32>;
+
+// 4-byte workgroup LDS bitmask for Regime B (burst/offline 4/8 spp) 8x8 tile-coherent early-out:
+//   bit 0 = any active thread saw lit sample (vis > 0.02)
+//   bit 1 = any active thread saw occluded sample (vis < 0.98)
+//   mask == 3u => penumbra / boundary tile -> continue remaining rays; else entire 8x8 tile exits cleanly!
+var<workgroup> wg_tile_occ_mask: atomic<u32>;
+
+struct PrevShadowGuide {
+    vis: f32,
+    variance: f32,
+    hist_len: f32,
+    valid: bool,
+};
+
+fn hash_inst_f16_rt(inst_raw: u32) -> f32 {
+    let id = inst_raw & 0x3FFFFFFFu;
+    return f32(id & 1023u) * (1.0 / 1024.0);
+}
+
+// Reproject previous frame's half-res/full-res shadow history using the exact same velocity +
+// Halton jitter compensation + Depth/Normal/InstanceID disocclusion check as `cs_rt_dir_shadow_temporal`.
+fn sample_prev_shadow_guide(
+    hpx: vec2<i32>,
+    full_px: vec2<i32>,
+    half_dims: vec2<i32>,
+    full_dims: vec2<i32>,
+    is_full_res: bool,
+    q_off: vec2<i32>,
+    cur_depth: f32,
+    cur_n: vec3<f32>
+) -> PrevShadowGuide {
+    var best_vpx = full_px;
+    if (!is_full_res) {
+        var best_d = 1e30;
+        let base_fpx = hpx * 2;
+        for (var dy = 0; dy < 2; dy = dy + 1) {
+            for (var dx = 0; dx < 2; dx = dx + 1) {
+                let cpx = clamp(base_fpx + vec2<i32>(dx, dy), vec2<i32>(0), full_dims - vec2<i32>(1));
+                let cd = textureLoad(gbuf_depth, cpx, 0).r;
+                if (cd < best_d) {
+                    best_d = cd;
+                    best_vpx = cpx;
+                }
+            }
+        }
+    }
+    let vel = textureLoad(gbuf_velocity, best_vpx, 0).xy;
+    let full_dims_f = vec2<f32>(full_dims);
+    let cur_full_px_f = vec2<f32>(full_px) + vec2<f32>(0.5);
+    let prev_full_px_f = cur_full_px_f - vel * full_dims_f - rt_u.jitter_params.xy;
+    if (prev_full_px_f.x < 0.0 || prev_full_px_f.x >= full_dims_f.x ||
+        prev_full_px_f.y < 0.0 || prev_full_px_f.y >= full_dims_f.y) {
+        return PrevShadowGuide(0.5, 1.0, 0.0, false);
+    }
+
+    let fcoord = select(
+        (prev_full_px_f - vec2<f32>(0.5) - vec2<f32>(q_off)) * 0.5,
+        prev_full_px_f - vec2<f32>(0.5),
+        is_full_res
+    );
+    let base_p = vec2<i32>(floor(fcoord));
+    let frac = clamp(fcoord - vec2<f32>(base_p), vec2<f32>(0.0), vec2<f32>(1.0));
+    let jitter_active = rt_u.jitter_params.z > 0.5;
+    let depth_thresh = max(cur_depth * select(0.05, 0.08, jitter_active), select(0.08, 0.12, jitter_active));
+    let norm_thresh = select(0.85, 0.72, jitter_active);
+    let cur_inst_h = hash_inst_f16_rt(textureLoad(gbuf_instance, full_px, 0).r);
+
+    var acc_hist = vec4<f32>(0.0);
+    var acc_hw = 0.0;
+    for (var dy = 0; dy < 2; dy = dy + 1) {
+        let wy = select(1.0 - frac.y, frac.y, dy != 0);
+        for (var dx = 0; dx < 2; dx = dx + 1) {
+            let wx = select(1.0 - frac.x, frac.x, dx != 0);
+            let ppx = clamp(base_p + vec2<i32>(dx, dy), vec2<i32>(0), half_dims - vec2<i32>(1));
+            let pg = textureLoad(prev_geom_tex, ppx, 0);
+            if (pg.x >= 50000.0) {
+                continue;
+            }
+            let d_ok = abs(pg.x - cur_depth) <= depth_thresh;
+            let pn = decode_octahedral_normal(pg.yz);
+            let n_ok = dot(pn, cur_n) >= norm_thresh;
+            let inst_ok = abs(pg.w - cur_inst_h) < (0.5 / 1024.0);
+            if (d_ok && n_ok && inst_ok) {
+                let bw = wx * wy;
+                acc_hist = acc_hist + textureLoad(prev_shadow_hist, ppx, 0) * bw;
+                acc_hw = acc_hw + bw;
+            }
+        }
+    }
+
+    if (acc_hw < 1e-4) {
+        return PrevShadowGuide(0.5, 1.0, 0.0, false);
+    }
+    let hist = acc_hist / acc_hw;
+    return PrevShadowGuide(clamp(hist.r, 0.0, 1.0), max(hist.g, 0.0), max(hist.b, 0.0), true);
+}
+
+// Trace sample `s` of a pixel's directional shadow cone using fixed-stride R2 low-discrepancy sampling.
+fn trace_dir_shadow_sample(
+    s: u32,
+    frame_idx: u32,
+    seq_stride: u32,
+    bn: vec2<f32>,
+    sun_dir: vec3<f32>,
+    tan_half: f32,
+    min_ray_nol: f32,
+    hiz_pretrace: bool,
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    ray_o: vec3<f32>,
+    ray_eps: f32,
+    t_min: f32,
+    t_max: f32,
+    depth: f32,
+    full_dims: vec2<i32>,
+    full_px: vec2<i32>
+) -> vec2<f32> {
+    let sample_idx = f32(frame_idx * seq_stride + s);
+    // R2 quasi-random spatiotemporal sequence offset over tiled 64x64 blue noise
+    let u1 = fract(bn.x + sample_idx * 0.7548776662);
+    let u2 = fract(bn.y + sample_idx * 0.5698402910);
+    var ray_d = sample_cone_dir(sun_dir, tan_half, u1, u2);
+    // Prevent soft-shadow cone rays from dipping below the receiver's tangent plane at steep grazing angles
+    // (`nol < tan_half`), which otherwise shoots downward into hollow/double-sided plate undersides.
+    if (tan_half > 1e-5) {
+        let d_nol = dot(n, ray_d);
+        if (d_nol < min_ray_nol) {
+            ray_d = normalize(ray_d + n * (min_ray_nol - d_nol));
+        }
+    }
+
+    if (hiz_pretrace) {
+        let ht = hiz_short_shadow_pretrace(ray_o, ray_d, depth, full_dims, full_px);
+        if (ht > 0.0) {
+            return vec2<f32>(0.0, ht);
+        }
+    }
+    return trace_bvh_shadow_ray(world_pos, n, ray_o, ray_d, ray_eps, t_min, t_max);
+}
 
 const QUADRANT_OFFSETS = array<vec2<i32>, 4>(
     vec2<i32>(0, 0),
@@ -475,12 +618,13 @@ fn trace_bvh_shadow_ray(
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn cs_rt_dir_shadow_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_rt_dir_shadow_trace(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32
+) {
     let half_dims = vec2<i32>(i32(rt_u.dims.x), i32(rt_u.dims.y));
     let hpx = vec2<i32>(gid.xy);
-    if (hpx.x >= half_dims.x || hpx.y >= half_dims.y) {
-        return;
-    }
+    let in_bounds = (hpx.x < half_dims.x && hpx.y < half_dims.y);
 
     let full_dims = vec2<i32>(i32(rt_u.dims.z), i32(rt_u.dims.w));
     let is_full_res = (half_dims.x == full_dims.x && half_dims.y == full_dims.y);
@@ -489,97 +633,192 @@ fn cs_rt_dir_shadow_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let history_valid = (flags & 2u) != 0u;
     let hiz_pretrace = (flags & 4u) != 0u;
     let is_crisp = (flags & 8u) != 0u;
+    let shadows_dynamic = (flags & (1u << 12u)) != 0u;
+    let adaptive_on = (flags & (1u << 13u)) != 0u;
+    let max_adaptive_spp = clamp((flags >> 14u) & 0xFu, 1u, 16u);
+
+    let is_hard_shadow = is_crisp || rt_u.sun_dir_tan.w <= 1e-5;
+    let tan_half = select(rt_u.sun_dir_tan.w, 0.0, is_hard_shadow);
+    let base_spp = select(clamp(rt_u.counts_flags.x, 1u, 16u), 1u, is_hard_shadow);
+
+    // Uniform dispatch-wide mode flags (100% uniform control flow for `workgroupBarrier()`)
+    let use_tile_early_out = adaptive_on && (!history_valid) && (!is_hard_shadow) && (base_spp >= 4u);
+    let use_hist_boost = adaptive_on && history_valid && (!is_hard_shadow) && (max_adaptive_spp > base_spp);
+    let seq_stride = max(base_spp, select(base_spp, max_adaptive_spp, use_hist_boost));
+
+    if (use_tile_early_out) {
+        if (lid == 0u) {
+            atomicStore(&wg_tile_occ_mask, 0u);
+        }
+        workgroupBarrier();
+    }
 
     // Native 1x full-res at low virtual resolutions / Crisp; fixed (0,0) quadrant at high-res half-res
     let quad_phase = select(0u, (flags >> 4u) & 3u, history_valid);
     let q_off = QUADRANT_OFFSETS[quad_phase];
     let full_px = select(
         clamp(hpx * 2 + q_off, vec2<i32>(0), full_dims - vec2<i32>(1)),
-        hpx,
+        clamp(hpx, vec2<i32>(0), full_dims - vec2<i32>(1)),
         is_full_res
     );
 
-    let alb_a = textureLoad(gbuf_albedo, full_px, 0);
-    let depth = textureLoad(gbuf_depth, full_px, 0).r;
-    if (alb_a.a < 0.08 || depth >= 50000.0) {
-        textureStore(out_raw_shadow, hpx, vec4<f32>(1.0, 1.0, 61440.0, 0.0));
-        return;
-    }
-    if (!shadows_on || rt_u.counts_flags.z == 0u) {
-        textureStore(out_raw_shadow, hpx, vec4<f32>(1.0, 1.0, depth, 1.0));
-        return;
-    }
-
-    let n = decode_octahedral_normal(textureLoad(gbuf_normal, full_px, 0).xy);
-    let sun_dir = normalize(rt_u.sun_dir_tan.xyz);
-    let nol = dot(n, sun_dir);
-    if (nol <= 0.0) {
-        // Back-facing surface: guaranteed in shadow, skip BVH traversal completely!
-        textureStore(out_raw_shadow, hpx, vec4<f32>(0.0, 0.0, depth, 1.0));
-        return;
-    }
-
-    let px_uv = (vec2<f32>(full_px) + vec2<f32>(0.5)) / vec2<f32>(full_dims);
-    let world_pos = reconstruct_world_pos_rt(px_uv, depth);
-    let normal_bias = max(rt_u.params_a.z, 0.0);
-    let depth_bias = max(rt_u.bias_params.x, 0.0);
-    let grazing_boost = clamp(0.22 / max(nol, 0.12), 0.22, 1.85);
-    let ray_eps = max(normal_bias * grazing_boost, 0.002);
-    let ray_o = world_pos + n * ray_eps;
-    let t_min = max(depth_bias * clamp(1.0 / max(nol, 0.15), 1.0, 6.67), 0.002);
-    let t_max = max(rt_u.params_a.w, 8.0);
-    let is_hard_shadow = is_crisp || rt_u.sun_dir_tan.w <= 1e-5;
-    let tan_half = select(rt_u.sun_dir_tan.w, 0.0, is_hard_shadow);
-
-    let spp = select(clamp(rt_u.counts_flags.x, 1u, 16u), 1u, is_hard_shadow);
+    var is_active = false;
+    var depth = 61440.0;
+    var n = vec3<f32>(0.0, 1.0, 0.0);
+    var sun_dir = normalize(rt_u.sun_dir_tan.xyz);
+    var world_pos = vec3<f32>(0.0);
+    var ray_eps = 0.002;
+    var ray_o = vec3<f32>(0.0);
+    var t_min = 0.002;
+    var t_max = max(rt_u.params_a.w, 8.0);
+    var min_ray_nol = 0.015;
+    var bn = vec2<f32>(0.0);
     let frame_idx = rt_u.counts_flags.y & 1023u;
-    let bn = textureLoad(blue_noise, hpx & vec2<i32>(63), 0).rg;
-    let min_ray_nol = min(nol * 0.5, 0.015);
+
+    if (in_bounds) {
+        let alb_a = textureLoad(gbuf_albedo, full_px, 0);
+        depth = textureLoad(gbuf_depth, full_px, 0).r;
+        if (alb_a.a < 0.08 || depth >= 50000.0) {
+            textureStore(out_raw_shadow, hpx, vec4<f32>(1.0, 1.0, 61440.0, 0.0));
+        } else if (!shadows_on || rt_u.counts_flags.z == 0u) {
+            textureStore(out_raw_shadow, hpx, vec4<f32>(1.0, 1.0, depth, 0.5));
+        } else {
+            n = decode_octahedral_normal(textureLoad(gbuf_normal, full_px, 0).xy);
+            let nol = dot(n, sun_dir);
+            if (nol <= 0.0) {
+                // Back-facing surface: guaranteed in shadow, skip BVH traversal completely (0 spp)!
+                textureStore(out_raw_shadow, hpx, vec4<f32>(0.0, 0.0, depth, 0.5));
+            } else {
+                is_active = true;
+                let px_uv = (vec2<f32>(full_px) + vec2<f32>(0.5)) / vec2<f32>(full_dims);
+                world_pos = reconstruct_world_pos_rt(px_uv, depth);
+                let normal_bias = max(rt_u.params_a.z, 0.0);
+                let depth_bias = max(rt_u.bias_params.x, 0.0);
+                let grazing_boost = clamp(0.22 / max(nol, 0.12), 0.22, 1.85);
+                ray_eps = max(normal_bias * grazing_boost, 0.002);
+                ray_o = world_pos + n * ray_eps;
+                t_min = max(depth_bias * clamp(1.0 / max(nol, 0.15), 1.0, 6.67), 0.002);
+                bn = textureLoad(blue_noise, hpx & vec2<i32>(63), 0).rg;
+                min_ray_nol = min(nol * 0.5, 0.015);
+            }
+        }
+    }
 
     var vis_sum = 0.0;
     var hit_dist_sum = 0.0;
     var hit_count = 0.0;
+    var traced_spp = 0u;
 
-    for (var s = 0u; s < spp; s = s + 1u) {
-        let sample_idx = f32(frame_idx * spp + s);
-        // R2 quasi-random spatiotemporal sequence offset over tiled 64x64 blue noise
-        let u1 = fract(bn.x + sample_idx * 0.7548776662);
-        let u2 = fract(bn.y + sample_idx * 0.5698402910);
-        var ray_d = sample_cone_dir(sun_dir, tan_half, u1, u2);
-        // Prevent soft-shadow cone rays from dipping below the receiver's tangent plane at steep grazing angles
-        // (`nol < tan_half`), which otherwise shoots downward into hollow/double-sided plate undersides.
-        if (tan_half > 1e-5) {
-            let d_nol = dot(n, ray_d);
-            if (d_nol < min_ray_nol) {
-                ray_d = normalize(ray_d + n * (min_ray_nol - d_nol));
+    if (use_tile_early_out) {
+        // Regime B (Burst / Offline 4 or 8 spp): Phase 1 fires 2 stratified probe rays per active pixel.
+        let probe_spp = 2u;
+        if (is_active) {
+            for (var s = 0u; s < probe_spp; s = s + 1u) {
+                let res = trace_dir_shadow_sample(
+                    s, frame_idx, seq_stride, bn, sun_dir, tan_half, min_ray_nol, hiz_pretrace,
+                    world_pos, n, ray_o, ray_eps, t_min, t_max, depth, full_dims, full_px
+                );
+                vis_sum = vis_sum + res.x;
+                if (res.x < 0.98) {
+                    hit_dist_sum = hit_dist_sum + res.y;
+                    hit_count = hit_count + 1.0;
+                }
+                if (res.x > 0.02) {
+                    atomicOr(&wg_tile_occ_mask, 1u);
+                }
+                if (res.x < 0.98) {
+                    atomicOr(&wg_tile_occ_mask, 2u);
+                }
+            }
+            traced_spp = probe_spp;
+        }
+
+        // Uniform workgroup consensus: all 64 threads agree before Phase 2 (zero warp divergence!)
+        workgroupBarrier();
+        let tile_mixed = (atomicLoad(&wg_tile_occ_mask) == 3u);
+
+        if (is_active && tile_mixed) {
+            for (var s = probe_spp; s < base_spp; s = s + 1u) {
+                let res = trace_dir_shadow_sample(
+                    s, frame_idx, seq_stride, bn, sun_dir, tan_half, min_ray_nol, hiz_pretrace,
+                    world_pos, n, ray_o, ray_eps, t_min, t_max, depth, full_dims, full_px
+                );
+                vis_sum = vis_sum + res.x;
+                if (res.x < 0.98) {
+                    hit_dist_sum = hit_dist_sum + res.y;
+                    hit_count = hit_count + 1.0;
+                }
+            }
+            traced_spp = base_spp;
+        }
+    } else if (use_hist_boost) {
+        // Regime A (Realtime temporal history valid): 1 spp floor + history-variance & ray-0 conflict boost.
+        if (is_active) {
+            let guide = sample_prev_shadow_guide(
+                hpx, full_px, half_dims, full_dims, is_full_res, q_off, depth, n
+            );
+            let r0 = trace_dir_shadow_sample(
+                0u, frame_idx, seq_stride, bn, sun_dir, tan_half, min_ray_nol, hiz_pretrace,
+                world_pos, n, ray_o, ray_eps, t_min, t_max, depth, full_dims, full_px
+            );
+            vis_sum = r0.x;
+            if (r0.x < 0.98) {
+                hit_dist_sum = r0.y;
+                hit_count = 1.0;
+            }
+
+            // Decide adaptive SPP:
+            // - Converged pure lit or pure umbra agreeing with Ray 0 stays at 1 spp.
+            // - Moderate / converging penumbra boosts to 2 spp.
+            // - Disocclusion, high variance, dynamic penumbra, or Ray 0 disagreeing with history
+            //   (zero-frame-latency moving shadow edge detection!) boosts up to `max_adaptive_spp` (4 spp).
+            let ray0_conflict = guide.valid && (abs(r0.x - guide.vis) > 0.35);
+            let disocc_or_young = (!guide.valid) || (guide.hist_len < 2.0);
+            let high_var_or_dyn_pen = (guide.variance > 0.035)
+                || (shadows_dynamic && guide.vis > 0.03 && guide.vis < 0.97);
+            let mid_pen = (guide.variance > 0.006)
+                || (guide.vis > 0.02 && guide.vis < 0.98 && guide.hist_len < 24.0);
+
+            var target_spp = base_spp;
+            if (disocc_or_young || ray0_conflict || high_var_or_dyn_pen) {
+                target_spp = max_adaptive_spp;
+            } else if (mid_pen) {
+                target_spp = min(max_adaptive_spp, max(base_spp, 2u));
+            }
+
+            for (var s = 1u; s < target_spp; s = s + 1u) {
+                let res = trace_dir_shadow_sample(
+                    s, frame_idx, seq_stride, bn, sun_dir, tan_half, min_ray_nol, hiz_pretrace,
+                    world_pos, n, ray_o, ray_eps, t_min, t_max, depth, full_dims, full_px
+                );
+                vis_sum = vis_sum + res.x;
+                if (res.x < 0.98) {
+                    hit_dist_sum = hit_dist_sum + res.y;
+                    hit_count = hit_count + 1.0;
+                }
+            }
+            traced_spp = target_spp;
+        }
+    } else if (is_active) {
+        // Non-adaptive / Deterministic hard shadow path: fixed `base_spp` rays.
+        for (var s = 0u; s < base_spp; s = s + 1u) {
+            let res = trace_dir_shadow_sample(
+                s, frame_idx, seq_stride, bn, sun_dir, tan_half, min_ray_nol, hiz_pretrace,
+                world_pos, n, ray_o, ray_eps, t_min, t_max, depth, full_dims, full_px
+            );
+            vis_sum = vis_sum + res.x;
+            if (res.x < 0.98) {
+                hit_dist_sum = hit_dist_sum + res.y;
+                hit_count = hit_count + 1.0;
             }
         }
-
-        var r_vis = 1.0;
-        var r_hit = t_max;
-        var hiz_occluded = false;
-        if (hiz_pretrace) {
-            let ht = hiz_short_shadow_pretrace(ray_o, ray_d, depth, full_dims, full_px);
-            if (ht > 0.0) {
-                r_vis = 0.0;
-                r_hit = ht;
-                hiz_occluded = true;
-            }
-        }
-        if (!hiz_occluded) {
-            let res = trace_bvh_shadow_ray(world_pos, n, ray_o, ray_d, ray_eps, t_min, t_max);
-            r_vis = res.x;
-            r_hit = res.y;
-        }
-        vis_sum = vis_sum + r_vis;
-        if (r_vis < 0.98) {
-            hit_dist_sum = hit_dist_sum + r_hit;
-            hit_count = hit_count + 1.0;
-        }
+        traced_spp = base_spp;
     }
 
-    let avg_vis = vis_sum / f32(spp);
-    let avg_hit_d = select(t_max, hit_dist_sum / max(hit_count, 1.0), hit_count > 0.5);
-    let norm_hit_d = clamp(avg_hit_d / t_max, 0.0, 1.0);
-    textureStore(out_raw_shadow, hpx, vec4<f32>(avg_vis, norm_hit_d, depth, 1.0));
+    if (is_active) {
+        let avg_vis = vis_sum / f32(max(traced_spp, 1u));
+        let avg_hit_d = select(t_max, hit_dist_sum / max(hit_count, 1.0), hit_count > 0.5);
+        let norm_hit_d = clamp(avg_hit_d / t_max, 0.0, 1.0);
+        textureStore(out_raw_shadow, hpx, vec4<f32>(avg_vis, norm_hit_d, depth, f32(traced_spp)));
+    }
 }

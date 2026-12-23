@@ -1349,6 +1349,7 @@ fn needs_custom_direct_branch(v: DebugView) -> bool {
         DebugView::DirectDiffuse
             | DebugView::DirectSpecular
             | DebugView::ShadowCascades
+            | DebugView::ShadowAdaptiveSpp
             | DebugView::LightComplexity
             | DebugView::Emissive
     )
@@ -1758,6 +1759,7 @@ struct FramePrep {
     rt_dir_cur_slot: usize,
     rt_dir_prev_slot: usize,
     rt_dir_is_crisp: bool,
+    rt_dir_debug_spp: bool,
     run_megalights: bool,
     ml_cur_slot: usize,
     ml_prev_slot: usize,
@@ -8050,6 +8052,14 @@ impl SplatRenderer {
             (sun_pcss_size * sun_tan_scale).clamp(1e-4, 0.25)
         };
         let scene_span = (self.cached_far_bounds.scene_radius * 2.5).clamp(24.0, 512.0);
+        let adaptive_rays = settings.lighting.shadow_adaptive_rays;
+        let max_realtime_adaptive_spp = match settings.lighting.gi_quality_preset {
+            engine_render_config::render_settings::GiQualityPreset::Mobile
+            | engine_render_config::render_settings::GiQualityPreset::WebGpu => 2u32,
+            engine_render_config::render_settings::GiQualityPreset::DesktopHigh
+            | engine_render_config::render_settings::GiQualityPreset::DesktopUltra => 4u32,
+        };
+        let rt_dir_debug_spp = settings.debug_view == DebugView::ShadowAdaptiveSpp;
         let dir_shadow_params_sig = {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
@@ -8062,6 +8072,8 @@ impl SplatRenderer {
             prepared.dir_shadows_on.hash(&mut h);
             fp_override.hash(&mut h);
             settings.splat_scale.to_bits().hash(&mut h);
+            adaptive_rays.hash(&mut h);
+            max_realtime_adaptive_spp.hash(&mut h);
             h.finish()
         };
         let sun_same = view.shadow_view.last_sun_dir.dot(sun_dir_w.normalize_or_zero()) >= 0.9999;
@@ -8073,7 +8085,8 @@ impl SplatRenderer {
             && !dyn_changed
             && !cam_cut
             && sun_same
-            && params_same;
+            && params_same
+            && !rt_dir_debug_spp;
         let run_rt_dir_shadow = needs_shadows
             && prepared.dir_shadows_on
             && pool.cluster_count > 0
@@ -8106,6 +8119,9 @@ impl SplatRenderer {
                 false,
                 has_anim_shadows,
                 shadows_dynamic,
+                adaptive_rays,
+                max_realtime_adaptive_spp,
+                rt_dir_debug_spp,
                 dir_shadow_params_sig,
                 shadow_jitter_delta,
                 shadow_jitter_active,
@@ -9177,6 +9193,7 @@ impl SplatRenderer {
             rt_dir_cur_slot,
             rt_dir_prev_slot,
             rt_dir_is_crisp,
+            rt_dir_debug_spp,
             run_megalights,
             ml_cur_slot,
             ml_prev_slot,
@@ -11901,6 +11918,7 @@ impl SplatRenderer {
                 let cur_slot = prep.rt_dir_cur_slot;
                 let prev_slot = prep.rt_dir_prev_slot;
                 let is_crisp = prep.rt_dir_is_crisp;
+                let debug_spp = prep.rt_dir_debug_spp;
                 let half_w = sbvh_view.half_w;
                 let half_h = sbvh_view.half_h;
                 let tgen = sbvh_view.target_gen;
@@ -11940,7 +11958,12 @@ impl SplatRenderer {
                             ctx.resources.tex_binding_key(gbuf.albedo),
                             ctx.resources.tex_binding_key(gbuf.depth),
                             PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
-                            PhysicalBindingKey::texture(sbvh_view.output_pid, tgen.wrapping_mul(16) + 1),
+                            PhysicalBindingKey::texture(
+                                sbvh_view.output_pid,
+                                tgen.wrapping_mul(32) + 16 + (prev_slot as u64),
+                            ),
+                            ctx.resources.tex_binding_key(gbuf.velocity),
+                            ctx.resources.tex_binding_key(gbuf.instance_id),
                         ];
                         let trace_bg = ctx.bind_cache.get_or_create(
                             sbvh.trace_layout_key,
@@ -11964,6 +11987,10 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                         wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&res.blue_noise_view) },
                                         wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&sbvh_view.raw_view) },
+                                        wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&sbvh_view.hist_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&sbvh_view.geom_view[prev_slot]) },
+                                        wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
+                                        wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.instance_id)) },
                                     ],
                                 })
                             },
@@ -12031,14 +12058,22 @@ impl SplatRenderer {
                             cpass.dispatch_workgroups(wg_x, wg_y, 1);
                         }
 
-                        // 3. Penumbra-aware À-Trous spatial wavelet filter (1 passthrough in crisp, 3 passes in soft).
+                        // 3. Penumbra-aware À-Trous spatial wavelet filter (1 passthrough in crisp or SPP debug, 3 passes in soft).
                         // Pure temporal history stays untouched in `hist[cur_slot]`; final output always lands in `atrous_tmp_view`.
-                        let atrous_specs: [(&wgpu::Buffer, &wgpu::TextureView, &wgpu::TextureView, u64); 3] = [
-                            (&sbvh.atrous_u_bufs[0], &sbvh_view.hist_view[cur_slot], &sbvh_view.atrous_tmp_view, 1),
-                            (&sbvh.atrous_u_bufs[1], &sbvh_view.atrous_tmp_view, &sbvh_view.raw_view, 2),
-                            (&sbvh.atrous_u_bufs[2], &sbvh_view.raw_view, &sbvh_view.atrous_tmp_view, 3),
-                        ];
-                        let num_atrous = if is_crisp { 1usize } else { 3usize };
+                        let atrous_specs: [(&wgpu::Buffer, &wgpu::TextureView, &wgpu::TextureView, u64); 3] = if debug_spp {
+                            [
+                                (&sbvh.atrous_u_bufs[0], &sbvh_view.raw_view, &sbvh_view.atrous_tmp_view, 4),
+                                (&sbvh.atrous_u_bufs[1], &sbvh_view.atrous_tmp_view, &sbvh_view.raw_view, 2),
+                                (&sbvh.atrous_u_bufs[2], &sbvh_view.raw_view, &sbvh_view.atrous_tmp_view, 3),
+                            ]
+                        } else {
+                            [
+                                (&sbvh.atrous_u_bufs[0], &sbvh_view.hist_view[cur_slot], &sbvh_view.atrous_tmp_view, 1),
+                                (&sbvh.atrous_u_bufs[1], &sbvh_view.atrous_tmp_view, &sbvh_view.raw_view, 2),
+                                (&sbvh.atrous_u_bufs[2], &sbvh_view.raw_view, &sbvh_view.atrous_tmp_view, 3),
+                            ]
+                        };
+                        let num_atrous = if is_crisp || debug_spp { 1usize } else { 3usize };
                         for &(u_buf, src_v, dst_v, sub_tag) in &atrous_specs[..num_atrous] {
                             let a_keys = [
                                 PhysicalBindingKey::texture(sbvh_view.output_pid, base_tag + sub_tag),
@@ -19106,6 +19141,7 @@ impl SplatRenderer {
             rt_dir_cur_slot: view.shadow_view.ping,
             rt_dir_prev_slot: 1 - view.shadow_view.ping,
             rt_dir_is_crisp: false,
+            rt_dir_debug_spp: false,
             run_megalights: false,
             ml_cur_slot: ml_ping,
             ml_prev_slot: 1 - ml_ping,
@@ -28831,6 +28867,98 @@ mod tests {
                 "pcss_light_size == 0.0 ({filter:?}, pixel_scale={pscale}) must have ZERO frame-to-frame diff (max={det_max}, mean={det_mean:.4}, diff>5={det_gt5})"
             );
         }
+
+        // 4. Adaptive RT Shadow Rays (Regime A realtime variance boost + Regime B offline 8x8 tile early-out + SPP heatmap)
+        renderer.ensure_virtual_size(&gpu.device, rw, rh, 1);
+        let classify_spp_heatmap = |rgba: &[u8]| -> (usize, usize, usize, usize, usize) {
+            let (mut c0, mut c1, mut c2, mut c4, mut c8) = (0, 0, 0, 0, 0);
+            for px in rgba.chunks_exact(4) {
+                let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
+                let dist = |tr: i32, tg: i32, tb: i32| (r - tr).abs() + (g - tg).abs() + (b - tb).abs();
+                if dist(45, 72, 130) < 30 {
+                    c0 += 1;
+                } else if dist(52, 196, 110) < 30 {
+                    c1 += 1;
+                } else if dist(245, 200, 50) < 30 {
+                    c2 += 1;
+                } else if dist(240, 110, 42) < 30 {
+                    c4 += 1;
+                } else if dist(245, 45, 195) < 30 {
+                    c8 += 1;
+                }
+            }
+            (c0, c1, c2, c4, c8)
+        };
+
+        // 4a. Regime B (offline 8 spp single-frame): tile early-out yields BOTH 2-spp interior tiles and 8-spp boundary tiles,
+        // and matches full 8-spp (`shadow_adaptive_rays = false`) visibility with identical random seed!
+        let reset_shadow_offline_seed = |r: &mut SplatRenderer| {
+            if let Some(v) = r.views.get_mut(&ViewportId::Primary) {
+                v.shadow_view.invalidate_history();
+                v.shadow_view.frame_counter = 0;
+            }
+        };
+
+        let mut s_off_full = s_far_soft.clone();
+        s_off_full.lighting.shadow_adaptive_rays = false;
+        s_off_full.debug_view = DebugView::Shadows;
+        reset_shadow_offline_seed(&mut renderer);
+        let (_, _, vis_full8) =
+            renderer.render_frame_to_rgba8(&gpu.device, &gpu.queue, &pool, &splats, &far_cam, &s_off_full, 0.0, 1);
+
+        let mut s_off_ad = s_far_soft.clone();
+        s_off_ad.lighting.shadow_adaptive_rays = true;
+        s_off_ad.debug_view = DebugView::Shadows;
+        reset_shadow_offline_seed(&mut renderer);
+        let (_, _, vis_ad8) =
+            renderer.render_frame_to_rgba8(&gpu.device, &gpu.queue, &pool, &splats, &far_cam, &s_off_ad, 0.0, 1);
+        let (_, _, off_mean_diff) = count_diff(&vis_full8, &vis_ad8);
+        assert!(
+            off_mean_diff < 0.5,
+            "Regime B offline 8-spp tile early-out must match full 8-spp visibility at identical seed (mean_diff={off_mean_diff:.3}/255)"
+        );
+
+        s_off_ad.debug_view = DebugView::ShadowAdaptiveSpp;
+        reset_shadow_offline_seed(&mut renderer);
+        let (_, _, heat_off_ad) =
+            renderer.render_frame_to_rgba8(&gpu.device, &gpu.queue, &pool, &splats, &far_cam, &s_off_ad, 0.0, 1);
+        let (_, _, off_c2, _, off_c8) = classify_spp_heatmap(&heat_off_ad);
+        assert!(
+            off_c2 > 500 && off_c8 > 500,
+            "Regime B offline SPP heatmap must show both 2-spp early-out tiles ({off_c2}) and 8-spp penumbra tiles ({off_c8})"
+        );
+
+        // 4b. Regime A (realtime temporal): converged interior stays 1 spp while active/rotating penumbra boosts to 2/4 spp;
+        // disabling `shadow_adaptive_rays` keeps all front-facing pixels at uniform 1 spp.
+        let mut s_rt_ad = s_far_soft.clone();
+        s_rt_ad.lighting.shadow_adaptive_rays = true;
+        s_rt_ad.debug_view = DebugView::Shadows;
+        for f in 0..8 {
+            let _ = render_realtime_frame(&mut renderer, &far_cam, &s_rt_ad, f as f32 * 0.016);
+        }
+        // Slight sun motion activates dynamic penumbra boost while converged interior stays 1 spp
+        s_rt_ad.sun_azimuth_deg = 0.35;
+        s_rt_ad.debug_view = DebugView::ShadowAdaptiveSpp;
+        let heat_rt_ad = render_realtime_frame(&mut renderer, &far_cam, &s_rt_ad, 8.0 * 0.016);
+        let (_, rt_c1, rt_c2, rt_c4, _) = classify_spp_heatmap(&heat_rt_ad);
+        assert!(
+            rt_c1 > 500 && (rt_c2 + rt_c4) > 200,
+            "Regime A realtime SPP heatmap must keep converged interior at 1 spp ({rt_c1}) while boosting penumbra to 2/4 spp (c2={rt_c2}, c4={rt_c4})"
+        );
+
+        let mut s_rt_off = s_far_soft.clone();
+        s_rt_off.lighting.shadow_adaptive_rays = false;
+        s_rt_off.debug_view = DebugView::Shadows;
+        for f in 0..4 {
+            let _ = render_realtime_frame(&mut renderer, &far_cam, &s_rt_off, f as f32 * 0.016);
+        }
+        s_rt_off.debug_view = DebugView::ShadowAdaptiveSpp;
+        let heat_rt_off = render_realtime_frame(&mut renderer, &far_cam, &s_rt_off, 4.0 * 0.016);
+        let (_, off_rt_c1, off_rt_c2, off_rt_c4, _) = classify_spp_heatmap(&heat_rt_off);
+        assert!(
+            off_rt_c1 > 1000 && off_rt_c2 == 0 && off_rt_c4 == 0,
+            "shadow_adaptive_rays = false must trace uniform 1 spp in realtime (c1={off_rt_c1}, c2={off_rt_c2}, c4={off_rt_c4})"
+        );
     }
 
     #[test]

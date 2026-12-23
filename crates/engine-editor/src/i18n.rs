@@ -683,6 +683,7 @@ pub fn debug_view_label(dv: DebugView) -> &'static str {
         DebugView::ShadowCascades => {
             t("debug_view.full.csm_shadow_cascades") /* CSM Shadow Cascades */
         }
+        DebugView::ShadowAdaptiveSpp => "Shadow Adaptive SPP Heatmap",
         DebugView::LightComplexity => {
             t("debug_view.full.light_complexity_froxel") /* Light Complexity (Froxel) */
         }
@@ -787,6 +788,7 @@ pub fn debug_view_short_label(dv: DebugView) -> &'static str {
         DebugView::DirectSpecular => t("debug_view.short.direct_spec") /* Direct Spec */,
         DebugView::Shadows => t("debug_view.short.shadows") /* Shadows */,
         DebugView::ShadowCascades => t("debug_view.short.csm_cascades") /* CSM Cascades */,
+        DebugView::ShadowAdaptiveSpp => "Shadow SPP",
         DebugView::LightComplexity => t("debug_view.short.light_cplx") /* Light Cplx */,
         DebugView::IndirectLighting => t("debug_view.short.indirect") /* Indirect */,
         DebugView::IndirectGi => t("debug_view.short.indirect_gi") /* Indirect GI */,

@@ -508,6 +508,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(dbg_col * mix(0.25, 1.0, sun_vis), sun_vis);
     }
 
+    // 56 = RT Directional Shadow Adaptive SPP Heatmap (nearest-sampled raw traced SPP in `rt_dir_shadow_tex.a`)
+    if (debug_mode == 56u) {
+        let rt_dims = vec2<i32>(textureDimensions(rt_dir_shadow_tex));
+        let q_off = vec2<i32>(
+            i32(light_u.dir_shadow_splits.y + 0.5),
+            i32(light_u.dir_shadow_splits.z + 0.5)
+        );
+        let spx = select(
+            clamp((px - q_off) / 2, vec2<i32>(0), max(rt_dims - vec2<i32>(1), vec2<i32>(0))),
+            clamp(px, vec2<i32>(0), max(rt_dims - vec2<i32>(1), vec2<i32>(0))),
+            rt_dims.x == dims.x && rt_dims.y == dims.y
+        );
+        let raw_s = textureLoad(rt_dir_shadow_tex, spx, 0);
+        let spp_val = select(raw_s.a, 0.0, raw_s.a < 0.75);
+        var heat = vec3<f32>(0.176, 0.282, 0.510); // 0 spp (Back-face / Culled)
+        if (spp_val >= 6.0) {
+            heat = vec3<f32>(0.961, 0.176, 0.765); // 8 spp (Burst / Offline)
+        } else if (spp_val >= 3.0) {
+            heat = vec3<f32>(0.941, 0.431, 0.165); // 4 spp (Boost / Disocc)
+        } else if (spp_val >= 1.5) {
+            heat = vec3<f32>(0.961, 0.784, 0.196); // 2 spp (Penumbra)
+        } else if (spp_val >= 0.75) {
+            heat = vec3<f32>(0.204, 0.769, 0.431); // 1 spp (Converged)
+        }
+        return vec4<f32>(heat, clamp(raw_s.r, 0.0, 1.0));
+    }
+
     // 22 = Froxel Local Light Complexity heatmap (Punctual + Area)
     if (debug_mode == 22u) {
         let cid = compute_cluster_id(px_uv, depth);

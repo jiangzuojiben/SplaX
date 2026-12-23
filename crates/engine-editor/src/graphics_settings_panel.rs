@@ -285,6 +285,21 @@ pub fn draw_graphics_settings_panel(
                             );
                         }
                     });
+
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut s.lighting.shadow_adaptive_rays,
+                                "Adaptive RT Shadow Rays (Penumbra Boost + Tile Early-Out)",
+                            )
+                            .on_hover_text("Default ON. Uses previous-frame shadow variance and ray-0 disagreement to boost penumbra rays (1 -> 2..4 spp) in realtime, and 8x8 tile-coherent early-out in 4/8 spp bursts.")
+                            .changed()
+                        {
+                            emit_lighting_patch(commands, s.lighting.clone(), None);
+                        }
+                    });
                 });
 
             ui.separator();

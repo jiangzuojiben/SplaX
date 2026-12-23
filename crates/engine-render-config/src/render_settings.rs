@@ -172,10 +172,13 @@ pub enum DebugView {
     GiBvhExhaustion = 53,
     GiBounceCacheMiss = 54,
     GiSurfacePatchId = 55,
+
+    // ── RT Shadow Adaptive Ray Diagnostics (56) ──
+    ShadowAdaptiveSpp = 56,
 }
 
 impl DebugView {
-    pub const ALL: [DebugView; 55] = [
+    pub const ALL: [DebugView; 56] = [
         DebugView::Final,
         DebugView::RawSplats,
         DebugView::PreTonemapHdr,
@@ -185,6 +188,7 @@ impl DebugView {
         DebugView::DirectSpecular,
         DebugView::Shadows,
         DebugView::ShadowCascades,
+        DebugView::ShadowAdaptiveSpp,
         DebugView::LightComplexity,
         DebugView::IndirectLighting,
         DebugView::IndirectGi,
@@ -243,6 +247,7 @@ impl DebugView {
             | Self::DirectSpecular
             | Self::Shadows
             | Self::ShadowCascades
+            | Self::ShadowAdaptiveSpp
             | Self::LightComplexity => DebugViewCategory::DirectLighting,
             Self::IndirectLighting
             | Self::IndirectGi
@@ -301,6 +306,7 @@ impl DebugView {
             Self::DirectSpecular => "Direct Specular",
             Self::Shadows => "Shadow Visibility",
             Self::ShadowCascades => "CSM Shadow Cascades",
+            Self::ShadowAdaptiveSpp => "Shadow Adaptive SPP Heatmap",
             Self::LightComplexity => "Light Complexity (Froxel)",
             Self::IndirectLighting => "Indirect Lighting (Total)",
             Self::IndirectGi => "Indirect Diffuse (GI)",
@@ -361,6 +367,7 @@ impl DebugView {
             Self::DirectSpecular => "Direct Spec",
             Self::Shadows => "Shadows",
             Self::ShadowCascades => "CSM Cascades",
+            Self::ShadowAdaptiveSpp => "Shadow SPP",
             Self::LightComplexity => "Light Cplx",
             Self::IndirectLighting => "Indirect",
             Self::IndirectGi => "Indirect GI",
@@ -422,6 +429,9 @@ impl DebugView {
             "direct_specular" | "direct_spec" => Some(Self::DirectSpecular),
             "shadows" | "shadow" => Some(Self::Shadows),
             "cascades" | "csm" | "shadow_cascades" => Some(Self::ShadowCascades),
+            "shadow_spp" | "shadow_adaptive_spp" | "adaptive_spp" | "rt_shadow_spp" => {
+                Some(Self::ShadowAdaptiveSpp)
+            }
             "light_complexity" | "complexity" | "froxel" => Some(Self::LightComplexity),
             "indirect" | "indirect_lighting" | "indirect_light" => Some(Self::IndirectLighting),
             "gi" | "indirect_gi" | "indirect_diffuse" => Some(Self::IndirectGi),
@@ -513,6 +523,7 @@ impl DebugView {
                 | Self::DirectDiffuse
                 | Self::DirectSpecular
                 | Self::ShadowCascades
+                | Self::ShadowAdaptiveSpp
                 | Self::LightComplexity
                 | Self::Emissive
         )
@@ -561,6 +572,13 @@ impl DebugView {
                 DebugLegendEntry { rgb: [65, 225, 110], label: "Cascade 0 (Near)" },
                 DebugLegendEntry { rgb: [70, 155, 255], label: "Cascade 1 (Far)" },
                 DebugLegendEntry { rgb: [235, 75, 75], label: "Outside CSM" },
+            ],
+            Self::ShadowAdaptiveSpp => &[
+                DebugLegendEntry { rgb: [45, 72, 130], label: "0 spp (Back-face)" },
+                DebugLegendEntry { rgb: [52, 196, 110], label: "1 spp (Converged)" },
+                DebugLegendEntry { rgb: [245, 200, 50], label: "2 spp (Penumbra)" },
+                DebugLegendEntry { rgb: [240, 110, 42], label: "4 spp (Boost / Disocc)" },
+                DebugLegendEntry { rgb: [245, 45, 195], label: "8 spp (Burst / Offline)" },
             ],
             Self::PbrValidator => &[
                 DebugLegendEntry { rgb: [55, 115, 255], label: "Too Dark (<0.02)" },
@@ -1039,6 +1057,9 @@ fn default_gi_bounce_alloc_enabled() -> bool {
 fn default_gi_emissive_mis_enabled() -> bool {
     true
 }
+fn default_shadow_adaptive_rays() -> bool {
+    true
+}
 
 /// Cross-platform GI quality & ray-budget tier controlling Surface Cache + World RC budgets,
 /// spatial À-Trous iterations, Rank-1 off-screen bounce allocation, and Emissive Cluster MIS.
@@ -1140,6 +1161,9 @@ pub struct LightingSettings {
     /// Enable explicit Emissive Cluster NEE + Balance-Heuristic MIS for firefly-free neon/torch GI (`default: true`).
     #[serde(default = "default_gi_emissive_mis_enabled")]
     pub gi_emissive_mis_enabled: bool,
+    /// Enable history-variance & tile-coherent adaptive ray count for directional RT soft shadows (`default: true`).
+    #[serde(default = "default_shadow_adaptive_rays")]
+    pub shadow_adaptive_rays: bool,
 }
 
 impl Default for LightingSettings {
@@ -1184,6 +1208,7 @@ impl Default for LightingSettings {
             gi_bounce_alloc_enabled: default_gi_bounce_alloc_enabled(),
             gi_quality_preset: GiQualityPreset::default(),
             gi_emissive_mis_enabled: default_gi_emissive_mis_enabled(),
+            shadow_adaptive_rays: default_shadow_adaptive_rays(),
         }
     }
 }
@@ -3134,9 +3159,9 @@ mod tests {
     #[test]
     fn extended_debug_view_and_render_debug_config_roundtrip_and_uniform_packing() {
         use std::collections::HashSet;
-        assert_eq!(DebugView::ALL.len(), 55);
+        assert_eq!(DebugView::ALL.len(), 56);
         let ids: HashSet<u32> = DebugView::ALL.iter().map(|v| *v as u32).collect();
-        assert_eq!(ids.len(), 55, "all DebugView discriminants must be unique");
+        assert_eq!(ids.len(), 56, "all DebugView discriminants must be unique");
 
         for &dv in &DebugView::ALL {
             assert!(!dv.label().is_empty());
@@ -3146,6 +3171,14 @@ mod tests {
         assert_eq!(DebugView::from_name("direct"), Some(DebugView::DirectLighting));
         assert_eq!(DebugView::from_name("direct_diff"), Some(DebugView::DirectDiffuse));
         assert_eq!(DebugView::from_name("direct_spec"), Some(DebugView::DirectSpecular));
+        assert_eq!(DebugView::from_name("shadow_spp"), Some(DebugView::ShadowAdaptiveSpp));
+        assert_eq!(
+            DebugView::from_name("shadow_adaptive_spp"),
+            Some(DebugView::ShadowAdaptiveSpp)
+        );
+        assert!(DebugView::ShadowAdaptiveSpp.is_direct_only());
+        assert_eq!(DebugView::ShadowAdaptiveSpp.legend().len(), 5);
+        assert!(LightingSettings::default().shadow_adaptive_rays);
         assert_eq!(DebugView::from_name("indirect"), Some(DebugView::IndirectLighting));
         assert_eq!(DebugView::from_name("sky_ibl"), Some(DebugView::SkyIbl));
         assert_eq!(DebugView::from_name("vct"), Some(DebugView::SurfelVct));

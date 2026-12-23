@@ -72,6 +72,7 @@ fn cs_rt_dir_shadow_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cur_raw = textureLoad(raw_or_src_shadow, hpx, 0);
     let cur_vis = clamp(cur_raw.r, 0.0, 1.0);
     let cur_hit = clamp(cur_raw.g, 0.0, 1.0);
+    let cur_spp = select(clamp(cur_raw.a, 1.0, 8.0), 1.0, cur_raw.a < 0.75);
     let cur_depth = textureLoad(gbuf_depth, full_px, 0).r;
     let cur_oct_n = textureLoad(gbuf_normal, full_px, 0).xy;
     let cur_n = decode_octahedral_normal(cur_oct_n);
@@ -119,7 +120,7 @@ fn cs_rt_dir_shadow_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let spatial_std = sqrt(spatial_var);
 
     if (!history_valid) {
-        textureStore(out_shadow, hpx, vec4<f32>(cur_vis, spatial_var, 1.0, cur_hit));
+        textureStore(out_shadow, hpx, vec4<f32>(cur_vis, spatial_var, cur_spp, cur_hit));
         return;
     }
 
@@ -147,7 +148,7 @@ fn cs_rt_dir_shadow_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (prev_full_px_f.x < 0.0 || prev_full_px_f.x >= full_dims_f.x ||
         prev_full_px_f.y < 0.0 || prev_full_px_f.y >= full_dims_f.y) {
-        textureStore(out_shadow, hpx, vec4<f32>(cur_vis, spatial_var, 1.0, cur_hit));
+        textureStore(out_shadow, hpx, vec4<f32>(cur_vis, spatial_var, cur_spp, cur_hit));
         return;
     }
 
@@ -216,9 +217,9 @@ fn cs_rt_dir_shadow_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (acc_hw < 1e-4) {
-        // Use depth-weighted 5x5 spatial mean on disocclusion reset to prevent 1-spp binary {0, 255} flashes
-        let init_v = select(cur_vis, mean_v, w_sum > 1.5);
-        textureStore(out_shadow, hpx, vec4<f32>(init_v, spatial_var, 1.0, cur_hit));
+        // Use depth-weighted 5x5 spatial mean on 1-spp disocclusion reset; preserve crisp multi-spp adaptive burst!
+        let init_v = select(cur_vis, mean_v, w_sum > 1.5 && cur_spp < 3.0);
+        textureStore(out_shadow, hpx, vec4<f32>(init_v, spatial_var, cur_spp, cur_hit));
         return;
     }
 
@@ -226,7 +227,7 @@ fn cs_rt_dir_shadow_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let is_stationary_static = (!shadows_dynamic) && (speed < 0.05);
     let max_len = select(select(24.0, 12.0, shadows_dynamic), 64.0, is_stationary_static);
     let prev_len = clamp(hist.b, 0.0, max_len);
-    let new_len = min(prev_len + 1.0, max_len);
+    let new_len = min(prev_len + cur_spp, max_len);
 
     // On stationary pixels with static shadow casters and stationary sun, geometry passed disocclusion validation
     // and true visibility is invariant across frames: avoid collapsing converged history onto 1-spp streaks!
@@ -244,7 +245,8 @@ fn cs_rt_dir_shadow_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let min_alpha = clamp(rt_u.denoise_params.y, 0.01, 0.35);
-    let alpha = max(1.0 / new_len, min_alpha);
+    let eff_min_alpha = select(min_alpha, min(min_alpha * sqrt(cur_spp), 0.35), shadows_dynamic);
+    let alpha = clamp(max(cur_spp / new_len, eff_min_alpha), 0.01, 0.75);
     let out_v = mix(clamped_hist_v, cur_vis, alpha);
     let out_hit = mix(hist.a, cur_hit, alpha);
     let diff = cur_vis - out_v;
@@ -279,12 +281,13 @@ fn cs_rt_dir_shadow_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     let flags = rt_u.counts_flags.w;
     let history_valid = (flags & 2u) != 0u;
     let is_crisp = (flags & 8u) != 0u;
+    let debug_spp_heatmap = (flags & (1u << 18u)) != 0u;
     let quad_phase = select(0u, (flags >> 4u) & 3u, history_valid);
     let q_off = QUADRANT_OFFSETS[quad_phase];
     let center = textureLoad(raw_or_src_shadow, hpx, 0);
 
-    // Deterministic hard shadow mode (`crisp_pixel_snapped` or `pcss_light_size == 0`): pass through untouched
-    if (is_crisp || rt_u.sun_dir_tan.w <= 1e-5) {
+    // Deterministic hard shadow mode or SPP heatmap debug view: pass through untouched
+    if (debug_spp_heatmap || is_crisp || rt_u.sun_dir_tan.w <= 1e-5) {
         textureStore(out_shadow, hpx, center);
         return;
     }

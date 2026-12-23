@@ -246,8 +246,8 @@ fn eval_single_debug(uv: vec2<f32>, mode: u32) -> DebugColorOut {
         let bn = select(vec3<f32>(0.0, 1.0, 0.0), normalize(val.xyz), dot(val.xyz, val.xyz) > 1e-4);
         return DebugColorOut(bn * 0.5 + 0.5, true);
     }
-    // 21 = CSM Cascades & 22 = Light Complexity (already sRGB-palette encoded in `direct_hdr.rgb`)
-    if (mode == 21u || mode == 22u) {
+    // 21 = CSM Cascades, 22 = Light Complexity, 56 = Shadow Adaptive SPP (already sRGB-palette encoded in `direct_hdr.rgb`)
+    if (mode == 21u || mode == 22u || mode == 56u) {
         return DebugColorOut(clamp(val.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), true);
     }
 
