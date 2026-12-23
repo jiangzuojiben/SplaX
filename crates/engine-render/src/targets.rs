@@ -12,6 +12,8 @@
 pub struct VirtualTargets;
 
 impl VirtualTargets {
+    /// Separate visibility pass: projected ID + two half-float oct coordinates.
+    pub const VISIBILITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
     pub const GBUF_ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
     pub const GBUF_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
     pub const GBUF_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;

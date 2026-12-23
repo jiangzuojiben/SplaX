@@ -1,6 +1,6 @@
 // Prepended with `common/pbr_brdf.wgsl` + `common/splat_anim.wgsl` + `common/splat_2dgs.wgsl`.
 // P1 Pass 2: Zero-Overdraw Fullscreen 7-MRT G-Buffer Resolve (exact 32B/sample) with optional GStex PBR Atlas Sampling.
-// - Reads `vis_splat_id` (R32Uint) once per screen pixel -> ZERO overdraw on heavy G-Buffer writes & GStex texture fetches.
+// - Reads `vis_splat_id.x` (projected ID) once per screen pixel -> ZERO overdraw on heavy G-Buffer writes & GStex texture fetches.
 // - Evaluates exact analytical ray-plane UV screen derivatives (`dUV/dx`, `dUV/dy`) for quad-boundary-artifact-free `textureSampleGrad`!
 // - Strictly 7/8 Storage Buffers, 4/16 Sampled Textures (100% WebGPU Core Limits::default() compliant).
 
@@ -375,6 +375,7 @@ fn fs_main(in: VsOut) -> FsOut {
     }
 
     out.gbuf_albedo = vec4<f32>(albedo, 1.0);
+    // Shading only. The geometric normal is carried independently by visibility.y.
     out.gbuf_normal = encode_octahedral_normal(world_n);
     out.gbuf_depth = surf_depth;
     out.gbuf_pbr = vec4<u32>(rough_u8, metal_u8, ao_u8, model_ramp_u8);

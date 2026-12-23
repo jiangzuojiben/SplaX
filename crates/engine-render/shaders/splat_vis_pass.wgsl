@@ -1,5 +1,5 @@
 // Prepended with `common/pbr_brdf.wgsl` + `common/splat_anim.wgsl` + `common/gaussian_cell_integral.wgsl` + `common/splat_2dgs.wgsl`.
-// P1 Pass 1: Dual-Path 2DGS Visibility Buffer Rasterization (`R32Uint vis_splat_id` + `Depth32Float`).
+// P1 Pass 1: Dual-Path 2DGS Visibility Buffer Rasterization (`Rg32Uint projected ID + geometric normal` + `Depth32Float`).
 // - Fast Early-Z Path (`vs_fast_main` + `fs_fast_main`) for sub-2.5px splats:
 //     * NO `@builtin(frag_depth)` -> restores full GPU Hardware Early-Z!
 //     * ZERO `raw_splats` / `instances` reads in VS or FS -> >10x less bandwidth & ALU on distant city views.
@@ -140,7 +140,7 @@ struct VsFastOut {
     @location(0) px_offset: vec2<f32>,
     @location(1) local_uv: vec2<f32>,
     @location(2) @interpolate(flat) conic_opacity: vec4<f32>,
-    @location(3) @interpolate(flat) ids_meta: vec4<u32>, // [meta_bits, flags_bits, proj_idx, src_splat_idx]
+    @location(3) @interpolate(flat) ids_meta: vec4<u32>, // [meta_bits, flags_bits, proj_idx, packed_geom_normal]
     @location(4) @interpolate(flat) inv_axes: vec4<f32>,
 };
 
@@ -174,20 +174,22 @@ fn vs_fast_main(
     let ndc_x = (px.x / vw) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / vh) * 2.0;
     let src_splat_idx = bitcast<u32>(p.color_ramp.w);
-    let hw_z = encode_vis_hw_z(p.center_depth_radius.z, cam.params.y, cam.params.z, proj_idx);
+    let inst_raw = p.entity_meta.x & 0x3FFFFFFFu;
+    let hw_z = encode_vis_hw_z(p.center_depth_radius.z, cam.params.y, cam.params.z, src_splat_idx, inst_raw);
     let local_uv = vec2<f32>(dot(offset_px, p.inv_axes.xy), dot(offset_px, p.inv_axes.zw));
 
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, hw_z, 1.0);
     out.px_offset = offset_px;
     out.local_uv = local_uv;
     out.conic_opacity = p.conic_opacity;
-    out.ids_meta = vec4<u32>(bitcast<u32>(p.normal_meta.w), p.entity_meta.w, proj_idx, src_splat_idx);
+    out.ids_meta = vec4<u32>(bitcast<u32>(p.normal_meta.w), p.entity_meta.w, proj_idx,
+        pack2x16float(encode_octahedral_normal(p.normal_meta.xyz)));
     out.inv_axes = p.inv_axes;
     return out;
 }
 
 @fragment
-fn fs_fast_main(in: VsFastOut) -> @location(0) u32 {
+fn fs_fast_main(in: VsFastOut) -> @location(0) vec2<u32> {
     let d = in.px_offset;
     let conic = in.conic_opacity.xyz;
     let opacity = in.conic_opacity.w;
@@ -242,7 +244,7 @@ fn fs_fast_main(in: VsFastOut) -> @location(0) u32 {
     if (should_discard_alpha(alpha, flags_bits, mask_q6, analytic_cell, in.clip_pos.xy)) {
         discard;
     }
-    return proj_idx + 1u;
+    return vec2<u32>(proj_idx + 1u, in.ids_meta.w);
 }
 
 // ---------------------------------------------------------------------------
@@ -257,17 +259,17 @@ struct VsOut {
     @location(0) px_offset: vec2<f32>,
     @location(1) local_uv: vec2<f32>,
     @location(2) @interpolate(flat) conic_opacity: vec4<f32>,
-    @location(3) @interpolate(flat) ids_meta: vec4<u32>,      // [meta_bits, flags_bits, proj_idx, src_splat_idx]
+    @location(3) @interpolate(flat) ids_meta: vec4<u32>,      // [meta_bits, flags_bits, proj_idx, packed_geom_normal]
     @location(4) @interpolate(flat) inv_axes: vec4<f32>,
     @location(5) @interpolate(flat) center_w_depth: vec4<f32>,// [center_w.xyz, center_depth]
     @location(6) @interpolate(flat) n_w_maxr: vec4<f32>,      // [n_w.xyz, max_world_r]
     @location(7) @interpolate(flat) u_dual: vec3<f32>,        // (g11 * t1 - g01 * t2) / gdet
     @location(8) @interpolate(flat) v_dual: vec3<f32>,        // (-g01 * t1 + g00 * t2) / gdet
-    @location(9) @interpolate(flat) inv_cov_t: vec3<f32>,
+    @location(9) @interpolate(flat) inv_cov_t_tie: vec4<f32>, // [inv_cov_t.xyz, vis_depth_tie_bias]
 };
 
 struct FsVisOut {
-    @location(0) vis_id: u32,
+    @location(0) vis_id: vec2<u32>,
     @builtin(frag_depth) hw_z: f32,
 };
 
@@ -296,11 +298,13 @@ fn build_2dgs_vs_out(vid: u32, iid: u32, min_radius: f32) -> VsOut {
 
     let ndc_x = (px.x / vw) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / vh) * 2.0;
-    let hw_z = encode_vis_hw_z(p.center_depth_radius.z, cam.params.y, cam.params.z, proj_idx);
     let local_uv = vec2<f32>(dot(offset_px, p.inv_axes.xy), dot(offset_px, p.inv_axes.zw));
     let inst_raw = p.entity_meta.x & 0x3FFFFFFFu;
     let inst_idx = select(0u, inst_raw - 1u, inst_raw > 0u);
-    let src_splat_idx = min(bitcast<u32>(p.color_ramp.w), arrayLength(&raw_splats) - 1u);
+    let raw_src_splat_idx = bitcast<u32>(p.color_ramp.w);
+    let tie_bias = vis_depth_tie_bias(raw_src_splat_idx, inst_raw);
+    let hw_z = encode_vis_hw_z_biased(p.center_depth_radius.z, cam.params.y, cam.params.z, tie_bias);
+    let src_splat_idx = min(raw_src_splat_idx, arrayLength(&raw_splats) - 1u);
 
     // Hoist `raw_splats`, `instances`, `build_splat_disk_frame`, and tangent metric inverse ONCE per vertex!
     let s = raw_splats[src_splat_idx];
@@ -328,13 +332,14 @@ fn build_2dgs_vs_out(vid: u32, iid: u32, min_radius: f32) -> VsOut {
     out.px_offset = offset_px;
     out.local_uv = local_uv;
     out.conic_opacity = p.conic_opacity;
-    out.ids_meta = vec4<u32>(bitcast<u32>(p.normal_meta.w), p.entity_meta.w, proj_idx, src_splat_idx);
+    out.ids_meta = vec4<u32>(bitcast<u32>(p.normal_meta.w), p.entity_meta.w, proj_idx,
+        pack2x16float(encode_octahedral_normal(p.normal_meta.xyz)));
     out.inv_axes = p.inv_axes;
     out.center_w_depth = vec4<f32>(frame.center_w, p.center_depth_radius.z);
     out.n_w_maxr = vec4<f32>(frame.n_w, frame.max_world_r);
     out.u_dual = u_dual;
     out.v_dual = v_dual;
-    out.inv_cov_t = frame.inv_cov_t;
+    out.inv_cov_t_tie = vec4<f32>(frame.inv_cov_t, tie_bias);
     return out;
 }
 
@@ -432,9 +437,9 @@ fn fs_main(in: VsOut) -> FsVisOut {
                 let lx = dot(delta, in.u_dual);
                 let ly = dot(delta, in.v_dual);
                 hit_q = max(
-                    in.inv_cov_t.x * lx * lx
-                        + 2.0 * in.inv_cov_t.y * lx * ly
-                        + in.inv_cov_t.z * ly * ly,
+                    in.inv_cov_t_tie.x * lx * lx
+                        + 2.0 * in.inv_cov_t_tie.y * lx * ly
+                        + in.inv_cov_t_tie.z * ly * ly,
                     0.0
                 );
                 hit_valid = true;
@@ -477,7 +482,7 @@ fn fs_main(in: VsOut) -> FsVisOut {
 
     let exact_depth = select(center_d, hit_depth, hit_valid);
     var out: FsVisOut;
-    out.vis_id = proj_idx + 1u;
-    out.hw_z = encode_vis_hw_z(exact_depth, cam.params.y, cam.params.z, proj_idx);
+    out.vis_id = vec2<u32>(proj_idx + 1u, in.ids_meta.w);
+    out.hw_z = encode_vis_hw_z_biased(exact_depth, cam.params.y, cam.params.z, in.inv_cov_t_tie.w);
     return out;
 }

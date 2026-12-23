@@ -3,7 +3,9 @@
 // Preserves sharp >=60 deg creases, rejects cross-instance & depth discontinuities, and passes through
 // sky / crisp-custom-normal splat pixels untouched.
 
-@group(0) @binding(0) var gbuf_raw_normal: texture_2d<f32>;
+// Visibility stores the winning projected ID and its pre-material oct normal.
+// Never filter GStex detail into ray origins, horizon tests or self-hit rejection.
+@group(0) @binding(0) var visibility: texture_2d<u32>;
 @group(0) @binding(1) var gbuf_depth: texture_2d<f32>;
 @group(0) @binding(2) var gbuf_instance: texture_2d<u32>;
 
@@ -30,7 +32,7 @@ fn fs_main(in: VsOut) -> @location(0) vec2<f32> {
     let dims = vec2<i32>(textureDimensions(gbuf_depth, 0));
     let px = clamp(vec2<i32>(floor(in.pos.xy)), vec2<i32>(0), dims - vec2<i32>(1));
 
-    let raw_oct = textureLoad(gbuf_raw_normal, px, 0).xy;
+    let raw_oct = unpack2x16float(textureLoad(visibility, px, 0).y);
     let inst_p = textureLoad(gbuf_instance, px, 0).r;
 
     // Empty background or crisp custom-normal splat instance (bit 30 / 31 set) -> exact passthrough
@@ -78,7 +80,7 @@ fn fs_main(in: VsOut) -> @location(0) vec2<f32> {
                 continue;
             }
 
-            let n_q = decode_octahedral_normal(textureLoad(gbuf_raw_normal, q, 0).xy);
+            let n_q = decode_octahedral_normal(unpack2x16float(textureLoad(visibility, q, 0).y));
             let n_dot = dot(n_p, n_q);
             let w_norm = smoothstep(0.50, 0.82, n_dot);
             if (w_norm <= 1e-4) {

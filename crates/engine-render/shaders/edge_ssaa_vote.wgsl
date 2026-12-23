@@ -378,12 +378,17 @@ const SS_QUAD_CORNERS = array<vec2<f32>, 6>(
     vec2<f32>(-1.0, -1.0), vec2<f32>( 1.0,  1.0), vec2<f32>(-1.0,  1.0)
 );
 
-fn ss_hw_z(center_d: f32, near: f32, far: f32, splat_idx: u32) -> f32 {
+fn ss_tie_bias(src_splat_idx: u32, inst_raw: u32) -> f32 {
+    let h = (src_splat_idx * 2654435761u) ^ (inst_raw * 2246822519u);
+    let tie_bits = ((h ^ (h >> 16u)) >> 22u) & 0x3FFu;
+    return f32(tie_bits) * 6.5e-8;
+}
+
+fn ss_hw_z(center_d: f32, near: f32, far: f32, src_splat_idx: u32, inst_raw: u32) -> f32 {
     let safe_near = max(near, 1e-4);
     let log_range = max(log2(max(far / safe_near, 2.0)), 1e-4);
     let log_z = clamp(log2(max(center_d / safe_near, 1.0)) / log_range, 0.0, 0.999);
-    let tie_bits = ((splat_idx * 2654435761u) >> 22u) & 0x3FFu;
-    return clamp(log_z + f32(tie_bits) * 6.5e-8, 0.0, 0.999999);
+    return clamp(log_z + ss_tie_bias(src_splat_idx, inst_raw), 0.0, 0.999999);
 }
 
 @vertex
@@ -396,8 +401,8 @@ fn vs_edge_ssaa(
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
-    let splat_idx = ss_edge_splats[iid];
-    let p = flt_projected[splat_idx];
+    let proj_idx = ss_edge_splats[iid];
+    let p = flt_projected[proj_idx];
     let radius = p.center_depth_radius.w;
     if (radius <= 0.0) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
@@ -418,7 +423,9 @@ fn vs_edge_ssaa(
 
     let ndc_x = (px.x / vw) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / vh) * 2.0;
-    let z = ss_hw_z(p.center_depth_radius.z, ss_cam.params.y, ss_cam.params.z, splat_idx);
+    let src_splat_idx = bitcast<u32>(p.color_ramp.w);
+    let inst_raw = p.entity_meta.x & 0x3FFFFFFFu;
+    let z = ss_hw_z(p.center_depth_radius.z, ss_cam.params.y, ss_cam.params.z, src_splat_idx, inst_raw);
 
     let mat_id = p.entity_meta.y & 0xFFFu;
     let outline_g = p.entity_meta.w & 0x3FFu;

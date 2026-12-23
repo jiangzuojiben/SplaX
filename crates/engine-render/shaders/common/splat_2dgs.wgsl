@@ -69,13 +69,24 @@ fn canonical_splat_onb(n_in: vec3<f32>) -> SplatOnb2dgs {
     return SplatOnb2dgs(b1, b2, n);
 }
 
-fn encode_vis_hw_z(linear_depth: f32, near: f32, far: f32, splat_idx: u32) -> f32 {
+fn vis_depth_tie_bias(src_splat_idx: u32, inst_raw: u32) -> f32 {
+    // Mix physical source splat index with stable instance ID so coplanar tie-breaking is
+    // invariant under cluster compaction / culling and distinct across shared-geometry instances.
+    let h = (src_splat_idx * 2654435761u) ^ (inst_raw * 2246822519u);
+    let tie_bits = ((h ^ (h >> 16u)) >> 22u) & 0x3FFu;
+    return f32(tie_bits) * 6.5e-8;
+}
+
+fn encode_vis_hw_z_biased(linear_depth: f32, near: f32, far: f32, tie_bias: f32) -> f32 {
     let safe_near = max(near, 1e-4);
     let log_range = max(log2(max(far / safe_near, 2.0)), 1e-4);
     let log_z = clamp(log2(max(linear_depth / safe_near, 1.0)) / log_range, 0.0, 0.999);
-    // Tiny deterministic Fibonacci tie-breaker prevents coplanar Z-fighting while preserving exact surface order
-    let tie_bits = ((splat_idx * 2654435761u) >> 22u) & 0x3FFu;
-    return clamp(log_z + f32(tie_bits) * 6.5e-8, 0.0, 0.999999);
+    // Tiny deterministic tie-breaker prevents coplanar Z-fighting while preserving exact surface order
+    return clamp(log_z + tie_bias, 0.0, 0.999999);
+}
+
+fn encode_vis_hw_z(linear_depth: f32, near: f32, far: f32, src_splat_idx: u32, inst_raw: u32) -> f32 {
+    return encode_vis_hw_z_biased(linear_depth, near, far, vis_depth_tie_bias(src_splat_idx, inst_raw));
 }
 
 fn build_splat_disk_frame(

@@ -532,6 +532,7 @@ pub struct PixelPickResult {
 #[derive(Copy, Clone, Debug)]
 pub struct SceneGBuffer {
     pub albedo: RgTextureId,
+    /// Bilateral-filtered surface normal from visibility, independent of GStex.
     pub normal: RgTextureId,
     /// P0: Unfiltered high-frequency ShadingNormal (`raw_n` when `split_shading_normal` is enabled, else `normal`).
     pub shade_normal: RgTextureId,
@@ -3408,7 +3409,7 @@ impl SplatRenderer {
         // Pass 2: GPU Radix Sort
         let radix_sorter = GpuRadixSorter::new(device);
 
-        // Pass 3: 2DGS Visibility Buffer Pass (`R32Uint vis_splat_id` + exact 2DGS `Depth32Float`, 4/8 SB, 1/16 Tex)
+        // Pass 3: 2DGS Visibility Buffer Pass (`Rg32Uint projected ID + geometric normal` + exact 2DGS `Depth32Float`, 4/8 SB, 1/16 Tex)
         let splat_vis_src = compose_2dgs_wgsl(include_str!("../shaders/splat_vis_pass.wgsl"));
         let splat_vis_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("splat_vis_pass_wgsl"),
@@ -3459,7 +3460,7 @@ impl SplatRenderer {
                 module: &splat_vis_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::R32Uint,
+                    format: VirtualTargets::VISIBILITY_FORMAT,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -3494,7 +3495,7 @@ impl SplatRenderer {
                     module: &splat_vis_shader,
                     entry_point: Some("fs_fast_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::R32Uint,
+                        format: VirtualTargets::VISIBILITY_FORMAT,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -3529,7 +3530,7 @@ impl SplatRenderer {
                     module: &splat_vis_shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::R32Uint,
+                        format: VirtualTargets::VISIBILITY_FORMAT,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -3700,7 +3701,7 @@ impl SplatRenderer {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("normal_bilateral_bgl"),
                 entries: &[
-                    tex_unfilterable_entry(0), // gbuf_raw_normal
+                    tex_uint_entry(0),         // visibility.y: unperturbed oct normal
                     tex_unfilterable_entry(1), // gbuf_depth
                     tex_uint_entry(2),         // gbuf_instance
                 ],
@@ -9405,7 +9406,7 @@ impl SplatRenderer {
                 "vis_splat_id",
                 virtual_w,
                 virtual_h,
-                wgpu::TextureFormat::R32Uint,
+                VirtualTargets::VISIBILITY_FORMAT,
             )))
         } else {
             None
@@ -10273,7 +10274,6 @@ impl SplatRenderer {
                 }
                 if let Some(raw_n) = raw_normal_tex {
                     pb.color_target(raw_n)
-                        .sample_tex(raw_n)
                         .sample_tex(gbuf.depth)
                         .sample_tex(gbuf.instance_id);
                 }
@@ -10761,9 +10761,9 @@ impl SplatRenderer {
                     });
                 }
 
-                if let Some(raw_n) = raw_normal_tex {
+                if let Some(vis_id) = vis_splat_id {
                     let bilat_keys = [
-                        ctx.resources.tex_binding_key(raw_n),
+                        ctx.resources.tex_binding_key(vis_id),
                         ctx.resources.tex_binding_key(gbuf.depth),
                         ctx.resources.tex_binding_key(gbuf.instance_id),
                     ];
@@ -10778,7 +10778,7 @@ impl SplatRenderer {
                                     wgpu::BindGroupEntry {
                                         binding: 0,
                                         resource: wgpu::BindingResource::TextureView(
-                                            ctx.resources.texture_view(raw_n),
+                                            ctx.resources.texture_view(vis_id),
                                         ),
                                     },
                                     wgpu::BindGroupEntry {
@@ -12091,6 +12091,7 @@ impl SplatRenderer {
                             .read_buf(vol_shadow_slots_rg)
                             .sample_tex(gbuf.albedo)
                             .sample_tex(gbuf.normal)
+                            .sample_tex(gbuf.shade_normal)
                             .sample_tex(gbuf.depth)
                             .sample_tex(gbuf.pbr)
                             .sample_tex(gbuf.mat_kind)
@@ -12354,7 +12355,7 @@ impl SplatRenderer {
                         );
                         let shade1_keys = [
                             ctx.resources.tex_binding_key(gbuf.albedo),
-                            ctx.resources.tex_binding_key(gbuf.normal),
+                            ctx.resources.tex_binding_key(gbuf.shade_normal),
                             ctx.resources.tex_binding_key(gbuf.depth),
                             ctx.resources.tex_binding_key(gbuf.pbr),
                             ctx.resources.tex_binding_key(gbuf.mat_kind),
@@ -12375,7 +12376,7 @@ impl SplatRenderer {
                                     layout: &ml.shade_bgl1,
                                     entries: &[
                                         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.albedo)) },
-                                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.normal)) },
+                                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.shade_normal)) },
                                         wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.depth)) },
                                         wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.pbr)) },
                                         wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.mat_kind)) },
@@ -27924,7 +27925,7 @@ mod tests {
     #[test]
     fn p1_visbuffer_2dgs_gstex_and_taa_render_cleanly() {
         use engine_splat::types::{
-            GSTEX_FLAG_HAS_ALBEDO, GSTEX_FLAG_HAS_ORM, GpuInstance, GstexInstanceMetaGpu,
+            GSTEX_FLAG_HAS_ALBEDO, GSTEX_FLAG_HAS_NORMAL, GSTEX_FLAG_HAS_ORM, GpuInstance, GstexInstanceMetaGpu,
             GstexMaterialLayer, INSTANCE_FLAG_HAS_GSTEX, MaterialGpu, SplatGstexUvGpu,
             canonical_splat_onb, covariance_from_basis,
         };
@@ -28019,7 +28020,7 @@ mod tests {
             },
             GstexInstanceMetaGpu::default(),
         ];
-        pool.upload_gstex_sideband(&gpu.device, &gpu.queue, &[guv], &gmeta, dim, &[layer], 1);
+        pool.upload_gstex_sideband(&gpu.device, &gpu.queue, &[guv], &gmeta, dim, std::slice::from_ref(&layer), 1);
 
         let mut settings = RenderSettings::default();
         settings.pipeline_mode = StylizationPipelineMode::None;
@@ -28076,6 +28077,39 @@ mod tests {
             red_px > 50 && blue_px > 50,
             "Single GStex splat must resolve BOTH red ({red_px}) and blue ({blue_px}) regions (non_bg={non_bg_px}, left={left_px:?}, center={center_px:?}, right={right_px:?})!"
         );
+
+        // A strong -Z tangent perturbation faces away from the sun. It must
+        // affect the BRDF without moving the geometric horizon or RT origin.
+        let mut probe = settings.clone();
+        probe.sun_azimuth_deg = 0.0;
+        probe.sun_elevation_deg = 35.0;
+        probe.lighting.split_shading_normal = true;
+        probe.lighting.shadows_enabled = true;
+        let mut capture = |pool: &GpuSplatPool| {
+            [DebugView::Normals, DebugView::Shadows, DebugView::DirectDiffuse].map(|pass| {
+                probe.debug_view = pass;
+                let (_, _, rgba) = renderer.render_frame_to_rgba8(
+                    &gpu.device, &gpu.queue, pool, &splats, &camera, &probe, 0.0, 1,
+                );
+                let i = (64 * 128 + 48) * 4;
+                [rgba[i], rgba[i + 1], rgba[i + 2]]
+            })
+        };
+        let [geom, shadow, diffuse] = capture(&pool);
+        let flags = layer.flags | GSTEX_FLAG_HAS_NORMAL;
+        let tilted = GstexMaterialLayer {
+            normal_rgba: [5, 128, 163, 128].repeat((dim * dim) as usize),
+            flags,
+            ..layer
+        };
+        let uv = SplatGstexUvGpu::new([0.5, 0.5], [0.45, 0.0], [0.0, 0.45], 0, flags, 1.0);
+        pool.upload_gstex_sideband(&gpu.device, &gpu.queue, &[uv], &gmeta, dim, &[tilted], 1);
+        let [tilt_geom, tilt_shadow, tilt_diffuse] = capture(&pool);
+        assert_eq!(geom, tilt_geom);
+        assert!(shadow[0] > 200, "the horizontal receiver should be lit: {shadow:?}");
+        assert_eq!(shadow, tilt_shadow);
+        assert!(diffuse[0] > tilt_diffuse[0].saturating_add(20),
+            "BRDF must retain the material normal: {diffuse:?} -> {tilt_diffuse:?}");
 
         // Now verify 2DGS VisBuffer + TAA temporal convergence over 8 frames
         settings.debug_view = DebugView::Final;
@@ -33904,5 +33938,623 @@ mod tests {
                 "GiQualityPreset::{preset:?} produced {nan_hits} NaN/Inf pixels!"
             );
         }
+    }
+
+    #[test]
+    fn coplanar_vis_depth_stable_across_cluster_cull_and_roundtrip_gpu() {
+        use engine_core::camera::ProjectionMode;
+        use engine_render_config::render_settings::{
+            ColorManagementSettings, ExposureMode, FootprintShape, SortMode,
+            StylizationPipelineMode, TonemapperKind, UpscalerMode,
+        };
+        use engine_splat::types::{AnimMode, SplatGpu, covariance_from_quat_scale};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        // Prepend 16 frustum-cullable dummy clusters (16 * 256 = 4096 splats) to the left (x = -12..-4)
+        // so moving/rotating the camera changes how many leading clusters survive compaction,
+        // shifting the compacted `proj_idx` of the coplanar floor clusters below!
+        let mut splats = Vec::with_capacity(18 * 256);
+        let dummy_cov = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::splat(0.05));
+        for c in 0..16usize {
+            let cx = -4.0 - (c as f32) * 0.5;
+            for i in 0..256usize {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(cx, 0.0, ((i % 16) as f32 - 8.0) * 0.04),
+                    1.0,
+                    dummy_cov,
+                    [40, 40, 220],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+            }
+        }
+
+        // Two separate 256-splat clusters containing 16x16 EXACTLY coplanar & coincident RED/GREEN pairs
+        // on Y = 0 spanning x in [-0.75, 0.75], z in [-0.75, 0.75].
+        let flat_cov =
+            covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.032, 0.004, 0.032));
+        let mut pair_centers = Vec::with_capacity(256);
+        for iz in 0..16usize {
+            for ix in 0..16usize {
+                let p = glam::Vec3::new(
+                    (ix as f32 - 7.5) * 0.10,
+                    0.0,
+                    (iz as f32 - 7.5) * 0.10,
+                );
+                pair_centers.push(p);
+                splats.push(SplatGpu::new(
+                    p,
+                    1.0,
+                    flat_cov,
+                    [245, 20, 20],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+            }
+        }
+        for &p in &pair_centers {
+            splats.push(SplatGpu::new(
+                p,
+                1.0,
+                flat_cov,
+                [20, 245, 20],
+                0,
+                0,
+                FootprintShape::SoftGaussian,
+                0,
+                glam::Vec3::Y,
+                AnimMode::Static,
+                0.0,
+                0.0,
+                0.0,
+            ));
+        }
+
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        pool.upload_rest(&gpu.device, &gpu.queue, &splats);
+
+        let true_color_pal = builtin_palettes()
+            .into_iter()
+            .find(|p| p.bypass)
+            .expect("True Color palette");
+        let mut settings = RenderSettings {
+            pipeline_mode: StylizationPipelineMode::None,
+            sort_mode: SortMode::GpuRadix,
+            pixel_scale: 1,
+            splat_scale: 1.0,
+            debug_view: DebugView::RawSplats,
+            use_color_ramps: false,
+            color: ColorManagementSettings {
+                tonemapper: TonemapperKind::None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        settings.post.upscaler_mode = UpscalerMode::Off;
+        settings.post.taa_blend_factor = 0.0;
+        settings.post.bloom_enabled = false;
+        settings.post.exposure_mode = ExposureMode::Manual;
+        settings.post.exposure_ev100 = 0.0;
+
+        let (w, h) = (256u32, 256u32);
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            w,
+            h,
+            1,
+            &true_color_pal,
+            &settings,
+        );
+
+        let sample_winners = |renderer: &mut SplatRenderer, cam: &OrbitCamera| -> (Vec<u8>, Vec<Option<bool>>) {
+            let mut last = Vec::new();
+            for _ in 0..2 {
+                let (_, _, rgba) = renderer.render_frame_to_rgba8(
+                    &gpu.device,
+                    &gpu.queue,
+                    &pool,
+                    &splats,
+                    cam,
+                    &settings,
+                    0.0,
+                    1,
+                );
+                last = rgba;
+            }
+            let cam_u = cam.build_uniform(w, h, 0.0);
+            let vp = glam::Mat4::from_cols_array_2d(&cam_u.view_proj);
+            let mut winners = Vec::with_capacity(pair_centers.len());
+            for &p in &pair_centers {
+                let clip = vp * glam::Vec4::new(p.x, p.y, p.z, 1.0);
+                if clip.w <= 1e-4 {
+                    winners.push(None);
+                    continue;
+                }
+                let ndc = clip.truncate() / clip.w;
+                let px = ((ndc.x * 0.5 + 0.5) * w as f32).floor() as i32;
+                let py = ((0.5 - ndc.y * 0.5) * h as f32).floor() as i32;
+                if px < 1 || py < 1 || px >= (w as i32 - 1) || py >= (h as i32 - 1) {
+                    winners.push(None);
+                    continue;
+                }
+                let i = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                let (r, g) = (last[i], last[i + 1]);
+                if r > 180 && g < 60 {
+                    winners.push(Some(true)); // RED won
+                } else if g > 180 && r < 60 {
+                    winners.push(Some(false)); // GREEN won
+                } else {
+                    winners.push(None);
+                }
+            }
+            (last, winners)
+        };
+
+        let make_cam = |target: glam::Vec3, yaw: f32, pitch: f32, distance: f32| {
+            let mut cam = OrbitCamera::new_isometric();
+            cam.projection = ProjectionMode::Perspective;
+            cam.fov_y_deg = 50.0;
+            cam.near = 0.1;
+            cam.far = 150.0;
+            cam.target = target;
+            cam.yaw = yaw;
+            cam.pitch = pitch;
+            cam.distance = distance;
+            cam
+        };
+
+        // Pose 0: dummy clusters on the left are frustum-culled.
+        let cam0 = make_cam(glam::Vec3::new(0.2, 0.0, 0.0), 0.0, 0.72, 2.2);
+        // Pose 1: lateral shift bringing several leading dummy clusters into view (shifts proj_idx!).
+        let cam1 = make_cam(glam::Vec3::new(-0.35, 0.0, 0.15), 0.0, 0.72, 2.2);
+        // Pose 2: yaw rotation + tilt bringing a different set of leading dummy clusters into view.
+        let cam2 = make_cam(glam::Vec3::new(-0.15, 0.0, 0.0), 0.42, 0.65, 2.35);
+
+        let (frame0, win0) = sample_winners(&mut renderer, &cam0);
+        let (_, win1) = sample_winners(&mut renderer, &cam1);
+        let (_, win2) = sample_winners(&mut renderer, &cam2);
+        let (frame0_back, win0_back) = sample_winners(&mut renderer, &cam0);
+
+        // Verify both colors actually appear (tie-breaker distributes across both clusters).
+        let red_cnt = win0.iter().filter(|&&v| v == Some(true)).count();
+        let green_cnt = win0.iter().filter(|&&v| v == Some(false)).count();
+        assert!(
+            red_cnt > 40 && green_cnt > 40,
+            "Expected balanced coplanar tie-breaking across both clusters, got red={red_cnt}, green={green_cnt}"
+        );
+
+        let check_agreement = |label: &str, a: &[Option<bool>], b: &[Option<bool>]| {
+            let mut both = 0usize;
+            let mut same = 0usize;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                if let (Some(xv), Some(yv)) = (x, y) {
+                    both += 1;
+                    if xv == yv {
+                        same += 1;
+                    }
+                }
+            }
+            assert!(both >= 64, "{label}: too few jointly visible pairs ({both})");
+            assert_eq!(
+                same, both,
+                "{label}: coplanar tie-breaker flipped on {} / {both} pairs after cluster compaction shift!",
+                both - same
+            );
+        };
+
+        check_agreement("lateral_shift", &win0, &win1);
+        check_agreement("yaw_rotation", &win0, &win2);
+        check_agreement("roundtrip", &win0, &win0_back);
+        assert_eq!(
+            frame0, frame0_back,
+            "Returning to the exact initial camera pose must reproduce bit-identical Raw pixels"
+        );
+    }
+
+    #[test]
+    fn coplanar_vis_depth_consistent_across_fast_earlyz_and_exact_2dgs_gpu() {
+        use engine_core::camera::ProjectionMode;
+        use engine_render_config::render_settings::{
+            ColorManagementSettings, ExposureMode, FootprintShape, SortMode,
+            StylizationPipelineMode, TonemapperKind, UpscalerMode,
+        };
+        use engine_splat::types::{AnimMode, SplatGpu, covariance_from_quat_scale};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        // Two coincident flat splats at origin: exact same center, normal, and covariance.
+        // At close distance radius_px > 2.5 (Exact 2DGS path); at far distance radius_px <= 2.5 (Fast Early-Z path).
+        let cov =
+            covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.06, 0.004, 0.06));
+        let splats = vec![
+            SplatGpu::new(
+                glam::Vec3::ZERO,
+                1.0,
+                cov,
+                [245, 20, 20],
+                0,
+                0,
+                FootprintShape::SoftGaussian,
+                0,
+                glam::Vec3::Y,
+                AnimMode::Static,
+                0.0,
+                0.0,
+                0.0,
+            ),
+            SplatGpu::new(
+                glam::Vec3::ZERO,
+                1.0,
+                cov,
+                [20, 245, 20],
+                0,
+                0,
+                FootprintShape::SoftGaussian,
+                0,
+                glam::Vec3::Y,
+                AnimMode::Static,
+                0.0,
+                0.0,
+                0.0,
+            ),
+        ];
+
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        pool.upload_rest(&gpu.device, &gpu.queue, &splats);
+
+        let true_color_pal = builtin_palettes()
+            .into_iter()
+            .find(|p| p.bypass)
+            .expect("True Color palette");
+        let mut settings = RenderSettings {
+            pipeline_mode: StylizationPipelineMode::None,
+            sort_mode: SortMode::GpuRadix,
+            pixel_scale: 1,
+            splat_scale: 1.0,
+            debug_view: DebugView::RawSplats,
+            use_color_ramps: false,
+            color: ColorManagementSettings {
+                tonemapper: TonemapperKind::None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        settings.post.upscaler_mode = UpscalerMode::Off;
+        settings.post.taa_blend_factor = 0.0;
+        settings.post.bloom_enabled = false;
+        settings.post.exposure_mode = ExposureMode::Manual;
+        settings.post.exposure_ev100 = 0.0;
+
+        let (w, h) = (128u32, 128u32);
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            w,
+            h,
+            1,
+            &true_color_pal,
+            &settings,
+        );
+
+        let eval_center = |renderer: &mut SplatRenderer, dist: f32| -> bool {
+            let mut cam = OrbitCamera::new_isometric();
+            cam.projection = ProjectionMode::Perspective;
+            cam.fov_y_deg = 50.0;
+            cam.near = 0.1;
+            cam.far = 150.0;
+            cam.target = glam::Vec3::ZERO;
+            cam.yaw = 0.0;
+            cam.pitch = 1.45; // nearly top-down so screen footprint is isotropic
+            cam.distance = dist;
+            let (_, _, rgba) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &splats,
+                &cam,
+                &settings,
+                0.0,
+                1,
+            );
+            let i = ((h / 2) as usize * w as usize + (w / 2) as usize) * 4;
+            let (r, g) = (rgba[i], rgba[i + 1]);
+            assert!(
+                (r > 180 && g < 60) || (g > 180 && r < 60),
+                "At dist={dist}, center pixel must be pure RED or GREEN, got RGB=({}, {}, {})",
+                rgba[i],
+                rgba[i + 1],
+                rgba[i + 2]
+            );
+            r > g
+        };
+
+        // At dist=1.2, 2*sigma*fy/dist ≈ 0.12*137/1.2 ≈ 13.7px (> 2.5px -> Exact 2DGS).
+        // At dist=10.5, radius_px ≈ 1.6px (<= 2.5px -> Fast Early-Z).
+        let exact_red_wins = eval_center(&mut renderer, 1.2);
+        let boundary_large = eval_center(&mut renderer, 4.2);
+        let fast_red_wins = eval_center(&mut renderer, 10.5);
+        assert_eq!(
+            exact_red_wins, boundary_large,
+            "Coplanar winner changed approaching 2.5px threshold"
+        );
+        assert_eq!(
+            exact_red_wins, fast_red_wins,
+            "Coplanar winner flipped between Exact 2DGS (>2.5px) and Fast Early-Z (<=2.5px) paths!"
+        );
+    }
+
+    #[test]
+    fn coplanar_vis_depth_stable_for_shared_geometry_instances_gpu() {
+        use engine_core::camera::ProjectionMode;
+        use engine_gpu::splat_pool::{InstancedCoarseSourceSpec, InstancedSourceRef};
+        use engine_render_config::render_settings::{
+            ColorManagementSettings, ExposureMode, FootprintShape, SortMode,
+            StylizationPipelineMode, TonemapperKind, UpscalerMode,
+        };
+        use engine_splat::types::{AnimMode, GpuInstance, MaterialGpu, SplatGpu, covariance_from_quat_scale};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        // Source 0: 8 cullable dummy chunks on the left (x = -10..-6) to shift compacted cluster slots.
+        // Source 1: 1 chunk of 64 flat splats shared by TWO coplanar instances (inst 1 = RED, inst 2 = GREEN).
+        let mut coarse_splats = Vec::new();
+        let mut coarse_inst_ids = Vec::new();
+        let dummy_cov = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::splat(0.05));
+        let mut dummy_chunk_sizes = Vec::new();
+        let mut dummy_chunk_bounds = Vec::new();
+        for c in 0..8usize {
+            let cx = -6.0 - (c as f32) * 0.5;
+            for i in 0..32usize {
+                coarse_splats.push(SplatGpu::new(
+                    glam::Vec3::new(cx, 0.0, ((i % 8) as f32 - 4.0) * 0.05),
+                    1.0,
+                    dummy_cov,
+                    [30, 30, 220],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                coarse_inst_ids.push(0u32);
+            }
+            dummy_chunk_sizes.push(32u16);
+            dummy_chunk_bounds.push(([cx - 0.1, -0.1, -0.3], [cx + 0.1, 0.1, 0.3]));
+        }
+
+        let shared_offset = coarse_splats.len() as u32;
+        let flat_cov =
+            covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.045, 0.004, 0.045));
+        let mut centers = Vec::with_capacity(64);
+        for iz in 0..8usize {
+            for ix in 0..8usize {
+                let p = glam::Vec3::new(
+                    (ix as f32 - 3.5) * 0.14,
+                    0.0,
+                    (iz as f32 - 3.5) * 0.14,
+                );
+                centers.push(p);
+                coarse_splats.push(SplatGpu::new(
+                    p,
+                    1.0,
+                    flat_cov,
+                    [255, 255, 255],
+                    0,
+                    0,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    glam::Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                coarse_inst_ids.push(1u32);
+            }
+        }
+
+        let inst_dummy = GpuInstance::from_transform(1, glam::Mat4::IDENTITY, true).with_material_id(0, false);
+        let mut inst_red = GpuInstance::from_transform(2, glam::Mat4::IDENTITY, true).with_material_id(0, false);
+        inst_red.entity_id_flags[2] |= 4; // tint override
+        inst_red.tint_material = [1.0, 0.02, 0.02, 1.0];
+        let mut inst_green = GpuInstance::from_transform(3, glam::Mat4::IDENTITY, true).with_material_id(0, false);
+        inst_green.entity_id_flags[2] |= 4; // tint override
+        inst_green.tint_material = [0.02, 1.0, 0.02, 1.0];
+        let instances = [inst_dummy, inst_red, inst_green];
+        let materials = [MaterialGpu::default()];
+
+        let src0_refs = [InstancedSourceRef {
+            instance_idx: 0,
+            share_blas: false,
+        }];
+        let src1_refs = [
+            InstancedSourceRef {
+                instance_idx: 1,
+                share_blas: false,
+            },
+            InstancedSourceRef {
+                instance_idx: 2,
+                share_blas: false,
+            },
+        ];
+        let shared_chunk_sizes = [64u16];
+        let shared_chunk_bounds = [([-0.6, -0.05, -0.6], [0.6, 0.05, 0.6])];
+        let sources = [
+            InstancedCoarseSourceSpec {
+                splat_offset: 0,
+                total_chunks: 8,
+                source_bounds: ([-10.0, -0.1, -0.3], [-5.9, 0.1, 0.3]),
+                chunk_sizes: &dummy_chunk_sizes,
+                chunk_bounds: &dummy_chunk_bounds,
+                instance_refs: &src0_refs,
+                boundary_ordered: false,
+            },
+            InstancedCoarseSourceSpec {
+                splat_offset: shared_offset,
+                total_chunks: 1,
+                source_bounds: ([-0.6, -0.05, -0.6], [0.6, 0.05, 0.6]),
+                chunk_sizes: &shared_chunk_sizes,
+                chunk_bounds: &shared_chunk_bounds,
+                instance_refs: &src1_refs,
+                boundary_ordered: false,
+            },
+        ];
+
+        let mut pool = GpuSplatPool::new(&gpu.device, coarse_splats.len().max(512));
+        pool.init_streaming_coarse_pool_instanced(
+            &gpu.device,
+            &gpu.queue,
+            coarse_splats.len() as u32,
+            16,
+            16 * 256,
+            &coarse_splats,
+            &coarse_inst_ids,
+            &sources,
+            &instances,
+            &materials,
+            Some(([-10.5, -0.5, -1.0], [1.0, 0.5, 1.0])),
+        );
+
+        let true_color_pal = builtin_palettes()
+            .into_iter()
+            .find(|p| p.bypass)
+            .expect("True Color palette");
+        let mut settings = RenderSettings {
+            pipeline_mode: StylizationPipelineMode::None,
+            sort_mode: SortMode::GpuRadix,
+            pixel_scale: 1,
+            splat_scale: 1.0,
+            debug_view: DebugView::RawSplats,
+            use_color_ramps: false,
+            color: ColorManagementSettings {
+                tonemapper: TonemapperKind::None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        settings.post.upscaler_mode = UpscalerMode::Off;
+        settings.post.taa_blend_factor = 0.0;
+        settings.post.bloom_enabled = false;
+        settings.post.exposure_mode = ExposureMode::Manual;
+        settings.post.exposure_ev100 = 0.0;
+
+        let (w, h) = (192u32, 192u32);
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            w,
+            h,
+            1,
+            &true_color_pal,
+            &settings,
+        );
+
+        let sample = |renderer: &mut SplatRenderer, target: glam::Vec3, yaw: f32| -> Vec<Option<bool>> {
+            let mut cam = OrbitCamera::new_isometric();
+            cam.projection = ProjectionMode::Perspective;
+            cam.fov_y_deg = 52.0;
+            cam.near = 0.1;
+            cam.far = 150.0;
+            cam.target = target;
+            cam.yaw = yaw;
+            cam.pitch = 0.78;
+            cam.distance = 2.0;
+            let mut last = Vec::new();
+            for _ in 0..2 {
+                let (_, _, rgba) = renderer.render_frame_to_rgba8(
+                    &gpu.device,
+                    &gpu.queue,
+                    &pool,
+                    &coarse_splats,
+                    &cam,
+                    &settings,
+                    0.0,
+                    1,
+                );
+                last = rgba;
+            }
+            let cam_u = cam.build_uniform(w, h, 0.0);
+            let vp = glam::Mat4::from_cols_array_2d(&cam_u.view_proj);
+            centers
+                .iter()
+                .map(|&p| {
+                    let clip = vp * glam::Vec4::new(p.x, p.y, p.z, 1.0);
+                    if clip.w <= 1e-4 {
+                        return None;
+                    }
+                    let ndc = clip.truncate() / clip.w;
+                    let px = ((ndc.x * 0.5 + 0.5) * w as f32).floor() as i32;
+                    let py = ((0.5 - ndc.y * 0.5) * h as f32).floor() as i32;
+                    if px < 1 || py < 1 || px >= (w as i32 - 1) || py >= (h as i32 - 1) {
+                        return None;
+                    }
+                    let i = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                    let (r, g) = (last[i], last[i + 1]);
+                    if r > 180 && g < 60 {
+                        Some(true)
+                    } else if g > 180 && r < 60 {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        let w0 = sample(&mut renderer, glam::Vec3::new(0.25, 0.0, 0.0), 0.0);
+        let w1 = sample(&mut renderer, glam::Vec3::new(-0.45, 0.0, 0.1), 0.25);
+        let w0_back = sample(&mut renderer, glam::Vec3::new(0.25, 0.0, 0.0), 0.0);
+
+        let red_cnt = w0.iter().filter(|&&v| v == Some(true)).count();
+        let green_cnt = w0.iter().filter(|&&v| v == Some(false)).count();
+        assert!(
+            red_cnt > 10 && green_cnt > 10,
+            "Shared-geometry coplanar instances should break ties deterministically via instance ID (red={red_cnt}, green={green_cnt})"
+        );
+        let mut both = 0usize;
+        let mut same = 0usize;
+        for (&a, &b) in w0.iter().zip(w1.iter()) {
+            if let (Some(av), Some(bv)) = (a, b) {
+                both += 1;
+                if av == bv {
+                    same += 1;
+                }
+            }
+        }
+        assert!(both >= 24, "Expected >= 24 jointly visible shared-instance pairs, got {both}");
+        assert_eq!(same, both, "Shared-geometry instance tie-breaker flipped on {} / {both} pairs", both - same);
+        assert_eq!(w0, w0_back, "Round-trip shared-geometry winners must be identical");
     }
 }
