@@ -1,5 +1,16 @@
 # SplaX Engine changelog
 
+## v0.7.9 — 2026-12-23
+
+Changes since [v0.7.8](https://github.com/jiangzuojiben/SplaX/tree/v0.7.8).
+
+- **Near-Field Surface Cache & Flicker-Free GI.** Added dual-level toroidal Near-Field Surface Cache (`SC0`/`SC1`), half-resolution SH À-Trous denoising, Emissive cluster MIS, and cross-platform GI quality tiers (`Mobile`, `WebGpu`, `DesktopHigh`, `DesktopUltra`). Replaced global binary GI history wipes with persistent-ID (`stable_id`) baseline tracking, scene-AABB culling, spatially-scoped `Smooth`/`Shock` invalidation spheres, priority shock-drain scheduling, convergence self-gating, and deterministic distance-culled local-light bounce evaluation—cutting Sponza continuous candlelight flicker by >92% while eliminating post-sun-off lighting residuals.
+- **GPU Cluster-Tree LOD, HLOD & Per-Material `AlphaMode`.** Added SPXG v2 hierarchical cluster-tree LOD, GPU instance culling, indirect cluster-tree cut/scatter, `LodGroupComp` / `HlodMemberComp` scene HLOD baking (`splax scene build-hlod`), and deterministic per-material `AlphaMode` (`Auto` / `Opaque` / `Mask` / `BayerDither` / `Translucent`).
+- **BVH, Shadows & Coplanar Stability.** Upgraded Cluster-BVH TLAS to 16-bin SAH with tighter sub-cluster AABBs, added history-variance adaptive RT shadow ray counts with SPP heatmap debug view, stabilized coplanar visibility depth tie-breaking, and constrained coplanar GStex UV/material seam ellipses with normal prefiltering.
+- **Studio `Scene` / `Game` Tabs.** Renamed Studio's main `Viewport` and `RunTime` dock tabs to `Scene` and `Game` (bilingual `en_us` / `zh_cn`) while preserving full backward compatibility with saved `.splax/studio_layout.ron` layouts.
+
+Luau scripts and existing scenes need no migration for this patch.
+
 ## v0.7.8 — 2026-12-21
 
 Changes since [v0.7.7](https://github.com/jiangzuojiben/SplaX/tree/v0.7.7) in [PR #4](https://github.com/jiangzuojiben/SplaX/pull/4).
