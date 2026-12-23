@@ -1,5 +1,16 @@
 # SplaX Engine changelog
 
+## v0.7.10 — 2026-12-23
+
+Changes since [v0.7.9](https://github.com/jiangzuojiben/SplaX/tree/v0.7.9).
+
+- **Character vs. Static Scene GI Separation.** Added `INSTANCE_FLAG_DYNAMIC_SURFACE` (bit 14) and automatic GI role classification in `resolve_entity_gi_shadow_exclusions`: when `SplatAssetRefComp.exclude_from_gi` is `None` (Auto), non-emissive GPU-skinned characters (`SkeletonComp { skinned: true }`) default to GI `ReceiverOnly` (`NO_GI = true`, `NO_SHADOW = false`) so they receive smooth indoor GI and cast crisp direct shadows without polluting world-space GI ray traces; emissive skinned entities and explicit `exclude_from_gi: Some(false)` overrides remain GI casters.
+- **Dynamic Geometry & Emissive GI Decoupling.** Added lock-free per-instance dynamic dirty versioning (`instance_dynamic_ver`) in `GpuSplatPool` and per-entity dirty tracking in `GpuSplatSkinner`, upgraded `ShadowBvhSystem::prepare_bvh` to return structured `BvhPrepareResult` (`static_topology_changed` / `shadow_casters_changed` / `gi_dynamic_casters_changed`, synced across multi-viewport `WorldFrameSnapshot`), and added O(materials) `compute_emissive_gi_signature` decoupled from `dynamic_shadow_ver`. Eliminated full-scene `Global Shock` invalidations on skeletal breathing and dynamic micro-motion—cutting `stoat-atelier` steady-state background Indirect Lighting MAE by **95.4%** on Desktop High (`0.32291 → 0.01479`, visibly changed pixels `0.928% → 0.004%`) and **94.9%** on Desktop Ultra (`0.42546 → 0.02161`).
+- **Dynamic-Surface Patch Skip & Seamless Character Reconstruction.** Updated `cs_sc_alloc_visible` (`6/8 SB, 3/16 Tex`) to skip allocating persistent world-space Surface Cache patches on `NO_GI | DYNAMIC_SURFACE` pixels and `cs_wrc_reconstruct` (`6/8 SB, 5/16 Tex, 4/4 Storage Tex`) to reconstruct dynamic/character pixels uniformly through 3D volumetric World RC + SSIL, eliminating moving-character patch trails and foot-to-torso SC/WRC seams.
+- **Pixel-Local Direct Shadow Denoising.** Gated `shadows_dynamic` on `shadow_casters_changed` (`!NO_SHADOW`) and updated `rt_shadow_denoise.wgsl` so local dynamic casters under a stationary sun keep distant static sunlit penumbrae locked at 64-frame temporal history (`temporal_blend_min = 0.015`) while only moving pixels or locally diverging shadows drop to 12-frame fast response—cutting `stoat-atelier` Direct Lighting background MAE by **70.3%** (`0.08771 → 0.02607`).
+
+Luau scripts and existing scenes need no migration for this patch.
+
 ## v0.7.9 — 2026-12-23
 
 Changes since [v0.7.8](https://github.com/jiangzuojiben/SplaX/tree/v0.7.8).
