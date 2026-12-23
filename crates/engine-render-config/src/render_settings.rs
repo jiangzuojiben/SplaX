@@ -165,20 +165,12 @@ pub enum DebugView {
     LodLevel = 48,
     HlodClusters = 49,
 
-    // ── World RC / GI Diagnostics (50..=55) ──
-    GiSkyTransmittance = 50,
-    GiProbeConfidence = 51,
-    GiVariance = 52,
-    GiBvhExhaustion = 53,
-    GiBounceCacheMiss = 54,
-    GiSurfacePatchId = 55,
-
     // ── RT Shadow Adaptive Ray Diagnostics (56) ──
     ShadowAdaptiveSpp = 56,
 }
 
 impl DebugView {
-    pub const ALL: [DebugView; 56] = [
+    pub const ALL: [DebugView; 50] = [
         DebugView::Final,
         DebugView::RawSplats,
         DebugView::PreTonemapHdr,
@@ -196,12 +188,6 @@ impl DebugView {
         DebugView::SkyIbl,
         DebugView::SurfelVct,
         DebugView::WorldRc,
-        DebugView::GiSkyTransmittance,
-        DebugView::GiProbeConfidence,
-        DebugView::GiVariance,
-        DebugView::GiBvhExhaustion,
-        DebugView::GiBounceCacheMiss,
-        DebugView::GiSurfacePatchId,
         DebugView::Ssr,
         DebugView::Ao,
         DebugView::BentNormals,
@@ -255,12 +241,6 @@ impl DebugView {
             | Self::SkyIbl
             | Self::SurfelVct
             | Self::WorldRc
-            | Self::GiSkyTransmittance
-            | Self::GiProbeConfidence
-            | Self::GiVariance
-            | Self::GiBvhExhaustion
-            | Self::GiBounceCacheMiss
-            | Self::GiSurfacePatchId
             | Self::Ssr
             | Self::Ao
             | Self::BentNormals => DebugViewCategory::IndirectGi,
@@ -314,12 +294,6 @@ impl DebugView {
             Self::SkyIbl => "Sky IBL Only",
             Self::SurfelVct => "Near GI (SSILVB)",
             Self::WorldRc => "World 3D RC (Radiance Cascades)",
-            Self::GiSkyTransmittance => "GI Sky Transmittance",
-            Self::GiProbeConfidence => "GI Probe Confidence & Sky Fallback",
-            Self::GiVariance => "GI Temporal Luminance Variance",
-            Self::GiBvhExhaustion => "GI BVH Traversal Exhaustion",
-            Self::GiBounceCacheMiss => "GI Multi-Bounce Cache Miss",
-            Self::GiSurfacePatchId => "GI Surface Cache Patch ID",
             Self::Ssr => "Hi-Z SSR Only",
             Self::Ao => "Hybrid AO (Voxel + GTAO)",
             Self::BentNormals => "Bent Normals",
@@ -375,12 +349,6 @@ impl DebugView {
             Self::SkyIbl => "Sky IBL",
             Self::SurfelVct => "Near GI (SSIL)",
             Self::WorldRc => "World 3D RC",
-            Self::GiSkyTransmittance => "GI Sky Trans",
-            Self::GiProbeConfidence => "GI Conf",
-            Self::GiVariance => "GI Variance",
-            Self::GiBvhExhaustion => "GI BVH Exh",
-            Self::GiBounceCacheMiss => "GI Bounce Miss",
-            Self::GiSurfacePatchId => "GI Patch ID",
             Self::Ssr => "SSR",
             Self::Ao => "Hybrid AO",
             Self::BentNormals => "Bent Norm",
@@ -440,16 +408,6 @@ impl DebugView {
             "vct" | "surfel_vct" | "surfel" | "ssil" | "near_gi" => Some(Self::SurfelVct),
             "world_rc" | "world_3d_rc" | "wrc" | "radiance_cascades" | "rc" | "ssrc"
             | "2.5d_ssrc" | "ssgi" => Some(Self::WorldRc),
-            "gi_sky_transmittance" | "gi_sky_trans" | "sky_trans" => Some(Self::GiSkyTransmittance),
-            "gi_probe_confidence" | "gi_conf" | "probe_conf" => Some(Self::GiProbeConfidence),
-            "gi_variance" | "gi_var" => Some(Self::GiVariance),
-            "gi_bvh_exhaustion" | "gi_bvh_exh" | "bvh_exh" => Some(Self::GiBvhExhaustion),
-            "gi_bounce_cache_miss" | "gi_bounce_miss" | "bounce_miss" => {
-                Some(Self::GiBounceCacheMiss)
-            }
-            "gi_surface_patch_id" | "gi_patch_id" | "surface_patch_id" | "patch_id" => {
-                Some(Self::GiSurfacePatchId)
-            }
             "ssr" => Some(Self::Ssr),
             "ao" | "hybrid_ao" => Some(Self::Ao),
             "bent" | "bent_normals" | "bent_normal" => Some(Self::BentNormals),
@@ -618,37 +576,6 @@ impl DebugView {
                 DebugLegendEntry { rgb: [64, 214, 152], label: "HLOD 0 Proxy" },
                 DebugLegendEntry { rgb: [250, 178, 55], label: "HLOD 1 Proxy" },
                 DebugLegendEntry { rgb: [240, 82, 122], label: "HLOD 2+ Proxy" },
-            ],
-            Self::GiSkyTransmittance => &[
-                DebugLegendEntry { rgb: [18, 22, 34], label: "0% Sky (Occluded)" },
-                DebugLegendEntry { rgb: [75, 155, 220], label: "50% Sky" },
-                DebugLegendEntry { rgb: [235, 248, 255], label: "100% Open Sky" },
-            ],
-            Self::GiProbeConfidence => &[
-                DebugLegendEntry { rgb: [255, 45, 215], label: "Sky Fallback (No Probe)" },
-                DebugLegendEntry { rgb: [245, 165, 45], label: "Low Confidence / Atlas" },
-                DebugLegendEntry { rgb: [55, 210, 125], label: "Valid Sparse Probe" },
-                DebugLegendEntry { rgb: [70, 175, 255], label: "Converged Static Probe" },
-            ],
-            Self::GiVariance => &[
-                DebugLegendEntry { rgb: [22, 42, 118], label: "Low Variance (Converged)" },
-                DebugLegendEntry { rgb: [42, 195, 110], label: "Moderate Variance" },
-                DebugLegendEntry { rgb: [245, 200, 50], label: "High Variance" },
-                DebugLegendEntry { rgb: [245, 65, 45], label: "Aperture / Firefly Hotspot" },
-            ],
-            Self::GiBvhExhaustion => &[
-                DebugLegendEntry { rgb: [30, 155, 90], label: "0% Truncated" },
-                DebugLegendEntry { rgb: [245, 195, 45], label: "25% Truncated" },
-                DebugLegendEntry { rgb: [245, 55, 45], label: "50%+ Budget Exhausted" },
-            ],
-            Self::GiBounceCacheMiss => &[
-                DebugLegendEntry { rgb: [35, 165, 110], label: "0% Miss (Cache Hit)" },
-                DebugLegendEntry { rgb: [245, 185, 50], label: "50% Miss" },
-                DebugLegendEntry { rgb: [240, 55, 95], label: "100% Off-Screen Miss" },
-            ],
-            Self::GiSurfacePatchId => &[
-                DebugLegendEntry { rgb: [90, 210, 175], label: "SC0 / SC1 Patch ID (Hash)" },
-                DebugLegendEntry { rgb: [42, 48, 64], label: "World RC Far-Field Fallback" },
             ],
             Self::ChemistryField => &[
                 DebugLegendEntry { rgb: [76, 168, 82], label: "Fuel (Grass)" },
@@ -1048,34 +975,8 @@ fn default_rt_glossy_max_roughness() -> f32 {
 fn default_restir_di_enabled() -> bool {
     true
 }
-fn default_gi_atrous_iterations() -> u32 {
-    2
-}
-fn default_gi_bounce_alloc_enabled() -> bool {
-    true
-}
-fn default_gi_emissive_mis_enabled() -> bool {
-    true
-}
 fn default_shadow_adaptive_rays() -> bool {
     true
-}
-
-/// Cross-platform GI quality & ray-budget tier controlling Surface Cache + World RC budgets,
-/// spatial À-Trous iterations, Rank-1 off-screen bounce allocation, and Emissive Cluster MIS.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum GiQualityPreset {
-    /// Low-power mobile / integrated GPU (8K SC pool, 16-ray forced, 1 À-Trous pass, bounce/MIS off).
-    Mobile,
-    /// Browser WebGPU balanced profile (16K SC pool, adaptive 16/32 rays, 2 À-Trous passes).
-    WebGpu,
-    /// Default desktop high-FPS profile (32K SC pool, 65K peak ray budget, 2 À-Trous passes, MIS on).
-    #[default]
-    DesktopHigh,
-    /// Ultra desktop lookdev profile (32K SC pool, max trace budget, 3 À-Trous passes, MIS on).
-    DesktopUltra,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1149,18 +1050,6 @@ pub struct LightingSettings {
     /// P2: Enable MegaLights ReSTIR DI (Temporal + 1-pass Spatial Reservoir Reuse) for low-variance multi-light shadows.
     #[serde(default = "default_restir_di_enabled")]
     pub restir_di_enabled: bool,
-    /// Number of half-resolution edge-avoiding À-Trous SH spatial denoise passes for World RC GI (`0..=3`, default `2`).
-    #[serde(default = "default_gi_atrous_iterations")]
-    pub gi_atrous_iterations: u32,
-    /// Enable budgeted off-screen Rank-1 Bounce Allocation for World RC multi-bounce coverage (`default: true`).
-    #[serde(default = "default_gi_bounce_alloc_enabled")]
-    pub gi_bounce_alloc_enabled: bool,
-    /// Cross-platform GI quality tier scaling Surface Cache + World RC ray budgets (`default: DesktopHigh`).
-    #[serde(default)]
-    pub gi_quality_preset: GiQualityPreset,
-    /// Enable explicit Emissive Cluster NEE + Balance-Heuristic MIS for firefly-free neon/torch GI (`default: true`).
-    #[serde(default = "default_gi_emissive_mis_enabled")]
-    pub gi_emissive_mis_enabled: bool,
     /// Enable history-variance & tile-coherent adaptive ray count for directional RT soft shadows (`default: true`).
     #[serde(default = "default_shadow_adaptive_rays")]
     pub shadow_adaptive_rays: bool,
@@ -1204,10 +1093,6 @@ impl Default for LightingSettings {
             rt_glossy_reflections: false,
             rt_glossy_max_roughness: default_rt_glossy_max_roughness(),
             restir_di_enabled: default_restir_di_enabled(),
-            gi_atrous_iterations: default_gi_atrous_iterations(),
-            gi_bounce_alloc_enabled: default_gi_bounce_alloc_enabled(),
-            gi_quality_preset: GiQualityPreset::default(),
-            gi_emissive_mis_enabled: default_gi_emissive_mis_enabled(),
             shadow_adaptive_rays: default_shadow_adaptive_rays(),
         }
     }
@@ -2898,10 +2783,6 @@ impl RenderSettings {
         self.use_compact_32b_static = false;
         self.lighting.rt_glossy_reflections = false;
         self.lighting.restir_di_enabled = true;
-        self.lighting.gi_quality_preset = GiQualityPreset::WebGpu;
-        self.lighting.gi_atrous_iterations = 2;
-        self.lighting.gi_bounce_alloc_enabled = true;
-        self.lighting.gi_emissive_mis_enabled = true;
     }
 
     /// Apply platform/GPU quality tier guardrails (`High` Desktop Realistic enables RT Glossy at
@@ -2917,26 +2798,11 @@ impl RenderSettings {
                     self.lighting.rt_glossy_reflections = false;
                 }
                 self.lighting.restir_di_enabled = true;
-                self.lighting.gi_quality_preset = GiQualityPreset::DesktopHigh;
-                self.lighting.gi_atrous_iterations = 2;
-                self.lighting.gi_bounce_alloc_enabled = true;
-                self.lighting.gi_emissive_mis_enabled = true;
             }
-            engine_core::platform::RenderQualityTier::Medium => {
+            engine_core::platform::RenderQualityTier::Medium
+            | engine_core::platform::RenderQualityTier::Mobile => {
                 self.lighting.rt_glossy_reflections = false;
                 self.lighting.restir_di_enabled = true;
-                self.lighting.gi_quality_preset = GiQualityPreset::WebGpu;
-                self.lighting.gi_atrous_iterations = 2;
-                self.lighting.gi_bounce_alloc_enabled = true;
-                self.lighting.gi_emissive_mis_enabled = true;
-            }
-            engine_core::platform::RenderQualityTier::Mobile => {
-                self.lighting.rt_glossy_reflections = false;
-                self.lighting.restir_di_enabled = true;
-                self.lighting.gi_quality_preset = GiQualityPreset::Mobile;
-                self.lighting.gi_atrous_iterations = 1;
-                self.lighting.gi_bounce_alloc_enabled = false;
-                self.lighting.gi_emissive_mis_enabled = false;
             }
         }
     }
@@ -3159,9 +3025,9 @@ mod tests {
     #[test]
     fn extended_debug_view_and_render_debug_config_roundtrip_and_uniform_packing() {
         use std::collections::HashSet;
-        assert_eq!(DebugView::ALL.len(), 56);
+        assert_eq!(DebugView::ALL.len(), 50);
         let ids: HashSet<u32> = DebugView::ALL.iter().map(|v| *v as u32).collect();
-        assert_eq!(ids.len(), 56, "all DebugView discriminants must be unique");
+        assert_eq!(ids.len(), 50, "all DebugView discriminants must be unique");
 
         for &dv in &DebugView::ALL {
             assert!(!dv.label().is_empty());

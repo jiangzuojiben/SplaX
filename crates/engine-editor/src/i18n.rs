@@ -701,12 +701,6 @@ pub fn debug_view_label(dv: DebugView) -> &'static str {
         DebugView::WorldRc => {
             t("debug_view.full.world_3d_rc_radiance_cascades") /* World 3D RC (Radiance Cascades) */
         }
-        DebugView::GiSkyTransmittance => "GI Sky Transmittance",
-        DebugView::GiProbeConfidence => "GI Probe Confidence & Sky Fallback",
-        DebugView::GiVariance => "GI Temporal Luminance Variance",
-        DebugView::GiBvhExhaustion => "GI BVH Traversal Exhaustion",
-        DebugView::GiBounceCacheMiss => "GI Multi-Bounce Cache Miss",
-        DebugView::GiSurfacePatchId => "GI Surface Cache Patch ID",
         DebugView::Ssr => t("debug_view.full.hi_z_ssr_only") /* Hi-Z SSR Only */,
         DebugView::Ao => t("debug_view.full.hybrid_ao_voxel_gtao") /* Hybrid AO (Voxel + GTAO) */,
         DebugView::BentNormals => t("debug_view.full.bent_normals") /* Bent Normals */,
@@ -796,12 +790,6 @@ pub fn debug_view_short_label(dv: DebugView) -> &'static str {
         DebugView::SkyIbl => t("debug_view.short.sky_ibl") /* Sky IBL */,
         DebugView::SurfelVct => t("debug_view.short.near_gi_ssil") /* Near GI (SSIL) */,
         DebugView::WorldRc => t("debug_view.short.world_3d_rc") /* World 3D RC */,
-        DebugView::GiSkyTransmittance => "GI Sky Trans",
-        DebugView::GiProbeConfidence => "GI Conf",
-        DebugView::GiVariance => "GI Variance",
-        DebugView::GiBvhExhaustion => "GI BVH Exh",
-        DebugView::GiBounceCacheMiss => "GI Bounce Miss",
-        DebugView::GiSurfacePatchId => "GI Patch ID",
         DebugView::Ssr => "SSR",
         DebugView::Ao => t("debug_view.short.hybrid_ao") /* Hybrid AO */,
         DebugView::BentNormals => t("debug_view.short.bent_norm") /* Bent Norm */,
@@ -1688,10 +1676,10 @@ mod tests {
     fn editor_i18n_defaults_to_zh_and_switches_live_across_core_tables() {
         let prev = current_language();
 
-        // Verify all 56 DebugViews (iterated via DebugView::ALL — discriminant 26 is reserved)
+        // Verify all 50 DebugViews (iterated via DebugView::ALL — discriminants 26 and 50..=55 reserved)
         set_language(UiLanguage::ZhCn);
         assert!(is_zh());
-        assert_eq!(DebugView::ALL.len(), 56);
+        assert_eq!(DebugView::ALL.len(), 50);
         for dv in DebugView::ALL {
             assert!(
                 !debug_view_label(dv).is_empty() && !debug_view_short_label(dv).is_empty(),

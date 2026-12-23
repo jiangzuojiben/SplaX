@@ -1328,15 +1328,11 @@ pub fn build_mpm_world_with_assets(
             .unwrap_or(false);
         let (exclude_from_gi, exclude_from_shadows) =
             engine_scene::scene_doc::resolve_entity_gi_shadow_exclusions(world, eid);
-        let is_skinned = world
-            .hecs_entity(eid)
-            .is_some_and(|e| world.ecs.get::<&engine_anim::SkeletonComp>(e).ok().is_some_and(|s| s.skinned));
         *inst = inst
             .with_material_id(mat_base, per_splat_mat)
             .with_volumetric_media(is_vol)
             .with_no_gi(exclude_from_gi)
-            .with_no_shadow(exclude_from_shadows || inst.is_no_shadow())
-            .with_dynamic_surface(is_skinned);
+            .with_no_shadow(exclude_from_shadows || inst.is_no_shadow());
     }
 
     let (mut bmin, mut bmax) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));

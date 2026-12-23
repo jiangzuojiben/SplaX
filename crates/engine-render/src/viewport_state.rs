@@ -123,8 +123,6 @@ pub struct WorldFrameSnapshot {
     pub wrc_published_bounds: [[f32; 4]; 4],
     pub wrc_published_origin: [[i32; 4]; 4],
     pub wrc_published_ready: bool,
-    pub sc_published_bounds: [[f32; 4]; 2],
-    pub sc_published_origin: [[i32; 4]; 2],
 }
 
 impl Default for WorldFrameSnapshot {
@@ -147,8 +145,6 @@ impl Default for WorldFrameSnapshot {
             wrc_published_bounds: [[0.0; 4]; 4],
             wrc_published_origin: [[0; 4]; 4],
             wrc_published_ready: false,
-            sc_published_bounds: [[0.0; 4]; 2],
-            sc_published_origin: [[0; 4]; 2],
         }
     }
 }

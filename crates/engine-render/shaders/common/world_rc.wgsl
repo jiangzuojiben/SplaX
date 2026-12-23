@@ -9,59 +9,9 @@ const WRC_TOTAL_CELLS: u32 = 1048576u;   // 4 * 64^3
 const WRC_ATLAS_DIM: u32 = 16u;          // 64x16x64 Rgba16Float packed 4-level SH atlas
 const WRC_MAX_PROBES: u32 = 65536u;
 const WRC_MAX_TRACE_PROBES: u32 = 4096u;
-const WRC_RAYS_PER_PROBE: u32 = 16u;
-const WRC_PROBE_VEC4_STRIDE: u32 = 5u;
-const WRC_BOUNCE_REQ_OFFSET: u32 = 4097u; // WRC_MAX_TRACE_PROBES + 1u
+const WRC_RAYS_PER_PROBE: u32 = 32u;
 const WRC_INVALID_SLOT: u32 = 0xFFFFFFFFu;
 const WRC_CLAIMED_SLOT: u32 = 0xFFFFFFFEu;
-const WRC_META_TICK_MASK: u32 = 0x00FFFFFFu; // 24-bit tick in bits[4..28)
-const WRC_META_FLAG_PENDING_SMOOTH: u32 = 0x10000000u; // bit28 = spatially-scoped smooth refresh pending
-const WRC_META_FLAG_PENDING_SHOCK: u32 = 0x20000000u; // bit29 = priority shock refresh pending
-const WRC_META_PENDING_MASK: u32 = 0x30000000u;
-const WRC_META_FLAG_RANK1: u32 = 0x40000000u; // bit30 = off-screen bounce-allocated Rank-1 probe
-const WRC_META_FLAG_QUEUED_DIRTY: u32 = 0x80000000u; // bit31 = scheduled by Pass 3A/3B-pending this frame
-const WRC_QUEUE_FLAG_SHOCK: u32 = 1u << 21u;
-const WRC_QUEUE_FLAG_SMOOTH: u32 = 1u << 22u;
-const GI_MAX_DIRTY_SPHERES: u32 = 16u;
-const WRC_DIAG_FLAG_CONVERGED: u32 = 1u << 16u;
-const WRC_DIAG_FLAG_RANK1: u32 = 1u << 17u;
-
-// 272-byte uniform shared by `cs_sc_evict` and `cs_wrc_evict` for spatially-scoped GI invalidation.
-struct GiInvalidationUniform {
-    // [global_mode (0=none, 1=smooth, 2=shock), sphere_count (0..=16), shock_epoch, flags]
-    inval_meta: vec4<u32>,
-    // [cx, cy, cz, signed_radius]: >0 = Smooth dirty sphere, <0 = Shock dirty sphere
-    spheres: array<vec4<f32>, 16>,
-};
-
-fn gi_eval_invalidation_at(pos: vec3<f32>, cell_pad: f32, inval: GiInvalidationUniform) -> u32 {
-    var mode = inval.inval_meta.x;
-    if (mode >= 2u) {
-        return 2u;
-    }
-    let cnt = min(inval.inval_meta.y, GI_MAX_DIRTY_SPHERES);
-    for (var i = 0u; i < cnt; i = i + 1u) {
-        let sp = inval.spheres[i];
-        let r_raw = sp.w;
-        let r = abs(r_raw);
-        if (r <= 1e-4) {
-            continue;
-        }
-        let s_mode = select(1u, 2u, r_raw < 0.0);
-        if (s_mode <= mode) {
-            continue;
-        }
-        let d = pos - sp.xyz;
-        let lim = r + cell_pad;
-        if (dot(d, d) <= lim * lim) {
-            mode = s_mode;
-            if (mode >= 2u) {
-                return 2u;
-            }
-        }
-    }
-    return mode;
-}
 
 struct WorldRcUniform {
     clip_bounds: array<vec4<f32>, 4>,      // [min_x, min_y, min_z, world_size] per level C0..C3
@@ -82,42 +32,12 @@ struct WrcProbeMeta {
     flags_tick: u32,
 };
 
-// Phase 5: Top 32 flux-ranked world-space emissive clusters for explicit NEE + Balance-Heuristic MIS (0 new SB!).
-struct GpuEmissiveCluster {
-    center_radius: vec4<f32>, // [cx, cy, cz, bounding_radius]
-    radiance_area: vec4<f32>, // [em_r, em_g, em_b, effective_area_m2]
-};
-
-struct WrcEmissiveClustersUniform {
-    counts: vec4<u32>, // [emissive_count <= 32, flags (bit0=mis_enabled), 0, 0]
-    clusters: array<GpuEmissiveCluster, 32>,
-};
-
 struct GeomericsL1 {
     sh0: vec4<f32>, // rgb = L0 spherical mean radiance, w = avg sky transmittance
     sh1: vec4<f32>, // xyz = first directional moment u_r, w = Chebyshev mean_d
     sh2: vec4<f32>, // xyz = first directional moment u_g, w = Chebyshev mean_d2
     sh3: vec4<f32>, // xyz = first directional moment u_b, w = probe confidence / valid (> 0)
 };
-
-// Complementary 16-ray half of the exact 32-ray antipodal Fibonacci sphere with mirrored pair parity:
-// - `parity = 0`: pairs {0, 3, 4, 7, 8, 11, 12, 15} -> exact mean(|z|) == 0.5000!
-// - `parity = 1`: pairs {1, 2, 5, 6, 9, 10, 13, 14} -> exact mean(|z|) == 0.5000!
-// Together `parity 0 + parity 1` form the exact 32-ray Fibonacci sphere with zero elevation oscillation!
-fn wrc_fibonacci_dir_16_half(lane: u32, parity: u32) -> vec3<f32> {
-    let sub_p = lane >> 1u;
-    let pair = sub_p * 2u + ((sub_p ^ parity) & 1u);
-    let sgn = select(1.0, -1.0, (lane & 1u) != 0u);
-    let z = (f32(pair) + 0.5) * (1.0 / 16.0);
-    let r = sqrt(max(1.0 - z * z, 0.0));
-    let phi = f32(pair) * 2.399963229728653;
-    return vec3<f32>(r * cos(phi), z, r * sin(phi)) * sgn;
-}
-
-// Antipodally symmetric 16-direction equal-area Fibonacci sphere (8 antipodal pairs -> exact zero mean vector!).
-fn wrc_fibonacci_dir_16(lane: u32) -> vec3<f32> {
-    return wrc_fibonacci_dir_16_half(lane, 0u);
-}
 
 // Antipodally symmetric 32-direction equal-area Fibonacci sphere (exact zero mean vector for White Furnace!).
 fn wrc_fibonacci_dir_32(lane: u32) -> vec3<f32> {
@@ -127,63 +47,6 @@ fn wrc_fibonacci_dir_32(lane: u32) -> vec3<f32> {
     let r = sqrt(max(1.0 - z * z, 0.0));
     let phi = f32(pair) * 2.399963229728653;
     return vec3<f32>(r * cos(phi), z, r * sin(phi)) * sgn;
-}
-
-fn wrc_hash_u32(x_in: u32) -> u32 {
-    var x = x_in;
-    x = ((x >> 16u) ^ x) * 0x45d9f3bu;
-    x = ((x >> 16u) ^ x) * 0x45d9f3bu;
-    x = (x >> 16u) ^ x;
-    return x;
-}
-
-// Apply deterministic per-cell + per-cycle SO(3) Arvo (1992) orthogonal rotation (`R(-d) = -R(d)`).
-fn wrc_apply_cell_batch_rotation(d0: vec3<f32>, ic: vec3<i32>, lvl: u32, cycle_idx: u32) -> vec3<f32> {
-    let h0 = wrc_hash_u32(
-        bitcast<u32>(ic.x) * 73856093u
-        ^ bitcast<u32>(ic.y) * 19349663u
-        ^ bitcast<u32>(ic.z) * 83492791u
-        ^ (lvl * 2654435761u)
-    );
-    let h1 = wrc_hash_u32(h0 ^ 0x9E3779B9u);
-    let h2 = wrc_hash_u32(h1 ^ 0x85EBCA6Bu);
-
-    let b = f32(cycle_idx);
-    let u0 = fract(f32(h0 & 0xFFFFu) * (1.0 / 65536.0) + b * 0.7548776662);
-    let u1 = fract(f32(h1 & 0xFFFFu) * (1.0 / 65536.0) + b * 0.5698402910);
-    let u2 = fract(f32(h2 & 0xFFFFu) * (1.0 / 65536.0) + b * 0.3819660113);
-
-    let theta = u0 * 6.28318530718;
-    let ct = cos(theta);
-    let st = sin(theta);
-    let dy = vec3<f32>(d0.x * ct - d0.z * st, d0.y, d0.x * st + d0.z * ct);
-
-    let phi = u1 * 6.28318530718;
-    let r = sqrt(clamp(u2, 0.0, 1.0));
-    let hv = vec3<f32>(cos(phi) * r, sqrt(max(1.0 - u2, 0.0)), sin(phi) * r);
-    let d_rot = 2.0 * dot(hv, dy) * hv - dy;
-    return normalize(d_rot);
-}
-
-// Deterministic per-cell + complementary-half rotated 16-ray antipodal Fibonacci sphere (2 halves = exact 32-ray sphere).
-fn wrc_rotated_fibonacci_dir_16(lane: u32, ic: vec3<i32>, lvl: u32, batch_idx: u32) -> vec3<f32> {
-    let d0 = wrc_fibonacci_dir_16_half(lane, batch_idx & 1u);
-    return wrc_apply_cell_batch_rotation(d0, ic, lvl, batch_idx >> 1u);
-}
-
-// Deterministic per-cell + per-batch SO(3) Arvo (1992) rotation of the 32-ray antipodal Fibonacci sphere.
-fn wrc_rotated_fibonacci_dir_32(lane: u32, ic: vec3<i32>, lvl: u32, batch_idx: u32) -> vec3<f32> {
-    return wrc_apply_cell_batch_rotation(wrc_fibonacci_dir_32(lane), ic, lvl, batch_idx);
-}
-
-// Compute relative luminance standard deviation from probe history vec4 `(batches, mean, m2, diag_f)`.
-fn wrc_probe_rel_std(hist: vec4<f32>) -> f32 {
-    let n = hist.x;
-    if (n <= 1.01) {
-        return 1.0;
-    }
-    let var_lum = max(hist.z / max(n - 1.0, 1.0), 0.0);
-    return sqrt(var_lum) / max(hist.y, 0.05);
 }
 
 // Toroidal cell linear index in `wrc_indirection[4 * 64^3]` from world integer cell `ic`.

@@ -215,10 +215,6 @@ pub const INSTANCE_FLAG_NO_GI: u32 = 1 << 11;
 /// - `3` = ForceOpaque (force Track A Early-Z opaque / hard cutoff)
 pub const INSTANCE_FLAG_ALPHA_OVERRIDE_SHIFT: u32 = 12;
 pub const INSTANCE_FLAG_ALPHA_OVERRIDE_MASK: u32 = 0x3 << 12;
-/// When set, this instance is a dynamically deforming or moving surface (e.g. skinned character or
-/// runtime dynamic actor) that should receive smooth volumetric World RC + SSIL rather than anchoring
-/// persistent world-space Surface Cache patches.
-pub const INSTANCE_FLAG_DYNAMIC_SURFACE: u32 = 1 << 14;
 pub const INSTANCE_ALPHA_OVERRIDE_DEFAULT: u8 = 0;
 pub const INSTANCE_ALPHA_OVERRIDE_BAYER_DITHER: u8 = 1;
 pub const INSTANCE_ALPHA_OVERRIDE_TRANSLUCENT: u8 = 2;
@@ -554,21 +550,6 @@ impl GpuInstance {
     #[inline]
     pub fn is_no_gi(&self) -> bool {
         (self.entity_id_flags[2] & INSTANCE_FLAG_NO_GI) != 0
-    }
-
-    /// Tag this instance as a dynamically deforming/moving surface (`INSTANCE_FLAG_DYNAMIC_SURFACE`).
-    pub fn with_dynamic_surface(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.entity_id_flags[2] |= INSTANCE_FLAG_DYNAMIC_SURFACE;
-        } else {
-            self.entity_id_flags[2] &= !INSTANCE_FLAG_DYNAMIC_SURFACE;
-        }
-        self
-    }
-
-    #[inline]
-    pub fn is_dynamic_surface(&self) -> bool {
-        (self.entity_id_flags[2] & INSTANCE_FLAG_DYNAMIC_SURFACE) != 0
     }
 
     /// Tag this instance to bypass screen-space normal bilateral smoothing (crisp custom normal map).

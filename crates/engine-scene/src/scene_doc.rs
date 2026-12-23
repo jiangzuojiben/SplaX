@@ -2781,19 +2781,13 @@ pub fn build_entity_gpu_instance_with_mat(
         .map(|c| c.enabled && c.preserve_crisp_normals && !c.normal_map_uri.trim().is_empty())
         .unwrap_or(false);
     let (exclude_from_gi, exclude_from_shadows) = resolve_entity_gi_shadow_exclusions(world, id);
-    let is_skinned = world
-        .ecs
-        .get::<&SkeletonComp>(e)
-        .ok()
-        .is_some_and(|s| s.skinned);
     let mut inst = GpuInstance::from_transform(id.0, global, active)
         .with_material_id(material_id, per_splat_mat)
         .with_volumetric_media(is_vol_mat)
         .with_alpha_override(alpha_override)
         .with_crisp_normals(has_crisp_normals)
         .with_no_gi(exclude_from_gi)
-        .with_no_shadow(exclude_from_shadows)
-        .with_dynamic_surface(is_skinned);
+        .with_no_shadow(exclude_from_shadows);
     let is_external = world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
     let own_active_paint = world
         .ecs
@@ -5072,16 +5066,12 @@ mod tests {
 
         assert!(!wall_inst.is_no_gi());
         assert!(!wall_inst.is_no_shadow());
-        assert!(!wall_inst.is_dynamic_surface());
 
         assert!(auto_inst.is_no_gi(), "non-emissive skinned character must default to GI ReceiverOnly");
         assert!(!auto_inst.is_no_shadow(), "skinned character must still cast direct shadows");
-        assert!(auto_inst.is_dynamic_surface(), "skinned character must carry DYNAMIC_SURFACE");
 
         assert!(!em_inst.is_no_gi(), "emissive skinned character must remain a GI caster");
-        assert!(em_inst.is_dynamic_surface());
 
         assert!(!force_inst.is_no_gi(), "explicit exclude_from_gi=Some(false) must override skinned default");
-        assert!(force_inst.is_dynamic_surface());
     }
 }

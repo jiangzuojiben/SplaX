@@ -21615,8 +21615,7 @@ const PLAY_SYNC_PRESERVED_INSTANCE_FLAGS: u32 = engine_splat::types::INSTANCE_FL
     | engine_splat::types::INSTANCE_FLAG_CRISP_NORMALS
     | engine_splat::types::INSTANCE_FLAG_NO_SHADOW
     | ASSET_PRESERVED_INSTANCE_FLAGS
-    | engine_splat::types::INSTANCE_FLAG_NO_GI
-    | engine_splat::types::INSTANCE_FLAG_DYNAMIC_SURFACE;
+    | engine_splat::types::INSTANCE_FLAG_NO_GI;
 
 struct PendingDebrisIslandSpawn {
     parent_name: String,

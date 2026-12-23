@@ -5,7 +5,7 @@
 // - Tier 1: 4-Level Camera-Centered Sparse Rolling Clipmap World RC (Geomerics L1 SH + Chebyshev depth moments)
 // - Tier 2: Far-Field `mac64` World RC (`256 m ~ 3 km+`) + UE 5.9 Sky L2 SH / HDRI Octahedral PMREM
 // - Reflections: Hi-Z SSR -> Cluster-BVH RT Glossy -> Directional World RC / HDRI PMREM
-// Strictly 15/16 Sampled Textures, 1/8 Storage Buffers (Phase 2 moves sparse 8-corner lookup + À-Trous into `wrc_reconstruct.wgsl`!).
+// Strictly 14/16 Sampled Textures (retired `surfel_vol` + dead 5-cone VCT for full VGPR occupancy).
 
 struct CameraUniform {
     view: mat4x4<f32>,
@@ -69,7 +69,8 @@ struct LightingUniform {
 @group(0) @binding(13) var linear_sampler: sampler;
 @group(0) @binding(14) var blue_noise: texture_2d<f32>;
 @group(0) @binding(15) var wrc_clipmap_sh: texture_3d<f32>;
-@group(0) @binding(16) var wrc_diffuse_tex: texture_2d<f32>; // Phase 2 reconstructed & À-Trous denoised World RC diffuse (15/16 Tex!)
+@group(0) @binding(16) var<storage, read> wrc_indirection: array<u32>;
+@group(0) @binding(17) var<storage, read> wrc_probe_sh: array<vec4<f32>>;
 @group(0) @binding(18) var<uniform> wrc_u: WorldRcUniform;
 @group(0) @binding(20) var gbuf_shade_normal: texture_2d<f32>;
 @group(0) @binding(21) var env_pmrem_tex: texture_2d<f32>;
@@ -198,8 +199,192 @@ fn karis_clamp(rad: vec3<f32>, max_lum: f32) -> vec3<f32> {
     return rad * (max_lum / max(lum, 1e-4));
 }
 
-// Phase 2 World RC diffuse GI is reconstructed, À-Trous filtered in SH space, and evaluated with full-res
-// `bent_n` in `wrc_reconstruct.wgsl` -> `wrc_diffuse_tex` (`.rgb = diff_rad`, `.a = sky_t`).
+struct WorldRcSample {
+    sh: GeomericsL1,
+    diff_rad: vec3<f32>,
+    sky_t: f32,
+    cov: f32,
+};
+
+// Sample a single sparse rolling clipmap level `lvl` (0..3) with front-hemisphere normal weighting
+// AND Chebyshev depth-moment visibility weighting (`mean_d = sh1.w`, `mean_d^2 = sh2.w`) for thin-wall anti-leak.
+fn sample_sparse_clipmap_level(
+    lvl: u32,
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>
+) -> GeomericsL1 {
+    let bounds = wrc_u.clip_bounds[lvl];
+    let orig = wrc_u.clip_origin[lvl].xyz;
+    let s = max(bounds.w / f32(WRC_CLIPMAP_DIM), 1e-4);
+    let p_q = world_pos + 0.35 * s * n + 0.10 * s * v;
+    let grid_f = (p_q - bounds.xyz) / s - vec3<f32>(0.5);
+    let base = vec3<i32>(floor(grid_f));
+    let frac = clamp(grid_f - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
+    let max_i = i32(WRC_CLIPMAP_DIM) - 1i;
+
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
+    var w_sum = 0.0;
+
+    if (all(grid_f >= vec3<f32>(-0.5)) && all(grid_f <= vec3<f32>(f32(WRC_CLIPMAP_DIM) - 0.5))) {
+        let max_pool = min(wrc_u.trace_meta.z, WRC_MAX_PROBES);
+        for (var dz = 0i; dz < 2i; dz = dz + 1i) {
+            let wz = select(1.0 - frac.z, frac.z, dz != 0i);
+            for (var dy = 0i; dy < 2i; dy = dy + 1i) {
+                let wy = select(1.0 - frac.y, frac.y, dy != 0i);
+                for (var dx = 0i; dx < 2i; dx = dx + 1i) {
+                    let wx = select(1.0 - frac.x, frac.x, dx != 0i);
+                    let trilin_w = wx * wy * wz;
+                    if (trilin_w <= 1e-5) {
+                        continue;
+                    }
+                    let lc = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0i), vec3<i32>(max_i));
+                    let ic = orig + lc;
+                    let cell_id = wrc_toroidal_cell_id(lvl, ic);
+                    let slot = wrc_indirection[cell_id];
+                    if (slot >= max_pool) {
+                        continue;
+                    }
+                    let b = slot * 4u;
+                    let s3 = wrc_probe_sh[b + 3u];
+                    if (s3.w <= 0.001) {
+                        continue;
+                    }
+                    let corner_pos = (vec3<f32>(ic) + vec3<f32>(0.5)) * s;
+                    let delta = corner_pos - world_pos;
+                    let dist = length(delta);
+
+                    // 1. Front-hemisphere normal gate (rejects probes strictly behind thin walls)
+                    let w_front = smoothstep(-0.02 * s, 0.22 * s, dot(delta, n));
+                    if (w_front <= 1e-5) {
+                        continue;
+                    }
+
+                    // 2. Chebyshev depth-moment anti-leak weight (DDGI cubic crush when `dist > mean_d`)
+                    let s0 = wrc_probe_sh[b + 0u];
+                    let s1 = wrc_probe_sh[b + 1u];
+                    let s2 = wrc_probe_sh[b + 2u];
+                    let mean_d = s1.w;
+                    let mean_d2 = s2.w;
+                    var w_cheb = 1.0;
+                    if (dist > mean_d) {
+                        let var_d = max(mean_d2 - mean_d * mean_d, 1e-4 * s * s);
+                        let diff = dist - mean_d;
+                        let p_cheb = var_d / (var_d + diff * diff);
+                        w_cheb = p_cheb * p_cheb * p_cheb;
+                    }
+
+                    let pw = trilin_w * w_front * max(w_cheb, 0.02);
+                    if (pw > 1e-5) {
+                        acc0 = acc0 + s0 * pw;
+                        acc1 = acc1 + s1 * pw;
+                        acc2 = acc2 + s2 * pw;
+                        acc3 = acc3 + s3 * pw;
+                        w_sum = w_sum + pw;
+                    }
+                }
+            }
+        }
+    }
+
+    if (w_sum > 1e-5) {
+        let inv_w = 1.0 / w_sum;
+        return GeomericsL1(acc0 * inv_w, acc1 * inv_w, acc2 * inv_w, acc3 * inv_w);
+    }
+    let fallback_sh = sample_wrc_clipmap_atlas_level(wrc_clipmap_sh, linear_sampler, p_q, bounds, lvl);
+    if (fallback_sh.sh3.w > 0.05) {
+        let inv_c = 1.0 / fallback_sh.sh3.w;
+        return GeomericsL1(
+            vec4<f32>(fallback_sh.sh0.rgb * inv_c, clamp(fallback_sh.sh0.w * inv_c, 0.0, 1.0)),
+            fallback_sh.sh1 * inv_c,
+            fallback_sh.sh2 * inv_c,
+            vec4<f32>(fallback_sh.sh3.xyz * inv_c, 1.0),
+        );
+    }
+    return GeomericsL1(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+}
+
+// Gather 4-Level Sparse Rolling Clipmap World RC Geomerics L1 SH with smooth 10% cross-clipmap blending
+// and validity-aware coarser-atlas fallback (zero dark transition seams, zero pitch-black unpopulated holes!).
+fn gather_world_rc_gi(
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    bent_n: vec3<f32>,
+    v: vec3<f32>,
+    sky_diff_fallback: vec3<f32>
+) -> WorldRcSample {
+    var out: WorldRcSample;
+    out.diff_rad = vec3<f32>(0.0);
+    out.sky_t = 1.0;
+    out.cov = 0.0;
+
+    if ((wrc_u.screen_meta.w & 1u) == 0u || wrc_u.clip_bounds[0].w <= 1e-4) {
+        return out;
+    }
+
+    var sh_blend = GeomericsL1(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    var total_cov = 0.0;
+
+    let cov0 = wrc_level_coverage(world_pos, wrc_u.clip_bounds[0]);
+    if (cov0 >= 0.999) {
+        sh_blend = sample_sparse_clipmap_level(0u, world_pos, n, v);
+        total_cov = 1.0;
+    } else if (cov0 > 1e-4) {
+        let s0 = sample_sparse_clipmap_level(0u, world_pos, n, v);
+        let s1 = sample_sparse_clipmap_level(1u, world_pos, n, v);
+        sh_blend = blend_valid_geomerics_l1(s0, s1, cov0, 0.001);
+        total_cov = max(cov0, wrc_level_coverage(world_pos, wrc_u.clip_bounds[1]));
+    } else {
+        let cov1 = wrc_level_coverage(world_pos, wrc_u.clip_bounds[1]);
+        if (cov1 >= 0.999) {
+            sh_blend = sample_sparse_clipmap_level(1u, world_pos, n, v);
+            total_cov = 1.0;
+        } else if (cov1 > 1e-4) {
+            let s1 = sample_sparse_clipmap_level(1u, world_pos, n, v);
+            let s2 = sample_sparse_clipmap_level(2u, world_pos, n, v);
+            sh_blend = blend_valid_geomerics_l1(s1, s2, cov1, 0.001);
+            total_cov = max(cov1, wrc_level_coverage(world_pos, wrc_u.clip_bounds[2]));
+        } else {
+            let cov2 = wrc_level_coverage(world_pos, wrc_u.clip_bounds[2]);
+            if (cov2 >= 0.999) {
+                sh_blend = sample_sparse_clipmap_level(2u, world_pos, n, v);
+                total_cov = 1.0;
+            } else if (cov2 > 1e-4) {
+                let s2 = sample_sparse_clipmap_level(2u, world_pos, n, v);
+                let s3 = sample_sparse_clipmap_level(3u, world_pos, n, v);
+                sh_blend = blend_valid_geomerics_l1(s2, s3, cov2, 0.001);
+                total_cov = max(cov2, wrc_bounds_coverage_margin(world_pos, wrc_u.clip_bounds[3], 0.06));
+            } else {
+                let cov3 = wrc_bounds_coverage_margin(world_pos, wrc_u.clip_bounds[3], 0.06);
+                if (cov3 <= 1e-4) {
+                    return out;
+                }
+                sh_blend = sample_sparse_clipmap_level(3u, world_pos, n, v);
+                total_cov = cov3;
+            }
+        }
+    }
+
+    // If neither sparse probes nor coarser atlas fallback had valid radiance at this point (e.g. first-frame
+    // budget warmup or 1-pixel grazing foliage miss inside C0..C3), fall back cleanly to Sky SH diffuse
+    // while keeping `out.cov = total_cov` (zero pitch-black holes AND zero 5-cone VCT warp divergence!).
+    if (sh_blend.sh3.w <= 0.001) {
+        out.diff_rad = sky_diff_fallback;
+        out.sky_t = 1.0;
+        out.cov = total_cov;
+        return out;
+    }
+
+    let eval_res = eval_geomerics_l1(sh_blend, bent_n);
+    out.sh = sh_blend;
+    out.diff_rad = eval_res.rgb;
+    out.sky_t = eval_res.w;
+    out.cov = total_cov;
+    return out;
+}
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
@@ -222,23 +407,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let direct_s = textureLoad(direct_hdr, lpx, 0);
     let debug_mode = style.counts_debug.z;
 
-    let is_gi_diag_view = debug_mode >= 50u && debug_mode <= 55u;
     let is_indirect_subview = (debug_mode == 9u || debug_mode == 10u
         || debug_mode == 23u
         || debug_mode == 24u
         || debug_mode == 25u
         || debug_mode == 27u
-        || debug_mode == 42u
-        || is_gi_diag_view);
+        || debug_mode == 42u);
     if (alb_a.a < 0.08) {
         if (is_indirect_subview) {
             return vec4<f32>(0.0, 0.0, 0.0, 0.0);
         }
         return vec4<f32>(direct_s.rgb, 0.0);
-    }
-    if (is_gi_diag_view) {
-        let diag_col = textureLoad(wrc_diffuse_tex, lpx, 0).rgb;
-        return vec4<f32>(max(diag_col, vec3<f32>(0.0)), alb_a.a);
     }
 
     let show_mask = light_u.debug_flags.x;
@@ -389,22 +568,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var wrc_only_col = vec3<f32>(0.0);
     var ssr_only_col = vec3<f32>(0.0);
 
-    // ─── Diffuse GI Gather (Phase 2 Reconstructed & À-Trous Filtered World RC; fallback: Sky L2 SH) ─
+    // ─── Diffuse GI Gather (Tier 1+2: 4-Level Sparse Rolling Clipmap World RC; fallback: Sky L2 SH) ─
+    var wrc_sample = WorldRcSample(
+        GeomericsL1(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0)),
+        vec3<f32>(0.0),
+        1.0,
+        0.0
+    );
     var wrc_valid = false;
     var wrc_cov = 0.0;
-    var wrc_sky_t = 1.0;
-    let use_world_rc = show_world_rc
-        && (gi_tier >= 2u || (gi_tier == 1u && show_vct))
-        && (wrc_u.screen_meta.w & 1u) != 0u
-        && wrc_u.clip_bounds[0].w > 1e-4;
+    let use_world_rc = show_world_rc && (gi_tier >= 2u || (gi_tier == 1u && show_vct));
     if (use_world_rc) {
-        wrc_cov = wrc_clipmap_total_coverage(world_pos, wrc_u.clip_bounds);
+        wrc_sample = gather_world_rc_gi(world_pos, n, bent_n, v, sky_diff);
+        wrc_cov = wrc_sample.cov;
         if (wrc_cov > 1e-4) {
-            let wrc_px = textureLoad(wrc_diffuse_tex, lpx, 0);
             wrc_valid = true;
-            wrc_only_col = max(wrc_px.rgb, vec3<f32>(0.0));
-            wrc_sky_t = clamp(wrc_px.a, 0.0, 1.0);
-            indirect_diff = mix(sky_diff, wrc_only_col, wrc_cov);
+            wrc_only_col = wrc_sample.diff_rad;
+            indirect_diff = mix(sky_diff, wrc_sample.diff_rad, wrc_cov);
         }
     }
 
@@ -413,7 +593,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ssr_max_rough = clamp(light_u.rc_gi_params.x, 0.05, 0.75);
     let rt_glossy_on = (light_u.gi_flags.w & 2u) != 0u && show_ssr;
     let rt_glossy_max_rough = clamp(f32((light_u.gi_flags.w >> 8u) & 0xFFu) / 255.0, 0.05, 0.75);
-    let wrc_sky_occ = select(0.0, (1.0 - wrc_sky_t) * wrc_cov, wrc_valid);
+    let wrc_sky_occ = select(0.0, (1.0 - wrc_sample.sky_t) * wrc_cov, wrc_valid);
 
     var rt_glossy_rad = vec3<f32>(0.0);
     var rt_glossy_blend = 0.0;
@@ -463,10 +643,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         indirect_spec = mix(rt_glossy_rad, ssr_hit_rad, ssr_blend);
     } else {
         var base_spec = sky_spec * (1.0 - wrc_sky_occ);
-        if (wrc_valid) {
-            // Use thin-wall-isolated, À-Trous reconstructed World RC irradiance (`wrc_only_col`)
-            // rather than coarse 16^3 `wrc_clipmap_sh` so rough specular never bleeds across thin walls!
-            let wrc_spec = wrc_only_col;
+        if (wrc_valid && wrc_sample.sh.sh3.w > 0.001) {
+            let wrc_spec = eval_geomerics_l1(wrc_sample.sh, r_vec).rgb;
             let rough_rc_w = smoothstep(0.32, 0.65, eff_rough) * wrc_cov;
             let occ_fill = wrc_spec * (wrc_sky_occ * 0.65);
             base_spec = mix(base_spec + occ_fill, wrc_spec, rough_rc_w);
