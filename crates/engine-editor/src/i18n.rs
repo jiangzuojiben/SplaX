@@ -1688,10 +1688,10 @@ mod tests {
     fn editor_i18n_defaults_to_zh_and_switches_live_across_core_tables() {
         let prev = current_language();
 
-        // Verify all 49 DebugViews (iterated via DebugView::ALL — discriminant 26 is reserved)
+        // Verify all 56 DebugViews (iterated via DebugView::ALL — discriminant 26 is reserved)
         set_language(UiLanguage::ZhCn);
         assert!(is_zh());
-        assert_eq!(DebugView::ALL.len(), 49);
+        assert_eq!(DebugView::ALL.len(), 56);
         for dv in DebugView::ALL {
             assert!(
                 !debug_view_label(dv).is_empty() && !debug_view_short_label(dv).is_empty(),

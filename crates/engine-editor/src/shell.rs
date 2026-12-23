@@ -4459,7 +4459,7 @@ transform: Transform {
                     t("toolbar.play") /* Play */,
                     false,
                 )
-                .on_hover_text(t("shell.runtime.play_tip") /* Enter Play Mode in RunTime window (F5) */)
+                .on_hover_text(t("shell.runtime.play_tip") /* Enter Play Mode in Game window (F5) */)
                 .clicked()
                 {
                     self.out.commands.push((
@@ -4554,7 +4554,7 @@ transform: Transform {
                 &mut self.runtime_view.maximize_on_play,
                 t("shell.runtime.max_on_play") /* Max on Play */,
             )
-            .on_hover_text(t("shell.runtime.max_on_play_tip") /* Temporarily maximize RunTime tab while playing and restore layout on Stop */);
+            .on_hover_text(t("shell.runtime.max_on_play_tip") /* Temporarily maximize Game tab while playing and restore layout on Stop */);
 
             if ui
                 .selectable_label(
@@ -4581,7 +4581,7 @@ transform: Transform {
                 &mut self.runtime_view.show_stats,
                 t("shell.runtime.stats") /* Stats */,
             )
-            .on_hover_text(t("shell.runtime.stats_tip") /* Show compact RunTime FPS & resolution overlay */);
+            .on_hover_text(t("shell.runtime.stats_tip") /* Show compact Game FPS & resolution overlay */);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let badge_color = if has_play_cam {

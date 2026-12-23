@@ -1624,7 +1624,7 @@ pub fn draw_shortcuts_modal(ctx: &egui::Context, open: &mut bool) {
                 .spacing([18.0, 6.0])
                 .show(ui, |ui| {
                     for (key, desc) in [
-                        ("F5", t("shortcuts.f5_play_stop_runtime") /* Play / Stop in RunTime Window */),
+                        ("F5", t("shortcuts.f5_play_stop_runtime") /* Play / Stop in Game Window */),
                         ("Ctrl + Space", t("shortcuts.toggle_ue5_content_drawer") /* Toggle UE5 Content Drawer */),
                         ("Ctrl + P", t("shortcuts.open_command_palette") /* Open Command Palette */),
                         ("Ctrl + S", t("shortcuts.quick_save_scene") /* Quick Save Scene */),

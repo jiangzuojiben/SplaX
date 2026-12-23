@@ -93,8 +93,8 @@ impl EditorTab {
     /// Clean, emoji-free UE5 tab title (icons are drawn as crisp vectors in the tab bar / window menu).
     pub fn title(self) -> &'static str {
         match self {
-            EditorTab::Viewport => t("layout.tab.viewport") /* Viewport */,
-            EditorTab::Runtime => t("layout.tab.runtime") /* RunTime */,
+            EditorTab::Viewport => t("layout.tab.viewport") /* Scene */,
+            EditorTab::Runtime => t("layout.tab.runtime") /* Game */,
             EditorTab::AssetViewer => t("layout.tab.asset_viewer") /* Asset Viewer */,
             EditorTab::Hierarchy => t("layout.tab.outliner") /* Outliner */,
             EditorTab::SceneList => t("layout.tab.scene_list") /* Scene List */,
