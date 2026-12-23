@@ -110,6 +110,9 @@ pub struct WorldFrameSnapshot {
     pub dyn_changed: bool,
     pub has_anim_shadows: bool,
     pub bvh_rebuilt: bool,
+    pub static_topology_changed: bool,
+    pub shadow_casters_changed: bool,
+    pub gi_dynamic_casters_changed: bool,
     /// Whether `DynamicVolumePool` has valid simulation output available for shading this frame.
     pub sim_output_available: bool,
     /// Ping slot holding the latest stepped `DynamicVolumePool` scalar volume.
@@ -134,6 +137,9 @@ impl Default for WorldFrameSnapshot {
             dyn_changed: false,
             has_anim_shadows: false,
             bvh_rebuilt: false,
+            static_topology_changed: false,
+            shadow_casters_changed: false,
+            gi_dynamic_casters_changed: false,
             sim_output_available: false,
             sim_read_ping: false,
             wrc_published: false,

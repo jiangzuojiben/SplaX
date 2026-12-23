@@ -224,28 +224,42 @@ fn cs_rt_dir_shadow_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let hist = acc_hist / acc_hw;
-    let is_stationary_static = (!shadows_dynamic) && (speed < 0.05);
-    let max_len = select(select(24.0, 12.0, shadows_dynamic), 64.0, is_stationary_static);
+    let min_alpha = clamp(rt_u.denoise_params.y, 0.01, 0.35);
+    // Global sun rotation passes `temporal_blend_min = 0.08`; local dynamic casters under a stationary
+    // sun pass `0.015` and only activate short dynamic history on pixels with motion or local shadow divergence,
+    // keeping distant stationary sunlit penumbrae locked at 64-frame history with zero shimmer.
+    let global_sun_dynamic = shadows_dynamic && (min_alpha >= 0.05);
+    let mean_delta = abs(mean_v - hist.r);
+    let hit_changed = (hist.a > 0.01 || cur_hit > 0.01)
+        && abs(cur_hit - hist.a) > max(0.35, 0.25 * max(cur_hit, hist.a))
+        && (mean_v < 0.95 || hist.r < 0.95);
+    let local_shadow_dynamic = global_sun_dynamic || (shadows_dynamic && (
+        speed >= 0.05
+        || mean_delta > max(0.14, 1.35 * spatial_std)
+        || hit_changed
+    ));
+    let is_stationary_static = (!local_shadow_dynamic) && (speed < 0.05);
+    let max_len = select(select(24.0, 12.0, local_shadow_dynamic), 64.0, is_stationary_static);
     let prev_len = clamp(hist.b, 0.0, max_len);
     let new_len = min(prev_len + cur_spp, max_len);
 
     // On stationary pixels with static shadow casters and stationary sun, geometry passed disocclusion validation
     // and true visibility is invariant across frames: avoid collapsing converged history onto 1-spp streaks!
-    // When moving camera or when dynamic casters / sun angle changed, apply sample-count-aware 5x5 variance clamping.
+    // When moving camera or when dynamic casters / sun angle changed locally, apply sample-count-aware 5x5 variance clamping.
     var clamped_hist_v = hist.r;
     if (!is_stationary_static) {
         let mc_std_floor = max(0.06, 0.35 / sqrt(max(w_sum, 1.0)));
-        let hist_std_term = select(sqrt(max(hist.g, 0.0)) * 0.5, 0.0, shadows_dynamic);
+        let hist_std_term = select(sqrt(max(hist.g, 0.0)) * 0.5, 0.0, local_shadow_dynamic);
         let eff_std = max(spatial_std, max(hist_std_term, mc_std_floor));
         let cam_gamma = mix(2.2, 1.15, clamp(speed * 0.25, 0.0, 1.0));
-        let clamp_gamma = select(cam_gamma, min(cam_gamma, 1.45), shadows_dynamic);
+        let clamp_gamma = select(cam_gamma, min(cam_gamma, 1.45), local_shadow_dynamic);
         let v_lo = clamp(mean_v - clamp_gamma * eff_std, 0.0, 1.0);
         let v_hi = clamp(mean_v + clamp_gamma * eff_std, 0.0, 1.0);
         clamped_hist_v = clamp(hist.r, v_lo, v_hi);
     }
 
-    let min_alpha = clamp(rt_u.denoise_params.y, 0.01, 0.35);
-    let eff_min_alpha = select(min_alpha, min(min_alpha * sqrt(cur_spp), 0.35), shadows_dynamic);
+    let dyn_min_alpha = max(min_alpha, 0.08);
+    let eff_min_alpha = select(min_alpha, min(dyn_min_alpha * sqrt(cur_spp), 0.35), local_shadow_dynamic);
     let alpha = clamp(max(cur_spp / new_len, eff_min_alpha), 0.01, 0.75);
     let out_v = mix(clamped_hist_v, cur_vis, alpha);
     let out_hit = mix(hist.a, cur_hit, alpha);

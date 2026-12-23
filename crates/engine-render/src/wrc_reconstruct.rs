@@ -72,6 +72,19 @@ fn tex_3d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn tex_2d_uint_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Uint,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
 fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -137,7 +150,7 @@ impl WrcReconstructPipelines {
             PhysicalId::next(),
         ];
 
-        // Pass 2A: cs_wrc_reconstruct (5/8 SB, 4/16 Sampled Tex, 4/4 Storage Tex)
+        // Pass 2A: cs_wrc_reconstruct (6/8 SB, 5/16 Sampled Tex, 4/4 Storage Tex)
         let reconstruct_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("wrc_reconstruct_bgl"),
             entries: &[
@@ -160,6 +173,8 @@ impl WrcReconstructPipelines {
                 storage_ro_entry(22),
                 storage_ro_entry(23),
                 storage_ro_entry(24),
+                tex_2d_uint_entry(25),
+                storage_ro_entry(26),
             ],
         });
         let reconstruct_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -304,6 +319,8 @@ pub fn make_wrc_reconstruct_bg(
     sc_indirection: &wgpu::Buffer,
     sc_patch_geom: &wgpu::Buffer,
     sc_patch_irrad: &wgpu::Buffer,
+    gbuf_instance: &wgpu::TextureView,
+    instances_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("wrc_reconstruct_bg"),
@@ -328,6 +345,8 @@ pub fn make_wrc_reconstruct_bg(
             wgpu::BindGroupEntry { binding: 22, resource: sc_indirection.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 23, resource: sc_patch_geom.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 24, resource: sc_patch_irrad.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(gbuf_instance) },
+            wgpu::BindGroupEntry { binding: 26, resource: instances_buf.as_entire_binding() },
         ],
     })
 }

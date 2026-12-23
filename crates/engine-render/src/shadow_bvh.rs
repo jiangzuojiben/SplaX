@@ -126,6 +126,21 @@ pub struct TlasLeafStats {
     pub max_overlap: usize,
 }
 
+/// Structured result from `ShadowBvhSystem::prepare_bvh` separating GPU micro-BVH rebuilds,
+/// full static topology rebuilds, shadow-caster changes (`!NO_SHADOW`), and GI dynamic-caster
+/// changes (`!NO_GI`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BvhPrepareResult {
+    /// True if GPU `cs_subcluster_build` must be dispatched this frame.
+    pub need_subcluster_build: bool,
+    /// True if a full TLAS / static geometry topology rebuild occurred (pool gen, static ver, or topology change).
+    pub static_topology_changed: bool,
+    /// True if at least one dynamic cluster WITHOUT `INSTANCE_FLAG_NO_SHADOW` was updated (or full rebuild ran).
+    pub shadow_casters_changed: bool,
+    /// True if at least one dynamic cluster WITHOUT `INSTANCE_FLAG_NO_GI` was updated (or full rebuild ran).
+    pub gi_dynamic_casters_changed: bool,
+}
+
 #[inline]
 fn instance_excluded_from_bvh(inst_flags: u32) -> bool {
     if (inst_flags & INSTANCE_FLAG_ACTIVE) == 0 {
@@ -893,6 +908,7 @@ pub struct ShadowBvhSystem {
     tlas_parents: Vec<u32>,
     cluster_to_leaf: Vec<u32>,
     last_static_topo_sig: u64,
+    last_raw_dynamic_ver: u64,
 
     pub sub_buckets_pid: PhysicalId,
     pub sub_perm_pid: PhysicalId,
@@ -1117,6 +1133,7 @@ impl ShadowBvhSystem {
             tlas_parents: Vec::new(),
             cluster_to_leaf: Vec::new(),
             last_static_topo_sig: 0,
+            last_raw_dynamic_ver: 0,
             sub_buckets_pid: PhysicalId::next(),
             sub_perm_pid: PhysicalId::next(),
             sub_surfel_cards_pid: PhysicalId::next(),
@@ -1163,8 +1180,8 @@ impl ShadowBvhSystem {
         self.last_subcluster_sig = 0; // force rebuild into new buffers
     }
 
-    /// Update TLAS BVH on CPU when scene clusters/transforms/scale changed, and return whether
-    /// `cs_subcluster_build` must be dispatched on GPU this frame.
+    /// Update TLAS BVH on CPU when scene clusters/transforms/scale changed, and return structured
+    /// rebuild/shadow/GI classification for `cs_subcluster_build`, shadow denoising, and GI invalidation.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_bvh(
         &mut self,
@@ -1175,13 +1192,16 @@ impl ShadowBvhSystem {
         pool_gen: u64,
         static_ver: u64,
         dynamic_ver: u64,
+        raw_dynamic_ver: u64,
+        instance_dynamic_vers: &[u64],
+        dirty_dynamic_all_ver: u64,
         splat_scale: f32,
         alpha_cutoff: f32,
         footprint_override: u32,
         total_splats: u32,
         anim_enabled: bool,
         sim_time: f32,
-    ) -> bool {
+    ) -> BvhPrepareResult {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
@@ -1224,21 +1244,31 @@ impl ShadowBvhSystem {
         // P2: Fast O(D log N) incremental dynamic refit when static topology is unchanged & only dynamic clusters moved!
         let mut used_incremental_refit = false;
         let mut no_bvh_dirty_changes = false;
+        let mut static_topology_changed = false;
+        let mut shadow_casters_changed = false;
+        let mut gi_dynamic_casters_changed = false;
         let mut dirty_list: Vec<u32> = Vec::new();
         if tlas_sig != self.last_tlas_sig {
             if static_topo_sig == self.last_static_topo_sig
                 && !self.tlas_nodes.is_empty()
                 && self.cluster_to_leaf.len() == clusters.len()
             {
+                let prev_raw_dyn = self.last_raw_dynamic_ver;
+                let use_per_inst_filter = !anim_enabled
+                    && !instance_dynamic_vers.is_empty()
+                    && dirty_dynamic_all_ver <= prev_raw_dyn
+                    && raw_dynamic_ver > prev_raw_dyn;
                 let mut dynamic_topo_changed = false;
                 for (cid, c) in clusters.iter().enumerate() {
                     if (c.flags() & CLUSTER_FLAG_DYNAMIC) != 0
                         && (c.flags() & CLUSTER_FLAG_SUBDIVIDED) == 0
                         && c.count() > 0
                     {
-                        let excluded = instances
+                        let inst_flags = instances
                             .get(c.instance_idx as usize)
-                            .is_none_or(|i| instance_excluded_from_bvh(i.entity_id_flags[2]));
+                            .map(|i| i.entity_id_flags[2])
+                            .unwrap_or(0);
+                        let excluded = instance_excluded_from_bvh(inst_flags);
                         let has_leaf = self.cluster_to_leaf[cid] != u32::MAX;
                         if excluded {
                             if has_leaf {
@@ -1251,11 +1281,27 @@ impl ShadowBvhSystem {
                             dynamic_topo_changed = true;
                             break;
                         }
+                        let inst_dirty = !use_per_inst_filter
+                            || instance_dynamic_vers
+                                .get(c.instance_idx as usize)
+                                .copied()
+                                .unwrap_or(0)
+                                > prev_raw_dyn;
+                        if !inst_dirty {
+                            continue;
+                        }
+                        if (inst_flags & INSTANCE_FLAG_NO_SHADOW) == 0 {
+                            shadow_casters_changed = true;
+                        }
+                        if (inst_flags & INSTANCE_FLAG_NO_GI) == 0 {
+                            gi_dynamic_casters_changed = true;
+                        }
                         dirty_list.push(cid as u32);
                     }
                 }
                 if !dynamic_topo_changed && dirty_list.is_empty() {
-                    // Only BVH-excluded dynamic clusters (e.g. volumetric smoke or NO_SHADOW|NO_GI backdrop) moved.
+                    // Only BVH-excluded dynamic clusters (e.g. volumetric smoke or NO_SHADOW|NO_GI backdrop)
+                    // or already-clean dynamic instances existed.
                     used_incremental_refit = true;
                     no_bvh_dirty_changes = true;
                 } else if !dynamic_topo_changed
@@ -1296,15 +1342,22 @@ impl ShadowBvhSystem {
                 self.tlas_nodes = nodes;
                 self.tlas_parents = parents;
                 self.cluster_to_leaf = c2l;
+                static_topology_changed = true;
                 self.last_static_topo_sig = static_topo_sig;
             }
             self.last_tlas_sig = tlas_sig;
+            self.last_raw_dynamic_ver = raw_dynamic_ver;
         }
 
         let sub_sig = tlas_sig;
         if no_bvh_dirty_changes && self.last_subcluster_sig != 0 {
             self.last_subcluster_sig = sub_sig;
-            return false;
+            return BvhPrepareResult {
+                need_subcluster_build: false,
+                static_topology_changed,
+                shadow_casters_changed,
+                gi_dynamic_casters_changed,
+            };
         }
         let need_subcluster_build = cluster_count > 0 && sub_sig != self.last_subcluster_sig;
         if need_subcluster_build {
@@ -1354,7 +1407,12 @@ impl ShadowBvhSystem {
                 if needed_dirty == 0 {
                     self.subcluster_dispatch_count = 0;
                     self.last_subcluster_sig = sub_sig;
-                    return false;
+                    return BvhPrepareResult {
+                        need_subcluster_build: false,
+                        static_topology_changed,
+                        shadow_casters_changed,
+                        gi_dynamic_casters_changed,
+                    };
                 }
                 if needed_dirty > self.dirty_clusters_cap {
                     let cap = needed_dirty.next_power_of_two().max(64);
@@ -1395,7 +1453,12 @@ impl ShadowBvhSystem {
             self.last_subcluster_sig = sub_sig;
         }
 
-        need_subcluster_build
+        BvhPrepareResult {
+            need_subcluster_build,
+            static_topology_changed,
+            shadow_casters_changed,
+            gi_dynamic_casters_changed,
+        }
     }
 
     /// Prepare `RtShadowUniform` for the current viewport and advance that viewport's ping-pong / temporal state.
@@ -1492,7 +1555,10 @@ impl ShadowBvhSystem {
         let eff_normal_bias = shadow_normal_bias.clamp(0.0, 10.0);
         let eff_depth_bias = shadow_bias.clamp(0.0, 5.0);
         let eff_alpha_cutoff = shadow_alpha_cutoff.clamp(0.02, 0.99);
-        let temporal_blend_min = if eff_shadows_dynamic { 0.08 } else { 0.015 };
+        // Keep global `temporal_blend_min = 0.08` only when the sun itself rotated (global shadow shift).
+        // For local dynamic casters under a stationary sun, pass `0.015` and let `rt_shadow_denoise.wgsl`
+        // promote only pixels with motion or local visibility/hit divergence to fast dynamic history (0.08 / 12f).
+        let temporal_blend_min = if sun_moved && hist_valid { 0.08 } else { 0.015 };
 
         let base_u = RtShadowUniform {
             sun_dir_tan: [sun_n.x, sun_n.y, sun_n.z, eff_tan_half],
@@ -1796,7 +1862,7 @@ mod tests {
             .collect();
 
         // Initial full build
-        let need0 = sys.prepare_bvh(
+        let res0 = sys.prepare_bvh(
             &gpu.device,
             &gpu.queue,
             &clusters,
@@ -1804,6 +1870,9 @@ mod tests {
             1,
             1,
             1,
+            1,
+            &[],
+            0,
             1.0,
             0.25,
             0,
@@ -1811,7 +1880,8 @@ mod tests {
             false,
             0.0,
         );
-        assert!(need0);
+        assert!(res0.need_subcluster_build);
+        assert!(res0.static_topology_changed);
         assert_eq!(sys.subcluster_dispatch_count, 8, "initial build dispatches all 8 clusters");
         assert_eq!(sys.tlas_leaf_stats().leaf_count, 7, "volumetric cluster must be excluded from TLAS");
 
@@ -1819,7 +1889,7 @@ mod tests {
         // must take O(D log N) incremental refit (dispatching ONLY the 1 BVH-resident dynamic cluster)!
         instances[6].model = Mat4::from_translation(Vec3::new(0.0, 2.5, 0.0)).to_cols_array_2d();
         instances[7].model = Mat4::from_translation(Vec3::new(5.0, 4.0, 0.0)).to_cols_array_2d();
-        let need1 = sys.prepare_bvh(
+        let res1 = sys.prepare_bvh(
             &gpu.device,
             &gpu.queue,
             &clusters,
@@ -1827,6 +1897,9 @@ mod tests {
             1,
             1,
             2,
+            2,
+            &[],
+            0,
             1.0,
             0.25,
             0,
@@ -1834,7 +1907,10 @@ mod tests {
             false,
             0.0,
         );
-        assert!(need1);
+        assert!(res1.need_subcluster_build);
+        assert!(!res1.static_topology_changed, "incremental dynamic refit must NOT flag static topology rebuild");
+        assert!(!res1.shadow_casters_changed, "NO_SHADOW dynamic cluster must NOT flag shadow_casters_changed");
+        assert!(res1.gi_dynamic_casters_changed, "GI-contributing dynamic cluster must flag gi_dynamic_casters_changed");
         assert_eq!(
             sys.subcluster_dispatch_count, 1,
             "excluded dynamic volumetric cluster must NOT abort incremental dirty-list refit"
@@ -1842,6 +1918,101 @@ mod tests {
         let leaf6 = sys.tlas_nodes[sys.cluster_to_leaf[6] as usize];
         assert!((leaf6.aabb_min[1] - 2.5).abs() < 1e-4, "NO_SHADOW dynamic leaf must refit bounds");
         assert_ne!((leaf6.meta >> 8) & BVH_LEAF_FLAG_NO_SHADOW, 0);
+    }
+
+    #[test]
+    fn prepare_bvh_separates_no_gi_character_from_gi_dynamic_casters_per_instance() {
+        let Ok(gpu) = engine_gpu::context::GpuContext::new_headless() else {
+            return;
+        };
+        let subcluster_wgsl = format!(
+            "{}\n{}\n{}\n{}",
+            include_str!("../shaders/common/pbr_brdf.wgsl"),
+            include_str!("../shaders/common/splat_anim.wgsl"),
+            include_str!("../shaders/common/ray_gaussian.wgsl"),
+            include_str!("../shaders/shadow_bvh_build.wgsl"),
+        );
+        let trace_wgsl = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            include_str!("../shaders/common/pbr_brdf.wgsl"),
+            include_str!("../shaders/common/splat_anim.wgsl"),
+            include_str!("../shaders/common/hiz_trace.wgsl"),
+            include_str!("../shaders/common/ray_gaussian.wgsl"),
+            include_str!("../shaders/rt_shadow_trace.wgsl"),
+        );
+        let denoise_wgsl = format!(
+            "{}\n{}",
+            include_str!("../shaders/common/pbr_brdf.wgsl"),
+            include_str!("../shaders/rt_shadow_denoise.wgsl"),
+        );
+        let mut sys = ShadowBvhSystem::new(&gpu.device, &subcluster_wgsl, &trace_wgsl, &denoise_wgsl);
+        // 0..5: static architecture
+        // 6: skinned character (NO_GI, casts shadows)
+        // 7: moving dynamic door (casts GI + shadows)
+        let mut instances: Vec<GpuInstance> = (0..6u32)
+            .map(|i| GpuInstance {
+                model: Mat4::IDENTITY.to_cols_array_2d(),
+                entity_id_flags: [i + 1, 0, INSTANCE_FLAG_ACTIVE, 0],
+                tint_material: [1.0; 4],
+            })
+            .collect();
+        instances.push(GpuInstance {
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            entity_id_flags: [7, 0, INSTANCE_FLAG_ACTIVE | INSTANCE_FLAG_NO_GI, 0],
+            tint_material: [1.0; 4],
+        });
+        instances.push(GpuInstance {
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            entity_id_flags: [8, 0, INSTANCE_FLAG_ACTIVE, 0],
+            tint_material: [1.0; 4],
+        });
+        let clusters: Vec<SplatClusterGpu> = (0..8u32)
+            .map(|i| {
+                let flags = if i >= 6 { CLUSTER_FLAG_DYNAMIC } else { 0 };
+                SplatClusterGpu {
+                    aabb_min: [i as f32 * 3.0, 0.0, 0.0],
+                    max_scale: 0.1,
+                    aabb_max: [i as f32 * 3.0 + 1.0, 1.0, 1.0],
+                    instance_idx: i,
+                    first_splat: i * 32,
+                    count_opacity_flags: SplatClusterGpu::pack_meta(32, 255, flags),
+                    lod_error_packed: engine_gpu::splat_pool::LOD_ERROR_PACKED_LEAF_ROOT,
+                    lod_budget: 32.0,
+                    parent_sphere: [i as f32 * 3.0 + 0.5, 0.5, 0.5, 0.9],
+                }
+            })
+            .collect();
+
+        let mut inst_vers = vec![0u64; 8];
+        let r0 = sys.prepare_bvh(
+            &gpu.device, &gpu.queue, &clusters, &instances, 1, 1, 1, 1, &inst_vers, 0,
+            1.0, 0.25, 0, 256, false, 0.0,
+        );
+        assert!(r0.static_topology_changed);
+
+        // Only the NO_GI skinned character (idx 6) breathes -> shadow caster changed, GI dynamic caster did NOT!
+        inst_vers[6] = 2;
+        let r1 = sys.prepare_bvh(
+            &gpu.device, &gpu.queue, &clusters, &instances, 1, 1, 2, 2, &inst_vers, 0,
+            1.0, 0.25, 0, 256, false, 0.0,
+        );
+        assert!(r1.need_subcluster_build);
+        assert!(!r1.static_topology_changed);
+        assert!(r1.shadow_casters_changed, "character casts direct shadows");
+        assert!(!r1.gi_dynamic_casters_changed, "NO_GI character breathing must NOT wake GI");
+        assert_eq!(sys.subcluster_dispatch_count, 1, "only dirty character cluster should refit");
+
+        // Now the moving door (idx 7) moves -> GI dynamic caster changed, still NOT static_topology_changed!
+        inst_vers[7] = 3;
+        let r2 = sys.prepare_bvh(
+            &gpu.device, &gpu.queue, &clusters, &instances, 1, 1, 3, 3, &inst_vers, 0,
+            1.0, 0.25, 0, 256, false, 0.0,
+        );
+        assert!(r2.need_subcluster_build);
+        assert!(!r2.static_topology_changed);
+        assert!(r2.shadow_casters_changed);
+        assert!(r2.gi_dynamic_casters_changed);
+        assert_eq!(sys.subcluster_dispatch_count, 1, "only dirty door cluster should refit");
     }
 
     #[test]

@@ -2501,23 +2501,46 @@ fn has_sky_backdrop_tag(world: &GameWorld, id: EntityId) -> bool {
 }
 
 /// Resolve `(exclude_from_gi, exclude_from_shadows)` for an entity from explicit
-/// `SplatAssetRefComp` overrides or sky/celestial semantic tag defaults.
+/// `SplatAssetRefComp` overrides or automatic defaults:
+/// - Sky/celestial backdrops default to `(true, true)`.
+/// - Non-emissive GPU-skinned characters (`SkeletonComp { skinned: true }`) default to
+///   `(true, false)` (GI ReceiverOnly: receive full GI & cast crisp direct shadows without
+///   polluting world-space GI ray traces or triggering dynamic GI invalidation).
+/// - Emissive skinned entities or explicit `exclude_from_gi: Some(false)` remain GI casters.
 pub fn resolve_entity_gi_shadow_exclusions(world: &GameWorld, id: EntityId) -> (bool, bool) {
     let sky_backdrop = has_sky_backdrop_tag(world, id);
     let Some(e) = world.hecs_entity(id) else {
         return (sky_backdrop, sky_backdrop);
     };
+    let is_skinned = world
+        .ecs
+        .get::<&SkeletonComp>(e)
+        .ok()
+        .is_some_and(|s| s.skinned);
+    let is_emissive = world
+        .ecs
+        .get::<&PixelMaterialComp>(e)
+        .ok()
+        .is_some_and(|m| {
+            m.emissive_intensity > 0.0
+                && (m.emissive_color[0]
+                    .max(m.emissive_color[1])
+                    .max(m.emissive_color[2])
+                    * m.emissive_intensity)
+                    > 0.02
+        });
+    let auto_exclude_gi = sky_backdrop || (is_skinned && !is_emissive);
     world
         .ecs
         .get::<&SplatAssetRefComp>(e)
         .ok()
         .map(|a| {
             (
-                a.exclude_from_gi.unwrap_or(sky_backdrop),
+                a.exclude_from_gi.unwrap_or(auto_exclude_gi),
                 a.exclude_from_shadows.unwrap_or(sky_backdrop),
             )
         })
-        .unwrap_or((sky_backdrop, sky_backdrop))
+        .unwrap_or((auto_exclude_gi, sky_backdrop))
 }
 
 /// Recompute conservative world-space AABB across active GPU instances in O(instances).
@@ -2758,13 +2781,19 @@ pub fn build_entity_gpu_instance_with_mat(
         .map(|c| c.enabled && c.preserve_crisp_normals && !c.normal_map_uri.trim().is_empty())
         .unwrap_or(false);
     let (exclude_from_gi, exclude_from_shadows) = resolve_entity_gi_shadow_exclusions(world, id);
+    let is_skinned = world
+        .ecs
+        .get::<&SkeletonComp>(e)
+        .ok()
+        .is_some_and(|s| s.skinned);
     let mut inst = GpuInstance::from_transform(id.0, global, active)
         .with_material_id(material_id, per_splat_mat)
         .with_volumetric_media(is_vol_mat)
         .with_alpha_override(alpha_override)
         .with_crisp_normals(has_crisp_normals)
         .with_no_gi(exclude_from_gi)
-        .with_no_shadow(exclude_from_shadows);
+        .with_no_shadow(exclude_from_shadows)
+        .with_dynamic_surface(is_skinned);
     let is_external = world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
     let own_active_paint = world
         .ecs
@@ -4971,5 +5000,88 @@ mod tests {
         );
         assert!(fb_min.is_finite() && fb_max.is_finite());
         assert!(fb_max.x > fb_min.x);
+    }
+
+    #[test]
+    fn skinned_entity_defaults_to_receiver_only_while_emissive_or_override_remains_gi_caster() {
+        use engine_anim::{BoneDef, SkeletonComp, SkeletonRig};
+
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+        let rig = SkeletonRig {
+            bones: vec![BoneDef {
+                name: "Root".into(),
+                rest_pos: [0.0, 0.0, 0.0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let skinned_comp = SkeletonComp {
+            rig,
+            skinned: true,
+            ..Default::default()
+        };
+
+        let static_wall = world.spawn_blueprint(EntityBlueprint {
+            name: "StaticWall".into(),
+            ..Default::default()
+        });
+        let char_auto = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "StoatAuto".into(),
+                ..Default::default()
+            }
+            .with_comp("skeleton", &skinned_comp)
+            .with_comp("splat_asset", &SplatAssetRefComp::default()),
+        );
+        let char_emissive = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "GlowingStoat".into(),
+                ..Default::default()
+            }
+            .with_comp("skeleton", &skinned_comp)
+            .with_comp(
+                "material",
+                &PixelMaterialComp {
+                    emissive_color: [1.0, 0.8, 0.4],
+                    emissive_intensity: 2.0,
+                    ..Default::default()
+                },
+            ),
+        );
+        let char_force_caster = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "BossForceGi".into(),
+                ..Default::default()
+            }
+            .with_comp("skeleton", &skinned_comp)
+            .with_comp(
+                "splat_asset",
+                &SplatAssetRefComp {
+                    exclude_from_gi: Some(false),
+                    ..Default::default()
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        let wall_inst = build_entity_gpu_instance_with_mat(&world, static_wall, 0, false).unwrap();
+        let auto_inst = build_entity_gpu_instance_with_mat(&world, char_auto, 0, false).unwrap();
+        let em_inst = build_entity_gpu_instance_with_mat(&world, char_emissive, 0, false).unwrap();
+        let force_inst = build_entity_gpu_instance_with_mat(&world, char_force_caster, 0, false).unwrap();
+
+        assert!(!wall_inst.is_no_gi());
+        assert!(!wall_inst.is_no_shadow());
+        assert!(!wall_inst.is_dynamic_surface());
+
+        assert!(auto_inst.is_no_gi(), "non-emissive skinned character must default to GI ReceiverOnly");
+        assert!(!auto_inst.is_no_shadow(), "skinned character must still cast direct shadows");
+        assert!(auto_inst.is_dynamic_surface(), "skinned character must carry DYNAMIC_SURFACE");
+
+        assert!(!em_inst.is_no_gi(), "emissive skinned character must remain a GI caster");
+        assert!(em_inst.is_dynamic_surface());
+
+        assert!(!force_inst.is_no_gi(), "explicit exclude_from_gi=Some(false) must override skinned default");
+        assert!(force_inst.is_dynamic_surface());
     }
 }

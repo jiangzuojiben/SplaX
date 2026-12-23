@@ -224,6 +224,7 @@ pub struct GpuSplatSkinner {
     live_matches_cur_bones: bool,
     had_motion_last_render: bool,
     bones_dirty: bool,
+    dirty_splat_offsets: Vec<u32>,
     dispatch_count: u64,
 }
 
@@ -348,6 +349,7 @@ impl GpuSplatSkinner {
             live_matches_cur_bones: false,
             had_motion_last_render: false,
             bones_dirty: false,
+            dirty_splat_offsets: Vec::new(),
             dispatch_count: 0,
         }
     }
@@ -391,6 +393,7 @@ impl GpuSplatSkinner {
         self.live_matches_cur_bones = false;
         self.had_motion_last_render = false;
         self.bones_dirty = false;
+        self.dirty_splat_offsets.clear();
     }
 
     /// Upload all skinned entity slices, per-splat weights (with global bone indices already offset),
@@ -418,6 +421,9 @@ impl GpuSplatSkinner {
         self.live_matches_cur_bones = false;
         self.had_motion_last_render = false;
         self.bones_dirty = true;
+        self.dirty_splat_offsets.clear();
+        self.dirty_splat_offsets
+            .extend(self.slices.iter().map(|s| s.splat_offset));
 
         let u = SkinPassUniform {
             total_skinned_splats: self.total_skinned_splats,
@@ -490,6 +496,9 @@ impl GpuSplatSkinner {
         if any_changed {
             self.bones_dirty = true;
             self.live_matches_cur_bones = false;
+            if !self.dirty_splat_offsets.contains(&slice.splat_offset) {
+                self.dirty_splat_offsets.push(slice.splat_offset);
+            }
         }
         true
     }
@@ -519,7 +528,16 @@ impl GpuSplatSkinner {
         if any_changed {
             self.bones_dirty = true;
             self.live_matches_cur_bones = false;
+            self.dirty_splat_offsets.clear();
+            self.dirty_splat_offsets
+                .extend(self.slices.iter().map(|s| s.splat_offset));
         }
+    }
+
+    /// Splat offsets of skinned entities whose bone palette changed since the last `encode_skin_pass`.
+    #[inline]
+    pub fn dirty_splat_offsets(&self) -> &[u32] {
+        &self.dirty_splat_offsets
     }
 
     /// Commit the current bone palette as the previous rendered pose ONCE per world render frame
@@ -623,6 +641,9 @@ impl GpuSplatSkinner {
         if self.has_skinned_splats() {
             self.bones_dirty = true;
             self.live_matches_cur_bones = false;
+            self.dirty_splat_offsets.clear();
+            self.dirty_splat_offsets
+                .extend(self.slices.iter().map(|s| s.splat_offset));
         }
     }
 
@@ -715,6 +736,7 @@ impl GpuSplatSkinner {
         cpass.dispatch_workgroups(wg, 1, 1);
 
         self.bones_dirty = false;
+        self.dirty_splat_offsets.clear();
         if clear_only {
             self.had_motion_last_render = false;
         } else {

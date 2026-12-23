@@ -4,7 +4,7 @@
 // Phase 4: Compact Toroidal Dual-Level Near-Field Surface Cache (SC0 12m + SC1 24m, 32^3 x 16 oct4x4 bins).
 // Strictly WebGPU Core `Limits::default()` compliant across all 7 entry points:
 //   - `cs_sc_evict`:            5/8 SB, 0/16 Tex, 0/4 Storage Tex, 0 B LDS
-//   - `cs_sc_alloc_visible`:    5/8 SB, 2/16 Tex, 0/4 Storage Tex, 256 B LDS
+//   - `cs_sc_alloc_visible`:    6/8 SB, 3/16 Tex, 0/4 Storage Tex, 256 B LDS
 //   - `cs_sc_schedule_dirty`:   3/8 SB, 0/16 Tex, 0/4 Storage Tex, 0 B LDS
 //   - `cs_sc_schedule_refresh`: 4/8 SB, 0/16 Tex, 0/4 Storage Tex, 0 B LDS
 //   - `cs_sc_prepare_indirect`: 3/8 SB, 0/16 Tex, 0/4 Storage Tex, 0 B LDS
@@ -142,6 +142,7 @@ struct ScIndirectArgs {
 @group(0) @binding(24) var<uniform> wrc_lights: WrcDirectLightsUniform;
 @group(0) @binding(25) var<uniform> wrc_emissive: WrcEmissiveClustersUniform;
 @group(0) @binding(26) var<uniform> gi_inval: GiInvalidationUniform;
+@group(0) @binding(27) var gbuf_instance: texture_2d<u32>;
 
 // Workgroup LDS (strictly <= 16 KB WebGPU Core limit: max 4,704 B used!)
 var<workgroup> wg_sc_seen: array<atomic<u32>, 64>;
@@ -583,6 +584,19 @@ fn cs_sc_alloc_visible(
     let depth = textureLoad(gbuf_depth, px, 0).r;
     if (depth >= 50000.0) {
         return;
+    }
+    // Skip allocating persistent world-space Surface Cache patches on dynamic/character or NO_GI
+    // surfaces (e.g. skinned characters / moving props). They receive smooth volumetric World RC + SSIL
+    // without leaving dead world-space patches behind as they move.
+    let inst_raw = textureLoad(gbuf_instance, px, 0).r & 0x3FFFFFFFu;
+    if (inst_raw > 0u) {
+        let inst_idx = inst_raw - 1u;
+        if (inst_idx < arrayLength(&instances)) {
+            let iflags = instances[inst_idx].entity_id_flags.z;
+            if ((iflags & (INSTANCE_FLAG_NO_GI | INSTANCE_FLAG_DYNAMIC_SURFACE)) != 0u) {
+                return;
+            }
+        }
     }
     let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(dims);
     let world_pos = reconstruct_world_pos_sc(uv, depth);

@@ -7787,6 +7787,15 @@ impl EngineHost {
             }
             let wind_ran = self.encode_wind_gpu_step(device, queue, encoder, tick_dt);
             let skin_dirty = self.skinner.is_dirty();
+            let dirty_skin_insts: Vec<u32> = if skin_dirty && self.skinner.has_skinned_splats() {
+                self.skinner
+                    .dirty_splat_offsets()
+                    .iter()
+                    .filter_map(|&off| self.pool.splat_instance_ids_cpu.get(off as usize).copied())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let skinned = if self.skinner.has_skinned_splats() {
                 self.skinner
                     .encode_skin_pass(device, queue, encoder, &self.pool)
@@ -7818,8 +7827,16 @@ impl EngineHost {
                 rest_copied || skinned || trails_ran || chem_ran || foliage_ran || sem_ran;
             let paint_ran =
                 self.encode_play_paint_pass(device, queue, encoder, force_paint_replay);
-            if (skinned && skin_dirty) || foliage_ran || sem_ran || paint_ran {
+            if foliage_ran || sem_ran || paint_ran {
                 self.pool.mark_dynamic_shadow_dirty();
+            } else if skinned && skin_dirty {
+                if dirty_skin_insts.is_empty() {
+                    self.pool.mark_dynamic_shadow_dirty();
+                } else {
+                    for inst_idx in dirty_skin_insts {
+                        self.pool.mark_instance_dynamic_dirty(inst_idx);
+                    }
+                }
             }
             return cleared_deltas
                 || rest_copied
@@ -21598,7 +21615,8 @@ const PLAY_SYNC_PRESERVED_INSTANCE_FLAGS: u32 = engine_splat::types::INSTANCE_FL
     | engine_splat::types::INSTANCE_FLAG_CRISP_NORMALS
     | engine_splat::types::INSTANCE_FLAG_NO_SHADOW
     | ASSET_PRESERVED_INSTANCE_FLAGS
-    | engine_splat::types::INSTANCE_FLAG_NO_GI;
+    | engine_splat::types::INSTANCE_FLAG_NO_GI
+    | engine_splat::types::INSTANCE_FLAG_DYNAMIC_SURFACE;
 
 struct PendingDebrisIslandSpawn {
     parent_name: String,

@@ -196,6 +196,19 @@ fn tex_2d_unfilterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn tex_2d_uint_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Uint,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
 fn tex_3d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -303,7 +316,7 @@ impl SurfaceCachePipelines {
             ],
         });
 
-        // Pass 2: cs_sc_alloc_visible (5/8 SB, 2 Tex)
+        // Pass 2: cs_sc_alloc_visible (6/8 SB, 3/16 Tex)
         let alloc_vis_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sc_alloc_vis_bgl"),
             entries: &[
@@ -316,6 +329,8 @@ impl SurfaceCachePipelines {
                 storage_entry(11, false),
                 storage_entry(12, false),
                 storage_entry(13, false),
+                storage_entry(20, true),
+                tex_2d_uint_entry(27),
             ],
         });
         let alloc_vis_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -526,6 +541,8 @@ pub fn make_sc_alloc_vis_bg(
     sc_u_buf: &wgpu::Buffer,
     gbuf_depth: &wgpu::TextureView,
     gbuf_normal: &wgpu::TextureView,
+    gbuf_instance: &wgpu::TextureView,
+    instances_buf: &wgpu::Buffer,
     targets: &SurfaceCacheTargets,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -541,6 +558,8 @@ pub fn make_sc_alloc_vis_bg(
             wgpu::BindGroupEntry { binding: 11, resource: targets.patch_irrad_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 12, resource: targets.free_list_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 13, resource: targets.pool_state_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 20, resource: instances_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(gbuf_instance) },
         ],
     })
 }

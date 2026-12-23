@@ -21,8 +21,9 @@ use crate::lighting::{
     WRC_ATLAS_DIM, WRC_CLIPMAP_DIM, WRC_CLIPMAP_LEVELS, WRC_MAX_DIRECT_AREA_LIGHTS,
     WRC_MAX_DIRECT_LOCAL_LIGHTS, WRC_MAX_PROBES, WRC_MAX_TRACE_PROBES, WRC_PROBE_VEC4_STRIDE,
     WRC_RAYS_PER_PROBE, WRC_TRACE_QUEUE_WORDS, WorldRcUniform, WrcDirectLightsUniform,
-    WrcEmissiveClustersUniform, compute_wrc_clipmap_levels, extract_emissive_clusters_from_pool,
-    prepare_frame_lighting_full, set_gpu_light_vol_shadow_slot,
+    WrcEmissiveClustersUniform, compute_emissive_gi_signature, compute_wrc_clipmap_levels,
+    extract_emissive_clusters_from_pool, prepare_frame_lighting_full,
+    set_gpu_light_vol_shadow_slot,
 };
 use crate::surface_cache::{
     SC_MAX_PATCHES, SC_MAX_TRACE_PATCHES, SC_RAYS_PER_PATCH, SurfaceCachePipelines,
@@ -2409,9 +2410,9 @@ pub struct SplatRenderer {
     gi_lighting_quiet_frames: u32,
     gi_freeze_horizon: u32,
     gi_tracker: GiLightingTracker,
-    last_gi_shadow_vers: ((u64, u64), u64),
+    last_gi_static_ver: (u64, u64),
     last_gi_pool_gen: u64,
-    last_emissive_sig: (u64, u64, bool),
+    last_emissive_upload_sig: u64,
     frame_counter: u64,
 
     // Phase 4 dirty-cached 32^3 Color LUT, external .cube 3D LUT, & FFT Convolution Bloom kernel state
@@ -6332,9 +6333,9 @@ impl SplatRenderer {
             gi_lighting_quiet_frames: 0,
             gi_freeze_horizon: 8,
             gi_tracker: GiLightingTracker::new(),
-            last_gi_shadow_vers: ((0, 0), 0),
+            last_gi_static_ver: (0, 0),
             last_gi_pool_gen: 0,
-            last_emissive_sig: (u64::MAX, u64::MAX, false),
+            last_emissive_upload_sig: u64::MAX,
             frame_counter: 0,
             lut_never_baked: true,
             last_lut_signature: 0,
@@ -7199,7 +7200,7 @@ impl SplatRenderer {
         } else {
             dynamic_shadow_ver
         };
-        let need_subcluster_build = if pool.cluster_count > 0 {
+        let bvh_res = if pool.cluster_count > 0 {
             self.shadow_bvh.prepare_bvh(
                 device,
                 queue,
@@ -7208,6 +7209,9 @@ impl SplatRenderer {
                 pool.generation,
                 pool.static_shadow_ver(),
                 bvh_dyn_ver,
+                dynamic_shadow_ver,
+                pool.instance_dynamic_vers(),
+                pool.dirty_dynamic_all_ver(),
                 settings.splat_scale,
                 settings.lighting.shadow_alpha_cutoff,
                 fp_override,
@@ -7216,8 +7220,9 @@ impl SplatRenderer {
                 elapsed_time,
             )
         } else {
-            false
+            crate::shadow_bvh::BvhPrepareResult::default()
         };
+        let need_subcluster_build = bvh_res.need_subcluster_build;
         self.last_shadow_pass_ran = need_subcluster_build;
         if need_subcluster_build && pool.cluster_count > 0 {
             let sbvh = &self.shadow_bvh;
@@ -7497,6 +7502,9 @@ impl SplatRenderer {
             dyn_changed,
             has_anim_shadows,
             bvh_rebuilt: need_subcluster_build,
+            static_topology_changed: bvh_res.static_topology_changed,
+            shadow_casters_changed: bvh_res.shadow_casters_changed,
+            gi_dynamic_casters_changed: bvh_res.gi_dynamic_casters_changed,
             sim_output_available: self.vol_sim_has_output && has_dynamic_sim_vol,
             sim_read_ping: self.vol_sim_ping,
             wrc_published: false,
@@ -7997,66 +8005,90 @@ impl SplatRenderer {
         let dynamic_shadow_ver = pool.dynamic_shadow_ver();
         let needs_shadows = compare_active
             || (!settings.debug_view.is_gbuffer_only() && !settings.debug_view.is_ao_only());
-        let (dyn_changed, shader_anim_shadow_tick, has_anim_shadows, need_subcluster_build, bvh_rebuilt_this_frame) =
-            if let Some(ref snap) = world_snap {
-                (
-                    snap.dyn_changed,
-                    false,
-                    snap.has_anim_shadows,
-                    false,
-                    snap.bvh_rebuilt,
+        let (
+            dyn_changed,
+            shader_anim_shadow_tick,
+            has_anim_shadows,
+            need_subcluster_build,
+            bvh_rebuilt_this_frame,
+            bvh_static_topo_changed,
+            bvh_shadow_casters_changed,
+            bvh_gi_dynamic_casters_changed,
+        ) = if let Some(ref snap) = world_snap {
+            (
+                snap.dyn_changed,
+                false,
+                snap.has_anim_shadows,
+                false,
+                snap.bvh_rebuilt,
+                snap.static_topology_changed,
+                snap.shadow_casters_changed,
+                snap.gi_dynamic_casters_changed,
+            )
+        } else {
+            let sat = settings.animate
+                && pool.has_shader_anim_splats()
+                && has_dynamic_shadows
+                && (elapsed_time.to_bits() != self.last_elapsed_time.to_bits());
+            let dc = sat
+                || (has_dynamic_shadows && self.last_dynamic_shadow_ver != dynamic_shadow_ver)
+                || (self.last_had_dynamic_shadows && !has_dynamic_shadows);
+            let has_anim =
+                settings.animate && pool.has_shader_anim_splats() && has_dynamic_shadows;
+            let fp_override = match settings.footprint_override {
+                None => 0u32,
+                Some(fp) => (fp as u32) + 1,
+            };
+            let bvh_dyn_ver = if has_anim {
+                dynamic_shadow_ver ^ (elapsed_time.to_bits() as u64).wrapping_mul(0x9E37_79B9)
+            } else {
+                dynamic_shadow_ver
+            };
+            let needs_gi_bvh = settings.lighting.gi_tier != GiTier::SkyShOnly
+                && !settings.debug_view.is_gbuffer_only()
+                && !settings.debug_view.is_direct_only()
+                && !settings.debug_view.is_ao_only()
+                && !settings.debug_view.is_volume_debug();
+            let bvh_res = if (needs_shadows || settings.lighting.rt_glossy_reflections || needs_gi_bvh)
+                && pool.cluster_count > 0
+            {
+                self.shadow_bvh.prepare_bvh(
+                    device,
+                    queue,
+                    &pool.clusters_cpu,
+                    &pool.instances_cpu,
+                    pool.generation,
+                    pool.static_shadow_ver(),
+                    bvh_dyn_ver,
+                    dynamic_shadow_ver,
+                    pool.instance_dynamic_vers(),
+                    pool.dirty_dynamic_all_ver(),
+                    settings.splat_scale,
+                    settings.lighting.shadow_alpha_cutoff,
+                    fp_override,
+                    pool.splat_count,
+                    has_anim,
+                    elapsed_time,
                 )
             } else {
-                let sat = settings.animate
-                    && pool.has_shader_anim_splats()
-                    && has_dynamic_shadows
-                    && (elapsed_time.to_bits() != self.last_elapsed_time.to_bits());
-                let dc = sat
-                    || (has_dynamic_shadows && self.last_dynamic_shadow_ver != dynamic_shadow_ver)
-                    || (self.last_had_dynamic_shadows && !has_dynamic_shadows);
-                let has_anim =
-                    settings.animate && pool.has_shader_anim_splats() && has_dynamic_shadows;
-                let fp_override = match settings.footprint_override {
-                    None => 0u32,
-                    Some(fp) => (fp as u32) + 1,
-                };
-                let bvh_dyn_ver = if has_anim {
-                    dynamic_shadow_ver ^ (elapsed_time.to_bits() as u64).wrapping_mul(0x9E37_79B9)
-                } else {
-                    dynamic_shadow_ver
-                };
-                let needs_gi_bvh = settings.lighting.gi_tier != GiTier::SkyShOnly
-                    && !settings.debug_view.is_gbuffer_only()
-                    && !settings.debug_view.is_direct_only()
-                    && !settings.debug_view.is_ao_only()
-                    && !settings.debug_view.is_volume_debug();
-                let nsb = if (needs_shadows || settings.lighting.rt_glossy_reflections || needs_gi_bvh)
-                    && pool.cluster_count > 0
-                {
-                    self.shadow_bvh.prepare_bvh(
-                        device,
-                        queue,
-                        &pool.clusters_cpu,
-                        &pool.instances_cpu,
-                        pool.generation,
-                        pool.static_shadow_ver(),
-                        bvh_dyn_ver,
-                        settings.splat_scale,
-                        settings.lighting.shadow_alpha_cutoff,
-                        fp_override,
-                        pool.splat_count,
-                        has_anim,
-                        elapsed_time,
-                    )
-                } else {
-                    false
-                };
-                self.last_static_shadow_ver = static_shadow_ver;
-                self.last_dynamic_shadow_ver = dynamic_shadow_ver;
-                self.last_had_dynamic_shadows = has_dynamic_shadows;
-                self.last_shadow_pass_ran = nsb;
-                (dc, sat, has_anim, nsb, nsb)
+                crate::shadow_bvh::BvhPrepareResult::default()
             };
+            let nsb = bvh_res.need_subcluster_build;
+            self.last_static_shadow_ver = static_shadow_ver;
+            self.last_dynamic_shadow_ver = dynamic_shadow_ver;
+            self.last_had_dynamic_shadows = has_dynamic_shadows;
+            self.last_shadow_pass_ran = nsb;
+            (
+                dc,
+                sat,
+                has_anim,
+                nsb,
+                nsb,
+                bvh_res.static_topology_changed,
+                bvh_res.shadow_casters_changed,
+                bvh_res.gi_dynamic_casters_changed,
+            )
+        };
 
         let fp_override = match settings.footprint_override {
             None => 0u32,
@@ -8131,7 +8163,9 @@ impl SplatRenderer {
                 ml.invalidate_history();
             }
         }
-        let shadows_dynamic = dyn_changed;
+        let shadows_dynamic = bvh_shadow_casters_changed
+            || (bvh_static_topo_changed && view.shadow_view.history_valid)
+            || shader_anim_shadow_tick;
         let (rt_dir_cur_slot, rt_dir_prev_slot, rt_dir_is_crisp) = if run_rt_dir_shadow {
             self.shadow_bvh.prepare_dir_shadow_frame(
                 &mut view.shadow_view,
@@ -8328,14 +8362,8 @@ impl SplatRenderer {
                 GiQualityPreset::DesktopUltra => (SC_MAX_PATCHES, SC_MAX_TRACE_PATCHES, 2_048u32, 3_072u32, 2_048u32, 2_048u32, 1_024u32, 1_536u32, 1_024u32, false, true, true),
             };
             let mis_active = settings.lighting.gi_emissive_mis_enabled && tier_allow_mis;
-            let em_sig = (
-                pool.generation,
-                static_shadow_ver.0
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    ^ static_shadow_ver.1
-                    ^ dynamic_shadow_ver.rotate_left(17),
-                mis_active,
-            );
+            let em_state = compute_emissive_gi_signature(pool, mis_active);
+            let em_shock_sig = (pool.generation, em_state.shock_sig, mis_active);
 
             let pool_gen_changed = self.last_gi_pool_gen != pool.generation;
             let wrc_size_changed = self.wrc_ready
@@ -8362,33 +8390,37 @@ impl SplatRenderer {
                 self.gi_shock_atlas_decay_frames = 0;
                 self.gi_lighting_quiet_frames = 0;
                 self.gi_freeze_horizon = 8;
+                self.last_emissive_upload_sig = u64::MAX;
             }
+            let em_upload_changed = em_state.upload_sig != self.last_emissive_upload_sig;
 
-            let cur_shadow_vers = (static_shadow_ver, dynamic_shadow_ver);
-            let shadow_ver_changed = self.wrc_ready && self.last_gi_shadow_vers != cur_shadow_vers;
-            let geom_changed = dyn_changed
-                || shader_anim_shadow_tick
-                || bvh_rebuilt_this_frame
-                || shadow_ver_changed;
+            let static_ver_changed = self.wrc_ready && self.last_gi_static_ver != static_shadow_ver;
+            // Only genuine static topology rebuilds (pool gen / static geometry edits / instance add-remove)
+            // trigger a Global GI Shock. Non-`NO_GI` dynamic movers stay awake at steady 32-ray cadence
+            // without flushing distant static cache history; `NO_GI` movers (e.g. skinned characters) have zero GI impact!
+            let static_geom_shock = static_ver_changed || bvh_static_topo_changed;
+            let dynamic_gi_motion = bvh_gi_dynamic_casters_changed
+                || (shader_anim_shadow_tick && bvh_rebuilt_this_frame)
+                || (em_state.has_dynamic_emissive && em_upload_changed);
             let gi_plan = if run_world_rc {
                 self.gi_tracker.evaluate(
                     &self.scene_lighting,
                     &prepared,
                     style_u.sun_relight,
                     style_u.sun_color,
-                    em_sig,
-                    geom_changed,
+                    em_shock_sig,
+                    static_geom_shock,
                 )
             } else {
                 crate::gi_invalidation::GiChangePlan::default()
             };
             if run_world_rc {
-                self.last_gi_shadow_vers = cur_shadow_vers;
+                self.last_gi_static_ver = static_shadow_ver;
             }
 
             let gi_light_any = gi_plan.severity != GiChangeSeverity::None;
             let gi_is_shock = gi_plan.severity == GiChangeSeverity::Shock;
-            let any_dynamic_gi = geom_changed || gi_light_any || wrc_shifted;
+            let any_dynamic_gi = static_geom_shock || dynamic_gi_motion || gi_light_any || wrc_shifted;
             let is_small_viewport = (render_w as u64) * (render_h as u64) <= 320 * 240;
 
             if pool_gen_changed || !self.wrc_ready {
@@ -8555,10 +8587,10 @@ impl SplatRenderer {
             }
 
             // Phase 5A: Dirty-cached top-32 Emissive Cluster Uniform upload (0.000 ms/frame when unchanged!)
-            if em_sig != self.last_emissive_sig {
+            if em_upload_changed {
                 let em_u = extract_emissive_clusters_from_pool(pool, sc_focus, mis_active);
                 queue.write_buffer(&self.res.world_rc.emissive_u_buf, 0, bytemuck::bytes_of(&em_u));
-                self.last_emissive_sig = em_sig;
+                self.last_emissive_upload_sig = em_state.upload_sig;
             }
 
             // Upload top 16 importance-sorted scene-intersecting Punctual + top 16 Area lights for GI tracing
@@ -12791,6 +12823,7 @@ impl SplatRenderer {
                     |pb| {
                         pb.sample_tex(gbuf.depth)
                             .sample_tex(gbuf.normal)
+                            .sample_tex(gbuf.instance_id)
                             .read_buf(bvh_nodes_rg)
                             .read_buf(imp.clusters)
                             .read_buf(sub_buckets_rg)
@@ -12817,6 +12850,8 @@ impl SplatRenderer {
                                 PhysicalBindingKey::buffer(res.surface_cache.u_pid, 0),
                                 ctx.resources.tex_binding_key(gbuf.depth),
                                 ctx.resources.tex_binding_key(gbuf.normal),
+                                ctx.resources.tex_binding_key(gbuf.instance_id),
+                                ctx.resources.buf_binding_key(imp.instances),
                             ];
                             let sc_alloc_bg = ctx.bind_cache.get_or_create(
                                 res.surface_cache.alloc_vis_layout_key,
@@ -12829,6 +12864,8 @@ impl SplatRenderer {
                                         &res.surface_cache.u_buf,
                                         ctx.resources.texture_view(gbuf.depth),
                                         ctx.resources.texture_view(gbuf.normal),
+                                        ctx.resources.texture_view(gbuf.instance_id),
+                                        ctx.resources.buffer(imp.instances),
                                         &wrc_targets.sc,
                                     )
                                 },
@@ -13420,7 +13457,7 @@ impl SplatRenderer {
         }
 
         // ─── Pass 4B-Rec: Phase 2 Half-Res Jittered World RC SH Lookup + À-Trous + Bilateral Upsample ─
-        let wrc_diffuse_rg = if prep.run_world_rc {
+        let wrc_diffuse_rg = if prep.run_world_rc && let Some(imp) = imported {
             let out_w = light_w.max(1);
             let out_h = light_h.max(1);
             let (half_w, half_h) = if out_w <= 192 && out_h <= 192 {
@@ -13460,13 +13497,16 @@ impl SplatRenderer {
                 wgpu::TextureFormat::Rgba16Float,
             ));
 
+            let rec_inst_rg = imp.instances;
             graph.add_pass(
                 "wrc_reconstruct_pass",
                 RgPassFlags::NONE,
                 |pb| {
                     pb.sample_tex(gbuf.depth)
                         .sample_tex(gbuf.normal)
+                        .sample_tex(gbuf.instance_id)
                         .sample_tex(wrc_clipmap_sh_active_rg)
+                        .read_buf(rec_inst_rg)
                         .storage_tex_write(sh0_r)
                         .storage_tex_write(sh0_g)
                         .storage_tex_write(sh0_b)
@@ -13480,6 +13520,7 @@ impl SplatRenderer {
                         PhysicalBindingKey::buffer(res.wrc_reconstruct.u_pids[0], 0),
                         ctx.resources.tex_binding_key(gbuf.depth),
                         ctx.resources.tex_binding_key(gbuf.normal),
+                        ctx.resources.tex_binding_key(gbuf.instance_id),
                         ctx.resources.tex_binding_key(wrc_clipmap_sh_active_rg),
                         PhysicalBindingKey::sampler(res.ids.linear_sampler),
                         PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
@@ -13488,6 +13529,7 @@ impl SplatRenderer {
                         ctx.resources.tex_binding_key(sh0_b),
                         ctx.resources.tex_binding_key(sh0_meta),
                         PhysicalBindingKey::buffer(res.surface_cache.u_pid, 0),
+                        ctx.resources.buf_binding_key(rec_inst_rg),
                     ];
                     let bg = ctx.bind_cache.get_or_create(
                         res.wrc_reconstruct.reconstruct_layout_key,
@@ -13515,6 +13557,8 @@ impl SplatRenderer {
                                 &wrc_targets.sc.indirection_buf,
                                 &wrc_targets.sc.patch_geom_buf,
                                 &wrc_targets.sc.patch_irrad_buf,
+                                ctx.resources.texture_view(gbuf.instance_id),
+                                ctx.resources.buffer(rec_inst_rg),
                             )
                         },
                     );

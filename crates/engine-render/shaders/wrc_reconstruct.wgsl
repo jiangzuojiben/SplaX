@@ -3,7 +3,7 @@
 //        + Edge-Avoiding À-Trous Wavelet Denoiser + Geometry-Aware Bilateral Upsample & Per-Pixel BentNormal SH Eval.
 //
 // Strictly within WebGPU Core `Limits::default()`:
-//   - `cs_wrc_reconstruct`:    5/8 SB, 4/16 Sampled Tex, 4/4 Storage Tex
+//   - `cs_wrc_reconstruct`:    6/8 SB, 5/16 Sampled Tex, 4/4 Storage Tex
 //   - `cs_wrc_atrous`:         0/8 SB, 6/16 Sampled Tex, 4/4 Storage Tex
 //   - `cs_wrc_upsample_eval`:  0/8 SB, 7/16 Sampled Tex, 1/4 Storage Tex
 
@@ -70,10 +70,18 @@ struct WrcReconstructUniform {
 @group(0) @binding(18) var in_sh_meta: texture_2d<f32>;
 @group(0) @binding(19) var ao_bent_tex: texture_2d<f32>;
 @group(0) @binding(20) var out_diffuse: texture_storage_2d<rgba16float, write>;
+struct GpuInstance {
+    model: mat4x4<f32>,
+    entity_id_flags: vec4<u32>,
+    tint_material: vec4<f32>,
+};
+
 @group(0) @binding(21) var<uniform> sc_u: SurfaceCacheUniform;
 @group(0) @binding(22) var<storage, read> sc_indir: array<u32>;
 @group(0) @binding(23) var<storage, read> sc_geom: array<ScPatchGeom>;
 @group(0) @binding(24) var<storage, read> sc_irrad: array<vec4<f32>>;
+@group(0) @binding(25) var gbuf_instance: texture_2d<u32>;
+@group(0) @binding(26) var<storage, read> instances: array<GpuInstance>;
 
 fn reconstruct_world_pos_rec(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
     let vw = cam.viewport_focal.x;
@@ -489,7 +497,18 @@ fn cs_wrc_reconstruct(@builtin(global_invocation_id) gid: vec3<u32>) {
         0.0,
     );
     var sc_cov = 0.0;
-    let sc_enabled = (sc_u.screen_meta.w & 1u) != 0u && sc_u.clip_bounds[0].w > 1e-4;
+    var skip_sc_for_dynamic = false;
+    let inst_raw = textureLoad(gbuf_instance, gpx, 0).r & 0x3FFFFFFFu;
+    if (inst_raw > 0u) {
+        let inst_idx = inst_raw - 1u;
+        if (inst_idx < arrayLength(&instances)) {
+            let iflags = instances[inst_idx].entity_id_flags.z;
+            if ((iflags & (INSTANCE_FLAG_NO_GI | INSTANCE_FLAG_DYNAMIC_SURFACE)) != 0u) {
+                skip_sc_for_dynamic = true;
+            }
+        }
+    }
+    let sc_enabled = !skip_sc_for_dynamic && (sc_u.screen_meta.w & 1u) != 0u && sc_u.clip_bounds[0].w > 1e-4;
     if (sc_enabled) {
         let sc_cov0 = sc_level_coverage(world_pos, sc_u.clip_bounds[0]);
         if (sc_cov0 >= 0.999) {

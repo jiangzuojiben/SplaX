@@ -249,6 +249,111 @@ impl Default for WrcEmissiveClustersUniform {
     }
 }
 
+/// Decoupled emissive cluster GI signature.
+/// Separates `upload_sig` (re-extracts `WrcEmissiveClustersUniform` whenever any emissive cluster
+/// moves or changes) from `shock_sig` (triggers global GI shock ONLY on emissive toggle/count/static
+/// change, never on unrelated non-emissive `dynamic_shadow_ver` motion or smooth dynamic emissive motion).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmissiveGiSignature {
+    pub upload_sig: u64,
+    pub shock_sig: u64,
+    pub has_dynamic_emissive: bool,
+}
+
+/// Compute a deterministic, `dynamic_shadow_ver`-independent signature of active, GI-contributing
+/// emissive clusters. Fast-paths in O(materials) (~10 ns) when the scene contains zero emissives.
+pub fn compute_emissive_gi_signature(
+    pool: &engine_gpu::splat_pool::GpuSplatPool,
+    mis_enabled: bool,
+) -> EmissiveGiSignature {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    if !mis_enabled || pool.materials_cpu.is_empty() || pool.clusters_cpu.is_empty() {
+        return EmissiveGiSignature::default();
+    }
+    let any_em = pool.materials_cpu.iter().any(|m| {
+        m.emissive_sss[0] > 0.02 || m.emissive_sss[1] > 0.02 || m.emissive_sss[2] > 0.02
+    });
+    if !any_em {
+        return EmissiveGiSignature::default();
+    }
+
+    let mut h_up = DefaultHasher::new();
+    let mut h_shock = DefaultHasher::new();
+    let mut em_count = 0u32;
+    let mut has_dynamic_emissive = false;
+    let inst_dyn_vers = pool.instance_dynamic_vers();
+    let dirty_all_ver = pool.dirty_dynamic_all_ver();
+
+    for c in &pool.clusters_cpu {
+        if c.count() == 0 || (c.flags() & engine_gpu::splat_pool::CLUSTER_FLAG_SUBDIVIDED) != 0 {
+            continue;
+        }
+        let Some(inst) = pool.instances_cpu.get(c.instance_idx as usize) else {
+            continue;
+        };
+        if !inst.is_active() || inst.is_no_gi() {
+            continue;
+        }
+        let Some(mat) = pool.materials_cpu.get(inst.material_id() as usize) else {
+            continue;
+        };
+        let em = Vec3::new(mat.emissive_sss[0], mat.emissive_sss[1], mat.emissive_sss[2]);
+        let lum = 0.2126 * em.x + 0.7152 * em.y + 0.0722 * em.z;
+        if lum <= 0.02 {
+            continue;
+        }
+        em_count += 1;
+        let is_dyn = (c.flags() & engine_gpu::splat_pool::CLUSTER_FLAG_DYNAMIC) != 0;
+        let lmin = Vec3::from_array(c.aabb_min);
+        let lmax = Vec3::from_array(c.aabb_max);
+        let lcenter = (lmin + lmax) * 0.5;
+        let model = glam::Mat4::from_cols_array_2d(&inst.model);
+        let wcenter = model.transform_point3(lcenter);
+        let q_pos = [
+            (wcenter.x * 100.0).round() as i32,
+            (wcenter.y * 100.0).round() as i32,
+            (wcenter.z * 100.0).round() as i32,
+        ];
+        let q_em = [
+            (em.x * 1000.0).round() as i32,
+            (em.y * 1000.0).round() as i32,
+            (em.z * 1000.0).round() as i32,
+        ];
+        c.instance_idx.hash(&mut h_up);
+        q_pos.hash(&mut h_up);
+        q_em.hash(&mut h_up);
+        if is_dyn {
+            has_dynamic_emissive = true;
+            let inst_ver = inst_dyn_vers
+                .get(c.instance_idx as usize)
+                .copied()
+                .unwrap_or(0)
+                .max(dirty_all_ver);
+            inst_ver.hash(&mut h_up);
+            // Dynamic emissive color/presence still enters shock_sig, while smooth motion does not.
+            c.instance_idx.hash(&mut h_shock);
+            q_em.hash(&mut h_shock);
+        } else {
+            c.instance_idx.hash(&mut h_shock);
+            q_pos.hash(&mut h_shock);
+            q_em.hash(&mut h_shock);
+        }
+    }
+
+    if em_count == 0 {
+        return EmissiveGiSignature::default();
+    }
+    em_count.hash(&mut h_up);
+    em_count.hash(&mut h_shock);
+    EmissiveGiSignature {
+        upload_sig: h_up.finish().max(1),
+        shock_sig: h_shock.finish().max(1),
+        has_dynamic_emissive,
+    }
+}
+
 /// Extract the top flux-ranked world-space emissive clusters from `GpuSplatPool` CPU mirrors.
 /// Fast-paths in O(materials) (~10 ns) when the scene contains zero emissive materials.
 pub fn extract_emissive_clusters_from_pool(
@@ -1461,5 +1566,60 @@ mod tests {
                 assert!((rolled.clip_bounds[c][axis] - expected).abs() < 1e-4);
             }
         }
+    }
+
+    #[test]
+    fn compute_emissive_gi_signature_ignores_non_emissive_dynamic_motion() {
+        let Ok(gpu) = engine_gpu::context::GpuContext::new_headless() else {
+            return;
+        };
+        let mut pool = engine_gpu::splat_pool::GpuSplatPool::new(&gpu.device, 4);
+        let splat = engine_splat::types::SplatGpu::new(
+            Vec3::ZERO,
+            1.0,
+            [0.01, 0.0, 0.0, 0.01, 0.0, 0.01],
+            [200, 200, 200],
+            0,
+            0,
+            engine_splat::types::FootprintShape::SoftGaussian,
+            0,
+            Vec3::Y,
+            engine_splat::types::AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        );
+        pool.upload_rest(&gpu.device, &gpu.queue, &[splat; 4]);
+        let mut mat_plain = engine_splat::types::MaterialGpu::default();
+        mat_plain.emissive_sss = [0.0; 4];
+        let mut mat_glow = engine_splat::types::MaterialGpu::default();
+        mat_glow.emissive_sss = [2.5, 1.2, 0.4, 0.0];
+        pool.upload_materials(&gpu.device, &gpu.queue, &[mat_plain, mat_glow]);
+
+        // Zero emissive instances active -> fast-path signature must be 0 and immune to dynamic_shadow_ver
+        let inst_char = engine_splat::types::GpuInstance::from_transform(1, glam::Mat4::IDENTITY, true)
+            .with_material_id(0, false);
+        pool.upload_instances(&gpu.device, &gpu.queue, &[inst_char]);
+        let s0 = compute_emissive_gi_signature(&pool, true);
+        assert_eq!(s0.upload_sig, 0);
+        assert_eq!(s0.shock_sig, 0);
+
+        pool.mark_instance_dynamic_dirty(0);
+        let s1 = compute_emissive_gi_signature(&pool, true);
+        assert_eq!(s0, s1, "non-emissive dynamic motion must not alter emissive signature");
+
+        // Now add a static emissive instance (idx 0) and a non-emissive dynamic character (idx 1)
+        let inst_em = engine_splat::types::GpuInstance::from_transform(1, glam::Mat4::IDENTITY, true)
+            .with_material_id(1, false);
+        let inst_dyn_char = engine_splat::types::GpuInstance::from_transform(2, glam::Mat4::IDENTITY, true)
+            .with_material_id(0, false)
+            .with_no_gi(true);
+        pool.upload_instances(&gpu.device, &gpu.queue, &[inst_em, inst_dyn_char]);
+        let se0 = compute_emissive_gi_signature(&pool, true);
+        assert_ne!(se0.upload_sig, 0);
+        assert_ne!(se0.shock_sig, 0);
+        pool.mark_instance_dynamic_dirty(1);
+        let se1 = compute_emissive_gi_signature(&pool, true);
+        assert_eq!(se0, se1, "non-emissive character motion must not alter static emissive signature");
     }
 }

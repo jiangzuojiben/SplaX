@@ -1,11 +1,11 @@
 use bytemuck::{Pod, Zeroable};
 pub use engine_splat::types::{
     GpuInstance, GstexInstanceMetaGpu, GstexMaterialLayer, INSTANCE_FLAG_ACTIVE,
-    INSTANCE_FLAG_HAS_GSTEX, INSTANCE_FLAG_HAS_PBR_SIDEBAND, INSTANCE_FLAG_MAT_OVERRIDE,
-    INSTANCE_FLAG_NO_GI, INSTANCE_FLAG_NO_SHADOW, INSTANCE_FLAG_OCT12_NORMALS,
-    INSTANCE_FLAG_PER_SPLAT_MAT, INSTANCE_FLAG_TINT_OVERRIDE, INSTANCE_FLAG_VOLUMETRIC_MEDIA,
-    INSTANCE_FLAG_WORLD_SPACE_LIVE, MaterialGpu, PbrInstanceMetaGpu, SPLAT_KIND_VOLUMETRIC_MEDIA,
-    SplatCompact32B, SplatGstexUvGpu,
+    INSTANCE_FLAG_DYNAMIC_SURFACE, INSTANCE_FLAG_HAS_GSTEX, INSTANCE_FLAG_HAS_PBR_SIDEBAND,
+    INSTANCE_FLAG_MAT_OVERRIDE, INSTANCE_FLAG_NO_GI, INSTANCE_FLAG_NO_SHADOW,
+    INSTANCE_FLAG_OCT12_NORMALS, INSTANCE_FLAG_PER_SPLAT_MAT, INSTANCE_FLAG_TINT_OVERRIDE,
+    INSTANCE_FLAG_VOLUMETRIC_MEDIA, INSTANCE_FLAG_WORLD_SPACE_LIVE, MaterialGpu,
+    PbrInstanceMetaGpu, SPLAT_KIND_VOLUMETRIC_MEDIA, SplatCompact32B, SplatGstexUvGpu,
 };
 use engine_splat::types::{ProjectedSplat, ShInstanceMetaGpu, SplatGpu, SplatSliceHandle};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -517,6 +517,10 @@ pub struct GpuSplatPool {
     static_shadow_ver: u64,
     /// Monotonic version bumped when dynamic shadow casters move or deform in `live_splats_buf`.
     dynamic_shadow_ver: u64,
+    /// Per-instance last-dirty `dynamic_shadow_ver` stamp (lock-free, readable through `&GpuSplatPool`).
+    instance_dynamic_ver: Vec<u64>,
+    /// Last `dynamic_shadow_ver` where a coarse unspecified dynamic pass (MPM/foliage/semantic/paint) ran.
+    dirty_dynamic_all_ver: u64,
     /// True if any uploaded base splat carries a non-zero shader `anim_mode` (`(anim_extra.w >> 24) != 0`).
     has_shader_anim_splats: bool,
 }
@@ -751,6 +755,8 @@ impl GpuSplatPool {
             dynamic_shadow_instances: vec![false],
             static_shadow_ver: 0,
             dynamic_shadow_ver: 0,
+            instance_dynamic_ver: Vec::new(),
+            dirty_dynamic_all_ver: 0,
             has_shader_anim_splats: false,
         }
     }
@@ -1293,11 +1299,55 @@ impl GpuSplatPool {
             self.recompute_mpm_splat_ranges();
         }
         self.dynamic_shadow_ver = self.dynamic_shadow_ver.saturating_add(1);
+        let idx = instance_idx as usize;
+        if idx >= self.instance_dynamic_ver.len() {
+            self.instance_dynamic_ver.resize(idx + 1, 0);
+        }
+        self.instance_dynamic_ver[idx] = self.dynamic_shadow_ver;
     }
 
-    /// Signal that dynamic splats in `live_splats_buf` were mutated this frame (MPM / Skinning / Wind).
+    /// Signal that a specific dynamic instance mutated in `live_splats_buf` this frame (e.g. GPU skinning).
+    /// Allows downstream BVH/GI/Shadow systems to inspect only the actually-mutated instance's flags
+    /// (`NO_GI` / `NO_SHADOW`) instead of treating every dynamic cluster in the scene as dirty.
+    pub fn mark_instance_dynamic_dirty(&mut self, instance_idx: u32) {
+        self.dynamic_shadow_ver = self.dynamic_shadow_ver.saturating_add(1);
+        let idx = instance_idx as usize;
+        if idx >= self.instance_dynamic_ver.len() {
+            self.instance_dynamic_ver.resize(idx + 1, 0);
+        }
+        self.instance_dynamic_ver[idx] = self.dynamic_shadow_ver;
+    }
+
+    /// Signal that dynamic splats in `live_splats_buf` were mutated across an unspecified dynamic set
+    /// (MPM / Wind foliage / Semantic motion / Play paint).
     pub fn mark_dynamic_shadow_dirty(&mut self) {
         self.dynamic_shadow_ver = self.dynamic_shadow_ver.saturating_add(1);
+        self.dirty_dynamic_all_ver = self.dynamic_shadow_ver;
+    }
+
+    /// Per-instance last-dirty `dynamic_shadow_ver` slice (indexed by `instance_idx`).
+    #[inline]
+    pub fn instance_dynamic_vers(&self) -> &[u64] {
+        &self.instance_dynamic_ver
+    }
+
+    /// Last `dynamic_shadow_ver` stamped by a coarse unspecified dynamic pass (`mark_dynamic_shadow_dirty`).
+    #[inline]
+    pub fn dirty_dynamic_all_ver(&self) -> u64 {
+        self.dirty_dynamic_all_ver
+    }
+
+    /// True if `instance_idx` was marked dynamically dirty after `since_ver` (or a coarse dynamic pass ran).
+    #[inline]
+    pub fn is_instance_dynamic_dirty_since(&self, instance_idx: u32, since_ver: u64) -> bool {
+        if self.dirty_dynamic_all_ver > since_ver {
+            return true;
+        }
+        self.instance_dynamic_ver
+            .get(instance_idx as usize)
+            .copied()
+            .unwrap_or(0)
+            > since_ver
     }
 
     /// Partition `[0..splat_count]` into merged contiguous `(static_ranges, dynamic_ranges)`
