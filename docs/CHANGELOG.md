@@ -1,5 +1,15 @@
 # SplaX Engine changelog
 
+## v0.7.11 — 2026-12-24
+
+Changes since [v0.7.10](https://github.com/jiangzuojiben/SplaX/tree/v0.7.10).
+
+- **Pure 4-Level World 3D RC Clipmap GI (Surface Cache Removal).** Removed Near-Field Surface Cache (`surface_cache.*`), half-resolution SH À-Trous reconstruction (`wrc_reconstruct.*`), `gi_invalidation.rs`, and `INSTANCE_FLAG_DYNAMIC_SURFACE` (-7,503 net lines across 25 files), restoring deterministic 32-ray Fibonacci hemisphere integration with single-pass `cs_wrc_bake_atlas`, 64 B/probe SH, and deadband hysteresis locking (`alpha = 0.75`). Removed the hard history-reset branch on smooth light updates so animated local lights (e.g., Sponza candles) converge smoothly without flicker (`sponza_showcase.ron` Final steady-state `MAE = 0.00013`, `P4 = 0.0000%`).
+- **Preserved Static-Freeze Character `NO_GI` & Pixel-Local Direct Shadow Denoising.** Retained v0.7.10's automatic `NO_GI` classification for non-emissive skinned characters, lock-free per-instance `GpuSplatPool` dirty versioning (`BvhPrepareResult`), and pixel-local `rt_shadow_denoise.wgsl` gating—allowing pure World 3D RC to stay statically frozen during skeletal idle breathing while keeping sunlit ground penumbrae rock-steady (`stoat-atelier` 96-frame steady-state background Indirect MAE `0.00076`, Direct MAE `0.02607`, Final MAE `0.01834`, beating both Surface Cache and raw pre-Surface-Cache baselines).
+- **Cleaned Up Config & Render Debug Views.** Removed the 4 Surface-Cache-only `LightingSettings` fields (`gi_atrous_iterations`, `gi_bounce_alloc_enabled`, `gi_quality_preset`, `gi_emissive_mis_enabled`), `GiQualityPreset`, and 6 GI diagnostic `DebugView` variants (`50..=55`) across CLI, Studio `Render Debugger`, and bilingual i18n tables (`DebugView::ALL.len() == 50`, preserving `ShadowAdaptiveSpp = 56`). Existing RON/JSON scenes with legacy fields load seamlessly without migration.
+
+Luau scripts and existing scenes need no migration for this patch.
+
 ## v0.7.10 — 2026-12-23
 
 Changes since [v0.7.9](https://github.com/jiangzuojiben/SplaX/tree/v0.7.9).

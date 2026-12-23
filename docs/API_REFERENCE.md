@@ -1,6 +1,6 @@
-# SplaX Engine v0.7.10 接口参考文档 (API Reference)
+# SplaX Engine v0.7.11 接口参考文档 (API Reference)
 
-> **适用版本**：SplaX Engine `v0.7.10`（涵盖 `v0.4.0`–`v0.7.10` 全部公开接口演进）
+> **适用版本**：SplaX Engine `v0.7.11`（涵盖 `v0.4.0`–`v0.7.11` 全部公开接口演进）
 > **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。
 > **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [DUAL_VIEWPORT_RUNTIME_GUIDE.md](./DUAL_VIEWPORT_RUNTIME_GUIDE.md) · [I18N_GUIDE.md](./I18N_GUIDE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
 
@@ -36,7 +36,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 | **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
 
 > [!NOTE]
-> **v0.4.0 → v0.7.10 主要接口演进速览**：
+> **v0.4.0 → v0.7.11 主要接口演进速览**：
 > - **全局光照与阴影**：以 **World-Space 3D Radiance Cascades + 4 级 Surfel Clipmap 全场景远景 GI** 替代旧版 2.5D SSRC / SSGI（`GiTier::WorldRcVctSsr`、`DebugView::WorldRc`、`RenderShowFlags.world_rc`）；以确定性 **Voxel Cone AO (VCAO)** 与 **Soft Vogel PCF / PCSS + 方向光 Cookie** 替代 Contact Shadow & Bitmask GTAO，并支持阴影动静分离缓存。
 > - **GPU-Driven 3DGS 与超分/景深**：新增 O(W×H) 5×5 屏幕空间联合双边法线滤波（v0.7.2 移除旧版 `ObjectEwa` 成为唯一默认法线滤波）、`EdgeSupersampleMode`（边缘 2×2 超采样）、`UpscalerMode`（TAA / FSR 1.0 / FSR 2）、`DepthOfFieldSettings`（物理薄透镜 + 移轴）、`VolumetricFogSettings.start_distance`、`sh_max_degree`/`sh_strength`（SH 1-3 阶球谐）以及 254 色 `32³` Oklab Shortlist LUT 调色板。
 > - **多材质、程序化建模与流式容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）、4 个程序化建模组件（`VegetationComp` / `GeoFormComp` / `ArchBuildComp` / `CableAndClothComp`）；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1 / v2**（分层粗到细流式块）容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
@@ -87,6 +87,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 > - **[v0.7.8 补丁](CHANGELOG.md)** 修复 Android 导出和启动、iOS 模拟器 Metal 绘制及浏览器 WebGPU 兼容问题。
 > - **[v0.7.9 补丁](CHANGELOG.md)** 新增近场 Surface Cache（`SC0`/`SC1`）、SH À-Trous 滤波、Emissive MIS、跨平台 GI 质量档位与基于持久 `stable_id` 的空间分级 GI 失效/收敛自门控（根治连续调光闪烁与关灯残影）；升级 16-bin SAH TLAS 与方差自适应阴影射线数；修复共面可见性深度打破与 GStex 接缝法线预滤波；将 Studio 主视口页签正式统一命名为 `Scene` 与 `Game`。
 > - **[v0.7.10 补丁](CHANGELOG.md)** 实现角色与静态场景的 GI 分层机制：新增 `INSTANCE_FLAG_DYNAMIC_SURFACE`（bit 14），非自发光蒙皮角色在 `exclude_from_gi: None` 时自动归类为 GI `ReceiverOnly`（保留清晰直接阴影，自发光与显式 `Some(false)` 维持 Caster）；引入实例级无锁动态脏版本、结构化 `BvhPrepareResult` 与 O(M) 解耦自发光签名 `compute_emissive_gi_signature`，彻底消除骨骼微动触发的全场景 `Global Shock`；`cs_sc_alloc_visible` 跳过动态/角色像素持久化 Surface Cache 分配并由 `cs_wrc_reconstruct` 统一走 3D World RC + SSIL 重建；`rt_shadow_denoise.wgsl` 升级像素级局部动态门控以消除静止地面阴影抖动。
+> - **[v0.7.11 补丁](CHANGELOG.md)** 回退移除近场 Surface Cache、SH À-Trous 重建与空间 `gi_invalidation` 路径，回归纯 4 级稀疏滚动 World 3D RC Clipmap GI（确定性 32-ray Fibonacci 半球积分 + 死区迟滞锁 + 移除平滑调光历史硬复位）；完整保留非自发光蒙皮角色默认 `NO_GI` 静态冻结、每实例 `BvhPrepareResult` 增量 refit 与逐像素直接阴影降噪门控，以及 SAH TLAS、自适应阴影 SPP 与 `Scene`/`Game` 标签页；移除 4 个 Surface Cache 专属 `LightingSettings` 字段（旧 RON/JSON 场景静默兼容）与 6 个 GI 诊断调试视图（`DebugView::ALL` 为 50 项，保留 `ShadowAdaptiveSpp = 56`）。
 > - **近期主线增强（GPU Cluster-Tree LOD / HLOD、逐材质 `AlphaMode` 与电影级 DI 调色工作流）**：
 >   - **多级 GPU Cluster-Tree LOD、实例剔除与场景 HLOD 管线**：新增 SPXG v2 分层 LOD 烘焙与矩匹配降采（保留协方差能量与 PBR 侧带）、GPU 实例剔除（`instance_cull.wgsl`）、间接 Cluster-Tree Cut 剔除/分发（`cluster_cull_indirect*.wgsl`）、`LodGroupComp` / `HlodMemberComp` ECS 组件（注册组件扩至 **66** 个）、`LodSettings`、`DebugView::{LodLevel, HlodClusters}`（调试视图扩至 **49** 个）、离线增量场景 HLOD 烘焙命令 `splax scene build-hlod`、`engine.render_stats` `gpu_pool` 显存明细与 `ctx.render.{set_lod_bias, set_forced_lod, set_hlod_enabled}`。
 >   - **确定性逐材质 `AlphaMode` 与统一径向排序半透明**：`MaterialComp` 新增 `alpha_mode`（`Auto` / `Opaque` / `Mask` / `BayerDither` / `Translucent`）与 `alpha_cutoff`，移除旧版全局 `stochastic_alpha` / `bayer_alpha_dither` / `VolSplatBlendMode` 与 `vol_splat_stochastic.wgsl`；`splax asset convert` 新增 `--material-weight`、`--coverage-floor`、`--blend-cutoff`。
