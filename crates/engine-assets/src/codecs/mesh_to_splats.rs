@@ -496,6 +496,484 @@ fn ordered_edge_key(a: [i64; 3], b: [i64; 3]) -> ([i64; 3], [i64; 3]) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
+/// Half-plane constraint in a triangle's plane representing a coplanar UV or material seam edge:
+/// valid interior points satisfy `(p - origin).dot(inward_normal) >= 0`.
+#[derive(Copy, Clone, Debug)]
+struct CoplanarSeamWall {
+    origin: Vec3,
+    inward_normal: Vec3,
+    edge_dir: Vec3,
+}
+
+struct CoplanarSeamIndex {
+    walls: Vec<CoplanarSeamWall>,
+    tri_ranges: Vec<Vec<(u32, u8)>>,
+}
+
+impl CoplanarSeamIndex {
+    fn empty(num_prims: usize) -> Self {
+        Self {
+            walls: Vec::new(),
+            tri_ranges: vec![Vec::new(); num_prims],
+        }
+    }
+
+    #[inline]
+    fn tri_walls(&self, prim_idx: usize, tri_idx: usize) -> &[CoplanarSeamWall] {
+        let Some(&(start, len)) = self
+            .tri_ranges
+            .get(prim_idx)
+            .and_then(|v| v.get(tri_idx))
+        else {
+            return &[];
+        };
+        if len == 0 {
+            return &[];
+        }
+        let s = start as usize;
+        let e = s + len as usize;
+        self.walls.get(s..e).unwrap_or(&[])
+    }
+}
+
+#[inline]
+fn wrapped_uv_axis_diff(a: f32, b: f32, wrap: TextureWrap) -> f32 {
+    if !a.is_finite() || !b.is_finite() {
+        return 0.0;
+    }
+    match wrap {
+        TextureWrap::Repeat => {
+            let d = (a - b).rem_euclid(1.0);
+            d.min(1.0 - d)
+        }
+        TextureWrap::MirroredRepeat => (wrap.apply(a) - wrap.apply(b)).abs(),
+        TextureWrap::ClampToEdge => (a.clamp(0.0, 1.0) - b.clamp(0.0, 1.0)).abs(),
+    }
+}
+
+#[inline]
+fn prim_primary_uv_spec(prim: &MeshPrimitive) -> (bool, UvTransform, TextureWrap, TextureWrap) {
+    let (xf, ws, wt) = prim
+        .texture
+        .as_ref()
+        .or(prim.normal_texture.as_ref())
+        .or(prim.metallic_roughness_texture.as_ref())
+        .map(|t| (t.transform, t.wrap_s, t.wrap_t))
+        .unwrap_or((UvTransform::default(), TextureWrap::Repeat, TextureWrap::Repeat));
+    let has_uv = if xf.tex_coord == 1 {
+        prim.uvs1.len() == prim.positions.len()
+    } else {
+        prim.uvs.len() == prim.positions.len()
+    };
+    (has_uv, xf, ws, wt)
+}
+
+#[inline]
+fn make_coplanar_seam_wall(
+    pa: Vec3,
+    pb: Vec3,
+    interior_pt: Vec3,
+    face_n: Vec3,
+) -> Option<CoplanarSeamWall> {
+    let edge_dir = (pb - pa).normalize_or_zero();
+    if edge_dir.length_squared() < 1e-6 {
+        return None;
+    }
+    let mut inward = face_n.cross(edge_dir).normalize_or_zero();
+    if inward.length_squared() < 1e-6 {
+        return None;
+    }
+    let signed = (interior_pt - pa).dot(inward);
+    if signed.abs() <= 1e-5 {
+        return None;
+    }
+    if signed < 0.0 {
+        inward = -inward;
+    }
+    Some(CoplanarSeamWall {
+        origin: pa,
+        inward_normal: inward,
+        edge_dir,
+    })
+}
+
+/// Detect coplanar UV-discontinuous and cross-material shared edges across one or more primitives,
+/// and propagate convex opposite-wall constraints across internal quad diagonals so
+/// narrow strip quads (e.g. floor mortar strips) know both sides of the strip.
+fn detect_coplanar_uv_seam_walls(primitives: &[MeshPrimitive], inv_step: f32) -> CoplanarSeamIndex {
+    const COPLANAR_COS: f32 = 0.90;
+    const UV_SEAM_THRESH: f32 = 0.015;
+    const MAX_WALLS_PER_TRI: usize = 6;
+    const MAX_PRIM_TRIS: usize = 250_000;
+
+    #[derive(Copy, Clone)]
+    struct EdgeIncident {
+        prim_idx: u32,
+        tri_idx: u32,
+        edge_idx: u8,
+        face_n: Vec3,
+        uv_lo: Vec2,
+        uv_hi: Vec2,
+        has_uv: bool,
+        mat_key: (Option<usize>, usize),
+    }
+
+    let total_tris: usize = primitives.iter().map(|p| p.indices.len() / 3).sum();
+    if total_tris == 0 {
+        return CoplanarSeamIndex::empty(primitives.len());
+    }
+
+    let prim_specs: Vec<(bool, UvTransform, TextureWrap, TextureWrap, (Option<usize>, usize))> =
+        primitives
+            .iter()
+            .map(|p| {
+                let (has_uv, xf, ws, wt) = prim_primary_uv_spec(p);
+                let tex_ptr = p
+                    .texture
+                    .as_ref()
+                    .map(|t| Arc::as_ptr(&t.image) as usize)
+                    .unwrap_or(0);
+                (has_uv, xf, ws, wt, (p.gltf_material_idx, tex_ptr))
+            })
+            .collect();
+
+    let mut edges: HashMap<([i64; 3], [i64; 3]), Vec<EdgeIncident>> =
+        HashMap::with_capacity(total_tris.min(250_000) * 2);
+
+    for (prim_idx, prim) in primitives.iter().enumerate() {
+        let tri_count = prim.indices.len() / 3;
+        if tri_count > MAX_PRIM_TRIS {
+            continue;
+        }
+        let (has_uv, xf, _, _, mat_key) = prim_specs[prim_idx];
+        let uv_slice = if xf.tex_coord == 1 {
+            &prim.uvs1
+        } else {
+            &prim.uvs
+        };
+        for t in 0..tri_count {
+            let i0 = prim.indices[t * 3] as usize;
+            let i1 = prim.indices[t * 3 + 1] as usize;
+            let i2 = prim.indices[t * 3 + 2] as usize;
+            if i0 >= prim.positions.len()
+                || i1 >= prim.positions.len()
+                || i2 >= prim.positions.len()
+            {
+                continue;
+            }
+            let ps = [prim.positions[i0], prim.positions[i1], prim.positions[i2]];
+            if !ps[0].is_finite() || !ps[1].is_finite() || !ps[2].is_finite() {
+                continue;
+            }
+            let fnrm = (ps[1] - ps[0]).cross(ps[2] - ps[0]).normalize_or_zero();
+            if fnrm.length_squared() < 1e-6 {
+                continue;
+            }
+            let qs = [
+                quantize_edge_pos(ps[0], inv_step),
+                quantize_edge_pos(ps[1], inv_step),
+                quantize_edge_pos(ps[2], inv_step),
+            ];
+            let uvs = if has_uv {
+                [
+                    xf.apply(uv_slice[i0]),
+                    xf.apply(uv_slice[i1]),
+                    xf.apply(uv_slice[i2]),
+                ]
+            } else {
+                [Vec2::ZERO; 3]
+            };
+            for (edge_idx, (a, b)) in [(0usize, 1usize), (1, 2), (2, 0)].into_iter().enumerate() {
+                if qs[a] == qs[b] {
+                    continue;
+                }
+                let (key, uv_lo, uv_hi) = if qs[a] <= qs[b] {
+                    ((qs[a], qs[b]), uvs[a], uvs[b])
+                } else {
+                    ((qs[b], qs[a]), uvs[b], uvs[a])
+                };
+                let list = edges.entry(key).or_default();
+                if list.len() < 8 {
+                    list.push(EdgeIncident {
+                        prim_idx: prim_idx as u32,
+                        tri_idx: t as u32,
+                        edge_idx: edge_idx as u8,
+                        face_n: fnrm,
+                        uv_lo,
+                        uv_hi,
+                        has_uv,
+                        mat_key,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut own_seam_mask: Vec<Vec<u8>> = primitives
+        .iter()
+        .map(|p| vec![0u8; p.indices.len() / 3])
+        .collect();
+    let mut internal_adj: Vec<Vec<[i32; 3]>> = primitives
+        .iter()
+        .map(|p| vec![[-1i32; 3]; p.indices.len() / 3])
+        .collect();
+
+    for inc in edges.values() {
+        if inc.len() < 2 {
+            continue;
+        }
+        for i in 0..inc.len() {
+            let a = inc[i];
+            let (_, _, ws_a, wt_a, _) = prim_specs[a.prim_idx as usize];
+            let mut is_seam = false;
+            let mut single_coplanar_mate: Option<EdgeIncident> = None;
+            let mut coplanar_count = 0usize;
+            for (j, &b) in inc.iter().enumerate() {
+                if i == j || a.face_n.dot(b.face_n) <= COPLANAR_COS {
+                    continue;
+                }
+                coplanar_count += 1;
+                single_coplanar_mate = Some(b);
+                if a.mat_key != b.mat_key {
+                    is_seam = true;
+                } else if a.has_uv && b.has_uv {
+                    let d_lo_u = wrapped_uv_axis_diff(a.uv_lo.x, b.uv_lo.x, ws_a);
+                    let d_lo_v = wrapped_uv_axis_diff(a.uv_lo.y, b.uv_lo.y, wt_a);
+                    let d_hi_u = wrapped_uv_axis_diff(a.uv_hi.x, b.uv_hi.x, ws_a);
+                    let d_hi_v = wrapped_uv_axis_diff(a.uv_hi.y, b.uv_hi.y, wt_a);
+                    if d_lo_u.max(d_lo_v).max(d_hi_u).max(d_hi_v) > UV_SEAM_THRESH {
+                        is_seam = true;
+                    }
+                }
+            }
+            if is_seam {
+                own_seam_mask[a.prim_idx as usize][a.tri_idx as usize] |= 1u8 << a.edge_idx;
+            } else if coplanar_count == 1 {
+                if let Some(b) = single_coplanar_mate {
+                    if a.prim_idx == b.prim_idx {
+                        internal_adj[a.prim_idx as usize][a.tri_idx as usize][a.edge_idx as usize] =
+                            b.tri_idx as i32;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut walls = Vec::new();
+    let mut tri_ranges: Vec<Vec<(u32, u8)>> = Vec::with_capacity(primitives.len());
+
+    for (prim_idx, prim) in primitives.iter().enumerate() {
+        let tri_count = prim.indices.len() / 3;
+        let mut ranges = vec![(0u32, 0u8); tri_count];
+        let masks = &own_seam_mask[prim_idx];
+        let adjs = &internal_adj[prim_idx];
+
+        for t in 0..tri_count {
+            let own_mask = masks[t];
+            let adj_t = adjs[t];
+            let has_neighbor_seam = adj_t
+                .iter()
+                .any(|&nt| nt >= 0 && masks[nt as usize] != 0);
+            if own_mask == 0 && !has_neighbor_seam {
+                continue;
+            }
+            let i0 = prim.indices[t * 3] as usize;
+            let i1 = prim.indices[t * 3 + 1] as usize;
+            let i2 = prim.indices[t * 3 + 2] as usize;
+            if i0 >= prim.positions.len()
+                || i1 >= prim.positions.len()
+                || i2 >= prim.positions.len()
+            {
+                continue;
+            }
+            let ps = [prim.positions[i0], prim.positions[i1], prim.positions[i2]];
+            let fnrm = (ps[1] - ps[0]).cross(ps[2] - ps[0]).normalize_or_zero();
+            if fnrm.length_squared() < 1e-6 {
+                continue;
+            }
+            let centroid = (ps[0] + ps[1] + ps[2]) * (1.0 / 3.0);
+            let start = walls.len() as u32;
+
+            let push_unique = |walls: &mut Vec<CoplanarSeamWall>, start: u32, w: CoplanarSeamWall| {
+                let slice = &walls[start as usize..];
+                if slice.len() >= MAX_WALLS_PER_TRI {
+                    return;
+                }
+                let dup = slice.iter().any(|existing| {
+                    existing.inward_normal.dot(w.inward_normal) > 0.995
+                        && (w.origin - existing.origin)
+                            .dot(existing.inward_normal)
+                            .abs()
+                            < 1e-4
+                });
+                if !dup {
+                    walls.push(w);
+                }
+            };
+
+            // 1. Triangle's own coplanar UV/material seam edges.
+            for (e_idx, (a, b, opp)) in [(0usize, 1usize, 2usize), (1, 2, 0), (2, 0, 1)]
+                .into_iter()
+                .enumerate()
+            {
+                if (own_mask & (1u8 << e_idx)) != 0 {
+                    if let Some(w) = make_coplanar_seam_wall(ps[a], ps[b], ps[opp], fnrm) {
+                        push_unique(&mut walls, start, w);
+                    }
+                }
+            }
+
+            // 2. Propagate convex seam walls across internal same-chart coplanar edges (e.g. quad diagonals)
+            //    so a narrow strip triangle knows the opposite wall of its strip quad.
+            for &nt_i32 in &adj_t {
+                if nt_i32 < 0 {
+                    continue;
+                }
+                let nt = nt_i32 as usize;
+                let nmask = masks[nt];
+                if nmask == 0 {
+                    continue;
+                }
+                let j0 = prim.indices[nt * 3] as usize;
+                let j1 = prim.indices[nt * 3 + 1] as usize;
+                let j2 = prim.indices[nt * 3 + 2] as usize;
+                if j0 >= prim.positions.len()
+                    || j1 >= prim.positions.len()
+                    || j2 >= prim.positions.len()
+                {
+                    continue;
+                }
+                let nps = [prim.positions[j0], prim.positions[j1], prim.positions[j2]];
+                let nfn = (nps[1] - nps[0]).cross(nps[2] - nps[0]).normalize_or_zero();
+                if nfn.length_squared() < 1e-6 {
+                    continue;
+                }
+                for (ae_idx, (a, b, opp)) in [(0usize, 1usize, 2usize), (1, 2, 0), (2, 0, 1)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if (nmask & (1u8 << ae_idx)) == 0 {
+                        continue;
+                    }
+                    let Some(w) = make_coplanar_seam_wall(nps[a], nps[b], nps[opp], nfn) else {
+                        continue;
+                    };
+                    // Only inherit neighbor seam walls when the entire triangle lies on the interior
+                    // half-plane of `w`, preventing false clipping across concave reflex UV corners.
+                    let c_dist = (centroid - w.origin).dot(w.inward_normal);
+                    if c_dist > 1e-4
+                        && ps
+                            .iter()
+                            .all(|&v| (v - w.origin).dot(w.inward_normal) >= -1e-4)
+                    {
+                        push_unique(&mut walls, start, w);
+                    }
+                }
+            }
+
+            let count = (walls.len() as u32 - start).min(u8::MAX as u32) as u8;
+            ranges[t] = (start, count);
+        }
+
+        tri_ranges.push(ranges);
+    }
+
+    CoplanarSeamIndex { walls, tri_ranges }
+}
+
+/// Align and clamp a splat's tangent-plane ellipse against nearby coplanar UV/material seam walls
+/// so neither side's visible footprint (`k_vis_fit * r`) spills across the seam boundary.
+#[allow(clippy::too_many_arguments)]
+fn constrain_ellipse_to_seam_walls(
+    pos: Vec3,
+    n_e: Vec3,
+    t1: Vec3,
+    t2: Vec3,
+    r1: f32,
+    r2: f32,
+    walls: &[CoplanarSeamWall],
+    k_vis_fit: f32,
+    tri_radius_tangent: f32,
+    max_aspect: f32,
+    long_len: f32,
+) -> (Vec3, Vec3, f32, f32) {
+    if walls.is_empty() {
+        return (t1, t2, r1, r2);
+    }
+    let max_reach = k_vis_fit * r1.max(r2);
+    let mut best_wall: Option<(usize, f32)> = None;
+    for (idx, w) in walls.iter().enumerate() {
+        let d = (pos - w.origin).dot(w.inward_normal);
+        if d >= -1e-4 && d < max_reach {
+            let d_pos = d.max(0.0);
+            if best_wall.is_none_or(|(_, cur)| d_pos < cur) {
+                best_wall = Some((idx, d_pos));
+            }
+        }
+    }
+    let Some((best_idx, best_d)) = best_wall else {
+        return (t1, t2, r1, r2);
+    };
+
+    let bw = walls[best_idx];
+    let e_proj = bw.edge_dir - n_e * bw.edge_dir.dot(n_e);
+    let t1_new = e_proj.normalize_or_zero();
+    if t1_new.length_squared() < 1e-4 {
+        return (t1, t2, r1, r2);
+    }
+    let t2_new = n_e.cross(t1_new).normalize_or_zero();
+    if t2_new.length_squared() < 1e-4 {
+        return (t1, t2, r1, r2);
+    }
+
+    let r1_proj = ((r1 * t1.dot(t1_new)).powi(2) + (r2 * t2.dot(t1_new)).powi(2)).sqrt();
+    let r2_proj = ((r1 * t1.dot(t2_new)).powi(2) + (r2 * t2.dot(t2_new)).powi(2)).sqrt();
+    let max_r1 = (tri_radius_tangent * max_aspect.sqrt())
+        .min(long_len * 0.65)
+        .max(tri_radius_tangent.min(long_len * 0.65))
+        .max(1e-4);
+    let mut r1_cur = r1_proj.max(tri_radius_tangent).min(max_r1).max(1e-4);
+    let mut r2_cur = r2_proj.max(1e-4);
+
+    let r2_cap = (best_d / k_vis_fit).max(1e-4);
+    if r2_cur > r2_cap {
+        let boost = (r2_cur / r2_cap).sqrt().clamp(1.0, 1.45);
+        r1_cur = (r1_cur * boost).min(max_r1).max(1e-4);
+        r2_cur = r2_cap;
+    }
+
+    for (idx, w) in walls.iter().enumerate() {
+        if idx == best_idx {
+            continue;
+        }
+        let d = (pos - w.origin).dot(w.inward_normal).max(0.0);
+        let m_proj = w.inward_normal - n_e * w.inward_normal.dot(n_e);
+        let m = m_proj.normalize_or_zero();
+        if m.length_squared() < 1e-4 {
+            continue;
+        }
+        let c1 = t1_new.dot(m).abs();
+        let c2 = t2_new.dot(m).abs();
+        let target = (d / k_vis_fit).max(1e-4);
+        let cur_reach = ((r1_cur * c1).powi(2) + (r2_cur * c2).powi(2)).sqrt();
+        if cur_reach > target {
+            if c1 > c2 && (r2_cur * c2) < target {
+                let rem = (target * target - (r2_cur * c2).powi(2)).max(0.0).sqrt();
+                r1_cur = (rem / c1.max(1e-5)).max(1e-4);
+            } else if c2 >= c1 && (r1_cur * c1) < target {
+                let rem = (target * target - (r1_cur * c1).powi(2)).max(0.0).sqrt();
+                r2_cur = (rem / c2.max(1e-5)).max(1e-4);
+            } else {
+                let s = (target / cur_reach.max(1e-6)).clamp(1e-4, 1.0);
+                r1_cur = (r1_cur * s).max(1e-4);
+                r2_cur = (r2_cur * s).max(1e-4);
+            }
+        }
+    }
+
+    (t1_new, t2_new, r1_cur, r2_cur)
+}
+
 /// Detect hard dihedral creases (> 35°) and naked silhouette boundaries across a primitive's triangles.
 /// Returns a per-triangle `Vec<bool>` matching `0..(prim.indices.len() / 3)`.
 fn detect_primitive_crease_triangles(prim: &MeshPrimitive, inv_step: f32) -> Vec<bool> {
@@ -889,7 +1367,7 @@ pub fn bake_mesh_primitives_with_materials(
     } else {
         1.0
     };
-    let inv_edge_step = 1.0 / (pre_diag * 1e-4).max(1e-5);
+    let inv_edge_step = 1.0 / (pre_diag * 1e-4).clamp(1e-5, 1e-3);
 
     // Optional dirty-mesh sanitization before crease detection and sampling.
     let mut preprocess_warnings: Vec<String> = Vec::new();
@@ -934,6 +1412,15 @@ pub fn bake_mesh_primitives_with_materials(
             .collect()
     } else {
         primitives.iter().map(|_| Vec::new()).collect()
+    };
+    // For small/medium meshes (<= 500k tris), build one cross-primitive coplanar seam index so
+    // adjacent primitives with different materials are also constrained. For huge multi-million-tri
+    // scenes (e.g. 3.75M-tri Sponza), compute per-primitive seam walls on the fly inside the
+    // sampling loop so peak memory stays bounded to a single primitive (~few MB).
+    let global_seam_index = if s_opts.anisotropic_fit && total_tri_est <= 500_000 {
+        Some(detect_coplanar_uv_seam_walls(primitives, inv_edge_step))
+    } else {
+        None
     };
 
     // Pass 1: Compute total surface area, curvature+crease importance weight, masked weight, and AABB.
@@ -1058,6 +1545,9 @@ pub fn bake_mesh_primitives_with_materials(
     };
     let tangent_scale_factor = if s_opts.stylize_pixel { 0.68 } else { 0.78 };
     let max_aspect = if s_opts.stylize_pixel { 2.5f32 } else { 4.0f32 };
+    // Match 2DGS visibility cutoff (`alpha >= 0.14` -> SoftGaussian ~1.983, HardDisc ~1.665)
+    // with a ~1% margin to keep seam boundaries watertight at splat_scale = 1.0.
+    let k_vis_fit = if s_opts.stylize_pixel { 1.65f32 } else { 1.96f32 };
 
     // R2 quasi-random 2D sequence constants for uniform triangle sampling
     const G: f64 = 1.324717957244746;
@@ -1145,6 +1635,17 @@ pub fn bake_mesh_primitives_with_materials(
             if pass_idx > 0 && prim.alpha_mode != AlphaMode::Mask {
                 continue;
             }
+            let local_seam_index = if global_seam_index.is_none()
+                && s_opts.anisotropic_fit
+                && (prim.indices.len() / 3) <= 250_000
+            {
+                Some(detect_coplanar_uv_seam_walls(
+                    std::slice::from_ref(prim),
+                    inv_edge_step,
+                ))
+            } else {
+                None
+            };
             let tri_count = prim.indices.len() / 3;
             let has_nrm = prim.normals.len() == prim.positions.len();
             let has_tan = prim.tangents.len() == prim.positions.len();
@@ -1316,8 +1817,21 @@ pub fn bake_mesh_primitives_with_materials(
                 } else {
                     1e-5
                 };
+                let geom_aspect = if tri_altitude > 1e-6 {
+                    long_len / tri_altitude
+                } else {
+                    1.0
+                };
+                let tri_walls = if let Some(ref gidx) = global_seam_index {
+                    gidx.tri_walls(prim_idx, t)
+                } else if let Some(ref lidx) = local_seam_index {
+                    lidx.tri_walls(0, t)
+                } else {
+                    &[]
+                };
+                let prefer_geom_axis = !tri_walls.is_empty() || geom_aspect > 4.0;
                 let tri_aspect = if s_opts.anisotropic_fit && long_len > 1e-6 {
-                    (long_len / tri_altitude).sqrt().clamp(1.0, max_aspect)
+                    geom_aspect.sqrt().clamp(1.0, max_aspect)
                 } else {
                     1.0
                 };
@@ -1671,39 +2185,77 @@ pub fn bake_mesh_primitives_with_materials(
                         if splats_vec.len() >= max_splats {
                             return;
                         }
-                        let (t1, t2, r1, r2) = if let Some((iso_dir, edge_aspect)) = tex_edge_axis {
-                            let proj = iso_dir - n_e * iso_dir.dot(n_e);
-                            let t1_dir = proj.normalize_or_zero();
-                            if t1_dir.length_squared() > 1e-4 {
-                                let t2_dir = n_e.cross(t1_dir).normalize_or_zero();
-                                let sqrt_a = edge_aspect.sqrt();
-                                let s1 = (tri_radius_tangent * sqrt_a)
-                                    .min(long_len * 0.65)
-                                    .max(1e-4);
-                                let s2 = (tri_radius_tangent / sqrt_a).max(1e-4);
-                                (t1_dir, t2_dir, s1, s2)
+                        let (base_t1, base_t2, base_r1, base_r2) =
+                            if s_opts.anisotropic_fit && prefer_geom_axis && tri_aspect > 1.05 {
+                                let proj = long_edge - n_e * long_edge.dot(n_e);
+                                let t1_dir = proj.normalize_or_zero();
+                                if t1_dir.length_squared() > 1e-4 {
+                                    let t2_dir = n_e.cross(t1_dir).normalize_or_zero();
+                                    let sqrt_a = tri_aspect.sqrt();
+                                    let s1 = (tri_radius_tangent * sqrt_a)
+                                        .min(long_len * 0.65)
+                                        .max(1e-4);
+                                    let mut s2 = (tri_radius_tangent / sqrt_a).max(1e-4);
+                                    if geom_aspect > 4.0 && tri_walls.is_empty() {
+                                        s2 = s2.min((tri_altitude * 0.75).max(1e-4));
+                                    }
+                                    (t1_dir, t2_dir, s1, s2)
+                                } else {
+                                    let (a, b) = tangent_basis(n_e);
+                                    (a, b, tri_radius_tangent, tri_radius_tangent)
+                                }
+                            } else if let Some((iso_dir, edge_aspect)) =
+                                if prefer_geom_axis { None } else { tex_edge_axis }
+                            {
+                                let proj = iso_dir - n_e * iso_dir.dot(n_e);
+                                let t1_dir = proj.normalize_or_zero();
+                                if t1_dir.length_squared() > 1e-4 {
+                                    let t2_dir = n_e.cross(t1_dir).normalize_or_zero();
+                                    let sqrt_a = edge_aspect.sqrt();
+                                    let s1 = (tri_radius_tangent * sqrt_a)
+                                        .min(long_len * 0.65)
+                                        .max(1e-4);
+                                    let s2 = (tri_radius_tangent / sqrt_a).max(1e-4);
+                                    (t1_dir, t2_dir, s1, s2)
+                                } else {
+                                    let (a, b) = tangent_basis(n_e);
+                                    (a, b, tri_radius_tangent, tri_radius_tangent)
+                                }
+                            } else if s_opts.anisotropic_fit && tri_aspect > 1.05 {
+                                let proj = long_edge - n_e * long_edge.dot(n_e);
+                                let t1_dir = proj.normalize_or_zero();
+                                if t1_dir.length_squared() > 1e-4 {
+                                    let t2_dir = n_e.cross(t1_dir).normalize_or_zero();
+                                    let sqrt_a = tri_aspect.sqrt();
+                                    let s1 = (tri_radius_tangent * sqrt_a)
+                                        .min(long_len * 0.65)
+                                        .max(1e-4);
+                                    let s2 = (tri_radius_tangent / sqrt_a).max(1e-4);
+                                    (t1_dir, t2_dir, s1, s2)
+                                } else {
+                                    let (a, b) = tangent_basis(n_e);
+                                    (a, b, tri_radius_tangent, tri_radius_tangent)
+                                }
                             } else {
                                 let (a, b) = tangent_basis(n_e);
                                 (a, b, tri_radius_tangent, tri_radius_tangent)
-                            }
-                        } else if s_opts.anisotropic_fit && tri_aspect > 1.05 {
-                            let proj = long_edge - n_e * long_edge.dot(n_e);
-                            let t1_dir = proj.normalize_or_zero();
-                            if t1_dir.length_squared() > 1e-4 {
-                                let t2_dir = n_e.cross(t1_dir).normalize_or_zero();
-                                let sqrt_a = tri_aspect.sqrt();
-                                let s1 = (tri_radius_tangent * sqrt_a)
-                                    .min(long_len * 0.65)
-                                    .max(1e-4);
-                                let s2 = (tri_radius_tangent / sqrt_a).max(1e-4);
-                                (t1_dir, t2_dir, s1, s2)
-                            } else {
-                                let (a, b) = tangent_basis(n_e);
-                                (a, b, tri_radius_tangent, tri_radius_tangent)
-                            }
+                            };
+                        let (t1, t2, r1, r2) = if s_opts.anisotropic_fit && !tri_walls.is_empty() {
+                            constrain_ellipse_to_seam_walls(
+                                pos_e,
+                                n_e,
+                                base_t1,
+                                base_t2,
+                                base_r1,
+                                base_r2,
+                                tri_walls,
+                                k_vis_fit,
+                                tri_radius_tangent,
+                                max_aspect,
+                                long_len,
+                            )
                         } else {
-                            let (a, b) = tangent_basis(n_e);
-                            (a, b, tri_radius_tangent, tri_radius_tangent)
+                            (base_t1, base_t2, base_r1, base_r2)
                         };
                         let cov = covariance_from_basis(t1, t2, n_e, r1, r2, tri_radius_normal);
                         let seed = (splats_vec.len() & 0xFF) as u8;
@@ -1818,6 +2370,45 @@ pub fn bake_mesh_primitives_with_materials(
     Ok(wb)
 }
 
+/// Filter the full source footprint in linear tangent space. A single bilinear
+/// fetch per atlas texel folds fine weave patterns into low-frequency stripes.
+/// Keep the material's XY scale separate until shading.
+fn bake_gstex_normals(src: &TextureImage, dim: u32, scale: u8) -> Vec<u8> {
+    let neutral = || [128, 128, 255, scale].repeat(dim as usize * dim as usize);
+    if src.width == 0 || src.height == 0 {
+        return neutral();
+    }
+    let Some(mut rgb) = image::RgbaImage::from_raw(src.width, src.height, src.rgba.clone()) else {
+        return neutral();
+    };
+    // Reconstruct the positive hemisphere of two-channel maps before averaging.
+    // The RGB bytes already represent linear, signed vectors under an affine map.
+    for p in rgb.pixels_mut() {
+        let x = p[0] as f32 * (2.0 / 255.0) - 1.0;
+        let y = p[1] as f32 * (2.0 / 255.0) - 1.0;
+        let r2 = x * x + y * y;
+        if p[2] < 26 || (p[2] > 251 && r2 > 0.04) {
+            p[2] = (127.5 * (1.0 + (1.0 - r2).max(0.0).sqrt())).round() as u8;
+        }
+    }
+    // Triangle widens with the reduction ratio on each axis, including for
+    // non-square maps. Normalize only after both separable passes.
+    let mut out = image::imageops::resize(&rgb, dim, dim, image::imageops::FilterType::Triangle);
+    for p in out.pixels_mut() {
+        let n = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) - Vec3::splat(127.5);
+        let unit = if n.length_squared() > 1.0 && n.z > 0.0 {
+            n.normalize()
+        } else {
+            Vec3::Z
+        };
+        for (dst, c) in p.0[..3].iter_mut().zip(unit.to_array()) {
+            *dst = ((c + 1.0) * 127.5).round() as u8;
+        }
+        p[3] = scale;
+    }
+    out.into_raw()
+}
+
 /// P1: Deduplicate and pack glTF/OBJ primitive PBR textures into uniform `atlas_dim x atlas_dim`
 /// `GstexMaterialLayer` arrays (up to 64 layers) in parallel on native targets.
 fn build_gstex_material_layers(
@@ -1918,7 +2509,6 @@ fn build_gstex_material_layers(
         let (_, fl, nscale) = prim_info[prim_idx].unwrap();
         let n_px = (dim as usize) * (dim as usize);
         let mut albedo_srgba = vec![255u8; n_px * 4];
-        let mut normal_rgba = vec![0u8; n_px * 4];
         let mut orm_rgba = vec![255u8; n_px * 4];
 
         let rough_fac = if prim.roughness_factor.is_finite() {
@@ -1933,6 +2523,12 @@ fn build_gstex_material_layers(
         };
         let occ_str = prim.occlusion_strength.clamp(0.0, 1.0);
         let nscale_u8 = (nscale.clamp(0.0, 2.0) * 127.5).round() as u8;
+        let normal_rgba = match &prim.normal_texture {
+            Some(tex) if fl & GSTEX_FLAG_HAS_NORMAL != 0 => {
+                bake_gstex_normals(&tex.image, dim, nscale_u8)
+            }
+            _ => [128, 128, 255, 128].repeat(n_px),
+        };
         let inv_dim = 1.0 / (dim as f32);
 
         for y in 0..dim {
@@ -1955,22 +2551,6 @@ fn build_gstex_material_layers(
                 albedo_srgba[dst + 1] = linear_to_srgb_u8(col[1]);
                 albedo_srgba[dst + 2] = linear_to_srgb_u8(col[2]);
                 albedo_srgba[dst + 3] = (col[3].clamp(0.0, 1.0) * 255.0).round() as u8;
-
-                // 2. Normal (linear tangent-space RGB8 + normal_scale in A)
-                if (fl & GSTEX_FLAG_HAS_NORMAL) != 0 {
-                    if let Some(ref ntex) = prim.normal_texture {
-                        let ns = ntex.image.sample_uv_wrapped(uv, ntex.wrap_s, ntex.wrap_t);
-                        normal_rgba[dst] = (ns[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-                        normal_rgba[dst + 1] = (ns[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                        normal_rgba[dst + 2] = (ns[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                        normal_rgba[dst + 3] = nscale_u8;
-                    }
-                } else {
-                    normal_rgba[dst] = 128;
-                    normal_rgba[dst + 1] = 128;
-                    normal_rgba[dst + 2] = 255;
-                    normal_rgba[dst + 3] = 128;
-                }
 
                 // 3. ORM (R=roughness, G=metallic, B=ao, A=255)
                 let mut r_val = rough_fac;
@@ -2097,6 +2677,45 @@ fn double_sided_sampling_reaches_both_halves_of_a_dense_mesh() {
 }
 
 #[test]
+fn gstex_filters_weave_before_normalizing_the_atlas() {
+    // Four texels per output pixel. A center-only sample sees the two +X
+    // texels and completely misses the opposing tilt at the edges.
+    let src = TextureImage {
+        width: 256,
+        height: 64,
+        rgba: [26, 128, 204, 255, 229, 128, 204, 255, 229, 128, 204, 255, 26, 128, 204, 255]
+            .repeat(64 * 64),
+    };
+    let prim = MeshPrimitive {
+        normal_texture: Some(TextureBinding::from_image(src)),
+        normal_scale: 0.5,
+        ..Default::default()
+    };
+    let (_, layers, _) = build_gstex_material_layers(&[prim], &[1.0], 64, false);
+    for row in layers[0].normal_rgba.chunks_exact(64 * 4) {
+        for p in row[4..63 * 4].chunks_exact(4) {
+            assert!(p[0].abs_diff(128) <= 2 && p[1].abs_diff(128) <= 2);
+            assert_eq!(&p[2..], &[255, 64]);
+        }
+    }
+}
+
+#[test]
+fn gstex_preserves_coherent_rg_normals_and_handles_truncated_input() {
+    let mut src = TextureImage {
+        width: 128,
+        height: 128,
+        rgba: [204, 128, 0, 255].repeat(128 * 128),
+    };
+    let atlas = bake_gstex_normals(&src, 64, 128);
+    for p in atlas.chunks_exact(4) {
+        assert!(p[0].abs_diff(204) <= 1 && p[2].abs_diff(229) <= 1);
+    }
+    src.rgba.truncate(3);
+    assert_eq!(bake_gstex_normals(&src, 64, 128), [128, 128, 255, 128].repeat(64 * 64));
+}
+
+#[test]
 fn gstex_prioritizes_shared_surfaces_over_early_small_props() {
     let texture = TextureBinding::from_image(TextureImage {
         width: 1,
@@ -2125,6 +2744,191 @@ fn spec_gloss_linearizes_rgb_but_preserves_linear_alpha() {
     let (metal, rough) = spec_gloss_to_mr([1.0; 3], 0.8, [0.4, 0.4, 0.4, 0.75]);
     assert_eq!(metal, 0.0);
     assert!((rough - 0.4).abs() < 1e-6);
+}
+
+#[test]
+fn coplanar_uv_seam_constrains_narrow_strip_and_neighboring_tiles() {
+    // Synthetic Sponza-like floor: two 2.0m x 0.9m light tiles flanking a 2.0m x 0.046m dark seam
+    // on Y = 0, with a strong cross-seam texture gradient inside the seam to ensure `tex_edge_axis`
+    // cannot twist seam splats across the narrow strip.
+    let mut tex_rgba = vec![220u8; 64 * 64 * 4];
+    for y in 0..64 {
+        for x in 0..64 {
+            let idx = (y * 64 + x) * 4;
+            if x >= 60 {
+                // Dark seam strip with strong V-direction stripes (gradient along strip -> isophote across strip!).
+                let v = if (y / 4) % 2 == 0 { 15u8 } else { 95u8 };
+                tex_rgba[idx] = v;
+                tex_rgba[idx + 1] = v;
+                tex_rgba[idx + 2] = v;
+            } else {
+                tex_rgba[idx] = 210;
+                tex_rgba[idx + 1] = 205;
+                tex_rgba[idx + 2] = 195;
+            }
+            tex_rgba[idx + 3] = 255;
+        }
+    }
+    let tex = TextureBinding::from_image(TextureImage {
+        width: 64,
+        height: 64,
+        rgba: tex_rgba,
+    });
+
+    let seam_z0 = 0.0f32;
+    let seam_z1 = 0.046f32;
+    let len_x = 2.0f32;
+    // Left tile z in [-0.9, 0.0], Seam z in [0.0, 0.046], Right tile z in [0.046, 0.946].
+    let positions = vec![
+        // Left tile (0..4)
+        Vec3::new(0.0, 0.0, -0.9),
+        Vec3::new(len_x, 0.0, -0.9),
+        Vec3::new(len_x, 0.0, seam_z0),
+        Vec3::new(0.0, 0.0, seam_z0),
+        // Seam strip (4..8) - shares 3D edges at z=0 and z=0.046 with discontinuous UVs
+        Vec3::new(0.0, 0.0, seam_z0),
+        Vec3::new(len_x, 0.0, seam_z0),
+        Vec3::new(len_x, 0.0, seam_z1),
+        Vec3::new(0.0, 0.0, seam_z1),
+        // Right tile (8..12)
+        Vec3::new(0.0, 0.0, seam_z1),
+        Vec3::new(len_x, 0.0, seam_z1),
+        Vec3::new(len_x, 0.0, 0.946),
+        Vec3::new(0.0, 0.0, 0.946),
+    ];
+    let normals = vec![Vec3::Y; positions.len()];
+    let uvs = vec![
+        // Left tile UV in [0.1, 0.5]
+        Vec2::new(0.1, 0.0),
+        Vec2::new(0.1, 1.0),
+        Vec2::new(0.5, 1.0),
+        Vec2::new(0.5, 0.0),
+        // Seam UV in [0.96, 0.99]
+        Vec2::new(0.96, 0.0),
+        Vec2::new(0.96, 1.0),
+        Vec2::new(0.99, 1.0),
+        Vec2::new(0.99, 0.0),
+        // Right tile UV in [0.1, 0.5]
+        Vec2::new(0.1, 0.0),
+        Vec2::new(0.1, 1.0),
+        Vec2::new(0.5, 1.0),
+        Vec2::new(0.5, 0.0),
+    ];
+    let indices = vec![
+        0, 2, 1, 0, 3, 2, // left tile
+        4, 6, 5, 4, 7, 6, // seam strip
+        8, 10, 9, 8, 11, 10, // right tile
+    ];
+
+    let prim = MeshPrimitive {
+        positions,
+        normals,
+        uvs,
+        indices,
+        base_color: [1.0; 4],
+        texture: Some(tex),
+        ..Default::default()
+    };
+    for (stylize_pixel, k_vis) in [(false, 1.983f32), (true, 1.665f32)] {
+        let opts = AssetImportOptions {
+            max_splats: 4_000,
+            stylize_pixel,
+            adaptive_detail: 1.3,
+            anisotropic_fit: true,
+            coverage_floor: 0.76,
+            ..Default::default()
+        };
+        let wb =
+            bake_mesh_primitives_to_splats("floor_seam_test", std::slice::from_ref(&prim), &opts)
+                .unwrap();
+
+        // Exact visible half-extent along Z for a flat splat (`alpha >= 0.14`).
+        // Covariance entry `cov_zz = cov1_kind[2]` gives variance along Z, so std_z = sqrt(cov_zz).
+        let mut seam_count = 0usize;
+        let mut tile_near_seam_count = 0usize;
+        let mut max_seam_spill = 0.0f32;
+        let mut max_tile_spill = 0.0f32;
+        let mut max_seam_x_sigma = 0.0f32;
+
+        for sp in &wb.splats {
+            let z = sp.pos_density[2];
+            let sigma_x = sp.cov0_color[0].max(0.0).sqrt();
+            let sigma_z = sp.cov1_kind[2].max(0.0).sqrt();
+            let reach_z = k_vis * sigma_z;
+            if z >= seam_z0 - 1e-5 && z <= seam_z1 + 1e-5 {
+                seam_count += 1;
+                max_seam_x_sigma = max_seam_x_sigma.max(sigma_x);
+                let spill_lo = (seam_z0 - (z - reach_z)).max(0.0);
+                let spill_hi = ((z + reach_z) - seam_z1).max(0.0);
+                max_seam_spill = max_seam_spill.max(spill_lo).max(spill_hi);
+            } else if z < seam_z0 && (seam_z0 - z) < 0.08 {
+                tile_near_seam_count += 1;
+                max_tile_spill = max_tile_spill.max(((z + reach_z) - seam_z0).max(0.0));
+            } else if z > seam_z1 && (z - seam_z1) < 0.08 {
+                tile_near_seam_count += 1;
+                max_tile_spill = max_tile_spill.max((seam_z1 - (z - reach_z)).max(0.0));
+            }
+        }
+
+        assert!(
+            seam_count >= 20,
+            "stylize_pixel={stylize_pixel}: Expected seam splats, got {seam_count}"
+        );
+        assert!(
+            tile_near_seam_count >= 20,
+            "stylize_pixel={stylize_pixel}: Expected near-seam tile splats, got {tile_near_seam_count}"
+        );
+        assert!(
+            max_seam_spill < 0.002,
+            "stylize_pixel={stylize_pixel}: Seam splats spilled {max_seam_spill:.4}m outside the 4.6cm seam!"
+        );
+        assert!(
+            max_tile_spill < 0.002,
+            "stylize_pixel={stylize_pixel}: Tile splats spilled {max_tile_spill:.4}m into the 4.6cm seam!"
+        );
+        assert!(
+            max_seam_x_sigma > 0.02,
+            "stylize_pixel={stylize_pixel}: Seam splats lost along-seam continuity: max_seam_x_sigma={max_seam_x_sigma:.4}"
+        );
+    }
+}
+
+#[test]
+fn repeat_wrap_integer_uv_boundary_is_not_treated_as_seam() {
+    // Two coplanar quads meeting at x=1 with Repeat-wrapped continuous UVs (u=1.0 meets u=0.0).
+    let positions = vec![
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 1.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(2.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 1.0),
+    ];
+    let uvs = vec![
+        Vec2::new(0.0, 0.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(1.0, 1.0),
+        Vec2::new(0.0, 1.0),
+        Vec2::new(0.0, 0.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(1.0, 1.0),
+        Vec2::new(0.0, 1.0),
+    ];
+    let prim = MeshPrimitive {
+        positions,
+        normals: vec![Vec3::Y; 8],
+        uvs,
+        indices: vec![0, 2, 1, 0, 3, 2, 4, 6, 5, 4, 7, 6],
+        base_color: [1.0; 4],
+        ..Default::default()
+    };
+    let idx = detect_coplanar_uv_seam_walls(&[prim], 1000.0);
+    assert!(
+        idx.walls.is_empty(),
+        "Continuous Repeat-wrapped u=1.0/u=0.0 boundary must not generate seam walls"
+    );
 }
 
 /// Decode mip 0 of a DDS buffer (including DX10 BC1-BC7 compressed textures) into an `image::DynamicImage`.
