@@ -14,11 +14,54 @@ const WRC_PROBE_VEC4_STRIDE: u32 = 5u;
 const WRC_BOUNCE_REQ_OFFSET: u32 = 4097u; // WRC_MAX_TRACE_PROBES + 1u
 const WRC_INVALID_SLOT: u32 = 0xFFFFFFFFu;
 const WRC_CLAIMED_SLOT: u32 = 0xFFFFFFFEu;
-const WRC_META_TICK_MASK: u32 = 0x03FFFFFFu; // 26-bit tick in bits[4..30)
+const WRC_META_TICK_MASK: u32 = 0x00FFFFFFu; // 24-bit tick in bits[4..28)
+const WRC_META_FLAG_PENDING_SMOOTH: u32 = 0x10000000u; // bit28 = spatially-scoped smooth refresh pending
+const WRC_META_FLAG_PENDING_SHOCK: u32 = 0x20000000u; // bit29 = priority shock refresh pending
+const WRC_META_PENDING_MASK: u32 = 0x30000000u;
 const WRC_META_FLAG_RANK1: u32 = 0x40000000u; // bit30 = off-screen bounce-allocated Rank-1 probe
-const WRC_META_FLAG_QUEUED_DIRTY: u32 = 0x80000000u; // bit31 = scheduled by Pass 3A this frame
+const WRC_META_FLAG_QUEUED_DIRTY: u32 = 0x80000000u; // bit31 = scheduled by Pass 3A/3B-pending this frame
+const WRC_QUEUE_FLAG_SHOCK: u32 = 1u << 21u;
+const WRC_QUEUE_FLAG_SMOOTH: u32 = 1u << 22u;
+const GI_MAX_DIRTY_SPHERES: u32 = 16u;
 const WRC_DIAG_FLAG_CONVERGED: u32 = 1u << 16u;
 const WRC_DIAG_FLAG_RANK1: u32 = 1u << 17u;
+
+// 272-byte uniform shared by `cs_sc_evict` and `cs_wrc_evict` for spatially-scoped GI invalidation.
+struct GiInvalidationUniform {
+    // [global_mode (0=none, 1=smooth, 2=shock), sphere_count (0..=16), shock_epoch, flags]
+    inval_meta: vec4<u32>,
+    // [cx, cy, cz, signed_radius]: >0 = Smooth dirty sphere, <0 = Shock dirty sphere
+    spheres: array<vec4<f32>, 16>,
+};
+
+fn gi_eval_invalidation_at(pos: vec3<f32>, cell_pad: f32, inval: GiInvalidationUniform) -> u32 {
+    var mode = inval.inval_meta.x;
+    if (mode >= 2u) {
+        return 2u;
+    }
+    let cnt = min(inval.inval_meta.y, GI_MAX_DIRTY_SPHERES);
+    for (var i = 0u; i < cnt; i = i + 1u) {
+        let sp = inval.spheres[i];
+        let r_raw = sp.w;
+        let r = abs(r_raw);
+        if (r <= 1e-4) {
+            continue;
+        }
+        let s_mode = select(1u, 2u, r_raw < 0.0);
+        if (s_mode <= mode) {
+            continue;
+        }
+        let d = pos - sp.xyz;
+        let lim = r + cell_pad;
+        if (dot(d, d) <= lim * lim) {
+            mode = s_mode;
+            if (mode >= 2u) {
+                return 2u;
+            }
+        }
+    }
+    return mode;
+}
 
 struct WorldRcUniform {
     clip_bounds: array<vec4<f32>, 4>,      // [min_x, min_y, min_z, world_size] per level C0..C3

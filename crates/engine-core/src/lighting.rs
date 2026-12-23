@@ -86,6 +86,9 @@ pub struct SceneAreaLight {
     /// Softbox edge darkening / scrim vignette strength (`0.0 = uniform`, `1.0 = heavy softbox falloff`).
     #[serde(default)]
     pub softbox_vignette: f32,
+    /// Persistent entity/light identifier for stable GI light tracking (0 = unassigned).
+    #[serde(default)]
+    pub stable_id: u64,
 }
 
 impl Default for SceneAreaLight {
@@ -113,6 +116,7 @@ impl Default for SceneAreaLight {
             visible_to_camera: false,
             camera_visibility_scale: 1.0,
             softbox_vignette: 0.0,
+            stable_id: 0,
         }
     }
 }
@@ -140,6 +144,9 @@ pub struct SceneLocalLight {
     /// SpotLight Gobo projection roll angle in degrees.
     #[serde(default)]
     pub cookie_rotation_deg: f32,
+    /// Persistent entity/light identifier for stable GI light tracking (0 = unassigned).
+    #[serde(default)]
+    pub stable_id: u64,
 }
 
 impl Default for SceneLocalLight {
@@ -161,6 +168,7 @@ impl Default for SceneLocalLight {
             cast_shadows: false,
             cookie_uri: String::new(),
             cookie_rotation_deg: 0.0,
+            stable_id: 0,
         }
     }
 }

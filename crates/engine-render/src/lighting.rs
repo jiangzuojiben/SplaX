@@ -777,6 +777,7 @@ pub fn prepare_frame_lighting_full(
                 cast_shadows: light.cast_shadows,
                 shadow_mode: AreaLightShadowMode::Auto,
                 voxel_shadow_strength: 0.85,
+                stable_id: light.stable_id,
                 ..Default::default()
             });
             continue;

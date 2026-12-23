@@ -141,6 +141,7 @@ struct ScIndirectArgs {
 @group(0) @binding(23) var<storage, read> sc_irrad_ro: array<vec4<f32>>;
 @group(0) @binding(24) var<uniform> wrc_lights: WrcDirectLightsUniform;
 @group(0) @binding(25) var<uniform> wrc_emissive: WrcEmissiveClustersUniform;
+@group(0) @binding(26) var<uniform> gi_inval: GiInvalidationUniform;
 
 // Workgroup LDS (strictly <= 16 KB WebGPU Core limit: max 4,704 B used!)
 var<workgroup> wg_sc_seen: array<atomic<u32>, 64>;
@@ -448,10 +449,10 @@ fn cs_sc_evict(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tick_cur = sc_u.trace_meta.x & SC_META_TICK_MASK;
     let last_seen = (flags_tick >> 4u) & SC_META_TICK_MASK;
     let age = (tick_cur - last_seen) & SC_META_TICK_MASK;
-    let lighting_changed = (sc_u.screen_meta.w & 16u) != 0u;
+    let entry_inval = gi_eval_invalidation_at(anchor_pos, s_sc, gi_inval);
     let lru_evict = ((sc_state_rw.lru_mode >= 2u) && (age > select(2u, 1u, is_rank1)))
         || ((sc_state_rw.lru_mode == 1u) && (age > select(8u, 2u, is_rank1)))
-        || (is_rank1 && (age > 2u || (lighting_changed && age >= 1u)));
+        || (is_rank1 && (age > 2u || (entry_inval == 2u && age >= 1u)));
 
     if (out_of_bounds || lru_evict) {
         let cell_id = sc_geom_rw[slot].packed_cell & 0xFFFFFu;
@@ -474,11 +475,21 @@ fn cs_sc_evict(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    if (lighting_changed) {
+    if (entry_inval == 2u) {
+        let next_ft = (flags_tick & (~SC_META_FLAG_PENDING_SMOOTH)) | SC_META_FLAG_PENDING_SHOCK;
+        atomicStore(&sc_geom_rw[slot].flags_tick, next_ft);
         let sb = slot * SC_PATCH_VEC4_STRIDE;
         let old_h = sc_irrad_rw[sb + 4u];
         let old_diag = bitcast<u32>(old_h.w) & (~SC_DIAG_FLAG_CONVERGED);
-        sc_irrad_rw[sb + 4u] = vec4<f32>(0.0, old_h.y, 0.0, bitcast<f32>(old_diag));
+        sc_irrad_rw[sb + 4u] = vec4<f32>(old_h.x, old_h.y, old_h.z, bitcast<f32>(old_diag));
+    } else if (entry_inval == 1u) {
+        if ((flags_tick & SC_META_FLAG_PENDING_SHOCK) == 0u) {
+            atomicStore(&sc_geom_rw[slot].flags_tick, flags_tick | SC_META_FLAG_PENDING_SMOOTH);
+        }
+        let sb = slot * SC_PATCH_VEC4_STRIDE;
+        let old_h = sc_irrad_rw[sb + 4u];
+        let old_diag = bitcast<u32>(old_h.w) & (~SC_DIAG_FLAG_CONVERGED);
+        sc_irrad_rw[sb + 4u] = vec4<f32>(old_h.x, old_h.y, old_h.z, bitcast<f32>(old_diag));
     }
 }
 
@@ -503,7 +514,7 @@ fn alloc_sc_level_patch(lvl: u32, world_pos: vec3<f32>, n: vec3<f32>, nbin: u32,
         let last_t = (cur_m >> 4u) & SC_META_TICK_MASK;
         let was_rank1 = (cur_m & SC_META_FLAG_RANK1) != 0u;
         if ((was_rank1 || last_t != tick_cur) && (cur_m & 4u) != 0u) {
-            let next_m = (cur_m & 0xFu) | (tick_cur << 4u);
+            let next_m = (cur_m & (0xFu | SC_META_PENDING_MASK)) | (tick_cur << 4u);
             let _cas_m = atomicCompareExchangeWeak(&sc_geom_rw[existing].flags_tick, cur_m, next_m);
         }
         return;
@@ -614,7 +625,44 @@ fn cs_sc_schedule_dirty(@builtin(global_invocation_id) gid: vec3<u32>) {
         let rank1_bit = select(0u, 1u << 19u, is_rank1);
         let vis_now_bit = select(1u << 20u, 0u, is_rank1);
         sc_queue_rw[q] = slot | (lvl << 16u) | (1u << 18u) | rank1_bit | vis_now_bit;
-        atomicStore(&sc_geom_rw[slot].flags_tick, (flags_tick & ~8u) | SC_META_FLAG_QUEUED_DIRTY);
+        atomicStore(&sc_geom_rw[slot].flags_tick, (flags_tick & ~(8u | SC_META_PENDING_MASK)) | SC_META_FLAG_QUEUED_DIRTY);
+    }
+}
+
+// ─── Pass 3A-2: Priority-Drain Pending Shock Patches (4/8 SB, reuses schedule_bg) ─
+@compute @workgroup_size(64, 1, 1)
+fn cs_sc_schedule_pending(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= SC_MAX_PATCHES) {
+        return;
+    }
+    let slot = (idx + sc_state_rw.active_cursor) & (SC_MAX_PATCHES - 1u);
+    let flags_tick = atomicLoad(&sc_geom_rw[slot].flags_tick);
+    if ((flags_tick & 4u) == 0u
+        || (flags_tick & SC_META_FLAG_QUEUED_DIRTY) != 0u
+        || (flags_tick & SC_META_FLAG_PENDING_SHOCK) == 0u)
+    {
+        return;
+    }
+    let is_rank1 = (flags_tick & SC_META_FLAG_RANK1) != 0u;
+    let tick_cur = sc_u.trace_meta.x & SC_META_TICK_MASK;
+    let last_seen = (flags_tick >> 4u) & SC_META_TICK_MASK;
+    let age = (tick_cur - last_seen) & SC_META_TICK_MASK;
+    let max_age = select(4u, 2u, is_rank1);
+    if (age > max_age) {
+        return;
+    }
+    let max_budget = min(sc_u.screen_meta.z, SC_MAX_TRACE_PATCHES);
+    if (atomicLoad(&sc_state_rw.trace_count) >= max_budget) {
+        return;
+    }
+    let q = atomicAdd(&sc_state_rw.trace_count, 1u);
+    if (q < max_budget) {
+        let lvl = flags_tick & 1u;
+        let rank1_bit = select(0u, 1u << 19u, is_rank1);
+        let vis_now_bit = select(0u, 1u << 20u, !is_rank1 && age == 0u);
+        sc_queue_rw[q] = slot | (lvl << 16u) | rank1_bit | vis_now_bit | SC_QUEUE_FLAG_SHOCK;
+        atomicStore(&sc_geom_rw[slot].flags_tick, (flags_tick & (~SC_META_PENDING_MASK)) | SC_META_FLAG_QUEUED_DIRTY);
     }
 }
 
@@ -647,11 +695,15 @@ fn cs_sc_schedule_refresh(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let lighting_changed = (sc_u.screen_meta.w & 16u) != 0u;
+    let has_pending_smooth = (flags_tick & SC_META_FLAG_PENDING_SMOOTH) != 0u;
+    let settle_gate = (sc_u.screen_meta.w & 128u) != 0u;
     let hist = sc_irrad_ro[slot * SC_PATCH_VEC4_STRIDE + 4u];
     let diag_bits = bitcast<u32>(hist.w);
     let is_converged = (diag_bits & SC_DIAG_FLAG_CONVERGED) != 0u;
-    if (!lighting_changed) {
+    if (!has_pending_smooth) {
+        if (settle_gate && is_converged) {
+            return;
+        }
         if (is_converged && ((tick_cur + slot) & 3u) != 0u) {
             return;
         }
@@ -665,7 +717,11 @@ fn cs_sc_schedule_refresh(@builtin(global_invocation_id) gid: vec3<u32>) {
         let lvl = flags_tick & 1u;
         let rank1_bit = select(0u, 1u << 19u, is_rank1);
         let vis_now_bit = select(0u, 1u << 20u, !is_rank1 && age == 0u);
-        sc_queue_rw[q] = slot | (lvl << 16u) | rank1_bit | vis_now_bit;
+        let smooth_bit = select(0u, SC_QUEUE_FLAG_SMOOTH, has_pending_smooth);
+        sc_queue_rw[q] = slot | (lvl << 16u) | rank1_bit | vis_now_bit | smooth_bit;
+        if (has_pending_smooth) {
+            atomicStore(&sc_geom_rw[slot].flags_tick, flags_tick & (~SC_META_FLAG_PENDING_SMOOTH));
+        }
     }
 }
 
@@ -709,6 +765,8 @@ fn cs_sc_patch_trace(
     var is_new_patch = false;
     var is_rank1 = false;
     var allow_bounce_req = false;
+    var is_pending_shock = false;
+    var is_pending_smooth = false;
     var anchor_pos = vec3<f32>(0.0);
     var anchor_n = vec3<f32>(0.0, 1.0, 0.0);
     var cell_seed = 0u;
@@ -720,6 +778,8 @@ fn cs_sc_patch_trace(
         is_new_patch = (packed_q & (1u << 18u)) != 0u;
         is_rank1 = (packed_q & (1u << 19u)) != 0u;
         allow_bounce_req = (packed_q & (1u << 20u)) != 0u;
+        is_pending_shock = (packed_q & SC_QUEUE_FLAG_SHOCK) != 0u;
+        is_pending_smooth = (packed_q & SC_QUEUE_FLAG_SMOOTH) != 0u;
         let pg = sc_geom_ro[slot];
         anchor_pos = pg.anchor_pos_flags.xyz;
         let n_raw = pg.anchor_n_cell.xyz;
@@ -1095,72 +1155,28 @@ fn cs_sc_patch_trace(
                     }
                 }
 
+                // Deterministic distance-culled evaluation over all <= 16 GI local lights (zero RIS variance!)
                 let local_cnt = min(wrc_lights.counts.x, 16u);
-                if (local_cnt <= 4u) {
-                    for (var li = 0u; li < local_cnt; li = li + 1u) {
-                        let l = wrc_lights.local_lights[li];
-                        let inv_r = l.pos_inv_radius.w;
-                        if (inv_r <= 0.0) { continue; }
-                        let to_l = l.pos_inv_radius.xyz - avg_pos;
-                        let dist_sq = dot(to_l, to_l);
-                        if (dist_sq * inv_r * inv_r >= 1.0) { continue; }
-                        let dist = sqrt(max(dist_sq, 1e-6));
-                        let l_dir = to_l / dist;
-                        let l_nol = max(dot(avg_n, l_dir), 0.0);
-                        if (l_nol <= 1e-4) { continue; }
-                        var atten = eval_local_light_attenuation(
-                            dist_sq, inv_r, l.color_intensity.w, l.spot_params.z, l.spot_params.w > 0.5
-                        );
-                        let kind = bitcast<u32>(l.dir_type_flags.w) & 0xFu;
-                        if (kind == 1u) {
-                            atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
-                        }
-                        if (atten > 1e-5) {
-                            direct_bounce = direct_bounce + bounce_alb * l.color_intensity.rgb * (atten * l_nol);
-                        }
+                for (var li = 0u; li < local_cnt; li = li + 1u) {
+                    let l = wrc_lights.local_lights[li];
+                    let inv_r = l.pos_inv_radius.w;
+                    if (inv_r <= 0.0) { continue; }
+                    let to_l = l.pos_inv_radius.xyz - avg_pos;
+                    let dist_sq = dot(to_l, to_l);
+                    if (dist_sq * inv_r * inv_r >= 1.0) { continue; }
+                    let dist = sqrt(max(dist_sq, 1e-6));
+                    let l_dir = to_l / dist;
+                    let l_nol = max(dot(avg_n, l_dir), 0.0);
+                    if (l_nol <= 1e-4) { continue; }
+                    var atten = eval_local_light_attenuation(
+                        dist_sq, inv_r, l.color_intensity.w, l.spot_params.z, l.spot_params.w > 0.5
+                    );
+                    let kind = bitcast<u32>(l.dir_type_flags.w) & 0xFu;
+                    if (kind == 1u) {
+                        atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
                     }
-                } else {
-                    // Phase 5B: 4-candidate deterministic RIS over >4 punctual lights (4x fewer evaluations!)
-                    var ris_seed = wrc_hash_u32(cell_seed ^ (eff_batch * 2654435761u) ^ (lid.x * 2246822519u) ^ 0x517CC1B7u);
-                    let stride_l = select(3u, 5u, (local_cnt % 3u) == 0u);
-                    let base_l = ris_seed % local_cnt;
-                    var w_sum_l = 0.0;
-                    var win_phat_l = 0.0;
-                    var win_contrib_l = vec3<f32>(0.0);
-                    for (var ci = 0u; ci < 4u; ci = ci + 1u) {
-                        let li = (base_l + ci * stride_l) % local_cnt;
-                        let l = wrc_lights.local_lights[li];
-                        let inv_r = l.pos_inv_radius.w;
-                        if (inv_r <= 0.0) { continue; }
-                        let to_l = l.pos_inv_radius.xyz - avg_pos;
-                        let dist_sq = dot(to_l, to_l);
-                        if (dist_sq * inv_r * inv_r >= 1.0) { continue; }
-                        let dist = sqrt(max(dist_sq, 1e-6));
-                        let l_dir = to_l / dist;
-                        let l_nol = max(dot(avg_n, l_dir), 0.0);
-                        if (l_nol <= 1e-4) { continue; }
-                        var atten = eval_local_light_attenuation(
-                            dist_sq, inv_r, l.color_intensity.w, l.spot_params.z, l.spot_params.w > 0.5
-                        );
-                        let kind = bitcast<u32>(l.dir_type_flags.w) & 0xFu;
-                        if (kind == 1u) {
-                            atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
-                        }
-                        if (atten > 1e-5) {
-                            let contrib = bounce_alb * l.color_intensity.rgb * (atten * l_nol);
-                            let phat = dot(contrib, vec3<f32>(0.2126, 0.7152, 0.0722));
-                            w_sum_l = w_sum_l + phat;
-                            ris_seed = wrc_hash_u32(ris_seed ^ (ci * 0x9E3779B9u + 1u));
-                            let u_ris = f32(ris_seed & 0xFFFFu) * (1.0 / 65536.0);
-                            if (phat > 1e-6 && u_ris * w_sum_l <= phat) {
-                                win_phat_l = phat;
-                                win_contrib_l = contrib;
-                            }
-                        }
-                    }
-                    if (win_phat_l > 1e-6) {
-                        let ris_scale = (w_sum_l / win_phat_l) * (f32(local_cnt) * 0.25);
-                        direct_bounce = direct_bounce + win_contrib_l * ris_scale;
+                    if (atten > 1e-5) {
+                        direct_bounce = direct_bounce + bounce_alb * l.color_intensity.rgb * (atten * l_nol);
                     }
                 }
 
@@ -1434,7 +1450,6 @@ fn cs_sc_patch_trace(
 
         let batch_l0 = sh_l0_acc * inv_n;
         let batch_lum = dot(batch_l0, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let lighting_changed = (sc_u.screen_meta.w & 16u) != 0u;
 
         var alpha = 1.0;
         var next_n = 1.0;
@@ -1442,35 +1457,44 @@ fn cs_sc_patch_trace(
         var next_m2 = 0.0;
         var converged = false;
 
-        if (!is_new_patch && !lighting_changed && prev_conf > 0.001 && prev_hist.x >= 0.5) {
-            let prev_n = prev_hist.x;
-            let prev_mean = prev_hist.y;
-            let prev_m2 = prev_hist.z;
-            let prev_var = max(prev_m2 / max(prev_n - 1.0, 1.0), 0.0);
-            let prev_std = sqrt(prev_var);
-            let delta = batch_lum - prev_mean;
-            let shock_thresh = max(3.5 * prev_std, max(prev_mean * 0.45, 0.15));
-            if (prev_n >= 4.0 && abs(delta) > shock_thresh) {
-                let eff_n = min(prev_n, 3.0);
-                next_n = eff_n + 1.0;
-                alpha = 1.0 / next_n;
-                next_mean = prev_mean + delta * alpha;
-                next_m2 = prev_m2 * (eff_n / max(prev_n, 1.0)) + delta * (batch_lum - next_mean);
+        if (!is_new_patch && prev_conf > 0.001 && prev_hist.x >= 0.5) {
+            if (is_pending_shock) {
+                alpha = select(0.80, 0.65, passes_per_patch == 1u);
+                next_n = 1.0;
+                next_mean = prev_hist.y + (batch_lum - prev_hist.y) * alpha;
+                next_m2 = 0.0;
+                converged = false;
             } else {
-                next_n = min(prev_n + 1.0, 32.0);
-                let base_alpha = max(1.0 / next_n, 0.05);
-                let half_alpha = select(clamp(0.28 / max(next_n - 1.0, 1.0), 0.04, 0.14), base_alpha, prev_n < 1.5);
-                alpha = select(base_alpha, half_alpha, passes_per_patch == 1u);
-                next_mean = prev_mean + delta * alpha;
-                let delta2 = batch_lum - next_mean;
-                if (prev_n < 32.0) {
-                    next_m2 = prev_m2 + delta * delta2;
+                let prev_n = prev_hist.x;
+                let prev_mean = prev_hist.y;
+                let prev_m2 = prev_hist.z;
+                let prev_var = max(prev_m2 / max(prev_n - 1.0, 1.0), 0.0);
+                let prev_std = sqrt(prev_var);
+                let delta = batch_lum - prev_mean;
+                let shock_thresh = max(3.5 * prev_std, max(prev_mean * 0.45, 0.04));
+                if (prev_n >= 4.0 && abs(delta) > shock_thresh) {
+                    let eff_n = min(prev_n, 3.0);
+                    next_n = eff_n + 1.0;
+                    alpha = 1.0 / next_n;
+                    next_mean = prev_mean + delta * alpha;
+                    next_m2 = prev_m2 * (eff_n / max(prev_n, 1.0)) + delta * (batch_lum - next_mean);
                 } else {
-                    next_m2 = prev_m2 * (31.0 / 32.0) + delta * delta2;
+                    next_n = min(prev_n + 1.0, 32.0);
+                    let min_alpha = select(0.05, 0.07, is_pending_smooth);
+                    let base_alpha = max(1.0 / next_n, min_alpha);
+                    let half_alpha = select(clamp(0.28 / max(next_n - 1.0, 1.0), 0.04, 0.14), base_alpha, prev_n < 1.5);
+                    alpha = select(base_alpha, half_alpha, passes_per_patch == 1u);
+                    next_mean = prev_mean + delta * alpha;
+                    let delta2 = batch_lum - next_mean;
+                    if (prev_n < 32.0) {
+                        next_m2 = prev_m2 + delta * delta2;
+                    } else {
+                        next_m2 = prev_m2 * (31.0 / 32.0) + delta * delta2;
+                    }
+                    let cur_std = sqrt(max(next_m2 / max(next_n - 1.0, 1.0), 0.0));
+                    let rel_std = cur_std / max(next_mean, 0.05);
+                    converged = !is_pending_smooth && (next_n >= 8.0) && (rel_std < 0.04);
                 }
-                let cur_std = sqrt(max(next_m2 / max(next_n - 1.0, 1.0), 0.0));
-                let rel_std = cur_std / max(next_mean, 0.05);
-                converged = (next_n >= 8.0) && (rel_std < 0.04);
             }
         }
 
@@ -1554,7 +1578,7 @@ fn cs_sc_alloc_bounce(@builtin(global_invocation_id) gid: vec3<u32>) {
         if ((cur_m & 4u) != 0u && (cur_m & SC_META_FLAG_RANK1) != 0u) {
             let last_t = (cur_m >> 4u) & SC_META_TICK_MASK;
             if (((tick_cur - last_t) & SC_META_TICK_MASK) >= 2u) {
-                let next_m = (cur_m & 0xFu) | (tick_cur << 4u) | SC_META_FLAG_RANK1;
+                let next_m = (cur_m & (0xFu | SC_META_PENDING_MASK)) | (tick_cur << 4u) | SC_META_FLAG_RANK1;
                 let _cas_m = atomicCompareExchangeWeak(&sc_geom_rw[existing].flags_tick, cur_m, next_m);
             }
         }

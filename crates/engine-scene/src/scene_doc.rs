@@ -3711,6 +3711,7 @@ pub fn collect_scene_lighting_input(
                 cast_shadows: settings.lighting.shadows_enabled && pl.cast_shadows,
                 cookie_uri: String::new(),
                 cookie_rotation_deg: 0.0,
+                stable_id: (id.0 << 2) | 0,
             },
         ));
     }
@@ -3755,6 +3756,7 @@ pub fn collect_scene_lighting_input(
                 cast_shadows: settings.lighting.shadows_enabled && sl.cast_shadows,
                 cookie_uri,
                 cookie_rotation_deg: sl.cookie_rotation_deg,
+                stable_id: (id.0 << 2) | 1,
             },
         ));
     }
@@ -3826,6 +3828,7 @@ pub fn collect_scene_lighting_input(
                 visible_to_camera: rl.visible_to_camera,
                 camera_visibility_scale: rl.camera_visibility_scale.clamp(0.0, 16.0),
                 softbox_vignette: rl.softbox_vignette.clamp(0.0, 1.0),
+                stable_id: (id.0 << 2) | 2,
             },
         ));
     }

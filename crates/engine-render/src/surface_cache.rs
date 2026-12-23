@@ -11,6 +11,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
+use crate::gi_invalidation::GiInvalidationUniform;
 use crate::graph::{LayoutKey, PhysicalId};
 
 pub const SC_LEVELS: u32 = 2;
@@ -224,6 +225,7 @@ pub struct SurfaceCachePipelines {
     pub alloc_vis_layout_key: LayoutKey,
     pub alloc_vis_pipeline: wgpu::ComputePipeline,
     pub schedule_dirty_pipeline: wgpu::ComputePipeline,
+    pub schedule_pending_pipeline: wgpu::ComputePipeline,
     pub schedule_refresh_pipeline: wgpu::ComputePipeline,
     pub schedule_bg: wgpu::BindGroup,
     pub prep_ind_pipeline: wgpu::ComputePipeline,
@@ -235,6 +237,7 @@ pub struct SurfaceCachePipelines {
     pub alloc_bounce_bg: wgpu::BindGroup,
     pub u_buf: wgpu::Buffer,
     pub u_pid: PhysicalId,
+    pub gi_inval_u_buf: wgpu::Buffer,
 }
 
 impl SurfaceCachePipelines {
@@ -251,8 +254,16 @@ impl SurfaceCachePipelines {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let gi_inval_u_buf = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("gi_inval_u"),
+                contents: bytemuck::bytes_of(&GiInvalidationUniform::default()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            },
+        );
 
-        // Pass 1: cs_sc_evict (5/8 SB)
+        // Pass 1: cs_sc_evict (2 Uniforms, 5/8 SB)
         let evict_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sc_evict_bgl"),
             entries: &[
@@ -262,6 +273,7 @@ impl SurfaceCachePipelines {
                 storage_entry(11, false),
                 storage_entry(12, false),
                 storage_entry(13, false),
+                uniform_entry(26),
             ],
         });
         let evict_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -287,6 +299,7 @@ impl SurfaceCachePipelines {
                 wgpu::BindGroupEntry { binding: 11, resource: targets.patch_irrad_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 12, resource: targets.free_list_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 13, resource: targets.pool_state_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 26, resource: gi_inval_u_buf.as_entire_binding() },
             ],
         });
 
@@ -340,6 +353,14 @@ impl SurfaceCachePipelines {
             layout: Some(&schedule_pl),
             module: &shader,
             entry_point: Some("cs_sc_schedule_dirty"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let schedule_pending_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sc_schedule_pending_pipeline"),
+            layout: Some(&schedule_pl),
+            module: &shader,
+            entry_point: Some("cs_sc_schedule_pending"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -480,6 +501,7 @@ impl SurfaceCachePipelines {
             alloc_vis_layout_key: LayoutKey::next(),
             alloc_vis_pipeline,
             schedule_dirty_pipeline,
+            schedule_pending_pipeline,
             schedule_refresh_pipeline,
             schedule_bg,
             prep_ind_pipeline,
@@ -491,6 +513,7 @@ impl SurfaceCachePipelines {
             alloc_bounce_bg,
             u_buf,
             u_pid: PhysicalId::next(),
+            gi_inval_u_buf,
         }
     }
 }

@@ -7,6 +7,7 @@ use crate::cluster_cull::{GpuClusterCuller, InstanceCullInputs, OcclusionHiZ};
 use crate::custom_graph::{CustomRenderGraphRuntime, HookTexSlots};
 use crate::dynamic_textures::DynamicTexturePool;
 use crate::env_ibl::EnvIblCache;
+use crate::gi_invalidation::{GiChangeSeverity, GiLightingTracker, sphere_intersects_aabb};
 use crate::gpu_profiler::{GpuPassTiming, GpuTimestampProfiler};
 use crate::graph::{
     BindGroupCacheStats, ExternalTexture, ExtractedTargets, ExtractionSlot, FrameResolutionConfig,
@@ -942,6 +943,7 @@ struct WorldRcPipelines {
     mark_layout_key: LayoutKey,
     mark_pipeline: wgpu::ComputePipeline,
     schedule_dirty_pipeline: wgpu::ComputePipeline,
+    schedule_pending_pipeline: wgpu::ComputePipeline,
     schedule_refresh_pipeline: wgpu::ComputePipeline,
     schedule_bg: wgpu::BindGroup,
     prep_ind_pipeline: wgpu::ComputePipeline,
@@ -969,11 +971,13 @@ fn create_world_rc_pipelines(
     device: &wgpu::Device,
     targets: &WorldRcTargets,
     sc_u_buf: &wgpu::Buffer,
+    gi_inval_u_buf: &wgpu::Buffer,
 ) -> WorldRcPipelines {
     create_world_rc_pipelines_from_source(
         device,
         targets,
         sc_u_buf,
+        gi_inval_u_buf,
         include_str!("../shaders/world_rc.wgsl"),
     )
 }
@@ -983,6 +987,7 @@ fn create_world_rc_pipelines_from_source(
     device: &wgpu::Device,
     targets: &WorldRcTargets,
     sc_u_buf: &wgpu::Buffer,
+    gi_inval_u_buf: &wgpu::Buffer,
     body: &str,
 ) -> WorldRcPipelines {
     let src = compose_world_rc_wgsl(body);
@@ -1012,7 +1017,7 @@ fn create_world_rc_pipelines_from_source(
         },
     );
 
-    // Pass 1: Evict out-of-bounds toroidal probes (5/8 SB)
+    // Pass 1: Evict out-of-bounds toroidal probes (2 Uniforms, 5/8 SB)
     let evict_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("wrc_evict_bgl"),
         entries: &[
@@ -1022,6 +1027,7 @@ fn create_world_rc_pipelines_from_source(
             storage_entry(11, wgpu::ShaderStages::COMPUTE, false),
             storage_entry(12, wgpu::ShaderStages::COMPUTE, false),
             storage_entry(13, wgpu::ShaderStages::COMPUTE, false),
+            uniform_entry(31, wgpu::ShaderStages::COMPUTE),
         ],
     });
     let evict_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1047,6 +1053,7 @@ fn create_world_rc_pipelines_from_source(
             wgpu::BindGroupEntry { binding: 11, resource: targets.probe_sh_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 12, resource: targets.free_list_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 13, resource: targets.pool_state_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 31, resource: gi_inval_u_buf.as_entire_binding() },
         ],
     });
 
@@ -1100,6 +1107,14 @@ fn create_world_rc_pipelines_from_source(
         layout: Some(&schedule_pl),
         module: &shader,
         entry_point: Some("cs_wrc_schedule_dirty"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let schedule_pending_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("wrc_schedule_pending_pipeline"),
+        layout: Some(&schedule_pl),
+        module: &shader,
+        entry_point: Some("cs_wrc_schedule_pending"),
         compilation_options: Default::default(),
         cache: None,
     });
@@ -1307,6 +1322,7 @@ fn create_world_rc_pipelines_from_source(
         mark_layout_key: LayoutKey::next(),
         mark_pipeline,
         schedule_dirty_pipeline,
+        schedule_pending_pipeline,
         schedule_refresh_pipeline,
         schedule_bg,
         prep_ind_pipeline,
@@ -2388,8 +2404,12 @@ pub struct SplatRenderer {
     cached_far_bounds: CachedSceneFarBounds,
     gi_static_frames: u32,
     gi_burst_frames: u32,
-    last_gi_scene_sig: u64,
-    last_gi_light_sig: u64,
+    gi_shock_drain_frames: u32,
+    gi_shock_atlas_decay_frames: u32,
+    gi_lighting_quiet_frames: u32,
+    gi_freeze_horizon: u32,
+    gi_tracker: GiLightingTracker,
+    last_gi_shadow_vers: ((u64, u64), u64),
     last_gi_pool_gen: u64,
     last_emissive_sig: (u64, u64, bool),
     frame_counter: u64,
@@ -4083,7 +4103,12 @@ impl SplatRenderer {
         let wrc_targets = WorldRcTargets::new(device, queue);
         let sc_src = compose_surface_cache_wgsl(include_str!("../shaders/surface_cache.wgsl"));
         let surface_cache = SurfaceCachePipelines::new(device, &wrc_targets.sc, &sc_src);
-        let world_rc = create_world_rc_pipelines(device, &wrc_targets, &surface_cache.u_buf);
+        let world_rc = create_world_rc_pipelines(
+            device,
+            &wrc_targets,
+            &surface_cache.u_buf,
+            &surface_cache.gi_inval_u_buf,
+        );
         let wrc_rec_src = compose_wrc_reconstruct_wgsl(include_str!("../shaders/wrc_reconstruct.wgsl"));
         let wrc_reconstruct = WrcReconstructPipelines::new(device, &wrc_rec_src);
 
@@ -6302,8 +6327,12 @@ impl SplatRenderer {
             cached_far_bounds: CachedSceneFarBounds::default(),
             gi_static_frames: 0,
             gi_burst_frames: 2,
-            last_gi_scene_sig: 0,
-            last_gi_light_sig: 0,
+            gi_shock_drain_frames: 0,
+            gi_shock_atlas_decay_frames: 0,
+            gi_lighting_quiet_frames: 0,
+            gi_freeze_horizon: 8,
+            gi_tracker: GiLightingTracker::new(),
+            last_gi_shadow_vers: ((0, 0), 0),
             last_gi_pool_gen: 0,
             last_emissive_sig: (u64::MAX, u64::MAX, false),
             frame_counter: 0,
@@ -6617,6 +6646,11 @@ impl SplatRenderer {
                 CachedSceneFarBounds::from_aabb(input.scene_bounds_min, input.scene_bounds_max);
             self.wrc_force_reset = true;
             self.wrc_ready = false;
+            self.gi_tracker.reset();
+            self.gi_shock_drain_frames = 0;
+            self.gi_shock_atlas_decay_frames = 0;
+            self.gi_lighting_quiet_frames = 0;
+            self.gi_freeze_horizon = 8;
             self.gi_burst_frames = self.gi_burst_frames.max(2);
             self.gi_static_frames = 0;
         }
@@ -8274,45 +8308,36 @@ impl SplatRenderer {
         // STRICTLY ONLY `is_gi_anchor` updates GI signatures, burst counters, far bounds, and WRC state!
         let (wrc_update_active, wrc_ping) = if is_gi_anchor && !is_sub_camera {
             let wrc_clip = compute_wrc_clipmap_levels(camera, &far_bounds);
-            let gi_light_sig = {
-                use std::collections::hash_map::DefaultHasher;
-                use std::hash::{Hash, Hasher};
-                let mut h = DefaultHasher::new();
-                bytemuck::bytes_of(&prepared.uniform.sky_sh).hash(&mut h);
-                bytemuck::bytes_of(&prepared.uniform.sky_zenith).hash(&mut h);
-                bytemuck::bytes_of(&prepared.uniform.sky_horizon).hash(&mut h);
-                bytemuck::bytes_of(&prepared.uniform.gi_weights).hash(&mut h);
-                bytemuck::bytes_of(&prepared.uniform.gi_flags).hash(&mut h);
-                bytemuck::bytes_of(&prepared.uniform.ao_gi_params).hash(&mut h);
-                bytemuck::bytes_of(&prepared.uniform.rc_gi_params).hash(&mut h);
-                bytemuck::bytes_of(&prepared.uniform.debug_flags).hash(&mut h);
-                bytemuck::bytes_of(&style_u.sun_relight).hash(&mut h);
-                bytemuck::bytes_of(&style_u.sun_color).hash(&mut h);
-                prepared.local_light_sig.hash(&mut h);
-                prepared.dir_shadows_on.hash(&mut h);
-                let max_lights_gi = prepared.gpu_lights.len().min(MAX_LOCAL_LIGHTS + 1);
-                for l in prepared.gpu_lights.iter().take(max_lights_gi) {
-                    bytemuck::bytes_of(l).hash(&mut h);
-                }
-                for al in prepared.gpu_area_lights.iter().take(max_area) {
-                    bytemuck::bytes_of(al).hash(&mut h);
-                }
-                h.finish()
+            let (
+                sc_max_pool,
+                sc_burst_b,
+                sc_shock_b,
+                sc_scroll_b,
+                sc_settled_b,
+                wrc_burst_b,
+                wrc_shock_b,
+                wrc_scroll_b,
+                wrc_settled_b,
+                force_16_ray,
+                tier_allow_bounce,
+                tier_allow_mis,
+            ) = match settings.lighting.gi_quality_preset {
+                GiQualityPreset::Mobile => (8_192u32, 768u32, 768u32, 512u32, 512u32, 512u32, 512u32, 384u32, 256u32, true, false, false),
+                GiQualityPreset::WebGpu => (16_384u32, 1_536u32, 1_024u32, 1_024u32, 768u32, 768u32, 512u32, 512u32, 384u32, false, true, true),
+                GiQualityPreset::DesktopHigh => (SC_MAX_PATCHES, 3_072u32, 1_536u32, 2_048u32, 1_024u32, 1_024u32, 512u32, 1_024u32, 512u32, false, true, true),
+                GiQualityPreset::DesktopUltra => (SC_MAX_PATCHES, SC_MAX_TRACE_PATCHES, 2_048u32, 3_072u32, 2_048u32, 2_048u32, 1_024u32, 1_536u32, 1_024u32, false, true, true),
             };
-            let gi_scene_sig = {
-                use std::collections::hash_map::DefaultHasher;
-                use std::hash::{Hash, Hasher};
-                let mut h = DefaultHasher::new();
-                gi_light_sig.hash(&mut h);
-                static_shadow_ver.hash(&mut h);
-                dynamic_shadow_ver.hash(&mut h);
-                pool.generation.hash(&mut h);
-                h.finish()
-            };
+            let mis_active = settings.lighting.gi_emissive_mis_enabled && tier_allow_mis;
+            let em_sig = (
+                pool.generation,
+                static_shadow_ver.0
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ static_shadow_ver.1
+                    ^ dynamic_shadow_ver.rotate_left(17),
+                mis_active,
+            );
 
             let pool_gen_changed = self.last_gi_pool_gen != pool.generation;
-            let gi_sig_changed = self.last_gi_scene_sig != gi_scene_sig;
-            let gi_light_changed = self.last_gi_light_sig != gi_light_sig;
             let wrc_size_changed = self.wrc_ready
                 && (0..4)
                     .any(|c| (wrc_clip.clip_bounds[c][3] - self.prev_wrc_clip_bounds[c][3]).abs() > 1e-4);
@@ -8328,39 +8353,100 @@ impl SplatRenderer {
                 || wrc_clip.clip_origin != self.prev_wrc_clip_origin
                 || wrc_size_changed
                 || sc_shifted;
-            let any_dynamic_gi = dyn_changed
-                || shader_anim_shadow_tick
-                || bvh_rebuilt_this_frame
-                || gi_sig_changed
-                || wrc_shifted;
 
             if pool_gen_changed || wrc_size_changed {
                 self.wrc_force_reset = true;
                 self.wrc_ready = false;
+                self.gi_tracker.reset();
+                self.gi_shock_drain_frames = 0;
+                self.gi_shock_atlas_decay_frames = 0;
+                self.gi_lighting_quiet_frames = 0;
+                self.gi_freeze_horizon = 8;
             }
+
+            let cur_shadow_vers = (static_shadow_ver, dynamic_shadow_ver);
+            let shadow_ver_changed = self.wrc_ready && self.last_gi_shadow_vers != cur_shadow_vers;
+            let geom_changed = dyn_changed
+                || shader_anim_shadow_tick
+                || bvh_rebuilt_this_frame
+                || shadow_ver_changed;
+            let gi_plan = if run_world_rc {
+                self.gi_tracker.evaluate(
+                    &self.scene_lighting,
+                    &prepared,
+                    style_u.sun_relight,
+                    style_u.sun_color,
+                    em_sig,
+                    geom_changed,
+                )
+            } else {
+                crate::gi_invalidation::GiChangePlan::default()
+            };
+            if run_world_rc {
+                self.last_gi_shadow_vers = cur_shadow_vers;
+            }
+
+            let gi_light_any = gi_plan.severity != GiChangeSeverity::None;
+            let gi_is_shock = gi_plan.severity == GiChangeSeverity::Shock;
+            let any_dynamic_gi = geom_changed || gi_light_any || wrc_shifted;
+            let is_small_viewport = (render_w as u64) * (render_h as u64) <= 320 * 240;
+
             if pool_gen_changed || !self.wrc_ready {
                 self.gi_burst_frames = self.gi_burst_frames.max(2);
                 self.gi_static_frames = 0;
+                self.gi_lighting_quiet_frames = 0;
+                self.gi_freeze_horizon = 8;
             } else if any_dynamic_gi {
-                if gi_light_changed {
-                    self.gi_burst_frames = self.gi_burst_frames.max(2);
+                if gi_is_shock {
+                    let drain = if is_small_viewport {
+                        12u32
+                    } else if gi_plan.is_global {
+                        32u32
+                    } else {
+                        20u32
+                    };
+                    self.gi_shock_drain_frames = self.gi_shock_drain_frames.max(drain);
+                    if gi_plan.is_global {
+                        self.gi_shock_atlas_decay_frames = self.gi_shock_atlas_decay_frames.max(12);
+                    }
+                    self.gi_freeze_horizon = 8;
+                    self.gi_lighting_quiet_frames = 0;
+                } else if gi_light_any {
+                    // Continuous smooth light modulation: preserve history & steady 32-ray sampling (no burst!)
+                    self.gi_lighting_quiet_frames = 0;
+                } else if run_world_rc {
+                    self.gi_lighting_quiet_frames = self.gi_lighting_quiet_frames.saturating_add(1);
                 }
                 self.gi_static_frames = 0;
             } else if run_world_rc {
                 self.gi_static_frames = self.gi_static_frames.saturating_add(1);
+                self.gi_lighting_quiet_frames = self.gi_lighting_quiet_frames.saturating_add(1);
             }
-            self.last_gi_scene_sig = gi_scene_sig;
-            self.last_gi_light_sig = gi_light_sig;
             self.last_gi_pool_gen = pool.generation;
 
             let is_burst = self.gi_burst_frames > 0;
-            let is_static_frozen = !is_burst && self.gi_static_frames >= 8 && !any_dynamic_gi;
-            if is_burst && run_world_rc {
-                self.gi_burst_frames = self.gi_burst_frames.saturating_sub(1);
+            let is_shock_drain = self.gi_shock_drain_frames > 0;
+            let freeze_after = self.gi_freeze_horizon.max(8);
+            let is_static_frozen = !is_burst
+                && !is_shock_drain
+                && self.gi_static_frames >= freeze_after
+                && !any_dynamic_gi;
+            if run_world_rc {
+                if is_burst {
+                    self.gi_burst_frames = self.gi_burst_frames.saturating_sub(1);
+                }
+                if is_shock_drain {
+                    self.gi_shock_drain_frames = self.gi_shock_drain_frames.saturating_sub(1);
+                }
             }
 
             let wrc_update = run_world_rc
-                && (is_burst || !self.wrc_ready || !is_static_frozen || !static_cam || self.wrc_force_reset);
+                && (is_burst
+                    || is_shock_drain
+                    || !self.wrc_ready
+                    || !is_static_frozen
+                    || !static_cam
+                    || self.wrc_force_reset);
             let force_reset_now = self.wrc_force_reset && wrc_update;
             let prev_atlas_valid = self.wrc_ready && !force_reset_now;
             let prev_clip_bounds = if prev_atlas_valid {
@@ -8368,28 +8454,11 @@ impl SplatRenderer {
             } else {
                 wrc_clip.clip_bounds
             };
-            // Phase 6: Cross-Platform GI Quality Tier budget & ray policy (DesktopHigh default keeps
-            // combined SC + WRC peak <= 65,536 rays on burst and <= 49,152 rays on scroll/settled!).
-            let (
-                sc_max_pool,
-                sc_burst_b,
-                sc_scroll_b,
-                sc_settled_b,
-                wrc_burst_b,
-                wrc_scroll_b,
-                wrc_settled_b,
-                force_16_ray,
-                tier_allow_bounce,
-                tier_allow_mis,
-            ) = match settings.lighting.gi_quality_preset {
-                GiQualityPreset::Mobile => (8_192u32, 768u32, 512u32, 512u32, 512u32, 384u32, 256u32, true, false, false),
-                GiQualityPreset::WebGpu => (16_384u32, 1_536u32, 1_024u32, 768u32, 768u32, 512u32, 384u32, false, true, true),
-                GiQualityPreset::DesktopHigh => (SC_MAX_PATCHES, 3_072u32, 2_048u32, 1_024u32, 1_024u32, 1_024u32, 512u32, false, true, true),
-                GiQualityPreset::DesktopUltra => (SC_MAX_PATCHES, SC_MAX_TRACE_PATCHES, 3_072u32, 2_048u32, 2_048u32, 1_536u32, 1_024u32, false, true, true),
-            };
             let is_fast_turn = is_burst || !self.wrc_ready || wrc_shifted;
             let max_probes_per_frame = if is_burst || !self.wrc_ready {
                 wrc_burst_b
+            } else if is_shock_drain {
+                wrc_shock_b
             } else if wrc_shifted {
                 wrc_scroll_b
             } else {
@@ -8402,6 +8471,8 @@ impl SplatRenderer {
             };
             let max_sc_patches_per_frame = if is_burst || !self.wrc_ready {
                 sc_burst_b
+            } else if is_shock_drain {
+                sc_shock_b
             } else if wrc_shifted {
                 sc_scroll_b
             } else {
@@ -8413,14 +8484,20 @@ impl SplatRenderer {
                 SC_RAYS_PER_PATCH * 2
             };
             let bounce_on = settings.lighting.gi_bounce_alloc_enabled && tier_allow_bounce;
+            let atlas_fast_decay = self.gi_shock_atlas_decay_frames > 0;
+            if run_world_rc && wrc_update && atlas_fast_decay {
+                self.gi_shock_atlas_decay_frames = self.gi_shock_atlas_decay_frames.saturating_sub(1);
+            }
+            let settle_gate = !is_burst && !wrc_shifted && self.gi_lighting_quiet_frames >= 4;
             let wrc_flags = (if run_world_rc { 1u32 } else { 0u32 })
                 | (if prev_atlas_valid { 2u32 } else { 0u32 })
                 | 4u32
                 | (if force_reset_now { 8u32 } else { 0u32 })
                 | (if !wrc_update { 16u32 } else { 0u32 })
-                | (if gi_light_changed { 32u32 } else { 0u32 })
+                | (if atlas_fast_decay { 32u32 } else { 0u32 })
                 | (if bounce_on { 64u32 } else { 0u32 })
-                | (if force_16_ray { 128u32 } else { 0u32 });
+                | (if force_16_ray { 128u32 } else { 0u32 })
+                | (if settle_gate { 256u32 } else { 0u32 });
 
             let wrc_u = WorldRcUniform {
                 clip_bounds: wrc_clip.clip_bounds,
@@ -8448,9 +8525,9 @@ impl SplatRenderer {
                 | (if prev_atlas_valid { 2u32 } else { 0u32 })
                 | (if force_reset_now { 4u32 } else { 0u32 })
                 | (if !wrc_update { 8u32 } else { 0u32 })
-                | (if gi_light_changed { 16u32 } else { 0u32 })
                 | (if bounce_on { 32u32 } else { 0u32 })
-                | (if force_16_ray { 64u32 } else { 0u32 });
+                | (if force_16_ray { 64u32 } else { 0u32 })
+                | (if settle_gate { 128u32 } else { 0u32 });
             let sc_u = SurfaceCacheUniform {
                 clip_bounds: sc_clip.clip_bounds,
                 clip_origin: sc_clip.clip_origin,
@@ -8469,24 +8546,22 @@ impl SplatRenderer {
                 ],
             };
             queue.write_buffer(&self.res.surface_cache.u_buf, 0, bytemuck::bytes_of(&sc_u));
+            if wrc_update {
+                queue.write_buffer(
+                    &self.res.surface_cache.gi_inval_u_buf,
+                    0,
+                    bytemuck::bytes_of(&gi_plan.uniform),
+                );
+            }
 
             // Phase 5A: Dirty-cached top-32 Emissive Cluster Uniform upload (0.000 ms/frame when unchanged!)
-            let mis_active = settings.lighting.gi_emissive_mis_enabled && tier_allow_mis;
-            let em_sig = (
-                pool.generation,
-                static_shadow_ver.0
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    ^ static_shadow_ver.1
-                    ^ dynamic_shadow_ver.rotate_left(17),
-                mis_active,
-            );
             if em_sig != self.last_emissive_sig {
                 let em_u = extract_emissive_clusters_from_pool(pool, sc_focus, mis_active);
                 queue.write_buffer(&self.res.world_rc.emissive_u_buf, 0, bytemuck::bytes_of(&em_u));
                 self.last_emissive_sig = em_sig;
             }
 
-            // Upload top 16 importance-sorted Punctual + top 16 Area lights for WRC probe tracing
+            // Upload top 16 importance-sorted scene-intersecting Punctual + top 16 Area lights for GI tracing
             let mut wrc_lights_u = WrcDirectLightsUniform::default();
             let c0_b = wrc_clip.clip_bounds[0];
             let c0_center = glam::Vec3::new(
@@ -8494,76 +8569,65 @@ impl SplatRenderer {
                 c0_b[1] + 0.5 * c0_b[3],
                 c0_b[2] + 0.5 * c0_b[3],
             );
+            let scene_bmin = glam::Vec3::from(self.scene_lighting.scene_bounds_min) - glam::Vec3::splat(0.5);
+            let scene_bmax = glam::Vec3::from(self.scene_lighting.scene_bounds_max) + glam::Vec3::splat(0.5);
             let total_local = (prepared.uniform.gi_flags[2] as usize).min(prepared.gpu_lights.len());
-            let local_cnt = total_local.min(WRC_MAX_DIRECT_LOCAL_LIGHTS);
-            if total_local <= WRC_MAX_DIRECT_LOCAL_LIGHTS {
-                for (i, l) in prepared.gpu_lights.iter().take(local_cnt).enumerate() {
-                    wrc_lights_u.local_lights[i] = *l;
+            let mut scored_local: Vec<(usize, f32)> = Vec::with_capacity(total_local);
+            for (idx, l) in prepared.gpu_lights.iter().take(total_local).enumerate() {
+                let inv_r = l.pos_inv_radius[3].max(0.0);
+                if inv_r <= 1e-6 {
+                    continue;
                 }
-            } else {
-                let mut scored: Vec<(usize, f32)> = prepared
-                    .gpu_lights
-                    .iter()
-                    .take(total_local)
-                    .enumerate()
-                    .map(|(idx, l)| {
-                        let pos = glam::Vec3::new(l.pos_inv_radius[0], l.pos_inv_radius[1], l.pos_inv_radius[2]);
-                        let inv_r = l.pos_inv_radius[3].max(0.0);
-                        let lum = 0.2126 * l.color_intensity[0]
-                            + 0.7152 * l.color_intensity[1]
-                            + 0.0722 * l.color_intensity[2];
-                        let power = (lum * l.color_intensity[3]).max(0.0);
-                        let dist_sq = pos.distance_squared(c0_center);
-                        let range_w = if inv_r > 0.0 {
-                            1.0 / (1.0 + dist_sq * inv_r * inv_r * 4.0)
-                        } else {
-                            0.0
-                        };
-                        (idx, power * range_w)
-                    })
-                    .collect();
-                scored.select_nth_unstable_by(local_cnt - 1, |a, b| b.1.total_cmp(&a.1));
-                scored.truncate(local_cnt);
-                scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                for (i, (idx, _)) in scored.into_iter().enumerate() {
-                    wrc_lights_u.local_lights[i] = prepared.gpu_lights[idx];
+                let pos = glam::Vec3::new(l.pos_inv_radius[0], l.pos_inv_radius[1], l.pos_inv_radius[2]);
+                let r = 1.0 / inv_r;
+                if !sphere_intersects_aabb(pos, r, scene_bmin, scene_bmax) {
+                    continue;
                 }
+                let lum = 0.2126 * l.color_intensity[0]
+                    + 0.7152 * l.color_intensity[1]
+                    + 0.0722 * l.color_intensity[2];
+                let dist_sq = pos.distance_squared(c0_center);
+                let range_w = 1.0 / (1.0 + dist_sq * inv_r * inv_r * 4.0);
+                scored_local.push((idx, lum.max(0.0) * range_w));
+            }
+            let local_cnt = scored_local.len().min(WRC_MAX_DIRECT_LOCAL_LIGHTS);
+            if scored_local.len() > local_cnt && local_cnt > 0 {
+                scored_local.select_nth_unstable_by(local_cnt - 1, |a, b| b.1.total_cmp(&a.1));
+                scored_local.truncate(local_cnt);
+            }
+            scored_local.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            for (i, (idx, _)) in scored_local.into_iter().take(local_cnt).enumerate() {
+                wrc_lights_u.local_lights[i] = prepared.gpu_lights[idx];
             }
             let total_area = (prepared.uniform.shadow_flags[3] as usize).min(prepared.gpu_area_lights.len());
-            let area_cnt = total_area.min(WRC_MAX_DIRECT_AREA_LIGHTS);
-            if total_area <= WRC_MAX_DIRECT_AREA_LIGHTS {
-                for (i, al) in prepared.gpu_area_lights.iter().take(area_cnt).enumerate() {
-                    wrc_lights_u.area_lights[i] = *al;
+            let mut scored_area: Vec<(usize, f32)> = Vec::with_capacity(total_area);
+            for (idx, al) in prepared.gpu_area_lights.iter().take(total_area).enumerate() {
+                let inv_r = al.pos_inv_radius[3].max(0.0);
+                if inv_r <= 1e-6 {
+                    continue;
                 }
-            } else {
-                let mut scored: Vec<(usize, f32)> = prepared
-                    .gpu_area_lights
-                    .iter()
-                    .take(total_area)
-                    .enumerate()
-                    .map(|(idx, al)| {
-                        let pos = glam::Vec3::new(al.pos_inv_radius[0], al.pos_inv_radius[1], al.pos_inv_radius[2]);
-                        let inv_r = al.pos_inv_radius[3].max(0.0);
-                        let lum = 0.2126 * al.color_intensity[0]
-                            + 0.7152 * al.color_intensity[1]
-                            + 0.0722 * al.color_intensity[2];
-                        let eff_area = (4.0 * al.right_half_w[3] * al.up_half_h[3]).max(0.05);
-                        let power = (lum * al.color_intensity[3] * eff_area).max(0.0);
-                        let dist_sq = pos.distance_squared(c0_center);
-                        let range_w = if inv_r > 0.0 {
-                            1.0 / (1.0 + dist_sq * inv_r * inv_r * 4.0)
-                        } else {
-                            0.0
-                        };
-                        (idx, power * range_w)
-                    })
-                    .collect();
-                scored.select_nth_unstable_by(area_cnt - 1, |a, b| b.1.total_cmp(&a.1));
-                scored.truncate(area_cnt);
-                scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                for (i, (idx, _)) in scored.into_iter().enumerate() {
-                    wrc_lights_u.area_lights[i] = prepared.gpu_area_lights[idx];
+                let pos = glam::Vec3::new(al.pos_inv_radius[0], al.pos_inv_radius[1], al.pos_inv_radius[2]);
+                let half_ext = al.right_half_w[3].hypot(al.up_half_h[3]).max(al.area_params[0]);
+                let r = (1.0 / inv_r) + half_ext;
+                if !sphere_intersects_aabb(pos, r, scene_bmin, scene_bmax) {
+                    continue;
                 }
+                let lum = 0.2126 * al.color_intensity[0]
+                    + 0.7152 * al.color_intensity[1]
+                    + 0.0722 * al.color_intensity[2];
+                let eff_area = (4.0 * al.right_half_w[3] * al.up_half_h[3]).max(0.05);
+                let dist_sq = pos.distance_squared(c0_center);
+                let range_w = 1.0 / (1.0 + dist_sq * inv_r * inv_r * 4.0);
+                scored_area.push((idx, (lum * eff_area).max(0.0) * range_w));
+            }
+            let area_cnt = scored_area.len().min(WRC_MAX_DIRECT_AREA_LIGHTS);
+            if scored_area.len() > area_cnt && area_cnt > 0 {
+                scored_area.select_nth_unstable_by(area_cnt - 1, |a, b| b.1.total_cmp(&a.1));
+                scored_area.truncate(area_cnt);
+            }
+            scored_area.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            for (i, (idx, _)) in scored_area.into_iter().take(area_cnt).enumerate() {
+                wrc_lights_u.area_lights[i] = prepared.gpu_area_lights[idx];
             }
             wrc_lights_u.counts = [local_cnt as u32, area_cnt as u32, 0, 0];
             queue.write_buffer(&self.res.world_rc.lights_u_buf, 0, bytemuck::bytes_of(&wrc_lights_u));
@@ -12791,6 +12855,16 @@ impl SplatRenderer {
                         {
                             let mut cpass =
                                 ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("surface_cache_schedule_pending"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("surface_cache_schedule_pending"),
+                                });
+                            cpass.set_pipeline(&res.surface_cache.schedule_pending_pipeline);
+                            cpass.set_bind_group(0, &res.surface_cache.schedule_bg, &[]);
+                            cpass.dispatch_workgroups(SC_MAX_PATCHES.div_ceil(64), 1, 1);
+                        }
+                        {
+                            let mut cpass =
+                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                                     label: Some("surface_cache_schedule_refresh"),
                                     timestamp_writes: res.gpu_profiler.compute_writes("surface_cache_schedule_refresh"),
                                 });
@@ -12925,6 +12999,18 @@ impl SplatRenderer {
                                     timestamp_writes: res.gpu_profiler.compute_writes("world_rc_schedule_dirty"),
                                 });
                             cpass.set_pipeline(&res.world_rc.schedule_dirty_pipeline);
+                            cpass.set_bind_group(0, &res.world_rc.schedule_bg, &[]);
+                            cpass.dispatch_workgroups(WRC_MAX_PROBES.div_ceil(64), 1, 1);
+                        }
+
+                        // 3A-2. Priority-drain pending shock probes before general round-robin refresh
+                        {
+                            let mut cpass =
+                                ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("world_rc_schedule_pending"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("world_rc_schedule_pending"),
+                                });
+                            cpass.set_pipeline(&res.world_rc.schedule_pending_pipeline);
                             cpass.set_bind_group(0, &res.world_rc.schedule_bg, &[]);
                             cpass.dispatch_workgroups(WRC_MAX_PROBES.div_ceil(64), 1, 1);
                         }
@@ -24227,6 +24313,7 @@ mod tests {
             &gpu.device,
             &renderer.wrc_targets,
             &renderer.res.surface_cache.u_buf,
+            &renderer.res.surface_cache.gi_inval_u_buf,
             &body,
         );
         renderer.wrc_force_reset = true;
@@ -34684,5 +34771,257 @@ mod tests {
         assert!(both >= 24, "Expected >= 24 jointly visible shared-instance pairs, got {both}");
         assert_eq!(same, both, "Shared-geometry instance tie-breaker flipped on {} / {both} pairs", both - same);
         assert_eq!(w0, w0_back, "Round-trip shared-geometry winners must be identical");
+    }
+
+    #[test]
+    fn gi_continuous_modulation_preserves_history_and_far_light_is_silent_gpu() {
+        use engine_core::camera::ProjectionMode;
+        use engine_core::lighting::{LocalLightKind, SceneLightingInput, SceneLocalLight, SceneSkyLight};
+        use engine_core::palette::builtin_palettes;
+        use engine_render_config::render_settings::{
+            ColorManagementSettings, DebugView, DitherMode, FootprintShape,
+            StylizationPipelineMode, TonemapperKind,
+        };
+        use engine_splat::types::{
+            AnimMode, GpuInstance, MaterialGpu, SplatGpu, covariance_from_quat_scale,
+        };
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let true_color_pal = builtin_palettes()
+            .into_iter()
+            .find(|p| p.bypass)
+            .expect("True Color palette");
+
+        // Open courtyard box: floor y=0, back wall z=-3.2, side walls x=+-3.2
+        let mut splats = Vec::new();
+        let mut inst_ids = Vec::new();
+        let cov_xz = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.28, 0.06, 0.28));
+        let cov_xy = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.28, 0.28, 0.06));
+        let cov_yz = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.06, 0.28, 0.28));
+        for ix in -12..=12 {
+            for iz in -12..=12 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(ix as f32 * 0.26, 0.0, iz as f32 * 0.26),
+                    1.0, cov_xz, [210, 205, 195], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::Y, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                inst_ids.push(0u32);
+            }
+            for iy in 0..=11 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(ix as f32 * 0.26, iy as f32 * 0.26, -3.2),
+                    1.0, cov_xy, [195, 200, 215], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::Z, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                inst_ids.push(0u32);
+            }
+        }
+        for iz in -12..=12 {
+            for iy in 0..=11 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(-3.2, iy as f32 * 0.26, iz as f32 * 0.26),
+                    1.0, cov_yz, [200, 190, 185], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::X, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                inst_ids.push(0u32);
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(3.2, iy as f32 * 0.26, iz as f32 * 0.26),
+                    1.0, cov_yz, [200, 190, 185], 0, 0, FootprintShape::HardDisc, 0,
+                    glam::Vec3::NEG_X, AnimMode::Static, 0.0, 0.0, 0.0,
+                ));
+                inst_ids.push(0u32);
+            }
+        }
+
+        let instances = [GpuInstance::identity_live(1).with_material_id(0, false)];
+        let mat = MaterialGpu::from_params(
+            [210, 205, 195], 1.0, 0.0, 0.90, 0.0, 1.0, [0.0; 3], 0.0, 1, 0.0, 0.1,
+            [255, 255, 255], 0.0, FootprintShape::HardDisc, 0, 0, 0, false, true, false,
+        );
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &instances);
+        pool.upload_materials(&gpu.device, &gpu.queue, &[mat]);
+
+        let mut settings = RenderSettings {
+            pipeline_mode: StylizationPipelineMode::None,
+            pixel_scale: 1,
+            sun_intensity: 3.0,
+            sun_elevation_deg: 55.0,
+            sun_azimuth_deg: 35.0,
+            relight_strength: 1.0,
+            dither_mode: DitherMode::None,
+            dither_strength: 0.0,
+            outline_enabled: false,
+            debug_view: DebugView::WorldRc,
+            color: ColorManagementSettings {
+                tonemapper: TonemapperKind::None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        settings.lighting.gi_tier = GiTier::WorldRcVctSsr;
+        settings.lighting.sky_intensity = 0.25;
+        settings.post.bloom_enabled = false;
+
+        let mut camera = OrbitCamera::new_isometric();
+        camera.projection = ProjectionMode::Perspective;
+        camera.target = glam::Vec3::new(0.0, 1.3, -1.6);
+        camera.distance = 3.8;
+        camera.yaw = 0.0;
+        camera.pitch = 0.08;
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            160,
+            90,
+            1,
+            &true_color_pal,
+            &settings,
+        );
+
+        let make_lighting = |candle_int: f32, far_int: f32| SceneLightingInput {
+            scene_bounds_min: [-4.0, -0.5, -4.0],
+            scene_bounds_max: [4.0, 4.0, 4.0],
+            sun_cast_shadows: true,
+            sky: SceneSkyLight {
+                enabled: true,
+                intensity: 0.25,
+                zenith_srgb: [0.35, 0.55, 0.90],
+                horizon_srgb: [0.70, 0.78, 0.92],
+                ground_srgb: [0.25, 0.22, 0.20],
+                procedural_atmosphere: false,
+            },
+            local_lights: vec![
+                SceneLocalLight {
+                    stable_id: 1001,
+                    kind: LocalLightKind::Point,
+                    position: [0.0, 2.2, -1.0],
+                    color_srgb: [1.0, 0.78, 0.52],
+                    intensity: candle_int,
+                    radius: 8.5,
+                    use_inverse_squared: true,
+                    ..Default::default()
+                },
+                SceneLocalLight {
+                    stable_id: 2002,
+                    kind: LocalLightKind::Point,
+                    position: [500.0, 500.0, 500.0],
+                    color_srgb: [1.0, 0.78, 0.52],
+                    intensity: far_int,
+                    radius: 8.5,
+                    use_inverse_squared: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mean_y = |px: &[u8]| -> f32 {
+            let mut sum = 0.0f64;
+            let n = px.len() / 4;
+            for c in px.chunks_exact(4) {
+                sum += 0.2126 * c[0] as f64 + 0.7152 * c[1] as f64 + 0.0722 * c[2] as f64;
+            }
+            (sum / n.max(1) as f64) as f32
+        };
+        let p4_pct = |a: &[u8], b: &[u8]| -> f32 {
+            let mut over = 0usize;
+            let n = a.len() / 4;
+            for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+                let ya = 0.2126 * pa[0] as f32 + 0.7152 * pa[1] as f32 + 0.0722 * pa[2] as f32;
+                let yb = 0.2126 * pb[0] as f32 + 0.7152 * pb[1] as f32 + 0.0722 * pb[2] as f32;
+                if (ya - yb).abs() > 4.0 {
+                    over += 1;
+                }
+            }
+            100.0 * (over as f32) / (n.max(1) as f32)
+        };
+
+        // 1. Warmup to static freeze
+        renderer.set_scene_lighting(make_lighting(0.55, 0.55));
+        let mut prev_px = Vec::new();
+        for _ in 0..14 {
+            let (_, _, px) = renderer.render_frame_to_rgba8(
+                &gpu.device, &gpu.queue, &pool, &splats, &camera, &settings, 0.0, 1,
+            );
+            prev_px = px;
+        }
+        assert!(renderer.gi_static_frames >= 8);
+
+        // 2. Out-of-scene far light oscillating wildly must produce 0.00% delta (bit-exact!)
+        for i in 0..6 {
+            let far_int = if i % 2 == 0 { 0.5501 } else { 50.0 };
+            renderer.set_scene_lighting(make_lighting(0.55, far_int));
+            let (_, _, px) = renderer.render_frame_to_rgba8(
+                &gpu.device, &gpu.queue, &pool, &splats, &camera, &settings, 0.0, 1,
+            );
+            assert_eq!(prev_px, px, "Out-of-scene far light must never disturb frozen GI");
+            prev_px = px;
+        }
+
+        // 3. Continuous near candlelight modulation (+-13%) must preserve history with low P4
+        let mut p4_sum = 0.0f32;
+        let mod_frames = 14usize;
+        for i in 0..mod_frames {
+            let t = i as f32 / 60.0;
+            let c_int = 0.55 * (1.0 + 0.08 * (t * 7.2).sin() + 0.05 * (t * 13.7).sin());
+            renderer.set_scene_lighting(make_lighting(c_int, 0.55));
+            let (_, _, px) = renderer.render_frame_to_rgba8(
+                &gpu.device, &gpu.queue, &pool, &splats, &camera, &settings, t, 1,
+            );
+            p4_sum += p4_pct(&prev_px, &px);
+            prev_px = px;
+        }
+        let avg_p4 = p4_sum / mod_frames as f32;
+        assert!(
+            avg_p4 < 1.5,
+            "Continuous local candle modulation must preserve GI history without boiling: avg P4 = {avg_p4:.3}%"
+        );
+
+        // 4. Global Shock: Sun OFF (1.5 -> 0.0) must converge down toward cold-start dark without premature freeze
+        let y_lit = mean_y(&prev_px);
+        settings.sun_intensity = 0.0;
+        renderer.set_scene_lighting(make_lighting(0.55, 0.55));
+        let mut y_dark_after = y_lit;
+        for _ in 0..16 {
+            let (_, _, px) = renderer.render_frame_to_rgba8(
+                &gpu.device, &gpu.queue, &pool, &splats, &camera, &settings, 0.0, 1,
+            );
+            y_dark_after = mean_y(&px);
+        }
+
+        // Cold-start dark reference
+        let mut cold_renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            160,
+            90,
+            1,
+            &true_color_pal,
+            &settings,
+        );
+        cold_renderer.set_scene_lighting(make_lighting(0.55, 0.55));
+        let mut y_cold = 0.0f32;
+        for _ in 0..14 {
+            let (_, _, px) = cold_renderer.render_frame_to_rgba8(
+                &gpu.device, &gpu.queue, &pool, &splats, &camera, &settings, 0.0, 1,
+            );
+            y_cold = mean_y(&px);
+        }
+
+        assert!(
+            y_lit > y_cold + 10.0,
+            "Test setup sanity: sunlit GI ({y_lit:.2}) must be brighter than dark GI ({y_cold:.2})"
+        );
+        assert!(
+            (y_dark_after - y_cold).abs() < 6.0,
+            "Sun-OFF Global Shock must converge close to cold-start dark reference: lit={y_lit:.2}, after_off={y_dark_after:.2}, cold={y_cold:.2}"
+        );
     }
 }
