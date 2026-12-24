@@ -181,10 +181,24 @@ fn cs_terrain_clipmap(@builtin(global_invocation_id) gid: vec3<u32>) {
     let morph = select(smoothstep(0.78, 0.98, max_coord), 0.0, ring_idx + 1u >= rings);
 
     let max_mip = f32(max(u.layout_b.w, 1u) - 1u);
-    let mip_level = clamp(f32(ring_idx) * 0.85 + morph * 0.85, 0.0, max_mip);
+    let hn_dims = max(textureDimensions(height_normal_tex, 0), vec2<u32>(1u));
+    let hn_dims_f = vec2<f32>(hn_dims);
+    let hn_cells = vec2<f32>(hn_dims - vec2<u32>(1u));
+    let uv_hn = (uv * hn_cells + vec2<f32>(0.5)) / hn_dims_f;
+    let density = hn_cells / max(u.world_min_size.zw, vec2<f32>(1e-3));
+    let span = step_sz * max(density.x, density.y);
+    let mip_level = clamp(log2(max(span, 1e-6)) + morph, 0.0, max_mip);
 
-    let hn = textureSampleLevel(height_normal_tex, linear_sampler, uv, mip_level);
-    let bf = textureSampleLevel(biome_flow_tex, linear_sampler, uv, min(mip_level, max_mip));
+    let hn = textureSampleLevel(height_normal_tex, linear_sampler, uv_hn, mip_level);
+
+    let bf_dims = max(textureDimensions(biome_flow_tex, 0), vec2<u32>(1u));
+    let bf_last = vec2<f32>(bf_dims - vec2<u32>(1u));
+    let bf_vertex = clamp(
+        vec2<i32>(floor(uv * bf_last + vec2<f32>(0.5))),
+        vec2<i32>(0),
+        vec2<i32>(bf_dims) - vec2<i32>(1),
+    );
+    let bf = textureLoad(biome_flow_tex, bf_vertex, 0);
 
     let wy = hn.r;
     var n = hn.gba;

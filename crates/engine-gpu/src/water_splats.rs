@@ -776,4 +776,146 @@ mod tests {
             "all river splat positions/densities must be finite"
         );
     }
+
+    #[test]
+    fn gpu_water_splats_shoreline_alignment_and_stable_cull_on_coarse_terrain() {
+        let gpu = GpuContext::new_headless().expect("headless gpu");
+        let mut fft = GpuOceanFft::new(&gpu.device, 64, 2);
+        let mut field = GpuTerrainField::new(&gpu.device);
+        let mut water_splats = GpuWaterSplats::new(&gpu.device);
+
+        // Coarse 65x65 grid (cell_size = 3.0m -> [-96, 96]), underwater <= 45m, cliff >= 48m
+        let gx = 65u32;
+        let gz = 65u32;
+        let cell = 3.0f32;
+        let world_size = (gx - 1) as f32 * cell;
+        let world_min = -0.5 * world_size;
+        let mut hn = vec![[0.0f32; 4]; (gx * gz) as usize];
+        let bf = vec![[0.0, 0.5, 0.0, 0.0]; (gx * gz) as usize];
+        for iz in 0..gz {
+            for ix in 0..gx {
+                let wx = world_min + ix as f32 * cell;
+                let h = if wx >= 48.0 { 3.0 } else { -3.0 };
+                hn[(iz * gx + ix) as usize] = [h, 0.0, 1.0, 0.0];
+            }
+        }
+        field.upload_full(
+            &gpu.device,
+            &gpu.queue,
+            &TerrainFieldUpload {
+                grid_x: gx,
+                grid_z: gz,
+                world_min_x: world_min,
+                world_min_z: world_min,
+                world_size_x: world_size,
+                world_size_z: world_size,
+                min_y: -3.0,
+                max_y: 3.0,
+                water_level: Some(0.0),
+                height_normal_rgba: &hn,
+                biome_flow_rgba: &bf,
+            },
+        );
+
+        let rings = 5u32;
+        let rg = 32u32;
+        let ocean_cap = (rings * rg * rg) as usize;
+        let mut pool = GpuSplatPool::new(&gpu.device, ocean_cap);
+        pool.upload_rest(&gpu.device, &gpu.queue, &vec![SplatGpu::zeroed(); ocean_cap]);
+        pool.ensure_live_allocated(&gpu.device, &gpu.queue);
+
+        let body = WaterSplatBodyDispatch {
+            mode: WaterSplatMode::Ocean,
+            slice_offset: 0,
+            slice_capacity: ocean_cap as u32,
+            center_xz: [0.0, 0.0],
+            water_y: 0.0,
+            default_depth: 6.0,
+            size_xz: [192.0, 192.0],
+            inner_step: 0.25,
+            flow_speed: 0.0,
+            grid_primary: rg,
+            grid_secondary: rings,
+            circular: false,
+            cull_under_terrain: true,
+            enable_foam: true,
+            shallow_rgb_255: [42.0, 188.0, 192.0],
+            deep_rgb_255: [10.0, 44.0, 92.0],
+            foam_rgb_255: [242.0, 248.0, 255.0],
+            absorption_rgb: [0.35, 0.14, 0.09],
+            clarity: 1.0,
+            foam_strength: 1.0,
+            wave_scale: 0.0,
+            ripple_strength: 0.0,
+            splat_scale: 1.0,
+            fft_cascade_lengths: [250.0, 45.0, 7.0],
+            kind_id: 1,
+            footprint: 0,
+            mat_slot: 0,
+            river_lut: Vec::new(),
+        };
+
+        for cam in [[42.0, 5.0, 0.0], [30.0, 5.0, 0.0]] {
+            let mut enc = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("water_shoreline_test_enc"),
+                });
+            fft.dispatch(&gpu.device, &gpu.queue, &mut enc, &OceanFftParams::default(), 0.0, 1.0 / 60.0);
+            water_splats.dispatch_all(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &pool,
+                &fft,
+                &field,
+                &WaterSplatsFrameContext {
+                    camera_pos: cam,
+                    elapsed_time: 0.0,
+                    use_fft: false,
+                },
+                std::slice::from_ref(&body),
+            );
+            let read_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("water_shoreline_readback"),
+                size: (ocean_cap * std::mem::size_of::<SplatGpu>()) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            enc.copy_buffer_to_buffer(&pool.live_splats_buf, 0, &read_buf, 0, read_buf.size());
+            gpu.queue.submit(Some(enc.finish()));
+
+            let slice = read_buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            gpu.device.poll(wgpu::Maintain::Wait);
+            rx.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range();
+            let splats: &[SplatGpu] = bytemuck::cast_slice(&data);
+
+            let mut near_shore_live = 0usize;
+            for sp in splats {
+                if sp.pos_density[3] <= 0.05 {
+                    continue;
+                }
+                let wx = sp.pos_density[0];
+                let wz = sp.pos_density[2];
+                if wx >= world_min && wx <= world_min + world_size && wz >= world_min && wz <= world_min + world_size {
+                    assert!(
+                        wx < 47.0,
+                        "water splat inside terrain at wx={wx} (cam={cam:?}) should be culled on +3m cliff"
+                    );
+                }
+                if (43.0..=45.0).contains(&wx) && wz.abs() <= 10.0 {
+                    near_shore_live += 1;
+                }
+            }
+            assert!(
+                near_shore_live > 20,
+                "shoreline band [43..45] must keep live water splats at cam={cam:?} (got {near_shore_live})"
+            );
+        }
+    }
 }

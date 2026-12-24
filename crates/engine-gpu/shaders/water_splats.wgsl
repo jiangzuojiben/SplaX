@@ -189,6 +189,8 @@ fn cs_water_splats(@builtin(global_invocation_id) gid: vec3<u32>) {
     var r2 = 0.4;
     var r_norm = 0.04;
     var mip_hint = 0.0;
+    var water_step = 0.5;
+    var water_morph = 0.0;
     var detail_atten = 1.0;
     var slope_foam = 0.0;
     var bank_foam = 0.0;
@@ -230,6 +232,8 @@ fn cs_water_splats(@builtin(global_invocation_id) gid: vec3<u32>) {
         let morph = select(smoothstep(0.78, 0.98, max_coord), 0.0, ring_idx + 1u >= rings);
 
         mip_hint = f32(ring_idx) * 0.75 + morph * 0.65;
+        water_step = step_sz;
+        water_morph = morph;
         detail_atten = clamp(1.0 - f32(ring_idx) * 0.22, 0.15, 1.0);
 
         pos = vec3<f32>(wx, u.body_origin_y.y, wz);
@@ -258,6 +262,8 @@ fn cs_water_splats(@builtin(global_invocation_id) gid: vec3<u32>) {
         pos = vec3<f32>(wx, u.body_origin_y.y, wz);
         let sx = u.extents_step.x / f32(gx_cnt);
         let sz = u.extents_step.y / f32(gz_cnt);
+        water_step = max(sx, sz);
+        water_morph = 0.0;
         r1 = sx * 0.88 * splat_scale;
         r2 = sz * 0.88 * splat_scale;
         r_norm = max(max(sx, sz) * 0.08, 0.02);
@@ -322,8 +328,15 @@ fn cs_water_splats(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (has_terrain && mode != 2u) {
         let tuv = (pos.xz - u.terrain_min_size.xy) / max(u.terrain_min_size.zw, vec2<f32>(1e-3));
         if (tuv.x >= 0.0 && tuv.x <= 1.0 && tuv.y >= 0.0 && tuv.y <= 1.0) {
-            let hn = textureSampleLevel(terrain_hn_tex, clamp_sampler, tuv, min(mip_hint, terrain_max_mip));
-            let bf = textureSampleLevel(terrain_bf_tex, clamp_sampler, tuv, min(mip_hint, terrain_max_mip));
+            let thn_dims = max(textureDimensions(terrain_hn_tex, 0), vec2<u32>(1u));
+            let thn_dims_f = vec2<f32>(thn_dims);
+            let thn_cells = vec2<f32>(thn_dims - vec2<u32>(1u));
+            let tuv_aligned = (tuv * thn_cells + vec2<f32>(0.5)) / thn_dims_f;
+            let terrain_density = thn_cells / max(u.terrain_min_size.zw, vec2<f32>(1e-3));
+            let terrain_span = water_step * max(terrain_density.x, terrain_density.y);
+            let terrain_mip = clamp(log2(max(terrain_span, 1e-6)) + water_morph, 0.0, terrain_max_mip);
+            let hn = textureSampleLevel(terrain_hn_tex, clamp_sampler, tuv_aligned, terrain_mip);
+            let bf = textureSampleLevel(terrain_bf_tex, clamp_sampler, tuv_aligned, terrain_mip);
             water_depth = pos.y - hn.r;
             if (cull_under_terrain && water_depth < -0.18) {
                 write_dead_splat(dst_idx);
