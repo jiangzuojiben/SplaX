@@ -1,5 +1,15 @@
 # SplaX Engine changelog
 
+## v0.7.12 — 2026-12-24
+
+Changes since [v0.7.11](https://github.com/jiangzuojiben/SplaX/tree/v0.7.11).
+
+- **Terrain Clipmap & Water Shoreline Alignment.** Aligned `terrain_clipmap.wgsl` and `water_splats.wgsl` height/normal texture sampling to half-texel vertex centers (`(uv * (dims - 1) + 0.5) / dims`), switched mip selection from ring heuristics to world-step / texel-density `log2(span) + morph`, and replaced filtered `biome_flow_tex` lookup in `terrain_clipmap.wgsl` with discrete mip-0 nearest-vertex `textureLoad` to prevent interpolated biome IDs along boundaries.
+- **Odd-Dimension Polyphase Terrain Mip Downsampling.** Upgraded `terrain_field_mip.wgsl` with area-conserving 3-tap polyphase axis filtering (`build_axis_taps`) for odd grid dimensions (e.g., `193 -> 96`) alongside even 2-tap filtering, preserving border rows/columns and linear ramps while sampling discrete center biome IDs. Added 5 GPU regression tests across `engine-gpu` (`terrain_clipmap` & `water_splats`).
+- **WebGPU (Chromium Tint) WGSL Compatibility.** Parenthesized the comparison operands inside `select((h < fade_a), (h >= (1.0 - fade_a)), fade_sign != 0u)` in `project_splats_clustered.wgsl` so strict WGSL template-list parsing in Chromium Dawn/Tint no longer rejects the clustered projection compute pipeline.
+
+Luau scripts and existing scenes need no migration for this patch.
+
 ## v0.7.11 — 2026-12-24
 
 Changes since [v0.7.10](https://github.com/jiangzuojiben/SplaX/tree/v0.7.10).
