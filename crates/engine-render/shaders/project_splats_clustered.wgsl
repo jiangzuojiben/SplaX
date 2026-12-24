@@ -177,7 +177,7 @@ fn project_cluster_splat(
             }
         } else if (fade_mode == 1u) {
             let h = fract(f32(((idx * 1664525u + 1013904223u) >> 8u) & 0xFFFFu) * (1.0 / 65536.0));
-            let keep_fade = select(h < fade_a, h >= (1.0 - fade_a), fade_sign != 0u);
+            let keep_fade = select((h < fade_a), (h >= (1.0 - fade_a)), fade_sign != 0u);
             if (!keep_fade) {
                 projected[slot].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
                 return 0u;
