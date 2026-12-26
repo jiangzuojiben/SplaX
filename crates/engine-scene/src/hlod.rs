@@ -127,6 +127,9 @@ pub struct HlodBuildConfig {
     /// Skip re-baking cells whose `content_hash` matches an existing manifest & file on disk.
     #[serde(default = "default_true")]
     pub incremental: bool,
+    /// Optional post-bake differentiable refinement iteration count hashed into incremental cache keys.
+    #[serde(default)]
+    pub refine_iters: u32,
 }
 
 impl Default for HlodBuildConfig {
@@ -136,6 +139,7 @@ impl Default for HlodBuildConfig {
             min_entities_per_cell: default_min_entities_per_cell(),
             bake_resolution: None,
             incremental: true,
+            refine_iters: 0,
         }
     }
 }
@@ -247,6 +251,9 @@ pub struct HlodBuildReport {
     pub total_proxy_splats: u64,
     pub compression_ratio: f32,
     pub layer_cell_counts: Vec<(String, usize)>,
+    /// Cell IDs freshly written during this build (excludes incrementally reused cache hits).
+    #[serde(default)]
+    pub built_cell_ids: Vec<String>,
 }
 
 /// Runtime binding linking one HLOD proxy GPU instance back to its covered source entities
@@ -385,15 +392,22 @@ pub fn coarsen_splats_to_budget(
     (out_splats, out_pbr)
 }
 
+const HLOD_REFINE_ALGO_VERSION: u32 = 2;
+
 fn compute_cell_content_hash(
     world: &GameWorld,
     eids: &[EntityId],
     layer: &HlodLayerConfig,
+    refine_iters: u32,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     layer.tier.hash(&mut h);
     layer.cell_size.to_bits().hash(&mut h);
     layer.target_splats_per_cell.hash(&mut h);
+    refine_iters.hash(&mut h);
+    if refine_iters > 0 {
+        HLOD_REFINE_ALGO_VERSION.hash(&mut h);
+    }
     for &eid in eids {
         eid.0.hash(&mut h);
         if let Some(e) = world.hecs_entity(eid) {
@@ -514,6 +528,7 @@ pub fn build_scene_hlod(
     }
 
     let mut manifest_cells: Vec<HlodCellEntry> = Vec::new();
+    let mut built_cell_ids: Vec<String> = Vec::new();
     let mut cells_built = 0usize;
     let mut cells_reused = 0usize;
     let mut total_source_splats = 0u64;
@@ -544,7 +559,7 @@ pub fn build_scene_hlod(
         let proxy_file = format!("{cell_id}.spxg2");
         let proxy_path = out_dir.join(&proxy_file);
         let proxy_uri = format!("{prefix_trimmed}/{proxy_file}");
-        let content_hash = compute_cell_content_hash(world, &eids, hlod0_cfg);
+        let content_hash = compute_cell_content_hash(world, &eids, hlod0_cfg, config.refine_iters);
 
         // Gather all member splats in world space first to compute exact origin & bounds.
         let mut world_splats: Vec<SplatGpu> = Vec::new();
@@ -686,6 +701,7 @@ pub fn build_scene_hlod(
             .map_err(|e| format!("Failed to write HLOD proxy '{}': {e}", proxy_path.display()))?;
 
         total_proxy_splats += stats.leaf_splat_count as u64;
+        built_cell_ids.push(cell_id.clone());
         manifest_cells.push(HlodCellEntry {
             cell_id,
             tier: hlod0_cfg.tier,
@@ -803,7 +819,7 @@ pub fn build_scene_hlod(
             let proxy_file = format!("{cell_id}.spxg2");
             let proxy_path = out_dir.join(&proxy_file);
             let proxy_uri = format!("{prefix_trimmed}/{proxy_file}");
-            let content_hash = compute_cell_content_hash(world, &all_sources, layer_cfg);
+            let content_hash = compute_cell_content_hash(world, &all_sources, layer_cfg, config.refine_iters);
 
             let mut wb = WorldBuffer::from_splats(cell_id.clone(), coarse_splats.clone());
             wb.materials = cell_mats.clone();
@@ -823,6 +839,7 @@ pub fn build_scene_hlod(
             std::fs::write(&proxy_path, &bytes)
                 .map_err(|e| format!("Failed to write HLOD proxy '{}': {e}", proxy_path.display()))?;
             total_proxy_splats += stats.leaf_splat_count as u64;
+            built_cell_ids.push(cell_id.clone());
             manifest_cells.push(HlodCellEntry {
                 cell_id,
                 tier: layer_cfg.tier,
@@ -882,6 +899,7 @@ pub fn build_scene_hlod(
         total_proxy_splats,
         compression_ratio,
         layer_cell_counts: layer_counts,
+        built_cell_ids,
     };
     Ok((manifest, report))
 }
@@ -1124,6 +1142,7 @@ mod tests {
             min_entities_per_cell: 2,
             bake_resolution: Some(0.25),
             incremental: true,
+            refine_iters: 0,
         };
 
         let (manifest, report) =

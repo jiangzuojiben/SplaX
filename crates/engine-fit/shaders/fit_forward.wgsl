@@ -1,13 +1,14 @@
 // InstantGS (`arXiv:2612.29510`)-inspired Differentiable 3DGS Forward Projection,
-// Closed-Form `16x8` Scanline Ellipse-Tile Walk, Shared-Memory Front-to-Back Tile Sort,
-// and Segmented Checkpoint Alpha Blending (`7/8` WebGPU Core Storage Buffers, `<= 4 KB` LDS).
+// Closed-Form `16x8` Scanline Ellipse-Tile Walk, Dynamic Variable-Length Pair Emission,
+// and Unlimited-Depth Segmented Checkpoint Alpha Blending.
+// Strictly WebGPU Core compliant (`<= 7/8` Storage Buffers, `<= 4 KB` LDS, 2D workgroup dispatch `<= 65535`).
 
 const TILE_W: u32 = 16u;
 const TILE_H: u32 = 8u;
 const TILE_THREADS: u32 = 128u;
-const MAX_TILE_SPLATS: u32 = 256u;
 const SEG_SIZE: u32 = 32u;
-const MAX_SEGMENTS: u32 = 8u; // 256 / 32 = 8 checkpoints per pixel
+const CP_STRIDE: u32 = 32u;       // 30 exact segment checkpoints (`0..29` = 960 splats) + [30]=final_t + [31]=last_contrib
+const MAX_EXACT_CP_SEGS: u32 = 30u;
 const LOG2_E: f32 = 1.44269504089;
 
 struct FitStepUniform {
@@ -17,6 +18,8 @@ struct FitStepUniform {
     counts: vec4<u32>,
     // Active camera indices in `cameras[]` for up to 4 simultaneously batched views
     view_indices: vec4<u32>,
+    // [pair_cap, store_checkpoints, _pad0, _pad1]
+    misc: vec4<u32>,
     // [bg_r, bg_g, bg_b, min_transmittance]
     bg_rgb: vec4<f32>,
     // [lr_pos, lr_logit_op, lr_log_scale, lr_rot]
@@ -27,8 +30,6 @@ struct FitStepUniform {
     loss_reg: vec4<f32>,
 };
 
-// Y-down pinhole camera frame: `x_c = dot(row0, [p,1])`, `y_c = dot(row1, [p,1])`, `z_c = dot(row2, [p,1]) > 0`,
-// `u_px = fx * (x_c / z_c) + cx`, `v_px = fy * (y_c / z_c) + cy`.
 struct FitCameraGpu {
     row0: vec4<f32>,
     row1: vec4<f32>,
@@ -66,14 +67,18 @@ struct TileWalkPrep {
     ty_max: u32,
 };
 
+// ─── Pass Group A (`proj_bgl`): Projection, Tile Counting & Dynamic Pair Emission (6/8 SB) ───
 @group(0) @binding(0) var<uniform> cfg: FitStepUniform;
 @group(0) @binding(1) var<storage, read> cameras: array<FitCameraGpu>;
 @group(0) @binding(2) var<storage, read> splats: array<TrainSplat>;
 @group(0) @binding(3) var<storage, read_write> proj_splats: array<FitProjSplat>;
-@group(0) @binding(4) var<storage, read_write> tile_counts: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read_write> tile_entries: array<vec2<u32>>;
-@group(0) @binding(6) var<storage, read_write> checkpoints: array<vec4<f32>>;
-@group(0) @binding(7) var<storage, read_write> rendered_rgb: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> splat_tile_offsets: array<u32>;
+@group(0) @binding(5) var<storage, read_write> pair_keys: array<u32>;
+@group(0) @binding(6) var<storage, read_write> pair_vals: array<u32>;
+
+fn linear_wg_id(wg_id: vec3<u32>, num_wgs: vec3<u32>) -> u32 {
+    return wg_id.y * num_wgs.x + wg_id.x;
+}
 
 fn quat_to_mat3(q_in: vec4<f32>) -> mat3x3<f32> {
     let len2 = dot(q_in, q_in);
@@ -94,12 +99,25 @@ fn quat_to_mat3(q_in: vec4<f32>) -> mat3x3<f32> {
     let wx = w * x2;
     let wy = w * y2;
     let wz = w * z2;
-    // Column-major in WGSL: col0, col1, col2
     return mat3x3<f32>(
         vec3<f32>(1.0 - (yy + zz), xy + wz, xz - wy),
         vec3<f32>(xy - wz, 1.0 - (xx + zz), yz + wx),
         vec3<f32>(xz + wy, yz - wx, 1.0 - (xx + yy)),
     );
+}
+
+// Monotonic ascending 16-bit logarithmic depth key (`2^-15 m .. 2^16 m`, 2048 steps/octave = 0.049% precision).
+fn pack_depth16_f2b(z_c: f32) -> u32 {
+    let bits = bitcast<u32>(max(z_c, 1e-6));
+    let exp8 = (bits >> 23u) & 0xFFu;
+    let mant11 = (bits >> 12u) & 0x7FFu;
+    if (exp8 < 112u) {
+        return 0u;
+    }
+    if (exp8 > 143u) {
+        return 0xFFFFu;
+    }
+    return ((exp8 - 112u) << 11u) | mant11;
 }
 
 fn prepare_tile_walk(
@@ -171,20 +189,17 @@ fn scanline_tile_span(prep: TileWalkPrep, cx: f32, cy: f32, ty: u32, tiles_x: u3
     return vec2<i32>(tx0, tx1);
 }
 
+// Step 1: Project all `(batch_view, splat)` pairs and record exact tile count per projection (ZERO truncation!).
 @compute @workgroup_size(256, 1, 1)
-fn cs_clear_tiles(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x < cfg.counts.z) {
-        atomicStore(&tile_counts[gid.x], 0u);
-    }
-}
-
-// Project all `(batch_view, splat)` pairs and bin into `16x8` tiles via closed-form scanline ellipse walk!
-@compute @workgroup_size(256, 1, 1)
-fn cs_project_and_bin(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_project_and_count(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wgs: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
     let n_splats = cfg.counts.x;
     let batch_v = cfg.counts.y;
     let total_proj = n_splats * batch_v;
-    let proj_id = gid.x;
+    let proj_id = linear_wg_id(wg_id, num_wgs) * 256u + lid_v.x;
     if (proj_id >= total_proj) {
         return;
     }
@@ -204,6 +219,7 @@ fn cs_project_and_bin(@builtin(global_invocation_id) gid: vec3<u32>) {
     let z_c = dot(cam.row2, p_hom);
     if (!(z_c > cam.clip.x && z_c < cam.clip.y)) {
         proj_splats[proj_id] = empty_ps;
+        splat_tile_offsets[proj_id] = 0u;
         return;
     }
     let x_c = dot(cam.row0, p_hom);
@@ -218,6 +234,7 @@ fn cs_project_and_bin(@builtin(global_invocation_id) gid: vec3<u32>) {
     let raw_op = 1.0 / (1.0 + exp(-logit_op));
     if (raw_op < (1.0 / 255.0)) {
         proj_splats[proj_id] = empty_ps;
+        splat_tile_offsets[proj_id] = 0u;
         return;
     }
 
@@ -226,8 +243,6 @@ fn cs_project_and_bin(@builtin(global_invocation_id) gid: vec3<u32>) {
     let m = mat3x3<f32>(rot[0] * s.x, rot[1] * s.y, rot[2] * s.z);
     let sigma3d = m * transpose(m);
 
-    // `W` has rows `cam.row0.xyz, cam.row1.xyz, cam.row2.xyz` -> in column-major WGSL,
-    // `w_t` has columns `row0.xyz, row1.xyz, row2.xyz`, so `W = transpose(w_t)`.
     let w_t = mat3x3<f32>(cam.row0.xyz, cam.row1.xyz, cam.row2.xyz);
     let w_mat = transpose(w_t);
     let cov_cam = w_mat * sigma3d * w_t;
@@ -248,12 +263,14 @@ fn cs_project_and_bin(@builtin(global_invocation_id) gid: vec3<u32>) {
     let det = a * c - b * b;
     if (det <= 1e-8) {
         proj_splats[proj_id] = empty_ps;
+        splat_tile_offsets[proj_id] = 0u;
         return;
     }
     let mip_comp = sqrt(clamp(det_raw / det, 0.05, 1.0));
     let eff_op = raw_op * mip_comp;
     if (eff_op < (1.0 / 255.0)) {
         proj_splats[proj_id] = empty_ps;
+        splat_tile_offsets[proj_id] = 0u;
         return;
     }
     let inv_det = 1.0 / det;
@@ -264,6 +281,20 @@ fn cs_project_and_bin(@builtin(global_invocation_id) gid: vec3<u32>) {
     let prep = prepare_tile_walk(cx, cy, conic, eff_op, tiles_x, tiles_y);
     if (!prep.valid) {
         proj_splats[proj_id] = empty_ps;
+        splat_tile_offsets[proj_id] = 0u;
+        return;
+    }
+
+    var hit_cnt = 0u;
+    for (var row = prep.ty_min; row <= prep.ty_max; row = row + 1u) {
+        let span = scanline_tile_span(prep, cx, cy, row, tiles_x);
+        if (span.x <= span.y) {
+            hit_cnt = hit_cnt + u32(span.y - span.x + 1);
+        }
+    }
+    if (hit_cnt == 0u) {
+        proj_splats[proj_id] = empty_ps;
+        splat_tile_offsets[proj_id] = 0u;
         return;
     }
 
@@ -274,167 +305,54 @@ fn cs_project_and_bin(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec4<f32>(rgb, inv_z),
         vec4<f32>(x_c, y_c, tx, ty),
     );
+    splat_tile_offsets[proj_id] = hit_cnt;
+}
 
-    let depth_key = bitcast<u32>(max(z_c, 1e-6));
+// Step 3: Emit dynamic `(tile_id << 16 | depth16, proj_id)` pairs using exclusive prefix-sum offsets (zero atomics!).
+@compute @workgroup_size(256, 1, 1)
+fn cs_emit_pairs(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wgs: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let n_splats = cfg.counts.x;
+    let batch_v = cfg.counts.y;
+    let total_proj = n_splats * batch_v;
+    let proj_id = linear_wg_id(wg_id, num_wgs) * 256u + lid_v.x;
+    if (proj_id >= total_proj) {
+        return;
+    }
+    let ps = proj_splats[proj_id];
+    let eff_op = ps.center_depth_op.w;
+    if (eff_op <= 0.0) {
+        return;
+    }
+    let cx = ps.center_depth_op.x;
+    let cy = ps.center_depth_op.y;
+    let z_c = ps.center_depth_op.z;
+    let tiles_x = cfg.dims.z;
+    let tiles_y = cfg.dims.w;
+    let prep = prepare_tile_walk(cx, cy, ps.conic_mip.xyz, eff_op, tiles_x, tiles_y);
+    if (!prep.valid) {
+        return;
+    }
+    let v_slot = proj_id / n_splats;
     let view_tile_base = v_slot * (tiles_x * tiles_y);
+    let depth16 = pack_depth16_f2b(z_c);
+    let pair_cap = cfg.misc.x;
+    var write_idx = splat_tile_offsets[proj_id];
+
     for (var row = prep.ty_min; row <= prep.ty_max; row = row + 1u) {
         let span = scanline_tile_span(prep, cx, cy, row, tiles_x);
         if (span.x <= span.y) {
             for (var col = span.x; col <= span.y; col = col + 1) {
-                let tid = view_tile_base + row * tiles_x + u32(col);
-                let slot = atomicAdd(&tile_counts[tid], 1u);
-                if (slot < MAX_TILE_SPLATS) {
-                    tile_entries[tid * MAX_TILE_SPLATS + slot] = vec2<u32>(depth_key, proj_id);
+                if (write_idx < pair_cap) {
+                    let tid = view_tile_base + row * tiles_x + u32(col);
+                    pair_keys[write_idx] = (tid << 16u) | depth16;
+                    pair_vals[write_idx] = proj_id;
                 }
+                write_idx = write_idx + 1u;
             }
         }
-    }
-}
-
-var<workgroup> wg_sort: array<vec2<u32>, 256>;
-var<workgroup> wg_seg_ps: array<FitProjSplat, 32>;
-var<workgroup> wg_alive: atomic<u32>;
-
-// Parallel in-LDS front-to-back bitonic sort + segmented checkpoint forward rasterizer (`@workgroup_size(16, 8, 1)`).
-@compute @workgroup_size(16, 8, 1)
-fn cs_sort_and_forward_tile(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(local_invocation_id) lid_v: vec3<u32>,
-    @builtin(local_invocation_index) lidx: u32,
-) {
-    let tid = wg_id.x;
-    if (tid >= cfg.counts.z) {
-        return;
-    }
-    let raw_cnt = atomicLoad(&tile_counts[tid]);
-    let cnt = min(raw_cnt, MAX_TILE_SPLATS);
-    let base_entry = tid * MAX_TILE_SPLATS;
-
-    // 1. Load up to 256 `(depth_key, proj_id)` entries into `wg_sort` (2 per thread) and sort front-to-back!
-    let i0 = lidx;
-    let i1 = lidx + 128u;
-    wg_sort[i0] = select(vec2<u32>(0xFFFFFFFFu, 0xFFFFFFFFu), tile_entries[base_entry + i0], i0 < cnt);
-    wg_sort[i1] = select(vec2<u32>(0xFFFFFFFFu, 0xFFFFFFFFu), tile_entries[base_entry + i1], i1 < cnt);
-    workgroupBarrier();
-
-    var k = 2u;
-    loop {
-        if (k > 256u) {
-            break;
-        }
-        var j = k >> 1u;
-        loop {
-            if (j == 0u) {
-                break;
-            }
-            for (var h = 0u; h < 2u; h = h + 1u) {
-                let idx = lidx + h * 128u;
-                let ixj = idx ^ j;
-                if (ixj > idx) {
-                    let asc = (idx & k) == 0u;
-                    let a = wg_sort[idx];
-                    let b = wg_sort[ixj];
-                    let a_gt_b = (a.x > b.x) || (a.x == b.x && a.y > b.y);
-                    if (select(!a_gt_b, a_gt_b, asc)) {
-                        wg_sort[idx] = b;
-                        wg_sort[ixj] = a;
-                    }
-                }
-            }
-            workgroupBarrier();
-            j = j >> 1u;
-        }
-        k = k << 1u;
-    }
-
-    if (i0 < cnt) {
-        tile_entries[base_entry + i0] = wg_sort[i0];
-    }
-    if (i1 < cnt) {
-        tile_entries[base_entry + i1] = wg_sort[i1];
-    }
-    if (lidx == 0u && raw_cnt > MAX_TILE_SPLATS) {
-        atomicStore(&tile_counts[tid], cnt);
-    }
-    workgroupBarrier();
-
-    // 2. Compute atlas pixel coordinates
-    let view_w = cfg.dims.x;
-    let view_h = cfg.dims.y;
-    let tiles_x = cfg.dims.z;
-    let tiles_y = cfg.dims.w;
-    let tiles_per_view = tiles_x * tiles_y;
-    let v_slot = tid / tiles_per_view;
-    let local_tid = tid % tiles_per_view;
-    let tx = local_tid % tiles_x;
-    let ty = local_tid / tiles_x;
-    let px = tx * TILE_W + lid_v.x;
-    let py = ty * TILE_H + lid_v.y;
-    let in_view = px < view_w && py < view_h;
-    let atlas_y = v_slot * view_h + py;
-    let px_global = atlas_y * view_w + px;
-    let p_center = vec2<f32>(f32(px) + 0.5, f32(py) + 0.5);
-    let min_t = max(cfg.bg_rgb.w, 1.0 / 255.0);
-
-    var accum_rgb = vec3<f32>(0.0);
-    var trans = 1.0;
-    var done = !in_view;
-    let num_segs = (cnt + SEG_SIZE - 1u) / SEG_SIZE;
-
-    for (var seg = 0u; seg < num_segs; seg = seg + 1u) {
-        if (in_view) {
-            checkpoints[px_global * MAX_SEGMENTS + seg] = vec4<f32>(accum_rgb, trans);
-        }
-        if (lidx == 0u) {
-            atomicStore(&wg_alive, 0u);
-        }
-        let seg_base = seg * SEG_SIZE;
-        let seg_len = min(SEG_SIZE, cnt - seg_base);
-        if (lidx < seg_len) {
-            let pid = wg_sort[seg_base + lidx].y;
-            wg_seg_ps[lidx] = proj_splats[pid];
-        }
-        if (!done) {
-            atomicAdd(&wg_alive, 1u);
-        }
-        workgroupBarrier();
-
-        if (atomicLoad(&wg_alive) == 0u) {
-            // Fill remaining segment boundary checkpoints so backward knows `trans < min_t`
-            for (var rem = seg + 1u; rem < num_segs; rem = rem + 1u) {
-                if (in_view) {
-                    checkpoints[px_global * MAX_SEGMENTS + rem] = vec4<f32>(accum_rgb, trans);
-                }
-            }
-            break;
-        }
-
-        if (!done) {
-            for (var s = 0u; s < seg_len; s = s + 1u) {
-                let ps = wg_seg_ps[s];
-                let d = p_center - ps.center_depth_op.xy;
-                let power = -0.5 * (
-                    ps.conic_mip.x * d.x * d.x
-                    + 2.0 * ps.conic_mip.y * d.x * d.y
-                    + ps.conic_mip.z * d.y * d.y
-                );
-                if (power <= 0.0 && power > -9.0) {
-                    let alpha = min(0.99, ps.center_depth_op.w * exp2(power * LOG2_E));
-                    if (alpha >= (1.0 / 255.0)) {
-                        accum_rgb = accum_rgb + (trans * alpha) * ps.rgb_invz.xyz;
-                        trans = trans * (1.0 - alpha);
-                        if (trans < min_t) {
-                            done = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        workgroupBarrier();
-    }
-
-    if (in_view) {
-        rendered_rgb[px_global] = vec4<f32>(accum_rgb + trans * cfg.bg_rgb.xyz, 1.0 - trans);
     }
 }

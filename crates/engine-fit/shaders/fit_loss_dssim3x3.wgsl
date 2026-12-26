@@ -1,10 +1,10 @@
 // InstantGS (`arXiv:2612.29510` Section 3.4)-inspired Fused Image-Space Loss Gradient Kernel:
-// Evaluates `dL / dI_rendered` directly for `(1 - lambda) * L1 + lambda * D-SSIM_{3x3} + lambda_l2 * L2`
-// inside an `18x18` halo shared-memory tile (`15,552 B < 16,384 B` WebGPU limit, `3/8` Storage Buffers,
-// 16B-aligned `vec4<f32>` workgroup arrays & zero dynamic local-array indexing for DX12 DXC safety!).
+// Evaluates exact `dL / dI_rendered` for `(1 - lambda) * L1 + lambda * D-SSIM_{3x3} + lambda_l2 * L2`
+// using a full two-ring `20x20` shared-memory halo (ZERO workgroup-boundary approximation error!)
+// AND exact image-border clamp multiplicity (`14,400 B < 16,384 B` WebGPU Core LDS, `3/8` Storage Buffers).
 
 struct FitLossUniform {
-    // [view_w, view_h, batch_views, _pad]
+    // [view_w, view_h, batch_views, target_uses_slot_idx]
     dims: vec4<u32>,
     view_indices: vec4<u32>,
     // [lambda_dssim, lambda_l2, inv_norm_3npx, _pad]
@@ -16,33 +16,48 @@ struct FitLossUniform {
 @group(0) @binding(2) var<storage, read> target_atlas: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> dl_dimg: array<vec4<f32>>;
 
-// `3 * 324 * 16 B = 15,552 B` (< 16,384 B WebGPU Core `max_compute_workgroup_storage_size`!)
-var<workgroup> wg_a: array<vec4<f32>, 324>;
-var<workgroup> wg_b: array<vec4<f32>, 324>;
-var<workgroup> wg_ky: array<vec4<f32>, 324>;
+// Reused across Stage 1 (`20x20` x 2 images x 3 ch = 2,400 f32) and Stage 2 (`18x18` x 3 coeff x 3 ch = 2,916 f32).
+// Total LDS: `3,000 * 4 B = 12,000 B < 16,384 B` WebGPU Core limit!
+var<workgroup> wg_f32: array<f32, 3000>;
 
-fn eval_window_coeffs(w_idx: u32, base_x: i32, base_y: i32, view_w: u32, view_h: u32) -> array<vec3<f32>, 3> {
+fn load_wg_rgb(base: u32, idx: u32) -> vec3<f32> {
+    let o = base + idx * 3u;
+    return vec3<f32>(wg_f32[o], wg_f32[o + 1u], wg_f32[o + 2u]);
+}
+
+fn store_wg_rgb(base: u32, idx: u32, v: vec3<f32>) {
+    let o = base + idx * 3u;
+    wg_f32[o] = v.x;
+    wg_f32[o + 1u] = v.y;
+    wg_f32[o + 2u] = v.z;
+}
+
+fn eval_window_coeffs(w_idx: u32, base_w_x: i32, base_w_y: i32, view_w: u32, view_h: u32) -> array<vec3<f32>, 3> {
     var k_mu = vec3<f32>(0.0);
     var k_x = vec3<f32>(0.0);
     var k_y = vec3<f32>(0.0);
     if (w_idx < 324u) {
         let wx = i32(w_idx % 18u);
         let wy = i32(w_idx / 18u);
-        let gwx = base_x + wx;
-        let gwy = base_y + wy;
+        let gwx = base_w_x + wx;
+        let gwy = base_w_y + wy;
         if (gwx >= 0 && gwx < i32(view_w) && gwy >= 0 && gwy < i32(view_h)) {
             var sum_x = vec3<f32>(0.0);
             var sum_y = vec3<f32>(0.0);
             var sum_xx = vec3<f32>(0.0);
             var sum_yy = vec3<f32>(0.0);
             var sum_xy = vec3<f32>(0.0);
+            // Window `(wx, wy)` in `0..17` sits at `(wx + 1, wy + 1)` inside the `20x20` halo tile,
+            // so `[-1, +1]` neighbors live strictly inside `[0..19]` with ZERO workgroup-edge clamping!
+            let cx20 = wx + 1;
+            let cy20 = wy + 1;
             for (var dy = -1; dy <= 1; dy = dy + 1) {
-                let sy = u32(clamp(wy + dy, 0, 17));
+                let sy = u32(cy20 + dy);
                 for (var dx = -1; dx <= 1; dx = dx + 1) {
-                    let sx = u32(clamp(wx + dx, 0, 17));
-                    let si = sy * 18u + sx;
-                    let xv = wg_a[si].xyz;
-                    let yv = wg_b[si].xyz;
+                    let sx = u32(cx20 + dx);
+                    let si = sy * 20u + sx;
+                    let xv = load_wg_rgb(0u, si);
+                    let yv = load_wg_rgb(1200u, si);
                     sum_x = sum_x + xv;
                     sum_y = sum_y + yv;
                     sum_xx = sum_xx + xv * xv;
@@ -91,50 +106,50 @@ fn cs_loss_dssim3x3_grad(
     if (v_slot >= cfg.dims.z) {
         return;
     }
-    let target_view_idx = cfg.view_indices[v_slot];
-    let base_x = i32(wg_id.x * 16u) - 1;
-    let base_y = i32(wg_id.y * 16u) - 1;
+    let target_view_idx = select(cfg.view_indices[v_slot], v_slot, cfg.dims.w != 0u);
+    let base_h_x = i32(wg_id.x * 16u) - 2;
+    let base_h_y = i32(wg_id.y * 16u) - 2;
+    let base_w_x = i32(wg_id.x * 16u) - 1;
+    let base_w_y = i32(wg_id.y * 16u) - 1;
     let rend_view_off = v_slot * view_w * view_h;
     let targ_view_off = target_view_idx * view_w * view_h;
 
-    if (lidx < 324u) {
-        let hx0 = i32(lidx % 18u);
-        let hy0 = i32(lidx / 18u);
-        let cx0 = u32(clamp(base_x + hx0, 0, i32(view_w) - 1));
-        let cy0 = u32(clamp(base_y + hy0, 0, i32(view_h) - 1));
-        let off0 = cy0 * view_w + cx0;
-        wg_a[lidx] = vec4<f32>(rendered_rgb[rend_view_off + off0].xyz, 0.0);
-        wg_b[lidx] = vec4<f32>(target_atlas[targ_view_off + off0].xyz, 0.0);
+    // Stage 1: Cooperatively load full `20x20` (`400`) image-clamped halo pixels into `wg_f32`!
+    for (var pass_i = 0u; pass_i < 2u; pass_i = pass_i + 1u) {
+        let idx = lidx + pass_i * 256u;
+        if (idx < 400u) {
+            let hx = i32(idx % 20u);
+            let hy = i32(idx / 20u);
+            let cx = u32(clamp(base_h_x + hx, 0, i32(view_w) - 1));
+            let cy = u32(clamp(base_h_y + hy, 0, i32(view_h) - 1));
+            let off = cy * view_w + cx;
+            store_wg_rgb(0u, idx, rendered_rgb[rend_view_off + off].xyz);
+            store_wg_rgb(1200u, idx, target_atlas[targ_view_off + off].xyz);
+        }
     }
+    workgroupBarrier();
+
+    // Cache this thread's own rendered & target RGB before reusing `wg_f32` for window coeffs
+    let center_hidx = (lid_v.y + 2u) * 20u + (lid_v.x + 2u);
+    let my_r = load_wg_rgb(0u, center_hidx);
+    let my_t = load_wg_rgb(1200u, center_hidx);
+
+    // Stage 2: Evaluate all `18x18` (`324`) window adjoint coefficients in registers
     let idx1 = lidx + 256u;
-    if (idx1 < 324u) {
-        let hx1 = i32(idx1 % 18u);
-        let hy1 = i32(idx1 / 18u);
-        let cx1 = u32(clamp(base_x + hx1, 0, i32(view_w) - 1));
-        let cy1 = u32(clamp(base_y + hy1, 0, i32(view_h) - 1));
-        let off1 = cy1 * view_w + cx1;
-        wg_a[idx1] = vec4<f32>(rendered_rgb[rend_view_off + off1].xyz, 0.0);
-        wg_b[idx1] = vec4<f32>(target_atlas[targ_view_off + off1].xyz, 0.0);
-    }
+    let c0 = eval_window_coeffs(lidx, base_w_x, base_w_y, view_w, view_h);
+    let c1_w = eval_window_coeffs(idx1, base_w_x, base_w_y, view_w, view_h);
     workgroupBarrier();
 
-    let center_hidx = (lid_v.y + 1u) * 18u + (lid_v.x + 1u);
-    let my_r = wg_a[center_hidx].xyz;
-    let my_t = wg_b[center_hidx].xyz;
-
-    let c0 = eval_window_coeffs(lidx, base_x, base_y, view_w, view_h);
-    let c1_w = eval_window_coeffs(idx1, base_x, base_y, view_w, view_h);
-    workgroupBarrier();
-
+    // Write `k_mu` [0..972], `k_x` [972..1944], `k_y` [1944..2916]
     if (lidx < 324u) {
-        wg_a[lidx] = vec4<f32>(c0[0], 0.0);
-        wg_b[lidx] = vec4<f32>(c0[1], 0.0);
-        wg_ky[lidx] = vec4<f32>(c0[2], 0.0);
+        store_wg_rgb(0u, lidx, c0[0]);
+        store_wg_rgb(972u, lidx, c0[1]);
+        store_wg_rgb(1944u, lidx, c0[2]);
     }
     if (idx1 < 324u) {
-        wg_a[idx1] = vec4<f32>(c1_w[0], 0.0);
-        wg_b[idx1] = vec4<f32>(c1_w[1], 0.0);
-        wg_ky[idx1] = vec4<f32>(c1_w[2], 0.0);
+        store_wg_rgb(0u, idx1, c1_w[0]);
+        store_wg_rgb(972u, idx1, c1_w[1]);
+        store_wg_rgb(1944u, idx1, c1_w[2]);
     }
     workgroupBarrier();
 
@@ -144,19 +159,33 @@ fn cs_loss_dssim3x3_grad(
         return;
     }
 
+    // Stage 3: Adjoint gather with exact image-border clamp multiplicity!
     var sum_kmu = vec3<f32>(0.0);
     var sum_kx = vec3<f32>(0.0);
     var sum_ky = vec3<f32>(0.0);
     let cx_i = i32(lid_v.x) + 1;
     let cy_i = i32(lid_v.y) + 1;
+    let max_x = i32(view_w) - 1;
+    let max_y = i32(view_h) - 1;
+    let px_i = i32(px);
+    let py_i = i32(py);
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         let wy = u32(cy_i + dy);
+        let gwy = py_i + dy;
+        let my_cnt = select(0u, 1u, clamp(gwy - 1, 0, max_y) == py_i)
+            + select(0u, 1u, clamp(gwy, 0, max_y) == py_i)
+            + select(0u, 1u, clamp(gwy + 1, 0, max_y) == py_i);
         for (var dx = -1; dx <= 1; dx = dx + 1) {
             let wx = u32(cx_i + dx);
+            let gwx = px_i + dx;
+            let mx_cnt = select(0u, 1u, clamp(gwx - 1, 0, max_x) == px_i)
+                + select(0u, 1u, clamp(gwx, 0, max_x) == px_i)
+                + select(0u, 1u, clamp(gwx + 1, 0, max_x) == px_i);
+            let mult = f32(mx_cnt * my_cnt);
             let wi = wy * 18u + wx;
-            sum_kmu = sum_kmu + wg_a[wi].xyz;
-            sum_kx = sum_kx + wg_b[wi].xyz;
-            sum_ky = sum_ky + wg_ky[wi].xyz;
+            sum_kmu = sum_kmu + mult * load_wg_rgb(0u, wi);
+            sum_kx = sum_kx + mult * load_wg_rgb(972u, wi);
+            sum_ky = sum_ky + mult * load_wg_rgb(1944u, wi);
         }
     }
     let g_dssim = sum_kmu + my_r * sum_kx + my_t * sum_ky;

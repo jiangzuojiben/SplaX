@@ -339,9 +339,9 @@ fn cs_scatter(
     }
 }
 
-// Pass C0 (2-Pass Single-Key Fast Path, shift = 16): Coalesced key-only scatter (ZERO vals R/W!)
+// Pass C1 (2-Pass 16-bit KV Fast Path, shift = 8): Coalesced scatter writing ONLY final sorted `vals_out`!
 @compute @workgroup_size(256)
-fn cs_scatter_key_only(
+fn cs_scatter_vals_only(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>
 ) {
@@ -356,10 +356,11 @@ fn cs_scatter_key_only(
     let gid = block_base + lid;
     let valid_in_block = min(256u, vis_n - block_base);
 
-    var cur_k = 0u;
+    var cur_v = 0u;
     var cur_d9 = 256u;
     if (gid < vis_n) {
-        cur_k = keys_in[gid];
+        let cur_k = keys_in[gid];
+        cur_v = vals_in[gid];
         cur_d9 = (cur_k >> params.shift) & 0xFFu;
     }
 
@@ -399,11 +400,11 @@ fn cs_scatter_key_only(
 
         let zero_rank = wg_scan[lid];
         let dst_slot = select(total_zeros + (lid - zero_rank), zero_rank, is_zero == 1u);
-        wg_keys[dst_slot] = cur_k;
+        wg_vals[dst_slot] = cur_v;
         wg_d9[dst_slot] = cur_d9;
         workgroupBarrier();
 
-        cur_k = wg_keys[lid];
+        cur_v = wg_vals[lid];
         cur_d9 = wg_d9[lid];
         workgroupBarrier();
     }
@@ -418,106 +419,7 @@ fn cs_scatter_key_only(
     if (lid < valid_in_block) {
         let local_rank = lid - wg_bin_start[cur_d9];
         let dst = block_hist[cur_d9 * num_blocks + block] + local_rank;
-        keys_out[dst] = cur_k;
-    }
-}
-
-// Pass C1 (2-Pass Single-Key Fast Path, shift = 24): Coalesced scatter unpacking `gid` directly to `vals_out`!
-@compute @workgroup_size(256)
-fn cs_scatter_unpack_2pass(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(local_invocation_id) lid_v: vec3<u32>
-) {
-    let vis_n = sort_meta.num_elements;
-    let num_blocks = sort_meta.num_blocks;
-    let block = wg_id.x;
-    if (block >= num_blocks) {
-        return;
-    }
-    let lid = lid_v.x;
-    let block_base = block * 256u;
-    let gid = block_base + lid;
-    let valid_in_block = min(256u, vis_n - block_base);
-
-    var cur_k = 0u;
-    var cur_d9 = 256u;
-    if (gid < vis_n) {
-        cur_k = keys_in[gid];
-        cur_d9 = (cur_k >> params.shift) & 0xFFu;
-    }
-
-    let bits_to_sort = select(8u, 9u, valid_in_block < 256u);
-    for (var bit = 0u; bit < bits_to_sort; bit = bit + 1u) {
-        let is_zero = select(0u, 1u, ((cur_d9 >> bit) & 1u) == 0u);
-        wg_scan[lid] = is_zero;
-        workgroupBarrier();
-
-        var offset = 1u;
-        for (var d = 128u; d > 0u; d = d >> 1u) {
-            if (lid < d) {
-                let ai = offset * (2u * lid + 1u) - 1u;
-                let bi = offset * (2u * lid + 2u) - 1u;
-                wg_scan[bi] = wg_scan[bi] + wg_scan[ai];
-            }
-            offset = offset << 1u;
-            workgroupBarrier();
-        }
-        let total_zeros = wg_scan[255];
-        workgroupBarrier();
-        if (lid == 0u) {
-            wg_scan[255] = 0u;
-        }
-        workgroupBarrier();
-        for (var d = 1u; d < 256u; d = d << 1u) {
-            offset = offset >> 1u;
-            if (lid < d) {
-                let ai = offset * (2u * lid + 1u) - 1u;
-                let bi = offset * (2u * lid + 2u) - 1u;
-                let t = wg_scan[ai];
-                wg_scan[ai] = wg_scan[bi];
-                wg_scan[bi] = wg_scan[bi] + t;
-            }
-            workgroupBarrier();
-        }
-
-        let zero_rank = wg_scan[lid];
-        let dst_slot = select(total_zeros + (lid - zero_rank), zero_rank, is_zero == 1u);
-        wg_keys[dst_slot] = cur_k;
-        wg_d9[dst_slot] = cur_d9;
-        workgroupBarrier();
-
-        cur_k = wg_keys[lid];
-        cur_d9 = wg_d9[lid];
-        workgroupBarrier();
-    }
-
-    if (lid < valid_in_block) {
-        if (lid == 0u || wg_d9[lid - 1u] != cur_d9) {
-            wg_bin_start[cur_d9] = lid;
-        }
-    }
-    workgroupBarrier();
-
-    if (lid < valid_in_block) {
-        let use_indirect = (params.mode & 2u) != 0u;
-        let total_src_slots = select(
-            params.max_elements,
-            (sort_meta.src_block_base + sort_meta.src_block_count) * 256u,
-            use_indirect
-        );
-        var out_gid = 0u;
-        if (total_src_slots <= 65536u) {
-            out_gid = cur_k & 0xFFFFu;
-        } else if (vis_n <= 65536u) {
-            out_gid = vals_in[cur_k & 0xFFFFu];
-        } else if (total_src_slots <= 4194304u) {
-            out_gid = cur_k & 0x3FFFFFu;
-        } else {
-            out_gid = cur_k & 0xFFFFFFu;
-        }
-        let local_rank = lid - wg_bin_start[cur_d9];
-        let dst = block_hist[cur_d9 * num_blocks + block] + local_rank;
-        vals_out[dst] = out_gid;
+        vals_out[dst] = cur_v;
     }
 }
 
@@ -707,25 +609,10 @@ fn cs_compact_scatter(
         if (opaque_only) {
             vals_out[dst] = v;
         } else if (pack_2pass) {
-            let total_src_slots = select(
-                params.max_elements,
-                (sort_meta.src_block_base + sort_meta.src_block_count) * 256u,
-                use_indirect
-            );
-            let vis_n = sort_meta.num_elements;
-            let k16 = pack_radial_key16(k);
-            if (total_src_slots <= 65536u) {
-                keys_out[dst] = (k16 << 16u) | (v & 0xFFFFu);
-            } else if (vis_n <= 65536u) {
-                keys_out[dst] = (k16 << 16u) | (dst & 0xFFFFu);
-                vals_out[dst] = v;
-            } else if (total_src_slots <= 4194304u) {
-                let k10 = (k16 >> 6u) & 0x3FFu;
-                keys_out[dst] = (k10 << 22u) | (v & 0x3FFFFFu);
-            } else {
-                let k8 = (k16 >> 8u) & 0xFFu;
-                keys_out[dst] = (k8 << 24u) | (v & 0xFFFFFFu);
-            }
+            // Always preserve full 16-bit radial depth + partition precision (`0.097%` step across 32 octaves)
+            // and exact 32-bit `gid` regardless of visible splat count (zero precision cliff at 65,536!).
+            keys_out[dst] = pack_radial_key16(k);
+            vals_out[dst] = v;
         } else {
             keys_out[dst] = k;
             vals_out[dst] = v;

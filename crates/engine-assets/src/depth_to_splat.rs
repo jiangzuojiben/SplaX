@@ -265,17 +265,16 @@ pub fn decode_depth_rgbd_extended_to_splats(
             let (t1, t2) = tangent_basis(n);
             let cov = covariance_from_basis(t1, t2, n, sigma_t, sigma_t, sigma_n);
 
-            let (anim_byte, phase, speed, weight) = if let Some(ref m_img) = mask_rgba {
-                let mp = m_img.get_pixel(x, y).0;
-                let slot = mp[0].min(15);
-                if slot > 0 && mp[1] > 4 {
-                    let w_norm = mp[1] as f32 / 255.0;
-                    let ph = (mp[2] as f32 / 255.0) * std::f32::consts::TAU;
-                    (encode_semantic_motion_slot(slot), ph, 1.0, w_norm)
-                } else {
-                    (0u8, 0.0, 0.0, 0.0)
+            let sample_motion_mask = |sx: u32, sy: u32| -> (u8, f32, f32, f32) {
+                if let Some(ref m_img) = mask_rgba {
+                    let mp = m_img.get_pixel(sx, sy).0;
+                    let slot = mp[0].min(15);
+                    if slot > 0 && mp[1] > 4 {
+                        let w_norm = mp[1] as f32 / 255.0;
+                        let ph = (mp[2] as f32 / 255.0) * std::f32::consts::TAU;
+                        return (encode_semantic_motion_slot(slot), ph, 1.0, w_norm);
+                    }
                 }
-            } else {
                 (0u8, 0.0, 0.0, 0.0)
             };
 
@@ -308,6 +307,8 @@ pub fn decode_depth_rgbd_extended_to_splats(
                         continue;
                     }
                     let cp = unproject(cx_u, cy_u, cz);
+                    // Sample motion mask at the child's own pixel coordinates `(cx_u, cy_u)`!
+                    let (c_anim_byte, c_phase, c_speed, c_weight) = sample_motion_mask(cx_u, cy_u);
                     let mut sp = SplatGpu::new(
                         cp,
                         (cpx[3] as f32 / 255.0).clamp(0.05, 1.0),
@@ -319,16 +320,17 @@ pub fn decode_depth_rgbd_extended_to_splats(
                         ((cx_u.wrapping_mul(31) ^ cy_u.wrapping_mul(17)) & 0xFF) as u8,
                         n,
                         AnimMode::Static,
-                        phase,
-                        speed,
-                        weight,
+                        c_phase,
+                        c_speed,
+                        c_weight,
                     );
-                    if anim_byte != 0 {
-                        sp.anim_extra[3] = pack_normal_raw_anim_byte(n, anim_byte);
+                    if c_anim_byte != 0 {
+                        sp.anim_extra[3] = pack_normal_raw_anim_byte(n, c_anim_byte);
                     }
                     splats.push(sp);
                 }
             } else {
+                let (anim_byte, phase, speed, weight) = sample_motion_mask(x, y);
                 let mut sp = SplatGpu::new(
                     p,
                     (px[3] as f32 / 255.0).clamp(0.05, 1.0),
@@ -427,5 +429,69 @@ mod tests {
             wb_coarse.splats.len(),
             full_stride2_count
         );
+    }
+
+    #[test]
+    fn adaptive_subdivide_samples_child_motion_mask_at_child_coordinates() {
+        let w = 16u32;
+        let h = 16u32;
+        let mut rgb = image::RgbaImage::new(w, h);
+        let mut depth = image::GrayImage::new(w, h);
+        let mut mask = image::RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                // Left half: dark static border (slot 0); Right half: bright dynamic cloth (slot 3)
+                if x < 8 {
+                    rgb.put_pixel(x, y, image::Rgba([20, 20, 20, 255]));
+                    mask.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+                } else {
+                    rgb.put_pixel(x, y, image::Rgba([240, 220, 40, 255]));
+                    mask.put_pixel(x, y, image::Rgba([3, 255, 64, 255]));
+                }
+                depth.put_pixel(x, y, image::Luma([180]));
+            }
+        }
+        let mut rgb_png = Vec::new();
+        image::DynamicImage::ImageRgba8(rgb)
+            .write_to(&mut std::io::Cursor::new(&mut rgb_png), image::ImageFormat::Png)
+            .unwrap();
+        let mut depth_png = Vec::new();
+        image::DynamicImage::ImageLuma8(depth)
+            .write_to(&mut std::io::Cursor::new(&mut depth_png), image::ImageFormat::Png)
+            .unwrap();
+        let mut mask_png = Vec::new();
+        image::DynamicImage::ImageRgba8(mask)
+            .write_to(&mut std::io::Cursor::new(&mut mask_png), image::ImageFormat::Png)
+            .unwrap();
+
+        let wb = decode_depth_rgbd_extended_to_splats(
+            "masked",
+            &rgb_png,
+            &depth_png,
+            None,
+            Some(&mask_png),
+            &DepthImportOptions {
+                stride: 2,
+                adaptive_subdivide: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for sp in &wb.splats {
+            let (c, _) = engine_splat::types::unpack_rgb_ramp(sp.cov0_color[3]);
+            let anim_byte = ((sp.anim_extra[3].to_bits() >> 24) & 0xFF) as u8;
+            if c[0] < 50 {
+                assert_eq!(
+                    anim_byte, 0,
+                    "dark static border child splat must NOT inherit dynamic cloth motion mask!"
+                );
+            } else {
+                assert_ne!(
+                    anim_byte, 0,
+                    "bright dynamic cloth child splat must carry motion slot 3!"
+                );
+            }
+        }
     }
 }

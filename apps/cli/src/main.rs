@@ -1712,10 +1712,8 @@ enum SceneAction {
     },
     EntityDelete { id: u64 },
     /// Offline bake SDF/CSG entities in a scene into `.spz`/`.splat`/`.ply` assets and emit a baked scene `.ron`
+    /// (supply scene path or `res://` URI via global `--scene`)
     BakeSplats {
-        /// Scene path or `res://` URI
-        #[arg(long)]
-        scene: String,
         /// Output directory for baked `.spz`/`.splat`/`.ply` files and baked scene
         #[arg(long, default_value = "assets/baked")]
         out_dir: PathBuf,
@@ -1733,10 +1731,8 @@ enum SceneAction {
         res: Option<f32>,
     },
     /// Offline build spatial HLOD `.spxg2` proxies + `manifest.hlod.ron` for static entities in a scene
+    /// (supply scene path or `res://` URI via global `--scene`)
     BuildHlod {
-        /// Scene path or `res://` URI
-        #[arg(long)]
-        scene: String,
         /// Output directory for baked HLOD `.spxg2` cells and `manifest.hlod.ron`
         #[arg(long, default_value = "assets/hlod")]
         out_dir: PathBuf,
@@ -5967,7 +5963,9 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     fit_cfg.max_splats = (*ms).clamp(16, 500_000);
                 }
 
-                let init_hint = (fit_cfg.max_splats / 4).clamp(512, 16_384);
+                let init_hint = (fit_cfg.max_splats / 4)
+                    .clamp(16, 16_384)
+                    .min(fit_cfg.max_splats);
                 let (views, auto_init_splats) =
                     engine_fit::load_multiview_dataset(images, *max_dim, init_hint)
                         .map_err(CliErr::validation)?;
@@ -6629,24 +6627,31 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
                 }
                 SceneAction::BakeSplats {
-                    scene,
                     out_dir,
                     format,
                     group_by,
                     out_scene,
                     res,
-                } => sdk_cmds::run_scene_bake_splats_offline(
-                    cli.project.as_deref(),
-                    scene,
-                    out_dir,
-                    format,
-                    group_by,
-                    out_scene.as_deref(),
-                    *res,
-                )
-                .map_err(CliErr::internal),
+                } => {
+                    let scene = cli
+                        .scene
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .ok_or_else(|| {
+                            CliErr::validation("scene bake-splats requires --scene <path|res://uri>")
+                        })?;
+                    sdk_cmds::run_scene_bake_splats_offline(
+                        cli.project.as_deref(),
+                        &scene,
+                        out_dir,
+                        format,
+                        group_by,
+                        out_scene.as_deref(),
+                        *res,
+                    )
+                    .map_err(CliErr::internal)
+                }
                 SceneAction::BuildHlod {
-                    scene,
                     out_dir,
                     cell_size,
                     switch_distance,
@@ -6657,21 +6662,30 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     res,
                     no_incremental,
                     refine_iters,
-                } => sdk_cmds::run_scene_build_hlod_offline(
-                    cli.project.as_deref(),
-                    scene,
-                    out_dir,
-                    *cell_size,
-                    *switch_distance,
-                    *target_splats,
-                    *layers,
-                    *min_entities,
-                    out_scene.as_deref(),
-                    *res,
-                    !*no_incremental,
-                    *refine_iters,
-                )
-                .map_err(CliErr::internal),
+                } => {
+                    let scene = cli
+                        .scene
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .ok_or_else(|| {
+                            CliErr::validation("scene build-hlod requires --scene <path|res://uri>")
+                        })?;
+                    sdk_cmds::run_scene_build_hlod_offline(
+                        cli.project.as_deref(),
+                        &scene,
+                        out_dir,
+                        *cell_size,
+                        *switch_distance,
+                        *target_splats,
+                        *layers,
+                        *min_entities,
+                        out_scene.as_deref(),
+                        *res,
+                        !*no_incremental,
+                        *refine_iters,
+                    )
+                    .map_err(CliErr::internal)
+                }
             }
         }
 

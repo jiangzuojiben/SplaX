@@ -504,6 +504,7 @@ pub fn run_scene_build_hlod_offline(
         min_entities_per_cell: min_entities.max(1),
         bake_resolution: res,
         incremental,
+        refine_iters,
     };
 
     let (manifest, report) = engine_scene::hlod::build_scene_hlod(
@@ -514,11 +515,17 @@ pub fn run_scene_build_hlod_offline(
         &cfg,
     )?;
 
+    let built_set: std::collections::HashSet<&str> =
+        report.built_cell_ids.iter().map(|s| s.as_str()).collect();
     let mut refined_cells = 0usize;
-    if refine_iters > 0 && !manifest.cells.is_empty() {
+    if refine_iters > 0 && !built_set.is_empty() {
         if let Ok(gpu) = engine_gpu::context::GpuContext::new_headless() {
             let assembled = assemble_scene_instances(&world, &mut assets, res);
             for cell in &manifest.cells {
+                // Skip incrementally reused cache-hit cells so repeated builds never re-optimize or overwrite!
+                if !built_set.contains(cell.cell_id.as_str()) {
+                    continue;
+                }
                 let file_name = cell
                     .proxy_uri
                     .rsplit('/')
@@ -576,13 +583,14 @@ pub fn run_scene_build_hlod_offline(
                     128,
                     bg,
                 ) {
-                    if let Ok((polished, _rep)) = engine_fit::refine_proxy_splats_against_views(
+                    if let Ok((polished, _rep)) = engine_fit::refine_proxy_splats_against_views_ex(
                         &gpu.device,
                         &gpu.queue,
                         &ref_views,
                         &proxy_wb.splats,
                         refine_iters,
                         bg,
+                        proxy_wb.oct12_normals,
                     ) {
                         if polished.len() == proxy_wb.splats.len() {
                             proxy_wb.splats = polished;

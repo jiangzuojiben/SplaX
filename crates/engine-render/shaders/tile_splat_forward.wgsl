@@ -331,6 +331,7 @@ fn cs_tile_raster_forward(
         if (lidx == 0u) {
             atomicStore(&wg_alive_count, 0u);
         }
+        workgroupBarrier();
         let pair_idx = batch_base + lidx;
         if (pair_idx < r_end) {
             let slot = pair_splats[pair_idx];
