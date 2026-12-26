@@ -50,6 +50,9 @@ pub const SPXG_V2_FLAG_KD_SPLIT: u32 = 1 << 8;
 /// Phase 1 GPU Cluster-Tree Cut: trailing LZ4-compressed `SpxgV2ChunkLodError[total_chunks]` sideband
 /// storing monotonic `(self_error, parent_error, parent_sphere)` for every chunk node.
 pub const SPXG_V2_FLAG_HAS_LOD_ERROR: u32 = 1 << 9;
+/// InstantGS Phase 1: trailing SH1-3 sideband stores 32-splat Microscaling (`MXINT8`) block-transposed
+/// `u32` words instead of legacy single-scale AoS `coeffs_u8` bytes.
+pub const SPXG_V2_FLAG_SH_MXINT8_BLOCKS: u32 = 1 << 10;
 pub const SPXG_V2_CHUNKS_PER_PAGE: usize = 16;
 
 /// 24-byte per-chunk monotonic LOD error & parent sphere sideband entry for GPU Cluster-Tree Cut.
@@ -430,20 +433,16 @@ pub fn encode_spxg_v2_from_tree_with_gstex(
 
     if let Some(sh_data) = sh {
         if sh_data.degree > 0 && sh_data.degree <= 3 && sh_data.splat_count() == leaf_n {
-            let bps = SplatShData::bytes_per_splat(sh_data.degree);
-            let mut ordered = Vec::with_capacity(leaf_n * bps);
-            if has_leaf_perm {
-                for &src_i in &tree.leaf_source_indices {
-                    let s = (src_i as usize) * bps;
-                    ordered.extend_from_slice(&sh_data.coeffs_u8[s..s + bps]);
-                }
+            let ordered_sh = if has_leaf_perm {
+                sh_data.permuted(&tree.leaf_source_indices)
             } else {
-                ordered.extend_from_slice(&sh_data.coeffs_u8[..leaf_n * bps]);
-            }
-            sh_comp = lz4_flex::block::compress_prepend_size(&ordered);
-            sh_degree = sh_data.degree as u32;
-            sh_scale = sh_data.scale;
-            flags |= SPXG_V2_FLAG_HAS_SH;
+                sh_data.clone()
+            };
+            let mx_words = ordered_sh.to_mxint8_blocks_u32();
+            sh_comp = lz4_flex::block::compress_prepend_size(bytemuck::cast_slice(&mx_words));
+            sh_degree = ordered_sh.degree as u32;
+            sh_scale = ordered_sh.scale;
+            flags |= SPXG_V2_FLAG_HAS_SH | SPXG_V2_FLAG_SH_MXINT8_BLOCKS;
         }
     }
 
@@ -824,17 +823,32 @@ pub fn decode_spxg_v2_full_leaf_world(
                 lz4_flex::block::decompress_size_prepended(&bytes[tail_off..tail_off + comp_len])
             {
                 let deg = (meta.header.sh_degree as u8).min(3);
-                let expected = wb.splats.len() * SplatShData::bytes_per_splat(deg);
-                if deg > 0 && raw_sh.len() == expected {
-                    wb.sh = SplatShData {
-                        degree: deg,
-                        scale: if meta.header.sh_scale.is_finite() && meta.header.sh_scale > 0.0 {
-                            meta.header.sh_scale
-                        } else {
-                            1.0
-                        },
-                        coeffs_u8: raw_sh,
-                    };
+                if deg > 0 {
+                    if (meta.header.flags & SPXG_V2_FLAG_SH_MXINT8_BLOCKS) != 0 {
+                        let wpb = SplatShData::words_per_mxint8_block(deg);
+                        let expected_words =
+                            wb.splats.len().div_ceil(engine_splat::types::SH_MX_BLOCK_SPLATS) * wpb;
+                        if raw_sh.len() == expected_words * 4 {
+                            let mut words = Vec::with_capacity(expected_words);
+                            for ch in raw_sh.chunks_exact(4) {
+                                words.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                            }
+                            wb.sh = SplatShData::from_mxint8_words(deg, wb.splats.len(), words);
+                        }
+                    } else {
+                        let expected = wb.splats.len() * SplatShData::bytes_per_splat(deg);
+                        if raw_sh.len() == expected {
+                            wb.sh = SplatShData::from_quantized_u8(
+                                deg,
+                                if meta.header.sh_scale.is_finite() && meta.header.sh_scale > 0.0 {
+                                    meta.header.sh_scale
+                                } else {
+                                    1.0
+                                },
+                                raw_sh,
+                            );
+                        }
+                    }
                 }
             }
             tail_off += comp_len;
@@ -944,16 +958,8 @@ pub fn decode_spxg_v2_full_leaf_world(
             new_splats.push(wb.splats[src as usize]);
         }
         wb.splats = new_splats;
-        if wb.sh.degree > 0 {
-            let stride = SplatShData::bytes_per_splat(wb.sh.degree);
-            if stride > 0 && wb.sh.coeffs_u8.len() == n * stride {
-                let mut new_sh = Vec::with_capacity(wb.sh.coeffs_u8.len());
-                for &src in &order {
-                    let s0 = (src as usize) * stride;
-                    new_sh.extend_from_slice(&wb.sh.coeffs_u8[s0..s0 + stride]);
-                }
-                wb.sh.coeffs_u8 = new_sh;
-            }
+        if wb.sh.degree > 0 && wb.sh.splat_count() == n {
+            wb.sh = wb.sh.permuted(&order);
         }
         if wb.skin_weights.len() == n {
             let mut new_skin = Vec::with_capacity(n);

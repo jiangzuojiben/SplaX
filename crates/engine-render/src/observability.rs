@@ -80,23 +80,28 @@ pub fn render_turnaround_contact_sheet(
         *a = 255;
     }
 
-    for i in 0..angles {
-        let mut cam = base_camera.clone();
-        cam.yaw = base_camera.yaw + (i as f32 / angles as f32) * std::f32::consts::TAU;
+    let cameras: Vec<OrbitCamera> = (0..angles)
+        .map(|i| {
+            let mut cam = base_camera.clone();
+            cam.yaw = base_camera.yaw + (i as f32 / angles as f32) * std::f32::consts::TAU;
+            cam
+        })
+        .collect();
+    let (rw, rh, frames) = renderer.render_multiview_frames_to_rgba8(
+        device,
+        queue,
+        pool,
+        cpu_splats,
+        &cameras,
+        settings,
+        elapsed_time,
+        settings.pixel_scale,
+    );
 
-        // Single RenderGraph execution directly to RGBA8 (zero dummy texture, zero double-resolve)
-        let (rw, rh, rgba) = renderer.render_frame_to_rgba8(
-            device,
-            queue,
-            pool,
-            cpu_splats,
-            &cam,
-            settings,
-            elapsed_time,
-            settings.pixel_scale,
-        );
-        let cx = (i % cols) * cell_w;
-        let cy = (i / cols) * cell_h;
+    for (i, rgba) in frames.iter().enumerate() {
+        let idx = i as u32;
+        let cx = (idx % cols) * cell_w;
+        let cy = (idx / cols) * cell_h;
         let copy_w = rw.min(cell_w);
         let copy_h = rh.min(cell_h);
 
@@ -815,11 +820,12 @@ pub fn render_labeled_multiview_sheet(
         *a = 255;
     }
 
-    for (idx, (label, yaw, pitch)) in views.iter().enumerate() {
-        let cam = OrbitCamera {
+    let cameras: Vec<OrbitCamera> = views
+        .iter()
+        .map(|&(_label, yaw, pitch)| OrbitCamera {
             target: center,
-            yaw: *yaw,
-            pitch: *pitch,
+            yaw,
+            pitch,
             roll_rad: 0.0,
             distance: dist,
             fov_y_deg: 40.0,
@@ -830,17 +836,20 @@ pub fn render_labeled_multiview_sheet(
             pixel_snap: false,
             auto_turntable: false,
             turntable_speed: 0.0,
-        };
-        let (rw, rh, rgba) = renderer.render_frame_to_rgba8(
-            device,
-            queue,
-            pool,
-            cpu_splats,
-            &cam,
-            &s,
-            elapsed_time,
-            s.pixel_scale,
-        );
+        })
+        .collect();
+    let (rw, rh, frames) = renderer.render_multiview_frames_to_rgba8(
+        device,
+        queue,
+        pool,
+        cpu_splats,
+        &cameras,
+        &s,
+        elapsed_time,
+        s.pixel_scale,
+    );
+
+    for (idx, ((label, _yaw, _pitch), rgba)) in views.iter().zip(frames.iter()).enumerate() {
         let col = (idx as u32) % 2;
         let row = (idx as u32) / 2;
         let ox = col * (cell_w + gap);

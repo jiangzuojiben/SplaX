@@ -477,6 +477,9 @@ enum Commands {
         /// Auto-bake unbaked `ProceduralSdfComp` scenes into `.spz` in the packed copy (never mutates source files)
         #[arg(long)]
         auto_bake_splats: bool,
+        /// Run WebGPU InstantGS multi-view differentiable polish on decimated `SPXL` Lite payloads (`xhs-minitool`, `bilibili-minigame`, `bilibili-h5`)
+        #[arg(long)]
+        refine_spxl: bool,
         /// Optional path to write the full JSON build & culling analysis report
         #[arg(long)]
         report: Option<PathBuf>,
@@ -1761,6 +1764,9 @@ enum SceneAction {
         /// Disable incremental content-hash cell reuse and rebuild all cells
         #[arg(long)]
         no_incremental: bool,
+        /// Optional WebGPU InstantGS multi-view differentiable proxy refinement iterations (`0` disables)
+        #[arg(long, default_value_t = 0)]
+        refine_iters: u32,
     },
 }
 
@@ -2133,6 +2139,30 @@ enum AssetAction {
         /// Cap the cut cross-section when `--slice-y` is specified
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         cap: bool,
+    },
+    /// Reconstruct & optimize a 3D Gaussian Splatting asset (`.spxg2`/`.spz`/`.ply`/`.splat`) from multi-view calibrated images (`transforms.json`) via Pure-Rust WebGPU InstantGS
+    Reconstruct {
+        /// Directory containing `transforms.json` (or direct `transforms.json` file path) + multi-view PNG/JPEG/WebP images
+        #[arg(long)]
+        images: PathBuf,
+        /// Destination output 3DGS file path (`.spxg2`, `.spz`, `.ply`, `.compressed.ply`, `.splat`)
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional initial 3DGS / point-cloud file (`.ply`, `.spz`, `.spxg2`, `.glb`); auto-initialized via 2D Structure-Tensor visual hull if omitted
+        #[arg(long)]
+        init: Option<PathBuf>,
+        /// Optimization preset: `fast` (200 iters), `balanced` (500 iters), or `quality` (1000 iters)
+        #[arg(long, default_value = "fast")]
+        preset: String,
+        /// Optional explicit iteration count override
+        #[arg(long)]
+        iters: Option<u32>,
+        /// Optional maximum splat budget override
+        #[arg(long)]
+        max_splats: Option<usize>,
+        /// Maximum training image dimension in pixels (`64..=1024`, default `256`)
+        #[arg(long, default_value_t = 256)]
+        max_dim: u32,
     },
 }
 
@@ -4674,7 +4704,8 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             | AssetAction::BakeScript { .. }
             | AssetAction::ImportDepth { .. }
             | AssetAction::ImportAseprite { .. }
-            | AssetAction::ReconstructMesh { .. } => dispatch_offline(cli),
+            | AssetAction::ReconstructMesh { .. }
+            | AssetAction::Reconstruct { .. } => dispatch_offline(cli),
         },
         Commands::Init { .. }
         | Commands::Doctor { .. }
@@ -5908,6 +5939,79 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     "topology": report,
                 }))
             }
+            AssetAction::Reconstruct {
+                images,
+                out,
+                init,
+                preset,
+                iters,
+                max_splats,
+                max_dim,
+            } => {
+                if !images.exists() {
+                    return Err(CliErr::not_found(format!(
+                        "Multi-view dataset path not found: {}",
+                        images.display()
+                    )));
+                }
+                let fit_preset = engine_fit::FitPreset::from_str_name(preset).ok_or_else(|| {
+                    CliErr::validation(format!(
+                        "Unknown --preset '{preset}' (expected fast | balanced | quality)"
+                    ))
+                })?;
+                let mut fit_cfg = engine_fit::FitConfig::for_preset(fit_preset);
+                if let Some(it) = iters {
+                    fit_cfg.iterations = (*it).clamp(1, 10_000);
+                }
+                if let Some(ms) = max_splats {
+                    fit_cfg.max_splats = (*ms).clamp(16, 500_000);
+                }
+
+                let init_hint = (fit_cfg.max_splats / 4).clamp(512, 16_384);
+                let (views, auto_init_splats) =
+                    engine_fit::load_multiview_dataset(images, *max_dim, init_hint)
+                        .map_err(CliErr::validation)?;
+                let seed_splats = if let Some(init_path) = init {
+                    if !init_path.exists() {
+                        return Err(CliErr::not_found(format!(
+                            "Initial point cloud not found: {}",
+                            init_path.display()
+                        )));
+                    }
+                    let (wb_init, _) =
+                        import_splats_from_path(init_path, &AssetImportOptions::default())
+                            .map_err(CliErr::validation)?;
+                    wb_init.splats
+                } else {
+                    auto_init_splats
+                };
+
+                let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
+                let (fitted_wb, fit_rep) = engine_fit::fit_splats_multiview(
+                    &gpu.device,
+                    &gpu.queue,
+                    &views,
+                    &seed_splats,
+                    &fit_cfg,
+                )
+                .map_err(CliErr::internal)?;
+
+                let out_fmt = resolve_cli_export_format(None, out)?;
+                let exp_opts = AssetExportOptions {
+                    format: out_fmt,
+                    ..AssetExportOptions::default()
+                };
+                let stats = export_world_buffer_to_path(out, &fitted_wb, &exp_opts)
+                    .map_err(CliErr::validation)?;
+
+                Ok(serde_json::json!({
+                    "images": images.display().to_string(),
+                    "out": out.display().to_string(),
+                    "format": out_fmt.label(),
+                    "file_bytes": stats.file_bytes,
+                    "fit": fit_rep,
+                }))
+            }
             AssetAction::Import {
                 input,
                 name,
@@ -6552,6 +6656,7 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     out_scene,
                     res,
                     no_incremental,
+                    refine_iters,
                 } => sdk_cmds::run_scene_build_hlod_offline(
                     cli.project.as_deref(),
                     scene,
@@ -6564,6 +6669,7 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     out_scene.as_deref(),
                     *res,
                     !*no_incremental,
+                    *refine_iters,
                 )
                 .map_err(CliErr::internal),
             }
@@ -10244,6 +10350,7 @@ fn dispatch_offline_part3(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
             dry_run,
             no_cache,
             auto_bake_splats,
+            refine_spxl,
             report,
         } => build_cmds::run_build(
             cli.project.as_deref(),
@@ -10259,6 +10366,7 @@ fn dispatch_offline_part3(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                 dry_run: *dry_run,
                 no_cache: *no_cache,
                 auto_bake_splats: *auto_bake_splats,
+                refine_spxl: *refine_spxl,
                 report_path: report.clone(),
             },
         )

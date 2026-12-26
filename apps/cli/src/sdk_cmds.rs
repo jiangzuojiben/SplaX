@@ -431,6 +431,7 @@ pub fn run_scene_build_hlod_offline(
     out_scene_opt: Option<&Path>,
     res: Option<f32>,
     incremental: bool,
+    refine_iters: u32,
 ) -> Result<serde_json::Value, String> {
     engine_scene::plugins::ensure_builtin_components_registered();
     let ctx_opt = ProjectContext::discover(project_dir_opt).ok();
@@ -505,13 +506,105 @@ pub fn run_scene_build_hlod_offline(
         incremental,
     };
 
-    let (_manifest, report) = engine_scene::hlod::build_scene_hlod(
+    let (manifest, report) = engine_scene::hlod::build_scene_hlod(
         &world,
         &mut assets,
         &resolved_out_dir,
         &uri_prefix,
         &cfg,
     )?;
+
+    let mut refined_cells = 0usize;
+    if refine_iters > 0 && !manifest.cells.is_empty() {
+        if let Ok(gpu) = engine_gpu::context::GpuContext::new_headless() {
+            let assembled = assemble_scene_instances(&world, &mut assets, res);
+            for cell in &manifest.cells {
+                let file_name = cell
+                    .proxy_uri
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&cell.proxy_uri);
+                let proxy_path = resolved_out_dir.join(file_name);
+                let Ok(raw_bytes) = std::fs::read(&proxy_path) else {
+                    continue;
+                };
+                let Ok(mut proxy_wb) =
+                    engine_assets::spxg_v2::decode_spxg_v2_full_leaf_world(&cell.cell_id, &raw_bytes)
+                else {
+                    continue;
+                };
+                if proxy_wb.splats.is_empty() {
+                    continue;
+                }
+                let origin = Vec3::from(cell.origin);
+                let mut src_local_splats: Vec<SplatGpu> = Vec::new();
+                for &src_eid in &cell.source_entity_ids {
+                    let Some(&iid) = assembled.entity_to_instance.get(&src_eid) else {
+                        continue;
+                    };
+                    let Some(inst) = assembled.instances.get(iid as usize) else {
+                        continue;
+                    };
+                    let model = Mat4::from_cols_array_2d(&inst.model);
+                    let inst_oct12 =
+                        (inst.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_OCT12_NORMALS) != 0;
+                    for (&sp, &owner) in assembled
+                        .local_splats
+                        .iter()
+                        .zip(assembled.splat_instance_ids.iter())
+                    {
+                        if owner == iid {
+                            let mut ws = sp.transformed_ex(model, inst_oct12);
+                            ws.pos_density[0] -= origin.x;
+                            ws.pos_density[1] -= origin.y;
+                            ws.pos_density[2] -= origin.z;
+                            src_local_splats.push(ws);
+                        }
+                    }
+                }
+                if src_local_splats.is_empty() {
+                    continue;
+                }
+                let cams = engine_fit::build_orbit_refinement_cameras(&src_local_splats, 6);
+                let bg = [0.05, 0.06, 0.08];
+                if let Ok(ref_views) = engine_fit::render_reference_views_from_splats(
+                    &gpu.device,
+                    &gpu.queue,
+                    &src_local_splats,
+                    &cams,
+                    128,
+                    128,
+                    bg,
+                ) {
+                    if let Ok((polished, _rep)) = engine_fit::refine_proxy_splats_against_views(
+                        &gpu.device,
+                        &gpu.queue,
+                        &ref_views,
+                        &proxy_wb.splats,
+                        refine_iters,
+                        bg,
+                    ) {
+                        if polished.len() == proxy_wb.splats.len() {
+                            proxy_wb.splats = polished;
+                            let lod_cfg = if cell.tier >= 2 {
+                                engine_splat::chunk_lod::ChunkLodConfig {
+                                    max_levels: 1,
+                                    ..Default::default()
+                                }
+                            } else {
+                                engine_splat::chunk_lod::ChunkLodConfig::default()
+                            };
+                            if engine_assets::spxg_v2::save_spxg_v2(&proxy_path, &proxy_wb, lod_cfg)
+                                .is_ok()
+                            {
+                                refined_cells += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let saved_scene = if let Some(out_scene) = out_scene_opt {
         doc.hlod_manifest_uri = Some(report.manifest_uri.clone());
@@ -541,6 +634,7 @@ pub fn run_scene_build_hlod_offline(
     Ok(serde_json::json!({
         "ok": true,
         "report": report,
+        "refined_cells": refined_cells,
         "out_dir": resolved_out_dir.to_string_lossy(),
         "saved_scene": saved_scene,
     }))

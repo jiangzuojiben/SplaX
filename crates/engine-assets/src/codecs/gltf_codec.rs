@@ -387,15 +387,7 @@ fn decode_gltf_document(
     if direct_sh_degree > 0
         && direct_sh_f32.len() == wb.splats.len() * SplatShData::coeffs_per_splat(direct_sh_degree) * 3
     {
-        let max_abs = direct_sh_f32.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
-        wb.sh = SplatShData {
-            degree: direct_sh_degree,
-            scale: max_abs,
-            coeffs_u8: direct_sh_f32
-                .iter()
-                .map(|&v| SplatShData::quantize_coeff(v, max_abs))
-                .collect(),
-        };
+        wb.sh = SplatShData::from_f32_mxint8(direct_sh_degree, &direct_sh_f32);
     }
     if mat_table.has_explicit_materials {
         wb.materials = mat_table.materials;

@@ -91,6 +91,54 @@ fn vol_splat_ray_eval(
     return vec4<f32>(alpha, tau, t_max, s_r);
 }
 
+// Cholesky-factored Beer-Lambert 1D integral (`P = L^T * L` with lower-triangular `L = (l00, l10, l11, l20, l21, l22)`).
+// Uses 12 MUL/FMAs instead of 18, guarantees `a >= 1e-6` & `dm2 >= 0` by sum-of-squares, and prevents f16 overflow!
+fn vol_splat_ray_eval_chol(
+    ro_v: vec3<f32>,
+    rd_v: vec3<f32>,
+    mu_v: vec3<f32>,
+    l00: f32,
+    l10: f32,
+    l11: f32,
+    l20: f32,
+    l21: f32,
+    l22: f32,
+    sigma_peak: f32,
+    t_opaque: f32
+) -> vec4<f32> {
+    let d = ro_v - mu_v;
+    let ld = vec3<f32>(
+        l00 * rd_v.x,
+        l10 * rd_v.x + l11 * rd_v.y,
+        l20 * rd_v.x + l21 * rd_v.y + l22 * rd_v.z
+    );
+    let ldelta = vec3<f32>(
+        l00 * d.x,
+        l10 * d.x + l11 * d.y,
+        l20 * d.x + l21 * d.y + l22 * d.z
+    );
+    let a = max(dot(ld, ld), 1e-6);
+    let b = dot(ld, ldelta);
+    let c = dot(ldelta, ldelta);
+
+    let t_max = -b / a;
+    let s_r = inverseSqrt(a);
+    let dm2 = max(c - (b * b) / a, 0.0);
+    if (dm2 > 11.5) {
+        return vec4<f32>(0.0, 0.0, t_max, s_r);
+    }
+
+    // exp(-0.5 * dm2) == exp2(-0.72134752 * dm2)
+    let tau_inf = sigma_peak * 2.50662827 * s_r * exp2(-0.72134752 * dm2);
+    let inv_s_sqrt2 = 0.70710678 / max(s_r, 1e-5);
+    let erf_hi = vol_erf_approx((t_opaque - t_max) * inv_s_sqrt2);
+    let erf_lo = vol_erf_approx((-t_max) * inv_s_sqrt2);
+    let clip_frac = clamp(0.5 * (erf_hi - erf_lo), 0.0, 1.0);
+    let tau = tau_inf * clip_frac;
+    let alpha = 1.0 - exp2(-1.44269504 * tau);
+    return vec4<f32>(alpha, tau, t_max, s_r);
+}
+
 // Pack view-space sun direction (3 x snorm8) + stylize_mode (2b) + multi_scatter (6b) into 1 u32
 fn pack_vol_sun_meta(sun_v: vec3<f32>, stylize_mode: u32, ms: f32) -> u32 {
     let s = normalize(select(vec3<f32>(0.0, 1.0, 0.0), sun_v, dot(sun_v, sun_v) > 1e-5));

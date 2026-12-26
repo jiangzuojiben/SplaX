@@ -874,7 +874,7 @@ impl GpuClusterCuller {
         inst_cull: InstanceCullInputs<'_>,
     ) {
         let count = cluster_count.max(1);
-        let vis_cap_target = count.min(max_vis_clusters.max(64));
+        let vis_cap_target = count.min(max_vis_clusters.max(64)).max(64);
         let mut realloc = false;
         if count > self.capacity_clusters || vis_cap_target != self.vis_clusters_capacity {
             let new_cap = count.max(self.capacity_clusters).next_power_of_two().max(64);

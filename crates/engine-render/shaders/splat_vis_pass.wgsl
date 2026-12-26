@@ -29,14 +29,7 @@ struct StyleUniform {
     sun_color: vec4<f32>,
 };
 
-struct ProjectedSplat {
-    center_depth_radius: vec4<f32>,
-    conic_opacity: vec4<f32>,
-    color_ramp: vec4<f32>,
-    normal_meta: vec4<f32>,
-    inv_axes: vec4<f32>,
-    entity_meta: vec4<u32>,
-};
+// `ProjectedSplat` (64B) is provided by prepended `common/projected_splat.wgsl`.
 
 struct SplatGpu {
     pos_density: vec4<f32>,
@@ -160,12 +153,14 @@ fn vs_fast_main(
     }
 
     let corner = QUAD_CORNERS[vid];
-    let len1 = length(p.inv_axes.xy);
-    let len2 = length(p.inv_axes.zw);
-    let u1 = select(vec2<f32>(1.0, 0.0), p.inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
-    let u2 = select(vec2<f32>(0.0, 1.0), p.inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
+    let p_inv_axes = proj_unpack_inv_axes(p);
+    let p_conic_op = proj_unpack_conic_opacity(p);
+    let len1 = length(p_inv_axes.xy);
+    let len2 = length(p_inv_axes.zw);
+    let u1 = select(vec2<f32>(1.0, 0.0), p_inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
+    let u2 = select(vec2<f32>(0.0, 1.0), p_inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
     let analytic_cell = (p.entity_meta.w & PROJ_FLAG_ANALYTIC_CELL) != 0u;
-    let radii = compute_splat_obb_radii(radius, p.inv_axes, analytic_cell) * 1.06;
+    let radii = compute_splat_obb_radii(radius, p_inv_axes, analytic_cell) * 1.06;
     let offset_px = u1 * (corner.x * radii.x) + u2 * (corner.y * radii.y);
     let px = p.center_depth_radius.xy + offset_px;
     let vw = cam.viewport_focal.x;
@@ -173,18 +168,18 @@ fn vs_fast_main(
 
     let ndc_x = (px.x / vw) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / vh) * 2.0;
-    let src_splat_idx = bitcast<u32>(p.color_ramp.w);
+    let src_splat_idx = proj_unpack_src_idx(p);
     let inst_raw = p.entity_meta.x & 0x3FFFFFFFu;
     let hw_z = encode_vis_hw_z(p.center_depth_radius.z, cam.params.y, cam.params.z, src_splat_idx, inst_raw);
-    let local_uv = vec2<f32>(dot(offset_px, p.inv_axes.xy), dot(offset_px, p.inv_axes.zw));
+    let local_uv = vec2<f32>(dot(offset_px, p_inv_axes.xy), dot(offset_px, p_inv_axes.zw));
 
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, hw_z, 1.0);
     out.px_offset = offset_px;
     out.local_uv = local_uv;
-    out.conic_opacity = p.conic_opacity;
-    out.ids_meta = vec4<u32>(bitcast<u32>(p.normal_meta.w), p.entity_meta.w, proj_idx,
-        pack2x16float(encode_octahedral_normal(p.normal_meta.xyz)));
-    out.inv_axes = p.inv_axes;
+    out.conic_opacity = p_conic_op;
+    out.ids_meta = vec4<u32>(proj_unpack_raster_meta_bits(p), p.entity_meta.w, proj_idx,
+        proj_unpack_oct16_raw(p));
+    out.inv_axes = p_inv_axes;
     return out;
 }
 
@@ -232,7 +227,7 @@ fn fs_fast_main(in: VsFastOut) -> @location(0) vec2<u32> {
             if (q_screen > 8.4) {
                 discard;
             }
-            alpha = opacity * exp(-0.5 * q_screen);
+            alpha = opacity * exp2(PROJ_NEG_HALF_LOG2E * q_screen);
         }
     } else {
         alpha = non_gauss_alpha;
@@ -285,12 +280,14 @@ fn build_2dgs_vs_out(vid: u32, iid: u32, min_radius: f32) -> VsOut {
     }
 
     let corner = QUAD_CORNERS[vid];
-    let len1 = length(p.inv_axes.xy);
-    let len2 = length(p.inv_axes.zw);
-    let u1 = select(vec2<f32>(1.0, 0.0), p.inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
-    let u2 = select(vec2<f32>(0.0, 1.0), p.inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
+    let p_inv_axes = proj_unpack_inv_axes(p);
+    let p_conic_op = proj_unpack_conic_opacity(p);
+    let len1 = length(p_inv_axes.xy);
+    let len2 = length(p_inv_axes.zw);
+    let u1 = select(vec2<f32>(1.0, 0.0), p_inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
+    let u2 = select(vec2<f32>(0.0, 1.0), p_inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
     let analytic_cell = (p.entity_meta.w & PROJ_FLAG_ANALYTIC_CELL) != 0u;
-    let radii = compute_splat_obb_radii(radius, p.inv_axes, analytic_cell) * 1.06;
+    let radii = compute_splat_obb_radii(radius, p_inv_axes, analytic_cell) * 1.06;
     let offset_px = u1 * (corner.x * radii.x) + u2 * (corner.y * radii.y);
     let px = p.center_depth_radius.xy + offset_px;
     let vw = cam.viewport_focal.x;
@@ -298,10 +295,10 @@ fn build_2dgs_vs_out(vid: u32, iid: u32, min_radius: f32) -> VsOut {
 
     let ndc_x = (px.x / vw) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / vh) * 2.0;
-    let local_uv = vec2<f32>(dot(offset_px, p.inv_axes.xy), dot(offset_px, p.inv_axes.zw));
+    let local_uv = vec2<f32>(dot(offset_px, p_inv_axes.xy), dot(offset_px, p_inv_axes.zw));
     let inst_raw = p.entity_meta.x & 0x3FFFFFFFu;
     let inst_idx = select(0u, inst_raw - 1u, inst_raw > 0u);
-    let raw_src_splat_idx = bitcast<u32>(p.color_ramp.w);
+    let raw_src_splat_idx = proj_unpack_src_idx(p);
     let tie_bias = vis_depth_tie_bias(raw_src_splat_idx, inst_raw);
     let hw_z = encode_vis_hw_z_biased(p.center_depth_radius.z, cam.params.y, cam.params.z, tie_bias);
     let src_splat_idx = min(raw_src_splat_idx, arrayLength(&raw_splats) - 1u);
@@ -331,10 +328,10 @@ fn build_2dgs_vs_out(vid: u32, iid: u32, min_radius: f32) -> VsOut {
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, hw_z, 1.0);
     out.px_offset = offset_px;
     out.local_uv = local_uv;
-    out.conic_opacity = p.conic_opacity;
-    out.ids_meta = vec4<u32>(bitcast<u32>(p.normal_meta.w), p.entity_meta.w, proj_idx,
-        pack2x16float(encode_octahedral_normal(p.normal_meta.xyz)));
-    out.inv_axes = p.inv_axes;
+    out.conic_opacity = p_conic_op;
+    out.ids_meta = vec4<u32>(proj_unpack_raster_meta_bits(p), p.entity_meta.w, proj_idx,
+        proj_unpack_oct16_raw(p));
+    out.inv_axes = p_inv_axes;
     out.center_w_depth = vec4<f32>(frame.center_w, p.center_depth_radius.z);
     out.n_w_maxr = vec4<f32>(frame.n_w, frame.max_world_r);
     out.u_dual = u_dual;
@@ -467,7 +464,7 @@ fn fs_main(in: VsOut) -> FsVisOut {
             if (q_eff > 8.4) {
                 discard;
             }
-            alpha = opacity * exp(-0.5 * q_eff);
+            alpha = opacity * exp2(PROJ_NEG_HALF_LOG2E * q_eff);
         }
     } else {
         alpha = non_gauss_alpha;

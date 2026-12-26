@@ -283,15 +283,15 @@ fn parse_spxg_payload(name: impl Into<String>, payload: &[u8]) -> Result<WorldBu
     cur += mat_bytes;
 
     let sh = if sh_bytes_len > 0 {
-        SplatShData {
-            degree: sh_degree,
-            scale: if sh_scale.is_finite() && sh_scale > 0.0 {
+        SplatShData::from_quantized_u8(
+            sh_degree,
+            if sh_scale.is_finite() && sh_scale > 0.0 {
                 sh_scale
             } else {
                 1.0
             },
-            coeffs_u8: payload[cur..cur + sh_bytes_len].to_vec(),
-        }
+            payload[cur..cur + sh_bytes_len].to_vec(),
+        )
     } else {
         SplatShData::default()
     };
@@ -490,11 +490,7 @@ end_header\n";
                     }
                 }
             }
-            let sh = SplatShData {
-                degree,
-                scale: 1.0,
-                coeffs_u8,
-            };
+            let sh = SplatShData::from_quantized_u8(degree, 1.0, coeffs_u8);
 
             // 1. SPZ v3 roundtrip (with Morton sort verifying SH row permutation sync!)
             let spz_bytes = crate::codecs::spz_codec::encode_spz_with_sh(

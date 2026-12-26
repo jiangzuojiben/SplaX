@@ -35,14 +35,7 @@ struct GpuInstance {
     tint_material: vec4<f32>,
 };
 
-struct ProjectedSplat {
-    center_depth_radius: vec4<f32>,
-    conic_opacity: vec4<f32>,
-    color_ramp: vec4<f32>,
-    normal_meta: vec4<f32>,
-    inv_axes: vec4<f32>,
-    entity_meta: vec4<u32>,
-};
+// `ProjectedSplat` (64B) is provided by prepended `common/projected_splat.wgsl`.
 
 struct SplatClusterGpu {
     aabb_min: vec3<f32>,
@@ -73,11 +66,11 @@ struct DualDrawIndirectArgs {
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> style: StyleUniform;
-// Exact 8/8 WebGPU Core storage buffers:
+// Exact 8/8 WebGPU Core storage buffers (`pbr_sideband` replaces redundant identity `sort_vals` write!):
 @group(0) @binding(2) var<storage, read> raw_splats: array<SplatGpu>;
 @group(0) @binding(3) var<storage, read_write> projected: array<ProjectedSplat>;
 @group(0) @binding(4) var<storage, read_write> sort_keys: array<u32>;
-@group(0) @binding(5) var<storage, read_write> sort_vals: array<u32>;
+@group(0) @binding(5) var<storage, read> pbr_sideband: array<u32>;
 @group(0) @binding(6) var<storage, read_write> draw_indirect: DualDrawIndirectArgs;
 @group(0) @binding(7) var<storage, read> instances: array<GpuInstance>;
 @group(0) @binding(8) var<storage, read> vis_clusters: array<SplatClusterGpu>;
@@ -489,26 +482,7 @@ fn project_cluster_splat(
     }
 
     if (is_vol_media) {
-        let m00 = cov_view[0].x + 1e-5;
-        let m01 = cov_view[0].y;
-        let m02 = cov_view[0].z;
-        let m11 = cov_view[1].y + 1e-5;
-        let m12 = cov_view[1].z;
-        let m22 = cov_view[2].z + 1e-5;
-        let c00 = m11 * m22 - m12 * m12;
-        let c01 = m02 * m12 - m01 * m22;
-        let c02 = m01 * m12 - m02 * m11;
-        let c11 = m00 * m22 - m02 * m02;
-        let c12 = m01 * m02 - m00 * m12;
-        let c22 = m00 * m11 - m01 * m01;
-        let det3 = m00 * c00 + m01 * c01 + m02 * c02;
-        let inv_det3 = 1.0 / max(det3, 1e-10);
-        let p00 = c00 * inv_det3;
-        let p01 = c01 * inv_det3;
-        let p02 = c02 * inv_det3;
-        let p11 = c11 * inv_det3;
-        let p12 = c12 * inv_det3;
-        let p22 = c22 * inv_det3;
+        let chol = proj_cov3_inv_cholesky(cov_view);
 
         var temp_norm = 0.0;
         var phase_g_u8 = 128u;
@@ -518,21 +492,26 @@ fn project_cluster_splat(
             phase_g_u8 = (normal_anim_bits >> 8u) & 0xFFu;
             absorb_u8 = (normal_anim_bits >> 16u) & 0xFFu;
         }
-        let packed_vol_meta = absorb_u8 | (phase_g_u8 << 8u) | (seed_row << 16u) | ((idx & 0x3FFFu) << 18u);
         let palette_mode = unpack_material_palette_mode(mat) & 0x3u;
         let outline_flags = ((outline_group_u & 0x7FFFu) | (palette_mode << 16u) | (pixel_override << 18u) | PROJ_FLAG_VOLUMETRIC_MEDIA);
 
-        projected[slot] = ProjectedSplat(
+        projected[slot] = proj_pack_vol_preshade(
             vec4<f32>(center_px.x, center_px.y, depth, radius_px),
-            vec4<f32>(p00, p01, p02, opacity),
-            vec4<f32>(r, g, b_col, temp_norm),
-            vec4<f32>(world_pos.x, world_pos.y, world_pos.z, bitcast<f32>(packed_vol_meta)),
-            vec4<f32>(p11, p12, p22, f32(idx)),
-            vec4<u32>(inst_idx + 1u, mat_id, 0u, outline_flags)
+            chol[0],
+            chol[1],
+            opacity,
+            vec3<f32>(r, g, b_col),
+            world_pos,
+            absorb_u8,
+            phase_g_u8,
+            temp_norm,
+            seed_row,
+            inst_idx + 1u,
+            mat_id,
+            outline_flags,
         );
 
         sort_keys[slot] = encode_back_to_front_radial_key(view_pos.xyz, is_ortho, true);
-        sort_vals[slot] = slot;
         return 3u;
     }
 
@@ -547,7 +526,14 @@ fn project_cluster_splat(
     let ao_u8 = u32(round(clamp(mat.pbr_params.w, 0.0, 1.0) * 255.0)) & 0xFFu;
     let palette_mode = unpack_material_palette_mode(mat) & 0x3u;
     let model_ramp_u8 = shading_model | ((ramp_u & 0xFu) << 4u);
-    let pbr_packed = rough_u8 | (metal_u8 << 8u) | (ao_u8 << 16u) | (model_ramp_u8 << 24u);
+    var pbr_packed = rough_u8 | (metal_u8 << 8u) | (ao_u8 << 16u) | (model_ramp_u8 << 24u);
+    // Fused continuous per-splat PBR sideband override (`INSTANCE_FLAG_HAS_PBR_SIDEBAND = 512u`, bit 24 = VALID):
+    if ((inst_flags & 512u) != 0u && idx < arrayLength(&pbr_sideband)) {
+        let pbr_word = pbr_sideband[idx];
+        if (((pbr_word >> 24u) & 1u) != 0u) {
+            pbr_packed = (pbr_packed & 0xFF000000u) | (pbr_word & 0x00FFFFFFu);
+        }
+    }
     let tint_overridden = ((inst_flags & 4u) != 0u) || mat_tint_override;
     let tint_flag = select(0u, PROJ_FLAG_TINT_OVERRIDDEN, tint_overridden);
     let analytic_flag = select(0u, 1u << 21u, analytic_cell);
@@ -574,30 +560,30 @@ fn project_cluster_splat(
         | trans_flag;
 
     let crisp_nrm_bit = select(0u, 0x40000000u, (inst_flags & 64u) != 0u);
-    // Pack physical source splat index `idx` into `color_ramp.w` (`ramp_u` is already in `pbr_packed[28..32]`),
+    // Pack physical source splat index `idx` into `shading_packed.z` (`ramp_u` is already in `pbr_packed[28..32]`),
     // enabling zero-overhead GPU geometry instancing where multiple instances share `raw_splats[idx]`!
-    projected[slot] = ProjectedSplat(
+    projected[slot] = proj_pack_surface(
         vec4<f32>(center_px.x, center_px.y, depth, radius_px),
-        vec4<f32>(conic.x, conic.y, conic.z, opacity),
-        vec4<f32>(r, g, b_col, bitcast<f32>(idx)),
-        vec4<f32>(normal.x, normal.y, normal.z, bitcast<f32>(packed_raster_meta)),
+        conic,
+        opacity,
+        vec3<f32>(r, g, b_col),
+        idx,
+        normal,
+        packed_raster_meta,
         inv_axes,
-        vec4<u32>((inst_idx + 1u) | crisp_nrm_bit, mat_id, pbr_packed, outline_flags)
+        vec4<u32>((inst_idx + 1u) | crisp_nrm_bit, mat_id, pbr_packed, outline_flags),
     );
 
     if (is_surface_translucent) {
         sort_keys[slot] = encode_back_to_front_radial_key(view_pos.xyz, is_ortho, true);
-        sort_vals[slot] = slot;
         return 3u;
     }
     let earlyz_enabled = (style.counts_debug.w & 2u) != 0u;
     if (earlyz_enabled) {
         sort_keys[slot] = 0xFFFFFFFEu;
-        sort_vals[slot] = slot;
         return 1u;
     } else {
         sort_keys[slot] = encode_back_to_front_radial_key(view_pos.xyz, is_ortho, false);
-        sort_vals[slot] = slot;
         return 2u;
     }
 }
@@ -615,7 +601,6 @@ fn cs_project_clusters(
     let slot_in_bounds = slot < arrayLength(&projected) && slot < arrayLength(&sort_keys);
     if (slot_in_bounds) {
         sort_keys[slot] = 0xFFFFFFFFu;
-        sort_vals[slot] = 0u;
     }
 
     // Uniformly hoist cluster metadata, owning instance, normal cofactor matrix & `w_rot * a_mat`

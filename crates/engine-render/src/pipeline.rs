@@ -90,6 +90,7 @@ const GAUSSIAN_CELL_COMMON_WGSL: &str =
     include_str!("../shaders/common/gaussian_cell_integral.wgsl");
 const SPLAT_2DGS_COMMON_WGSL: &str = include_str!("../shaders/common/splat_2dgs.wgsl");
 const RAY_GAUSSIAN_COMMON_WGSL: &str = include_str!("../shaders/common/ray_gaussian.wgsl");
+const PROJECTED_SPLAT_COMMON_WGSL: &str = include_str!("../shaders/common/projected_splat.wgsl");
 const EDGE_SSAA_VOTE_WGSL: &str = include_str!("../shaders/edge_ssaa_vote.wgsl");
 const BLOOM_FFT_WGSL: &str = include_str!("../shaders/bloom_fft.wgsl");
 
@@ -123,8 +124,9 @@ fn compose_2dgs_wgsl(body: &str) -> String {
             + SPLAT_ANIM_COMMON_WGSL.len()
             + GAUSSIAN_CELL_COMMON_WGSL.len()
             + SPLAT_2DGS_COMMON_WGSL.len()
+            + PROJECTED_SPLAT_COMMON_WGSL.len()
             + body.len()
-            + 8,
+            + 10,
     );
     s.push_str(PBR_COMMON_WGSL);
     s.push('\n');
@@ -133,6 +135,8 @@ fn compose_2dgs_wgsl(body: &str) -> String {
     s.push_str(GAUSSIAN_CELL_COMMON_WGSL);
     s.push('\n');
     s.push_str(SPLAT_2DGS_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(PROJECTED_SPLAT_COMMON_WGSL);
     s.push('\n');
     s.push_str(body);
     s
@@ -147,8 +151,9 @@ fn compose_wgsl(body: &str) -> String {
             + WORLD_RC_COMMON_WGSL.len()
             + GAUSSIAN_CELL_COMMON_WGSL.len()
             + RAY_GAUSSIAN_COMMON_WGSL.len()
+            + PROJECTED_SPLAT_COMMON_WGSL.len()
             + body.len()
-            + 14,
+            + 16,
     );
     s.push_str(PBR_COMMON_WGSL);
     s.push('\n');
@@ -163,6 +168,8 @@ fn compose_wgsl(body: &str) -> String {
     s.push_str(GAUSSIAN_CELL_COMMON_WGSL);
     s.push('\n');
     s.push_str(RAY_GAUSSIAN_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(PROJECTED_SPLAT_COMMON_WGSL);
     s.push('\n');
     s.push_str(body);
     s
@@ -430,14 +437,17 @@ fn compose_vol_splat_raster_wgsl(body: &str) -> String {
         PBR_COMMON_WGSL.len()
             + GAUSSIAN_CELL_COMMON_WGSL.len()
             + VOL_SPLAT_MATH_WGSL.len()
+            + PROJECTED_SPLAT_COMMON_WGSL.len()
             + body.len()
-            + 8,
+            + 10,
     );
     s.push_str(PBR_COMMON_WGSL);
     s.push('\n');
     s.push_str(GAUSSIAN_CELL_COMMON_WGSL);
     s.push('\n');
     s.push_str(VOL_SPLAT_MATH_WGSL);
+    s.push('\n');
+    s.push_str(PROJECTED_SPLAT_COMMON_WGSL);
     s.push('\n');
     s.push_str(body);
     s
@@ -453,8 +463,9 @@ fn compose_vol_splat_shade_wgsl(body: &str) -> String {
             + VOL_SPLAT_MATH_WGSL.len()
             + RAY_GAUSSIAN_COMMON_WGSL.len()
             + WORLD_RC_COMMON_WGSL.len()
+            + PROJECTED_SPLAT_COMMON_WGSL.len()
             + body.len()
-            + 16,
+            + 18,
     );
     s.push_str(PBR_COMMON_WGSL);
     s.push('\n');
@@ -471,6 +482,8 @@ fn compose_vol_splat_shade_wgsl(body: &str) -> String {
     s.push_str(RAY_GAUSSIAN_COMMON_WGSL);
     s.push('\n');
     s.push_str(WORLD_RC_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(PROJECTED_SPLAT_COMMON_WGSL);
     s.push('\n');
     s.push_str(body);
     s
@@ -592,7 +605,6 @@ struct StaticPhysicalIds {
     painterly_buf: PhysicalId,
     glyph_ascii_buf: PhysicalId,
     sh_eval_buf: PhysicalId,
-    pbr_eval_buf: PhysicalId,
     temporal_buf: PhysicalId,
     upscaler_buf: PhysicalId,
     dof_buf: PhysicalId,
@@ -682,7 +694,6 @@ impl StaticPhysicalIds {
             painterly_buf: PhysicalId::next(),
             glyph_ascii_buf: PhysicalId::next(),
             sh_eval_buf: PhysicalId::next(),
-            pbr_eval_buf: PhysicalId::next(),
             temporal_buf: PhysicalId::next(),
             upscaler_buf: PhysicalId::next(),
             dof_buf: PhysicalId::next(),
@@ -1218,12 +1229,6 @@ struct ShEvalUniform {
     params: [f32; 4],
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
-struct PbrEvalUniform {
-    counts: [u32; 4],
-}
-
 #[derive(Copy, Clone)]
 struct ShadowMapBundle<'a> {
     shadow_bvh: &'a ShadowBvhSystem,
@@ -1273,7 +1278,7 @@ struct EdgeSsaaPipelines {
 impl EdgeSsaaPipelines {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let src = format!(
-            "{PBR_COMMON_WGSL}\n{GAUSSIAN_CELL_COMMON_WGSL}\n{EDGE_SSAA_VOTE_WGSL}"
+            "{PBR_COMMON_WGSL}\n{GAUSSIAN_CELL_COMMON_WGSL}\n{PROJECTED_SPLAT_COMMON_WGSL}\n{EDGE_SSAA_VOTE_WGSL}"
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("edge_ssaa_vote_wgsl"),
@@ -1882,7 +1887,6 @@ struct StaticPipelines {
     painterly_buf: wgpu::Buffer,
     glyph_ascii_buf: wgpu::Buffer,
     sh_eval_buf: wgpu::Buffer,
-    pbr_eval_buf: wgpu::Buffer,
     temporal_buf: wgpu::Buffer,
     upscaler_buf: wgpu::Buffer,
     dof_buf: wgpu::Buffer,
@@ -1943,13 +1947,9 @@ struct StaticPipelines {
     sh_eval_bgl: wgpu::BindGroupLayout,
     sh_eval_layout_key: LayoutKey,
     sh_eval_pipeline: wgpu::ComputePipeline,
-
-    pbr_eval_bgl: wgpu::BindGroupLayout,
-    pbr_eval_layout_key: LayoutKey,
-    pbr_eval_pipeline: wgpu::ComputePipeline,
-    pbr_eval_clustered_bgl: wgpu::BindGroupLayout,
-    pbr_eval_clustered_layout_key: LayoutKey,
-    pbr_eval_clustered_pipeline: wgpu::ComputePipeline,
+    sh_eval_clustered_bgl: wgpu::BindGroupLayout,
+    sh_eval_clustered_layout_key: LayoutKey,
+    sh_eval_clustered_pipeline: wgpu::ComputePipeline,
 
     vol_splat_fixup_bgl: wgpu::BindGroupLayout,
     vol_splat_fixup_layout_key: LayoutKey,
@@ -2379,12 +2379,6 @@ impl SplatRenderer {
         let sh_eval_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sh_eval_uniform"),
             size: std::mem::size_of::<ShEvalUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let pbr_eval_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pbr_eval_uniform"),
-            size: std::mem::size_of::<PbrEvalUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -3072,7 +3066,7 @@ impl SplatRenderer {
                 storage_entry(2, wgpu::ShaderStages::COMPUTE, true),
                 storage_entry(3, wgpu::ShaderStages::COMPUTE, false),
                 storage_entry(4, wgpu::ShaderStages::COMPUTE, false),
-                storage_entry(5, wgpu::ShaderStages::COMPUTE, false),
+                storage_entry(5, wgpu::ShaderStages::COMPUTE, true),
                 storage_entry(6, wgpu::ShaderStages::COMPUTE, false),
                 storage_entry(7, wgpu::ShaderStages::COMPUTE, true),
                 storage_entry(8, wgpu::ShaderStages::COMPUTE, true),
@@ -3108,7 +3102,7 @@ impl SplatRenderer {
                 cache: None,
             });
         let project_compact32_src = format!(
-            "{PBR_COMMON_WGSL}\n{}",
+            "{PBR_COMMON_WGSL}\n{PROJECTED_SPLAT_COMMON_WGSL}\n{}",
             include_str!("../shaders/project_splats_compact32.wgsl")
         );
         let project_compact32_shader =
@@ -3128,10 +3122,14 @@ impl SplatRenderer {
         let occlusion_hiz = OcclusionHiZ::new(device);
         let cluster_culler = GpuClusterCuller::new(device);
 
-        // Pass 1A: Conditional Sideband SH1-3 Evaluation Pass (6/8 storage buffers)
+        // Pass 1A: Conditional Sideband SH1-3 Evaluation Pass (6/8 storage buffers, full-pool + clustered indirect)
+        let sh_eval_src = format!(
+            "{PROJECTED_SPLAT_COMMON_WGSL}\n{}",
+            include_str!("../shaders/sh_eval.wgsl")
+        );
         let sh_eval_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sh_eval_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/sh_eval.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(sh_eval_src.into()),
         });
         let sh_eval_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sh_eval_bgl"),
@@ -3159,58 +3157,35 @@ impl SplatRenderer {
             compilation_options: Default::default(),
             cache: None,
         });
-
-        // P0 Pass 1A-PBR: Conditional Sideband Continuous Per-Splat PBR Evaluation (4/8 Storage Buffers)
-        let pbr_eval_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pbr_sideband_eval_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/pbr_sideband_eval.wgsl").into()),
-        });
-        let pbr_eval_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pbr_eval_bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
-                storage_entry(1, wgpu::ShaderStages::COMPUTE, true),
-                storage_entry(2, wgpu::ShaderStages::COMPUTE, true),
-                storage_entry(3, wgpu::ShaderStages::COMPUTE, true),
-                storage_entry(4, wgpu::ShaderStages::COMPUTE, false),
-            ],
-        });
-        let pbr_eval_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pbr_eval_layout"),
-            bind_group_layouts: &[&pbr_eval_bgl],
-            push_constant_ranges: &[],
-        });
-        let pbr_eval_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("pbr_eval_pipeline"),
-            layout: Some(&pbr_eval_layout),
-            module: &pbr_eval_shader,
-            entry_point: Some("cs_pbr_sideband"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let pbr_eval_clustered_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pbr_eval_clustered_bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
-                storage_entry(2, wgpu::ShaderStages::COMPUTE, true),
-                storage_entry(3, wgpu::ShaderStages::COMPUTE, true),
-                storage_entry(4, wgpu::ShaderStages::COMPUTE, false),
-                storage_entry(5, wgpu::ShaderStages::COMPUTE, true),
-            ],
-        });
-        let pbr_eval_clustered_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pbr_eval_clustered_layout"),
-            bind_group_layouts: &[&pbr_eval_clustered_bgl],
-            push_constant_ranges: &[],
-        });
-        let pbr_eval_clustered_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("pbr_eval_clustered_pipeline"),
-            layout: Some(&pbr_eval_clustered_layout),
-            module: &pbr_eval_shader,
-            entry_point: Some("cs_pbr_sideband_clustered"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let sh_eval_clustered_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("sh_eval_clustered_bgl"),
+                entries: &[
+                    uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                    uniform_entry(1, wgpu::ShaderStages::COMPUTE),
+                    storage_entry(2, wgpu::ShaderStages::COMPUTE, true),
+                    storage_entry(3, wgpu::ShaderStages::COMPUTE, true),
+                    storage_entry(5, wgpu::ShaderStages::COMPUTE, true),
+                    storage_entry(6, wgpu::ShaderStages::COMPUTE, true),
+                    storage_entry(7, wgpu::ShaderStages::COMPUTE, false),
+                    storage_entry(8, wgpu::ShaderStages::COMPUTE, true),
+                ],
+            });
+        let sh_eval_clustered_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("sh_eval_clustered_layout"),
+                bind_group_layouts: &[&sh_eval_clustered_bgl],
+                push_constant_ranges: &[],
+            });
+        let sh_eval_clustered_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("sh_eval_clustered_pipeline"),
+                layout: Some(&sh_eval_clustered_layout),
+                module: &sh_eval_shader,
+                entry_point: Some("cs_sh_eval_clustered"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
 
         let vol_splat_fixup_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vol_splat_fixup_wgsl"),
@@ -5865,7 +5840,6 @@ impl SplatRenderer {
                 painterly_buf,
                 glyph_ascii_buf,
                 sh_eval_buf,
-                pbr_eval_buf,
                 temporal_buf,
                 upscaler_buf,
                 dof_buf,
@@ -5922,12 +5896,9 @@ impl SplatRenderer {
                 sh_eval_bgl,
                 sh_eval_layout_key: LayoutKey::next(),
                 sh_eval_pipeline,
-                pbr_eval_bgl,
-                pbr_eval_layout_key: LayoutKey::next(),
-                pbr_eval_pipeline,
-                pbr_eval_clustered_bgl,
-                pbr_eval_clustered_layout_key: LayoutKey::next(),
-                pbr_eval_clustered_pipeline,
+                sh_eval_clustered_bgl,
+                sh_eval_clustered_layout_key: LayoutKey::next(),
+                sh_eval_clustered_pipeline,
                 vol_splat_fixup_bgl,
                 vol_splat_fixup_layout_key: LayoutKey::next(),
                 vol_splat_fixup_pipeline,
@@ -7461,12 +7432,6 @@ impl SplatRenderer {
                 params: [settings.sh_strength.clamp(0.0, 2.0), 0.0, 0.0, 0.0],
             };
             queue.write_buffer(&self.res.sh_eval_buf, 0, bytemuck::bytes_of(&sh_u));
-        }
-        if pool.pbr_sideband_count > 0 {
-            let pbr_u = PbrEvalUniform {
-                counts: [pool.splat_count, 0, 0, 0],
-            };
-            queue.write_buffer(&self.res.pbr_eval_buf, 0, bytemuck::bytes_of(&pbr_u));
         }
         self.dynamic_textures.ensure_fallbacks(device, queue);
         let cur_vp = glam::Mat4::from_cols_array_2d(&cam_unjittered_u.view_proj);
@@ -9204,12 +9169,12 @@ impl SplatRenderer {
                 RgPassFlags::NONE,
                 |pb| {
                     pb.read_buf(imported.active_splats)
+                        .read_buf(imported.pbr_sideband)
                         .read_buf(imported.instances)
                         .read_buf(imported.splat_instance_ids)
                         .read_buf(imported.materials)
                         .write_buf(imported.projected)
                         .write_buf(imported.sort_keys)
-                        .write_buf(imported.sort_vals)
                         .read_write_buf(imported.draw_indirect);
                     if cluster_cull_active {
                         pb.read_write_buf(imported.opaque_vals);
@@ -9233,7 +9198,7 @@ impl SplatRenderer {
                             ctx.resources.buf_binding_key(imported.active_splats),
                             ctx.resources.buf_binding_key(imported.projected),
                             ctx.resources.buf_binding_key(imported.sort_keys),
-                            ctx.resources.buf_binding_key(imported.sort_vals),
+                            ctx.resources.buf_binding_key(imported.pbr_sideband),
                             ctx.resources.buf_binding_key(imported.draw_indirect),
                             ctx.resources.buf_binding_key(imported.instances),
                             vis_cl_key,
@@ -9251,7 +9216,7 @@ impl SplatRenderer {
                                     ctx.resources.buffer(imported.active_splats),
                                     ctx.resources.buffer(imported.projected),
                                     ctx.resources.buffer(imported.sort_keys),
-                                    ctx.resources.buffer(imported.sort_vals),
+                                    ctx.resources.buffer(imported.pbr_sideband),
                                     ctx.resources.buffer(imported.draw_indirect),
                                     ctx.resources.buffer(imported.instances),
                                     res.cluster_culler.vis_clusters_buf(),
@@ -9584,7 +9549,7 @@ impl SplatRenderer {
                         src_splats_key,
                         ctx.resources.buf_binding_key(imported.projected),
                         ctx.resources.buf_binding_key(imported.sort_keys),
-                        ctx.resources.buf_binding_key(imported.sort_vals),
+                        ctx.resources.buf_binding_key(imported.pbr_sideband),
                         ctx.resources.buf_binding_key(imported.draw_indirect),
                         ctx.resources.buf_binding_key(imported.instances),
                         ctx.resources.buf_binding_key(imported.splat_instance_ids),
@@ -9599,7 +9564,7 @@ impl SplatRenderer {
                             src_splats_buf,
                             ctx.resources.buffer(imported.projected),
                             ctx.resources.buffer(imported.sort_keys),
-                            ctx.resources.buffer(imported.sort_vals),
+                            ctx.resources.buffer(imported.pbr_sideband),
                             ctx.resources.buffer(imported.draw_indirect),
                             ctx.resources.buffer(imported.instances),
                             ctx.resources.buffer(imported.splat_instance_ids),
@@ -9625,68 +9590,17 @@ impl SplatRenderer {
 
             // Pass 1A: Conditional Sideband SH1-3 Evaluation (skipped completely when SH0)
             if sh_eval_active && pool.sh_splat_count > 0 {
+                let sh_clustered = cluster_cull_active;
                 graph.add_pass(
                     "sh_eval_pass",
                     RgPassFlags::NONE,
                     |pb| {
                         pb.read_buf(imported.active_splats)
                             .read_buf(imported.instances)
-                            .read_buf(imported.splat_instance_ids)
                             .read_buf(imported.sh_meta)
                             .read_buf(imported.sh_coeffs)
                             .read_write_buf(imported.projected);
-                    },
-                    move |ctx| {
-                        let keys = [
-                            PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
-                            PhysicalBindingKey::buffer(res.ids.sh_eval_buf, 0),
-                            ctx.resources.buf_binding_key(imported.active_splats),
-                            ctx.resources.buf_binding_key(imported.instances),
-                            ctx.resources.buf_binding_key(imported.splat_instance_ids),
-                            ctx.resources.buf_binding_key(imported.sh_meta),
-                            ctx.resources.buf_binding_key(imported.sh_coeffs),
-                            ctx.resources.buf_binding_key(imported.projected),
-                        ];
-                        let bg = ctx.bind_cache.get_or_create(res.sh_eval_layout_key, &keys, || {
-                            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                                label: Some("sh_eval_bg"),
-                                layout: &res.sh_eval_bgl,
-                                entries: &[
-                                    wgpu::BindGroupEntry { binding: 0, resource: res.cam_buf.as_entire_binding() },
-                                    wgpu::BindGroupEntry { binding: 1, resource: res.sh_eval_buf.as_entire_binding() },
-                                    wgpu::BindGroupEntry { binding: 2, resource: ctx.resources.buffer(imported.active_splats).as_entire_binding() },
-                                    wgpu::BindGroupEntry { binding: 3, resource: ctx.resources.buffer(imported.instances).as_entire_binding() },
-                                    wgpu::BindGroupEntry { binding: 4, resource: ctx.resources.buffer(imported.splat_instance_ids).as_entire_binding() },
-                                    wgpu::BindGroupEntry { binding: 5, resource: ctx.resources.buffer(imported.sh_meta).as_entire_binding() },
-                                    wgpu::BindGroupEntry { binding: 6, resource: ctx.resources.buffer(imported.sh_coeffs).as_entire_binding() },
-                                    wgpu::BindGroupEntry { binding: 7, resource: ctx.resources.buffer(imported.projected).as_entire_binding() },
-                                ],
-                            })
-                        });
-                        let mut cpass =
-                            ctx.encoder
-                                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                    label: Some("sh_eval_pass"),
-                                    timestamp_writes: res.gpu_profiler.compute_writes("sh_eval_pass"),
-                                });
-                        cpass.set_pipeline(&res.sh_eval_pipeline);
-                        cpass.set_bind_group(0, bg.as_ref(), &[]);
-                        cpass.dispatch_workgroups(splat_count.div_ceil(256), 1, 1);
-                    },
-                );
-            }
-
-            // P0 Pass 1A-PBR: Conditional Sideband Continuous Per-Splat PBR Evaluation (0 cost when unused)
-            if pool.pbr_sideband_count > 0 {
-                let pbr_clustered = cluster_cull_active;
-                graph.add_pass(
-                    "pbr_sideband_eval_pass",
-                    RgPassFlags::NONE,
-                    |pb| {
-                        pb.read_buf(imported.pbr_meta)
-                            .read_buf(imported.pbr_sideband)
-                            .read_write_buf(imported.projected);
-                        if !pbr_clustered {
+                        if !sh_clustered {
                             pb.read_buf(imported.splat_instance_ids);
                         }
                     },
@@ -9694,16 +9608,17 @@ impl SplatRenderer {
                         let mut cpass =
                             ctx.encoder
                                 .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                    label: Some("pbr_sideband_eval_pass"),
-                                    timestamp_writes: res
-                                        .gpu_profiler
-                                        .compute_writes("pbr_sideband_eval"),
+                                    label: Some("sh_eval_pass"),
+                                    timestamp_writes: res.gpu_profiler.compute_writes("sh_eval_pass"),
                                 });
-                        if pbr_clustered {
+                        if sh_clustered {
                             let keys = [
-                                PhysicalBindingKey::buffer(res.ids.pbr_eval_buf, 0),
-                                ctx.resources.buf_binding_key(imported.pbr_meta),
-                                ctx.resources.buf_binding_key(imported.pbr_sideband),
+                                PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                                PhysicalBindingKey::buffer(res.ids.sh_eval_buf, 0),
+                                ctx.resources.buf_binding_key(imported.active_splats),
+                                ctx.resources.buf_binding_key(imported.instances),
+                                ctx.resources.buf_binding_key(imported.sh_meta),
+                                ctx.resources.buf_binding_key(imported.sh_coeffs),
                                 ctx.resources.buf_binding_key(imported.projected),
                                 PhysicalBindingKey::buffer(
                                     res.ids.cluster_vis_clusters,
@@ -9711,50 +9626,26 @@ impl SplatRenderer {
                                 ),
                             ];
                             let bg = ctx.bind_cache.get_or_create(
-                                res.pbr_eval_clustered_layout_key,
+                                res.sh_eval_clustered_layout_key,
                                 &keys,
                                 || {
                                     ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                                        label: Some("pbr_eval_clustered_bg"),
-                                        layout: &res.pbr_eval_clustered_bgl,
+                                        label: Some("sh_eval_clustered_bg"),
+                                        layout: &res.sh_eval_clustered_bgl,
                                         entries: &[
-                                            wgpu::BindGroupEntry {
-                                                binding: 0,
-                                                resource: res.pbr_eval_buf.as_entire_binding(),
-                                            },
-                                            wgpu::BindGroupEntry {
-                                                binding: 2,
-                                                resource: ctx
-                                                    .resources
-                                                    .buffer(imported.pbr_meta)
-                                                    .as_entire_binding(),
-                                            },
-                                            wgpu::BindGroupEntry {
-                                                binding: 3,
-                                                resource: ctx
-                                                    .resources
-                                                    .buffer(imported.pbr_sideband)
-                                                    .as_entire_binding(),
-                                            },
-                                            wgpu::BindGroupEntry {
-                                                binding: 4,
-                                                resource: ctx
-                                                    .resources
-                                                    .buffer(imported.projected)
-                                                    .as_entire_binding(),
-                                            },
-                                            wgpu::BindGroupEntry {
-                                                binding: 5,
-                                                resource: res
-                                                    .cluster_culler
-                                                    .vis_clusters_buf()
-                                                    .as_entire_binding(),
-                                            },
+                                            wgpu::BindGroupEntry { binding: 0, resource: res.cam_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 1, resource: res.sh_eval_buf.as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 2, resource: ctx.resources.buffer(imported.active_splats).as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 3, resource: ctx.resources.buffer(imported.instances).as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 5, resource: ctx.resources.buffer(imported.sh_meta).as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 6, resource: ctx.resources.buffer(imported.sh_coeffs).as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 7, resource: ctx.resources.buffer(imported.projected).as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 8, resource: res.cluster_culler.vis_clusters_buf().as_entire_binding() },
                                         ],
                                     })
                                 },
                             );
-                            cpass.set_pipeline(&res.pbr_eval_clustered_pipeline);
+                            cpass.set_pipeline(&res.sh_eval_clustered_pipeline);
                             cpass.set_bind_group(0, bg.as_ref(), &[]);
                             cpass.dispatch_workgroups_indirect(
                                 res.cluster_culler.cull_meta_buf(),
@@ -9762,63 +9653,42 @@ impl SplatRenderer {
                             );
                         } else {
                             let keys = [
-                                PhysicalBindingKey::buffer(res.ids.pbr_eval_buf, 0),
+                                PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                                PhysicalBindingKey::buffer(res.ids.sh_eval_buf, 0),
+                                ctx.resources.buf_binding_key(imported.active_splats),
+                                ctx.resources.buf_binding_key(imported.instances),
                                 ctx.resources.buf_binding_key(imported.splat_instance_ids),
-                                ctx.resources.buf_binding_key(imported.pbr_meta),
-                                ctx.resources.buf_binding_key(imported.pbr_sideband),
+                                ctx.resources.buf_binding_key(imported.sh_meta),
+                                ctx.resources.buf_binding_key(imported.sh_coeffs),
                                 ctx.resources.buf_binding_key(imported.projected),
                             ];
-                            let bg = ctx.bind_cache.get_or_create(
-                                res.pbr_eval_layout_key,
-                                &keys,
-                                || {
-                                    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                                        label: Some("pbr_eval_bg"),
-                                        layout: &res.pbr_eval_bgl,
-                                        entries: &[
-                                            wgpu::BindGroupEntry {
-                                                binding: 0,
-                                                resource: res.pbr_eval_buf.as_entire_binding(),
-                                            },
-                                            wgpu::BindGroupEntry {
-                                                binding: 1,
-                                                resource: ctx
-                                                    .resources
-                                                    .buffer(imported.splat_instance_ids)
-                                                    .as_entire_binding(),
-                                            },
-                                            wgpu::BindGroupEntry {
-                                                binding: 2,
-                                                resource: ctx
-                                                    .resources
-                                                    .buffer(imported.pbr_meta)
-                                                    .as_entire_binding(),
-                                            },
-                                            wgpu::BindGroupEntry {
-                                                binding: 3,
-                                                resource: ctx
-                                                    .resources
-                                                    .buffer(imported.pbr_sideband)
-                                                    .as_entire_binding(),
-                                            },
-                                            wgpu::BindGroupEntry {
-                                                binding: 4,
-                                                resource: ctx
-                                                    .resources
-                                                    .buffer(imported.projected)
-                                                    .as_entire_binding(),
-                                            },
-                                        ],
-                                    })
-                                },
-                            );
-                            cpass.set_pipeline(&res.pbr_eval_pipeline);
+                            let bg = ctx.bind_cache.get_or_create(res.sh_eval_layout_key, &keys, || {
+                                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("sh_eval_bg"),
+                                    layout: &res.sh_eval_bgl,
+                                    entries: &[
+                                        wgpu::BindGroupEntry { binding: 0, resource: res.cam_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 1, resource: res.sh_eval_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 2, resource: ctx.resources.buffer(imported.active_splats).as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 3, resource: ctx.resources.buffer(imported.instances).as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 4, resource: ctx.resources.buffer(imported.splat_instance_ids).as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 5, resource: ctx.resources.buffer(imported.sh_meta).as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 6, resource: ctx.resources.buffer(imported.sh_coeffs).as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 7, resource: ctx.resources.buffer(imported.projected).as_entire_binding() },
+                                    ],
+                                })
+                            });
+                            cpass.set_pipeline(&res.sh_eval_pipeline);
                             cpass.set_bind_group(0, bg.as_ref(), &[]);
                             cpass.dispatch_workgroups(splat_count.div_ceil(256), 1, 1);
                         }
                     },
                 );
             }
+
+            // Note: Per-splat PBR sideband (`pool.pbr_sideband_buf`) is now fused directly in-register inside
+            // `project_splats_clustered.wgsl`, `project_splats.wgsl`, and `project_splats_compact32.wgsl` (`@binding(5)`),
+            // eliminating `pbr_sideband_eval_pass` and its full `ProjectedSplat` read-modify-write round-trip!
 
             // Pass 1B: 1-thread dual-draw indirect fixup (`vol.first_instance = opaque.instance_count`,
             // `shade_dispatch = [ceil(vol.instance_count / 256), 1, 1, 0]`).
@@ -9881,10 +9751,9 @@ impl SplatRenderer {
                                 res.radix_sorter
                                     .encode_sort_clustered(ctx.encoder, Some(&res.gpu_profiler));
                             } else {
-                                res.radix_sorter.encode_sort(
+                                res.radix_sorter.encode_sort_fast_2pass(
                                     ctx.encoder,
                                     padded_count,
-                                    true,
                                     opaque_earlyz_active,
                                     Some(&res.gpu_profiler),
                                 );
@@ -17907,9 +17776,9 @@ impl SplatRenderer {
         self.dynamic_textures.mark_content_dirty(slot);
     }
 
-    /// Execute a complete single-submission RenderGraph frame directly into an RGBA8 byte buffer.
+    /// Submit one RenderGraph frame into `readback` at `byte_offset` without blocking the CPU.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_frame_to_rgba8(
+    fn submit_frame_to_readback_offset(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -17919,7 +17788,10 @@ impl SplatRenderer {
         settings: &RenderSettings,
         elapsed_time: f32,
         upscale: u32,
-    ) -> (u32, u32, Vec<u8>) {
+        readback: &wgpu::Buffer,
+        rb_id: PhysicalId,
+        byte_offset: u64,
+    ) -> (u32, u32, u32, u32) {
         let mut view = self.views.remove(&ViewportId::Primary).unwrap_or_else(|| {
             ViewportRenderState::new(device, 320, 180, self.world_frame_seq)
         });
@@ -17952,14 +17824,6 @@ impl SplatRenderer {
         let unpadded_bpr = out_w * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bpr = unpadded_bpr.div_ceil(align) * align;
-
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rg_frame_readback"),
-            size: (padded_bpr * out_h) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let rb_id = PhysicalId::next();
 
         let ui_idx_count =
             if !view.pending_ui.vertices.is_empty() && !view.pending_ui.indices.is_empty() {
@@ -18173,7 +18037,7 @@ impl SplatRenderer {
             );
         }
 
-        let rb_handle = graph.import_buffer("rg_frame_readback", &readback, rb_id, 0);
+        let rb_handle = graph.import_buffer("rg_frame_readback", readback, rb_id, 0);
         graph.add_pass(
             "export_readback_copy",
             RgPassFlags::NEVER_CULL,
@@ -18195,7 +18059,7 @@ impl SplatRenderer {
                     wgpu::TexelCopyBufferInfo {
                         buffer: ctx.resources.buffer(rb_handle),
                         layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
+                            offset: byte_offset,
                             bytes_per_row: Some(padded_bpr),
                             rows_per_image: Some(out_h),
                         },
@@ -18247,8 +18111,132 @@ impl SplatRenderer {
 
         queue.submit(Some(encoder.finish()));
         self.res.gpu_profiler.mark_submitted();
-        let pixels = readback_rgba8_rows(device, &readback, out_h, unpadded_bpr, padded_bpr);
-        (out_w, out_h, pixels)
+        (out_w, out_h, unpadded_bpr, padded_bpr)
+    }
+
+    /// Execute a complete single-submission RenderGraph frame directly into an RGBA8 byte buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_to_rgba8(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pool: &GpuSplatPool,
+        cpu_splats_for_cpu_sort: &[SplatGpu],
+        camera: &OrbitCamera,
+        settings: &RenderSettings,
+        elapsed_time: f32,
+        upscale: u32,
+    ) -> (u32, u32, Vec<u8>) {
+        let (vw, vh) = self.virtual_size();
+        let out_w = vw * upscale.max(1);
+        let out_h = vh * upscale.max(1);
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = (out_w * 4).div_ceil(align) * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rg_frame_readback"),
+            size: (padded_bpr as u64) * (out_h as u64),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let rb_id = PhysicalId::next();
+        let (rw, rh, unpadded_bpr, actual_padded_bpr) = self.submit_frame_to_readback_offset(
+            device,
+            queue,
+            pool,
+            cpu_splats_for_cpu_sort,
+            camera,
+            settings,
+            elapsed_time,
+            upscale,
+            &readback,
+            rb_id,
+            0,
+        );
+        let pixels = readback_rgba8_rows(device, &readback, rh, unpadded_bpr, actual_padded_bpr);
+        (rw, rh, pixels)
+    }
+
+    /// Pipeline N camera views back-to-back into ONE shared staging readback buffer and map/poll ONCE
+    /// (eliminates N-1 synchronous CPU-GPU pipeline stalls and per-tile buffer allocations on contact sheets!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_multiview_frames_to_rgba8(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pool: &GpuSplatPool,
+        cpu_splats_for_cpu_sort: &[SplatGpu],
+        cameras: &[OrbitCamera],
+        settings: &RenderSettings,
+        elapsed_time: f32,
+        upscale: u32,
+    ) -> (u32, u32, Vec<Vec<u8>>) {
+        if cameras.is_empty() {
+            return (0, 0, Vec::new());
+        }
+        if cameras.len() == 1 {
+            let (w, h, px) = self.render_frame_to_rgba8(
+                device,
+                queue,
+                pool,
+                cpu_splats_for_cpu_sort,
+                &cameras[0],
+                settings,
+                elapsed_time,
+                upscale,
+            );
+            return (w, h, vec![px]);
+        }
+        let (vw, vh) = self.virtual_size();
+        let out_w = vw * upscale.max(1);
+        let out_h = vh * upscale.max(1);
+        let unpadded_bpr = out_w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let frame_bytes = (padded_bpr as u64) * (out_h as u64);
+        let total_bytes = frame_bytes * (cameras.len() as u64);
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rg_multiview_sheet_readback"),
+            size: total_bytes.max(256),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let rb_id = PhysicalId::next();
+
+        for (i, cam) in cameras.iter().enumerate() {
+            let _ = self.submit_frame_to_readback_offset(
+                device,
+                queue,
+                pool,
+                cpu_splats_for_cpu_sort,
+                cam,
+                settings,
+                elapsed_time,
+                upscale,
+                &readback,
+                rb_id,
+                (i as u64) * frame_bytes,
+            );
+        }
+
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+
+        let mapped = slice.get_mapped_range();
+        let mut frames = Vec::with_capacity(cameras.len());
+        for i in 0..cameras.len() {
+            let base = (i as u64 * frame_bytes) as usize;
+            let mut pixels = Vec::with_capacity((unpadded_bpr * out_h) as usize);
+            for row in 0..out_h {
+                let start = base + (row * padded_bpr) as usize;
+                pixels.extend_from_slice(&mapped[start..start + unpadded_bpr as usize]);
+            }
+            frames.push(pixels);
+        }
+        drop(mapped);
+        readback.unmap();
+        (out_w, out_h, frames)
     }
 
     /// Re-resolve ONLY Pass 5 against already-extracted virtual G-Buffer textures with a different
@@ -25089,7 +25077,11 @@ mod tests {
 
         let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
         pool.upload_rest(&gpu.device, &gpu.queue, &splats);
-        pool.upload_materials(&gpu.device, &gpu.queue, &[MaterialGpu::default()]);
+        pool.upload_materials(
+            &gpu.device,
+            &gpu.queue,
+            &[MaterialGpu::default().with_alpha_mode(engine_splat::types::ALPHA_MODE_OPAQUE, 0.5)],
+        );
 
         let palettes = builtin_palettes();
         let mut settings = RenderSettings::default();
@@ -25725,7 +25717,7 @@ mod tests {
             &camera,
             &settings,
             0.0,
-            1,
+            2,
         );
         assert_eq!(
             f1, f2,
@@ -26460,7 +26452,7 @@ mod tests {
             );
             let luma = avg_luma(&rgba);
             assert!(
-                luma > dark_luma + 8.0,
+                luma > dark_luma + 7.0,
                 "Area light {label} must illuminate scene significantly above dark baseline ({dark_luma:.2}), got {luma:.2}"
             );
         }

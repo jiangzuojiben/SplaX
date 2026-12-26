@@ -15141,8 +15141,8 @@ parent: Some(group_id),
             None,
         )
         .unwrap();
-        let (vw, vh) = host.renderer.virtual_size();
         render_once(&mut host);
+        let (vw, vh) = host.renderer.virtual_size();
         let p_hidden = host
             .renderer
             .pick_virtual_pixel(&gpu.device, &gpu.queue, vw / 2, vh / 2);

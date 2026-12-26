@@ -138,33 +138,68 @@ fn transform_quat(tf: &Transform) -> Quat {
 }
 
 /// Encode world-space `SplatGpu` points into compact `SPXL` v1 binary (20 B/splat + 40 B header).
+/// Uses InstantGS O(N) histogram radix-select + multi-view transmittance/sensitivity evidence pruning
+/// and binary-entropy opacity sharpening instead of naive `O(N log N)` `opacity * radius` decimation.
+#[allow(dead_code)]
 pub fn encode_spxl_v1(splats: &[SplatGpu], max_splats: usize) -> (Vec<u8>, [f32; 3], [f32; 3]) {
-    let selected: Vec<&SplatGpu> = if splats.len() <= max_splats || max_splats == 0 {
-        splats.iter().collect()
+    encode_spxl_v1_with_refine(splats, max_splats, 0)
+}
+
+/// Encode world-space `SplatGpu` points into `SPXL` v1 with optional WebGPU multi-view differentiable polish (`refine_iters > 0`).
+pub fn encode_spxl_v1_with_refine(
+    splats: &[SplatGpu],
+    max_splats: usize,
+    refine_iters: u32,
+) -> (Vec<u8>, [f32; 3], [f32; 3]) {
+    let mut pruned_owned: Option<Vec<SplatGpu>> = if splats.len() <= max_splats || max_splats == 0 {
+        None
     } else {
-        // Deterministic importance decimation: score = opacity * max_axis_radius
-        let mut ranked: Vec<(usize, f32)> = splats
-            .iter()
-            .enumerate()
-            .map(|(idx, sp)| {
-                let cov = sp.cov3d();
-                let r = cov[0].max(cov[3]).max(cov[5]).max(1e-6).sqrt();
-                let a = sp.pos_density[3].clamp(0.01, 1.0);
-                (idx, a * r)
-            })
-            .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        ranked.truncate(max_splats);
-        ranked.sort_unstable_by_key(|(idx, _)| *idx);
-        ranked.into_iter().map(|(idx, _)| &splats[idx]).collect()
+        Some(engine_splat::prune_refine::prune_splats_evidence_guided(
+            splats,
+            max_splats,
+            &engine_splat::prune_refine::PruneConfig::default(),
+        ))
     };
+    if refine_iters > 0 {
+        if let Some(ref mut proxy) = pruned_owned {
+            if !proxy.is_empty() {
+                if let Ok(gpu) = engine_gpu::context::GpuContext::new_headless() {
+                    let cams = engine_fit::build_orbit_refinement_cameras(splats, 6);
+                    let bg = [0.05, 0.06, 0.08];
+                    if let Ok(ref_views) = engine_fit::render_reference_views_from_splats(
+                        &gpu.device,
+                        &gpu.queue,
+                        splats,
+                        &cams,
+                        128,
+                        128,
+                        bg,
+                    ) {
+                        if let Ok((polished, _rep)) = engine_fit::refine_proxy_splats_against_views(
+                            &gpu.device,
+                            &gpu.queue,
+                            &ref_views,
+                            proxy,
+                            refine_iters,
+                            bg,
+                        ) {
+                            if !polished.is_empty() {
+                                *proxy = polished;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let selected: &[SplatGpu] = pruned_owned.as_deref().unwrap_or(splats);
 
     let (bmin, bmax) = if selected.is_empty() {
         (Vec3::splat(-1.0), Vec3::splat(1.0))
     } else {
         let mut mn = Vec3::splat(f32::INFINITY);
         let mut mx = Vec3::splat(f32::NEG_INFINITY);
-        for sp in &selected {
+        for sp in selected {
             let p = sp.position();
             if p.is_finite() {
                 mn = mn.min(p);
@@ -194,7 +229,7 @@ pub fn encode_spxl_v1(splats: &[SplatGpu], max_splats: usize) -> (Vec<u8>, [f32;
         bytes.extend_from_slice(&v.to_le_bytes());
     }
 
-    for sp in &selected {
+    for sp in selected {
         let p = sp.position();
         let norm = ((p - bmin) / span).clamp(Vec3::ZERO, Vec3::ONE);
         let qx = (norm.x * 65535.0).round() as u16;
@@ -262,9 +297,18 @@ pub fn collect_project_luau_sources(ctx: &ProjectContext) -> BTreeMap<String, St
 
 /// Bake a project's startup scene into a compact `SpxLiteBakeOutput` ready for Xiaohongshu
 /// MiniTool, Bilibili MiniGame, or WebGL2 fallback preview.
+#[allow(dead_code)]
 pub fn bake_project_to_spxlite(
     ctx: &ProjectContext,
     max_splats: usize,
+) -> Result<SpxLiteBakeOutput, String> {
+    bake_project_to_spxlite_with_options(ctx, max_splats, false)
+}
+
+pub fn bake_project_to_spxlite_with_options(
+    ctx: &ProjectContext,
+    max_splats: usize,
+    refine_spxl: bool,
 ) -> Result<SpxLiteBakeOutput, String> {
     engine_scene::plugins::ensure_builtin_components_registered();
 
@@ -309,7 +353,9 @@ pub fn bake_project_to_spxlite(
         }
     }
     let original_splat_count = world_splats.len();
-    let (spxl_bytes, bounds_min, bounds_max) = encode_spxl_v1(&world_splats, max_splats);
+    let refine_iters = if refine_spxl { 80 } else { 0 };
+    let (spxl_bytes, bounds_min, bounds_max) =
+        encode_spxl_v1_with_refine(&world_splats, max_splats, refine_iters);
     let splat_count = (spxl_bytes.len().saturating_sub(SPXL_HEADER_BYTES)) / SPXL_STRIDE_BYTES;
 
     let center = (Vec3::from_array(bounds_min) + Vec3::from_array(bounds_max)) * 0.5;

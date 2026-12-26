@@ -631,16 +631,16 @@ pub fn srgb_u8_to_linear(c: u8) -> f32 {
     }
 }
 
-/// Projected 2D screen-space splat written by project_splats.wgsl and consumed by splat_raster.wgsl (96B).
+/// Projected 2D screen-space splat written by `project_splats*.wgsl` and consumed by downstream passes (64B).
+/// Compressed from 96B -> 64B (cache-line aligned, 33.3% less VRAM & bandwidth) via half-precision conics/axes/colors,
+/// 16+16-bit octahedral normals, and overflow-proof 3D Cholesky inverse factors for `Vol3DGS`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct ProjectedSplat {
     pub center_depth_radius: [f32; 4],
-    pub conic_opacity: [f32; 4],
-    pub color_ramp: [f32; 4],
-    pub normal_meta: [f32; 4],
-    pub inv_axes: [f32; 4],
-    /// `[entity_id_lo, entity_id_hi, 0, 0]` for exact 64-bit GPU pixel picking.
+    pub shape_packed: [u32; 4],
+    pub shading_packed: [u32; 4],
+    /// `[inst_id_flags, mat_id, pbr_or_spec_or_volmeta, outline_flags]` for exact 64-bit picking & shading.
     pub entity_meta: [u32; 4],
 }
 
@@ -1118,9 +1118,17 @@ pub fn sort_splats_morton(splats: &mut [SplatGpu]) {
     }
 }
 
+/// Number of consecutive Gaussians sharing one Microscaling (`MXINT8`) SH1-3 block record.
+/// Aligns cleanly with 32-lane GPU warps and `CLUSTER_SIZE = 256 = 8 * 32` (`SPXG v2` chunks).
+pub const SH_MX_BLOCK_SPLATS: usize = 32;
+
 /// Sideband quantized Spherical Harmonics (SH1-3) for view-dependent 3DGS appearance.
 /// Stored separately from 64-byte `SplatGpu` so SH0 assets pay zero memory and zero compute cost.
-/// Matches Niantic `.spz` quantization: `coeff_f32 = ((u8_val as f32) - 128.0) / 128.0 * scale`.
+///
+/// Upgraded with InstantGS (`arXiv:2612.29510`) 32-Gaussian Microscaling (`MXINT8`) block-transposed
+/// storage (`mxint8_blocks_u32`): each 32-splat block stores warp-coalesced channel rows plus per-coeff,
+/// per-channel IEEE-754 power-of-2 biased exponents, eliminating unaligned byte shifts in `sh_eval.wgsl`
+/// and preserving local HDR dynamic range while maintaining backward-compatible `coeffs_u8` for SPZ / SPXG v1.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SplatShData {
     /// Active SH degree (`0`, `1`, `2`, or `3`).
@@ -1130,6 +1138,10 @@ pub struct SplatShData {
     /// Packed interleaved `u8` stream: `splat_count * coeffs_per_splat(degree) * 3` bytes,
     /// ordered `[c0_r, c0_g, c0_b, c1_r, c1_g, c1_b, ...]`.
     pub coeffs_u8: Vec<u8>,
+    /// Optional 32-splat Microscaling (`MXINT8`) block-transposed `u32` words for coalesced GPU reads
+    /// and local power-of-2 HDR dynamic range. Empty on legacy `SPXG v1` / raw `u8`-constructed buffers
+    /// (converted on-demand via `to_mxint8_blocks_u32()`).
+    pub mxint8_blocks_u32: Vec<u32>,
 }
 
 impl Default for SplatShData {
@@ -1138,6 +1150,7 @@ impl Default for SplatShData {
             degree: 0,
             scale: 1.0,
             coeffs_u8: Vec::new(),
+            mxint8_blocks_u32: Vec::new(),
         }
     }
 }
@@ -1158,9 +1171,24 @@ impl SplatShData {
         Self::coeffs_per_splat(degree) * 3
     }
 
+    /// Number of `u32` words in one 32-splat `MXINT8` block record:
+    /// - `K * 24` value words (`16` `u32`s of interleaved `(R_i8, G_i8)` + `8` `u32`s of `B_i8` across 32 lanes)
+    /// - `ceil(K / 4) * 4` 16B-aligned exponent words (`exp_r_u8 | exp_g_u8<<8 | exp_b_u8<<16` per coeff)
+    /// Yields `76 u32` (`deg 1`), `200 u32` (`deg 2`), `376 u32 = 47 B/splat` (`deg 3`).
+    #[inline]
+    pub const fn words_per_mxint8_block(degree: u8) -> usize {
+        let k = Self::coeffs_per_splat(degree);
+        if k == 0 {
+            0
+        } else {
+            let exp_words = k.div_ceil(4) * 4;
+            k * 24 + exp_words
+        }
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.degree == 0 || self.coeffs_u8.is_empty()
+        self.degree == 0 || (self.coeffs_u8.is_empty() && self.mxint8_blocks_u32.is_empty())
     }
 
     #[inline]
@@ -1168,12 +1196,280 @@ impl SplatShData {
         let bps = Self::bytes_per_splat(self.degree);
         if bps == 0 {
             0
-        } else {
+        } else if !self.coeffs_u8.is_empty() {
             self.coeffs_u8.len() / bps
+        } else {
+            let wpb = Self::words_per_mxint8_block(self.degree);
+            if wpb == 0 {
+                0
+            } else {
+                (self.mxint8_blocks_u32.len() / wpb) * SH_MX_BLOCK_SPLATS
+            }
         }
     }
 
-    /// Pack byte stream into little-endian `u32` words for WGSL `array<u32>` storage buffer reads.
+    /// Construct from legacy global-scale quantized `u8` stream (`SPZ`, `SPXG v1`, legacy tests).
+    #[inline]
+    pub fn from_quantized_u8(degree: u8, scale: f32, coeffs_u8: Vec<u8>) -> Self {
+        Self {
+            degree,
+            scale: if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            },
+            coeffs_u8,
+            mxint8_blocks_u32: Vec::new(),
+        }
+    }
+
+    /// Quantize interleaved `f32` SH1-3 `[splat_count * K * 3]` directly into 32-splat Microscaling
+    /// (`MXINT8`) block-transposed records (preserving full local power-of-2 HDR dynamic range!),
+    /// while also populating fallback `(scale, coeffs_u8)` for `.spz` / `SPXG v1` compatibility.
+    pub fn from_f32_mxint8(degree: u8, sh_f32: &[f32]) -> Self {
+        let k = Self::coeffs_per_splat(degree);
+        let bps = k * 3;
+        if k == 0 || sh_f32.is_empty() || sh_f32.len() % bps != 0 {
+            return Self::default();
+        }
+        let n_splats = sh_f32.len() / bps;
+        let max_abs = sh_f32
+            .iter()
+            .fold(1.0f32, |m, &v| if v.is_finite() { m.max(v.abs()) } else { m });
+        let coeffs_u8: Vec<u8> = sh_f32
+            .iter()
+            .map(|&v| Self::quantize_coeff(if v.is_finite() { v } else { 0.0 }, max_abs))
+            .collect();
+        let mxint8_blocks_u32 = Self::encode_f32_to_mxint8_words(degree, n_splats, sh_f32);
+        Self {
+            degree,
+            scale: max_abs,
+            coeffs_u8,
+            mxint8_blocks_u32,
+        }
+    }
+
+    /// Reconstruct `SplatShData` from serialized 32-splat `MXINT8` block `u32` words (`SPXG v2`).
+    pub fn from_mxint8_words(degree: u8, splat_count: usize, words: Vec<u32>) -> Self {
+        let k = Self::coeffs_per_splat(degree);
+        let wpb = Self::words_per_mxint8_block(degree);
+        let num_blocks = splat_count.div_ceil(SH_MX_BLOCK_SPLATS);
+        if k == 0 || splat_count == 0 || words.len() != num_blocks * wpb {
+            return Self::default();
+        }
+        let bps = k * 3;
+        let mut f32_all = Vec::with_capacity(splat_count * bps);
+        let mut max_abs = 1.0f32;
+        for si in 0..splat_count {
+            for ci in 0..k {
+                let rgb = Self::decode_mxint8_word_rgb(&words, degree, si, ci);
+                for ch in rgb {
+                    max_abs = max_abs.max(ch.abs());
+                    f32_all.push(ch);
+                }
+            }
+        }
+        let coeffs_u8 = f32_all
+            .iter()
+            .map(|&v| Self::quantize_coeff(v, max_abs))
+            .collect();
+        Self {
+            degree,
+            scale: max_abs,
+            coeffs_u8,
+            mxint8_blocks_u32: words,
+        }
+    }
+
+    #[inline]
+    fn compute_mxint8_biased_exponent(amax: f32) -> u8 {
+        if !amax.is_finite() || amax <= 1e-20 {
+            return 0;
+        }
+        let mut e = ((amax / 127.0).log2().ceil() as i32).clamp(-126, 126);
+        let mut biased = (127 + e).clamp(1, 254) as u8;
+        let scale = f32::from_bits((biased as u32) << 23);
+        if (amax / scale).round() > 127.0 && biased < 254 {
+            e += 1;
+            biased = (127 + e).clamp(1, 254) as u8;
+        }
+        biased
+    }
+
+    /// Encode `sh_f32` (`[n_splats * K * 3]`) into 32-splat Microscaling (`MXINT8`) block-transposed `u32` words.
+    pub fn encode_f32_to_mxint8_words(degree: u8, n_splats: usize, sh_f32: &[f32]) -> Vec<u32> {
+        let k = Self::coeffs_per_splat(degree);
+        let wpb = Self::words_per_mxint8_block(degree);
+        let bps = k * 3;
+        if k == 0 || n_splats == 0 || sh_f32.len() < n_splats * bps {
+            return Vec::new();
+        }
+        let num_blocks = n_splats.div_ceil(SH_MX_BLOCK_SPLATS);
+        let mut out = vec![0u32; num_blocks * wpb];
+        for blk in 0..num_blocks {
+            let s_base = blk * SH_MX_BLOCK_SPLATS;
+            let s_end = (s_base + SH_MX_BLOCK_SPLATS).min(n_splats);
+            let lanes = s_end - s_base;
+            let blk_off = blk * wpb;
+            let exp_off = blk_off + k * 24;
+
+            for ci in 0..k {
+                let mut amax = [0.0f32; 3];
+                for lane in 0..lanes {
+                    let base = (s_base + lane) * bps + ci * 3;
+                    for ch in 0..3 {
+                        let v = sh_f32[base + ch];
+                        if v.is_finite() {
+                            amax[ch] = amax[ch].max(v.abs());
+                        }
+                    }
+                }
+                let exp_b = [
+                    Self::compute_mxint8_biased_exponent(amax[0]),
+                    Self::compute_mxint8_biased_exponent(amax[1]),
+                    Self::compute_mxint8_biased_exponent(amax[2]),
+                ];
+                let inv_s = [
+                    if exp_b[0] == 0 {
+                        0.0
+                    } else {
+                        1.0 / f32::from_bits((exp_b[0] as u32) << 23)
+                    },
+                    if exp_b[1] == 0 {
+                        0.0
+                    } else {
+                        1.0 / f32::from_bits((exp_b[1] as u32) << 23)
+                    },
+                    if exp_b[2] == 0 {
+                        0.0
+                    } else {
+                        1.0 / f32::from_bits((exp_b[2] as u32) << 23)
+                    },
+                ];
+                out[exp_off + ci] =
+                    (exp_b[0] as u32) | ((exp_b[1] as u32) << 8) | ((exp_b[2] as u32) << 16);
+
+                let row_off = blk_off + ci * 24;
+                for lane in 0..lanes {
+                    let base = (s_base + lane) * bps + ci * 3;
+                    let qr = (sh_f32[base] * inv_s[0]).round().clamp(-127.0, 127.0) as i8 as u8;
+                    let qg =
+                        (sh_f32[base + 1] * inv_s[1]).round().clamp(-127.0, 127.0) as i8 as u8;
+                    let qb =
+                        (sh_f32[base + 2] * inv_s[2]).round().clamp(-127.0, 127.0) as i8 as u8;
+                    let rg16 = (qr as u32) | ((qg as u32) << 8);
+                    out[row_off + (lane >> 1)] |= rg16 << ((lane & 1) * 16);
+                    out[row_off + 16 + (lane >> 2)] |= (qb as u32) << ((lane & 3) * 8);
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn decode_mxint8_word_rgb(
+        words: &[u32],
+        degree: u8,
+        splat_idx: usize,
+        coeff_idx: usize,
+    ) -> [f32; 3] {
+        let k = Self::coeffs_per_splat(degree);
+        let wpb = Self::words_per_mxint8_block(degree);
+        if coeff_idx >= k || wpb == 0 {
+            return [0.0; 3];
+        }
+        let blk = splat_idx >> 5;
+        let lane = splat_idx & 31;
+        let blk_off = blk * wpb;
+        if blk_off + wpb > words.len() {
+            return [0.0; 3];
+        }
+        let exp_w = words[blk_off + k * 24 + coeff_idx];
+        let row_off = blk_off + coeff_idx * 24;
+        let rg_w = words[row_off + (lane >> 1)];
+        let b_w = words[row_off + 16 + (lane >> 2)];
+        let rg16 = (rg_w >> ((lane & 1) * 16)) & 0xFFFF;
+        let r_i = ((rg16 & 0xFF) as u8 as i8) as f32;
+        let g_i = (((rg16 >> 8) & 0xFF) as u8 as i8) as f32;
+        let b_i = (((b_w >> ((lane & 3) * 8)) & 0xFF) as u8 as i8) as f32;
+        let sr = f32::from_bits((exp_w & 0xFF) << 23);
+        let sg = f32::from_bits(((exp_w >> 8) & 0xFF) << 23);
+        let sb = f32::from_bits(((exp_w >> 16) & 0xFF) << 23);
+        [r_i * sr, g_i * sg, b_i * sb]
+    }
+
+    /// Read dequantized `f32` `(R, G, B)` for `(splat_idx, coeff_idx)` from `mxint8_blocks_u32`
+    /// when present, or fallback to `(coeffs_u8, scale)`.
+    #[inline]
+    pub fn coeff_rgb_f32(&self, splat_idx: usize, coeff_idx: usize) -> [f32; 3] {
+        let k = Self::coeffs_per_splat(self.degree);
+        if coeff_idx >= k {
+            return [0.0; 3];
+        }
+        if !self.mxint8_blocks_u32.is_empty() {
+            return Self::decode_mxint8_word_rgb(
+                &self.mxint8_blocks_u32,
+                self.degree,
+                splat_idx,
+                coeff_idx,
+            );
+        }
+        let bps = k * 3;
+        let base = splat_idx * bps + coeff_idx * 3;
+        if base + 3 > self.coeffs_u8.len() {
+            return [0.0; 3];
+        }
+        [
+            Self::dequantize_coeff(self.coeffs_u8[base], self.scale),
+            Self::dequantize_coeff(self.coeffs_u8[base + 1], self.scale),
+            Self::dequantize_coeff(self.coeffs_u8[base + 2], self.scale),
+        ]
+    }
+
+    /// Return 32-splat `MXINT8` block-transposed `u32` words ready for `GpuSplatPool::sh_coeffs_buf`
+    /// or `SPXG v2` serialization (converting legacy `coeffs_u8` on-the-fly if `mxint8_blocks_u32` is empty).
+    pub fn to_mxint8_blocks_u32(&self) -> Vec<u32> {
+        let n = self.splat_count();
+        let k = Self::coeffs_per_splat(self.degree);
+        let wpb = Self::words_per_mxint8_block(self.degree);
+        if k == 0 || n == 0 {
+            return Vec::new();
+        }
+        if self.mxint8_blocks_u32.len() == n.div_ceil(SH_MX_BLOCK_SPLATS) * wpb {
+            return self.mxint8_blocks_u32.clone();
+        }
+        let mut sh_f32 = Vec::with_capacity(n * k * 3);
+        for si in 0..n {
+            for ci in 0..k {
+                sh_f32.extend_from_slice(&self.coeff_rgb_f32(si, ci));
+            }
+        }
+        Self::encode_f32_to_mxint8_words(self.degree, n, &sh_f32)
+    }
+
+    /// Reorder splat SH rows according to `source_indices` (e.g. after KD-split / Morton sort)
+    /// and re-pack fresh spatially-local 32-splat `MXINT8` blocks!
+    pub fn permuted(&self, source_indices: &[u32]) -> Self {
+        let k = Self::coeffs_per_splat(self.degree);
+        if k == 0 || source_indices.is_empty() || self.is_empty() {
+            return Self::default();
+        }
+        let n_src = self.splat_count();
+        let mut sh_f32 = Vec::with_capacity(source_indices.len() * k * 3);
+        for &src_u in source_indices {
+            let si = src_u as usize;
+            if si < n_src {
+                for ci in 0..k {
+                    sh_f32.extend_from_slice(&self.coeff_rgb_f32(si, ci));
+                }
+            } else {
+                sh_f32.extend(std::iter::repeat_n(0.0f32, k * 3));
+            }
+        }
+        Self::from_f32_mxint8(self.degree, &sh_f32)
+    }
+
+    /// Pack byte stream into little-endian `u32` words for legacy callers.
     pub fn pack_u32_words(&self) -> Vec<u32> {
         let n = self.coeffs_u8.len();
         let word_count = n.div_ceil(4);
@@ -1741,8 +2037,53 @@ mod tests {
     fn splat_gpu_is_64_bytes() {
         assert_eq!(std::mem::size_of::<SplatGpu>(), 64);
         assert_eq!(std::mem::size_of::<MaterialGpu>(), 64);
-        assert_eq!(std::mem::size_of::<ProjectedSplat>(), 96);
+        assert_eq!(std::mem::size_of::<ProjectedSplat>(), 64);
         assert_eq!(std::mem::size_of::<GpuInstance>(), 96);
+    }
+
+    #[test]
+    fn mxint8_32_splat_block_sh_beats_global_scale_on_hdr_outliers() {
+        // Block 0 (splats 0..32) has an HDR specular outlier `16.0` on splat 0;
+        // Block 1 (splats 32..64) has subtle view-dependent shading `0.06..0.14`.
+        let n = 64usize;
+        let k = SplatShData::coeffs_per_splat(3);
+        assert_eq!(SplatShData::words_per_mxint8_block(3), 376); // 47 B/splat exact InstantGS density!
+        let mut raw = vec![0.0f32; n * k * 3];
+        raw[0] = 16.0;
+        for si in 32..n {
+            for ci in 0..k {
+                raw[(si * k + ci) * 3] = 0.085 + (ci as f32) * 0.003;
+                raw[(si * k + ci) * 3 + 1] = -0.062;
+                raw[(si * k + ci) * 3 + 2] = 0.113;
+            }
+        }
+        let sh = SplatShData::from_f32_mxint8(3, &raw);
+        assert_eq!(sh.splat_count(), n);
+
+        // Compare RMSE on subtle Block 1 between MXINT8 32-block vs legacy single global scale!
+        let mut mx_sq_err = 0.0f64;
+        let mut leg_sq_err = 0.0f64;
+        for si in 32..n {
+            for ci in 0..k {
+                let mx_rgb = sh.coeff_rgb_f32(si, ci);
+                for ch in 0..3 {
+                    let truth = raw[(si * k + ci) * 3 + ch] as f64;
+                    let mx_v = mx_rgb[ch] as f64;
+                    let leg_v = SplatShData::dequantize_coeff(
+                        sh.coeffs_u8[(si * k + ci) * 3 + ch],
+                        sh.scale,
+                    ) as f64;
+                    mx_sq_err += (mx_v - truth).powi(2);
+                    leg_sq_err += (leg_v - truth).powi(2);
+                }
+            }
+        }
+        let mx_rmse = (mx_sq_err / ((32 * k * 3) as f64)).sqrt();
+        let leg_rmse = (leg_sq_err / ((32 * k * 3) as f64)).sqrt();
+        assert!(
+            mx_rmse < 0.001 && leg_rmse > mx_rmse * 25.0,
+            "MXINT8 32-block RMSE ({mx_rmse:.6}) must beat global-scale RMSE ({leg_rmse:.6}) by >25x"
+        );
     }
 
     #[test]

@@ -42,10 +42,18 @@ pub struct DepthImportOptions {
     /// Blend/perturbation strength for external normal maps (default `1.0`).
     #[serde(default = "default_depth_normal_strength")]
     pub normal_strength: f32,
+    /// InstantGS frequency-adaptive `3x3` probe + 2D structure-tensor selective `2x2` child subdivision
+    /// on high-contrast RGB texture edges when `stride >= 2` (default `true`).
+    #[serde(default = "default_depth_adaptive_subdivide")]
+    pub adaptive_subdivide: bool,
 }
 
 fn default_depth_normal_strength() -> f32 {
     1.0
+}
+
+fn default_depth_adaptive_subdivide() -> bool {
+    true
 }
 
 impl Default for DepthImportOptions {
@@ -61,6 +69,7 @@ impl Default for DepthImportOptions {
             normal_space: NormalMapSpace::ObjectSpace,
             normal_flip_y: false,
             normal_strength: 1.0,
+            adaptive_subdivide: true,
         }
     }
 }
@@ -177,6 +186,15 @@ pub fn decode_depth_rgbd_extended_to_splats(
     let est = ((w as usize / stride) + 1) * ((h as usize / stride) + 1);
     let mut splats = Vec::with_capacity(est.min(500_000));
     let step_u = stride as u32;
+    let structure_tensor = if opts.adaptive_subdivide && stride >= 2 {
+        Some(engine_splat::prune_refine::StructureTensorMap::from_rgba8(
+            w,
+            h,
+            rgb_img.as_raw(),
+        ))
+    } else {
+        None
+    };
 
     for y in (0..h).step_by(stride) {
         for x in (0..w).step_by(stride) {
@@ -261,25 +279,76 @@ pub fn decode_depth_rgbd_extended_to_splats(
                 (0u8, 0.0, 0.0, 0.0)
             };
 
-            let mut sp = SplatGpu::new(
-                p,
-                (px[3] as f32 / 255.0).clamp(0.05, 1.0),
-                cov,
-                [px[0], px[1], px[2]],
-                0,
-                1,
-                footprint,
-                ((x.wrapping_mul(31) ^ y.wrapping_mul(17)) & 0xFF) as u8,
-                n,
-                AnimMode::Static,
-                phase,
-                speed,
-                weight,
-            );
-            if anim_byte != 0 {
-                sp.anim_extra[3] = pack_normal_raw_anim_byte(n, anim_byte);
+            let do_subdivide = structure_tensor.as_ref().is_some_and(|st| {
+                st.should_subdivide_3x3_rgba8(rgb_img.as_raw(), x, y, step_u, 0.14)
+            });
+
+            if do_subdivide {
+                // Selective 2x2 half-stride child subdivision on high-frequency RGB texture edges!
+                let half_s = (step_u / 2).max(1);
+                let child_sigma_t = (sigma_t * 0.52).clamp(0.001, 0.5);
+                let child_sigma_n = (child_sigma_t * 0.25).clamp(0.0005, 0.15);
+                let child_cov =
+                    covariance_from_basis(t1, t2, n, child_sigma_t, child_sigma_t, child_sigma_n);
+                let offsets: [(i32, i32); 4] = [
+                    (-(half_s as i32) / 2, -(half_s as i32) / 2),
+                    (half_s.div_ceil(2) as i32, -(half_s as i32) / 2),
+                    (-(half_s as i32) / 2, half_s.div_ceil(2) as i32),
+                    (half_s.div_ceil(2) as i32, half_s.div_ceil(2) as i32),
+                ];
+                for (dx_i, dy_i) in offsets {
+                    let cx_u = (x as i32 + dx_i).clamp(0, w as i32 - 1) as u32;
+                    let cy_u = (y as i32 + dy_i).clamp(0, h as i32 - 1) as u32;
+                    let cpx = rgb_img.get_pixel(cx_u, cy_u).0;
+                    if cpx[3] < 20 {
+                        continue;
+                    }
+                    let cz = sample_z(cx_u, cy_u);
+                    if (cz - z).abs() > disc_limit {
+                        continue;
+                    }
+                    let cp = unproject(cx_u, cy_u, cz);
+                    let mut sp = SplatGpu::new(
+                        cp,
+                        (cpx[3] as f32 / 255.0).clamp(0.05, 1.0),
+                        child_cov,
+                        [cpx[0], cpx[1], cpx[2]],
+                        0,
+                        1,
+                        footprint,
+                        ((cx_u.wrapping_mul(31) ^ cy_u.wrapping_mul(17)) & 0xFF) as u8,
+                        n,
+                        AnimMode::Static,
+                        phase,
+                        speed,
+                        weight,
+                    );
+                    if anim_byte != 0 {
+                        sp.anim_extra[3] = pack_normal_raw_anim_byte(n, anim_byte);
+                    }
+                    splats.push(sp);
+                }
+            } else {
+                let mut sp = SplatGpu::new(
+                    p,
+                    (px[3] as f32 / 255.0).clamp(0.05, 1.0),
+                    cov,
+                    [px[0], px[1], px[2]],
+                    0,
+                    1,
+                    footprint,
+                    ((x.wrapping_mul(31) ^ y.wrapping_mul(17)) & 0xFF) as u8,
+                    n,
+                    AnimMode::Static,
+                    phase,
+                    speed,
+                    weight,
+                );
+                if anim_byte != 0 {
+                    sp.anim_extra[3] = pack_normal_raw_anim_byte(n, anim_byte);
+                }
+                splats.push(sp);
             }
-            splats.push(sp);
         }
     }
 
@@ -295,4 +364,68 @@ pub fn decode_depth_rgbd_extended_to_splats(
         s.pos_density[2] -= center.z;
     }
     Ok(WorldBuffer::from_splats(name, splats))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_subdivide_refines_sharp_edges_without_uniform_grid_bloat() {
+        let w = 48u32;
+        let h = 48u32;
+        let mut rgb = image::RgbaImage::new(w, h);
+        let mut depth = image::GrayImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let col = if (16..32).contains(&x) && (16..32).contains(&y) {
+                    [245, 210, 50, 255]
+                } else {
+                    [35, 45, 60, 255]
+                };
+                rgb.put_pixel(x, y, image::Rgba(col));
+                depth.put_pixel(x, y, image::Luma([180]));
+            }
+        }
+        let mut rgb_png = Vec::new();
+        image::DynamicImage::ImageRgba8(rgb)
+            .write_to(&mut std::io::Cursor::new(&mut rgb_png), image::ImageFormat::Png)
+            .unwrap();
+        let mut depth_png = Vec::new();
+        image::DynamicImage::ImageLuma8(depth)
+            .write_to(&mut std::io::Cursor::new(&mut depth_png), image::ImageFormat::Png)
+            .unwrap();
+
+        let wb_coarse = decode_depth_rgbd_to_splats(
+            "coarse",
+            &rgb_png,
+            &depth_png,
+            &DepthImportOptions {
+                stride: 4,
+                adaptive_subdivide: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wb_adapt = decode_depth_rgbd_to_splats(
+            "adapt",
+            &rgb_png,
+            &depth_png,
+            &DepthImportOptions {
+                stride: 4,
+                adaptive_subdivide: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let full_stride2_count = ((w / 2) * (h / 2)) as usize;
+        assert!(
+            wb_adapt.splats.len() > wb_coarse.splats.len()
+                && wb_adapt.splats.len() < full_stride2_count,
+            "selective 3x3 subdivision ({}) must refine sharp border above coarse ({}) while staying well below uniform stride=2 grid ({})",
+            wb_adapt.splats.len(),
+            wb_coarse.splats.len(),
+            full_stride2_count
+        );
+    }
 }

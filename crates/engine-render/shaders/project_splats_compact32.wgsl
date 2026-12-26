@@ -40,14 +40,7 @@ struct GpuInstance {
     tint_material: vec4<f32>,
 };
 
-struct ProjectedSplat {
-    center_depth_radius: vec4<f32>,
-    conic_opacity: vec4<f32>,
-    color_ramp: vec4<f32>,
-    normal_meta: vec4<f32>,
-    inv_axes: vec4<f32>,
-    entity_meta: vec4<u32>,
-};
+// `ProjectedSplat` (64B) is provided by prepended `common/projected_splat.wgsl`.
 
 struct DrawIndirectArgs {
     vertex_count: u32,
@@ -67,7 +60,7 @@ struct DualDrawIndirectArgs {
 @group(0) @binding(2) var<storage, read> compact_splats: array<SplatCompact32B>;
 @group(0) @binding(3) var<storage, read_write> projected: array<ProjectedSplat>;
 @group(0) @binding(4) var<storage, read_write> sort_keys: array<u32>;
-@group(0) @binding(5) var<storage, read_write> sort_vals: array<u32>;
+@group(0) @binding(5) var<storage, read> pbr_sideband: array<u32>;
 @group(0) @binding(6) var<storage, read_write> draw_indirect: DualDrawIndirectArgs;
 @group(0) @binding(7) var<storage, read> instances: array<GpuInstance>;
 @group(0) @binding(8) var<storage, read> splat_instance_ids: array<u32>;
@@ -319,7 +312,13 @@ fn project_one_compact32(idx: u32) -> u32 {
     let metal_u8 = u32(round(clamp(mat.pbr_params.x, 0.0, 1.0) * 255.0)) & 0xFFu;
     let ao_u8 = u32(round(clamp(mat.pbr_params.w, 0.0, 1.0) * 255.0)) & 0xFFu;
     let palette_mode = unpack_material_palette_mode(mat) & 0x3u;
-    let pbr_packed = rough_u8 | (metal_u8 << 8u) | (ao_u8 << 16u) | (shading_model << 24u);
+    var pbr_packed = rough_u8 | (metal_u8 << 8u) | (ao_u8 << 16u) | (shading_model << 24u);
+    if ((inst_flags & 512u) != 0u && idx < arrayLength(&pbr_sideband)) {
+        let pbr_word = pbr_sideband[idx];
+        if (((pbr_word >> 24u) & 1u) != 0u) {
+            pbr_packed = (pbr_packed & 0xFF000000u) | (pbr_word & 0x00FFFFFFu);
+        }
+    }
     let tint_flag = select(0u, PROJ_FLAG_TINT_OVERRIDDEN, ((inst_flags & 4u) != 0u) || mat_tint_override);
     let world_live_flag = select(0u, PROJ_FLAG_WORLD_LIVE, is_world_live);
     let bayer_flag = select(0u, PROJ_FLAG_BAYER_ALPHA, bayer_alpha);
@@ -333,28 +332,28 @@ fn project_one_compact32(idx: u32) -> u32 {
         | trans_flag;
     let crisp_nrm_bit = select(0u, 0x40000000u, (inst_flags & 64u) != 0u);
 
-    projected[idx] = ProjectedSplat(
+    projected[idx] = proj_pack_surface(
         vec4<f32>(center_px.x, center_px.y, depth, radius_px),
-        vec4<f32>(conic.x, conic.y, conic.z, opacity),
-        vec4<f32>(r, g, b_col, bitcast<f32>(idx)),
-        vec4<f32>(normal.x, normal.y, normal.z, bitcast<f32>(packed_raster_meta)),
+        conic,
+        opacity,
+        vec3<f32>(r, g, b_col),
+        idx,
+        normal,
+        packed_raster_meta,
         inv_axes,
-        vec4<u32>((inst_idx + 1u) | crisp_nrm_bit, mat_id, pbr_packed, outline_flags)
+        vec4<u32>((inst_idx + 1u) | crisp_nrm_bit, mat_id, pbr_packed, outline_flags),
     );
 
     if (is_surface_translucent) {
         sort_keys[idx] = c32_encode_radial_key(view_pos.xyz, is_ortho, true);
-        sort_vals[idx] = idx;
         return 3u;
     }
     let earlyz_enabled = (style.counts_debug.w & 2u) != 0u;
     if (earlyz_enabled) {
         sort_keys[idx] = 0xFFFFFFFEu;
-        sort_vals[idx] = idx;
         return 1u;
     }
     sort_keys[idx] = c32_encode_radial_key(view_pos.xyz, is_ortho, false);
-    sort_vals[idx] = idx;
     return 2u;
 }
 
@@ -376,7 +375,6 @@ fn cs_main(
     var kind = 0u;
     if (idx < padded_n) {
         sort_keys[idx] = 0xFFFFFFFFu;
-        sort_vals[idx] = idx;
         if (idx < style.counts_debug.x) {
             kind = project_one_compact32(idx);
         }

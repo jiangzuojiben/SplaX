@@ -1366,6 +1366,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-fit"
+version = "0.7.12"
+dependencies = [
+ "bytemuck",
+ "engine-assets",
+ "engine-core",
+ "engine-gpu",
+ "engine-splat",
+ "glam 0.29.3",
+ "image",
+ "log",
+ "pollster",
+ "serde",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
 name = "engine-gameplay"
 version = "0.7.12"
 dependencies = [
@@ -4113,6 +4131,7 @@ dependencies = [
  "engine-debug",
  "engine-destruct",
  "engine-ecs",
+ "engine-fit",
  "engine-gameplay",
  "engine-gas",
  "engine-gpu",

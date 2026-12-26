@@ -36,14 +36,7 @@ struct ShInstanceMetaGpu {
     base_splat: u32,
 };
 
-struct ProjectedSplat {
-    center_depth_radius: vec4<f32>,
-    conic_opacity: vec4<f32>,
-    color_ramp: vec4<f32>,
-    normal_meta: vec4<f32>,
-    inv_axes: vec4<f32>,
-    entity_meta: vec4<u32>,
-};
+// `ProjectedSplat` (64B) is provided by prepended `common/projected_splat.wgsl`.
 
 struct SplatClusterGpu {
     aabb_min: vec3<f32>,
@@ -76,45 +69,27 @@ fn srgb_to_linear_scalar(s: f32) -> f32 {
     return pow((s + 0.055) / 1.055, 2.4);
 }
 
-// Realign consecutive packed u32 words to byte offset `rem = sh_r / 8` without any out-of-range shift.
-fn sh_align_word(lo: u32, hi: u32, sh_r: u32, sh_l: u32) -> u32 {
-    let hi_part = select(hi << (sh_l & 31u), 0u, sh_r == 0u);
-    return (lo >> sh_r) | hi_part;
+// InstantGS (`arXiv:2612.29510`) 32-Gaussian Microscaling (`MXINT8`) Block-Transposed SH1-3 Reader:
+// - Each 32-splat block stores `K * 24` coalesced value words (`16` RG `u32`s + `8` B `u32`s)
+//   followed by `ceil(K / 4) * 4` IEEE-754 biased power-of-2 exponent words (`exp_r | exp_g<<8 | exp_b<<16`).
+// - 100% warp-coalesced 32-bit aligned reads, ZERO `sh_align_word` unaligned byte shifts, and HDR-safe local dynamic range!
+fn mxint8_pow2_scale(exp_biased_byte: u32) -> f32 {
+    return bitcast<f32>((exp_biased_byte & 0xFFu) << 23u);
 }
 
-fn sh_u8_centered(w: u32, shift: u32) -> f32 {
-    return f32((w >> shift) & 0xFFu) - 128.0;
-}
-
-fn sh_rgb_from_word0(w: u32) -> vec3<f32> {
+fn eval_mxint8_coeff(block_base: u32, k_coeffs: u32, c: u32, lane: u32) -> vec3<f32> {
+    let exp_w = sh_coeffs[block_base + k_coeffs * 24u + c];
+    let row_base = block_base + c * 24u;
+    let rg_w = sh_coeffs[row_base + (lane >> 1u)];
+    let b_w = sh_coeffs[row_base + 16u + (lane >> 2u)];
+    let rg16 = (rg_w >> ((lane & 1u) * 16u)) & 0xFFFFu;
+    let r_i = f32((i32(rg16 & 0xFFu) << 24) >> 24);
+    let g_i = f32((i32((rg16 >> 8u) & 0xFFu) << 24) >> 24);
+    let b_i = f32((i32((b_w >> ((lane & 3u) * 8u)) & 0xFFu) << 24) >> 24);
     return vec3<f32>(
-        sh_u8_centered(w, 0u),
-        sh_u8_centered(w, 8u),
-        sh_u8_centered(w, 16u),
-    );
-}
-
-fn sh_rgb_from_word8(w: u32) -> vec3<f32> {
-    return vec3<f32>(
-        sh_u8_centered(w, 8u),
-        sh_u8_centered(w, 16u),
-        sh_u8_centered(w, 24u),
-    );
-}
-
-fn sh_rgb_split_1_2(w_lo: u32, w_hi: u32) -> vec3<f32> {
-    return vec3<f32>(
-        sh_u8_centered(w_lo, 24u),
-        sh_u8_centered(w_hi, 0u),
-        sh_u8_centered(w_hi, 8u),
-    );
-}
-
-fn sh_rgb_split_2_1(w_lo: u32, w_hi: u32) -> vec3<f32> {
-    return vec3<f32>(
-        sh_u8_centered(w_lo, 16u),
-        sh_u8_centered(w_lo, 24u),
-        sh_u8_centered(w_hi, 0u),
+        r_i * mxint8_pow2_scale(exp_w),
+        g_i * mxint8_pow2_scale(exp_w >> 8u),
+        b_i * mxint8_pow2_scale(exp_w >> 16u),
     );
 }
 
@@ -200,45 +175,25 @@ fn eval_sh_for_splat(
     }
 
     let local_idx = src_idx - sh_meta.base_splat;
-    let bps = select(select(9u, 24u, sh_meta.degree == 2u), 45u, sh_meta.degree >= 3u);
-    let base_byte = sh_meta.byte_offset + local_idx * bps;
-    let wbase = base_byte >> 2u;
-    let rem = base_byte & 3u;
-    let sh_r = rem * 8u;
-    let sh_l = 32u - sh_r;
+    let k_coeffs = select(select(3u, 8u, sh_meta.degree == 2u), 15u, sh_meta.degree >= 3u);
+    let wpb = select(select(76u, 200u, sh_meta.degree == 2u), 376u, sh_meta.degree >= 3u);
+    let block_base = sh_meta.byte_offset + (local_idx >> 5u) * wpb;
+    let lane = local_idx & 31u;
+    if (block_base + wpb > arrayLength(&sh_coeffs)) {
+        return;
+    }
 
     let x = d.x;
     let y = d.y;
     let z = d.z;
 
-    // Packed word-aligned SH loads: 3 words (deg 1), 6-7 words (deg 2), 12 words (deg 3)
-    // instead of 9 / 24 / 45 separate byte loads!
-    let w0 = sh_coeffs[wbase];
-    let w1 = sh_coeffs[wbase + 1u];
-    let w2 = sh_coeffs[wbase + 2u];
-    let a0 = sh_align_word(w0, w1, sh_r, sh_l);
-    let a1 = sh_align_word(w1, w2, sh_r, sh_l);
-    let a2_lo = w2 >> sh_r;
-
     var delta = SH_C1 * (
-        -y * sh_rgb_from_word0(a0)
-        + z * sh_rgb_split_1_2(a0, a1)
-        - x * sh_rgb_split_2_1(a1, a2_lo)
+        -y * eval_mxint8_coeff(block_base, k_coeffs, 0u, lane)
+        + z * eval_mxint8_coeff(block_base, k_coeffs, 1u, lane)
+        - x * eval_mxint8_coeff(block_base, k_coeffs, 2u, lane)
     );
 
-    if (deg >= 2u) {
-        let w3 = sh_coeffs[wbase + 3u];
-        let w4 = sh_coeffs[wbase + 4u];
-        let w5 = sh_coeffs[wbase + 5u];
-        var w6 = 0u;
-        if (rem != 0u || deg >= 3u) {
-            w6 = sh_coeffs[wbase + 6u];
-        }
-        let a2 = sh_align_word(w2, w3, sh_r, sh_l);
-        let a3 = sh_align_word(w3, w4, sh_r, sh_l);
-        let a4 = sh_align_word(w4, w5, sh_r, sh_l);
-        let a5 = sh_align_word(w5, w6, sh_r, sh_l);
-
+    if (deg >= 2u && sh_meta.degree >= 2u) {
         let xx = x * x;
         let yy = y * y;
         let zz = z * z;
@@ -246,37 +201,23 @@ fn eval_sh_for_splat(
         let yz = y * z;
         let xz = x * z;
         delta = delta
-            + SH_C2_0 * xy * sh_rgb_from_word8(a2)
-            + SH_C2_1 * yz * sh_rgb_from_word0(a3)
-            + SH_C2_2 * (2.0 * zz - xx - yy) * sh_rgb_split_1_2(a3, a4)
-            + SH_C2_3 * xz * sh_rgb_split_2_1(a4, a5)
-            + SH_C2_4 * (xx - yy) * sh_rgb_from_word8(a5);
+            + SH_C2_0 * xy * eval_mxint8_coeff(block_base, k_coeffs, 3u, lane)
+            + SH_C2_1 * yz * eval_mxint8_coeff(block_base, k_coeffs, 4u, lane)
+            + SH_C2_2 * (2.0 * zz - xx - yy) * eval_mxint8_coeff(block_base, k_coeffs, 5u, lane)
+            + SH_C2_3 * xz * eval_mxint8_coeff(block_base, k_coeffs, 6u, lane)
+            + SH_C2_4 * (xx - yy) * eval_mxint8_coeff(block_base, k_coeffs, 7u, lane);
 
-        if (deg >= 3u) {
-            let w7 = sh_coeffs[wbase + 7u];
-            let w8 = sh_coeffs[wbase + 8u];
-            let w9 = sh_coeffs[wbase + 9u];
-            let w10 = sh_coeffs[wbase + 10u];
-            let w11 = sh_coeffs[wbase + 11u];
-            let a6 = sh_align_word(w6, w7, sh_r, sh_l);
-            let a7 = sh_align_word(w7, w8, sh_r, sh_l);
-            let a8 = sh_align_word(w8, w9, sh_r, sh_l);
-            let a9 = sh_align_word(w9, w10, sh_r, sh_l);
-            let a10 = sh_align_word(w10, w11, sh_r, sh_l);
-            let a11_lo = w11 >> sh_r;
-
+        if (deg >= 3u && sh_meta.degree >= 3u) {
             delta = delta
-                + SH_C3_0 * y * (3.0 * xx - yy) * sh_rgb_from_word0(a6)
-                + SH_C3_1 * xy * z * sh_rgb_split_1_2(a6, a7)
-                + SH_C3_2 * y * (4.0 * zz - xx - yy) * sh_rgb_split_2_1(a7, a8)
-                + SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * sh_rgb_from_word8(a8)
-                + SH_C3_4 * x * (4.0 * zz - xx - yy) * sh_rgb_from_word0(a9)
-                + SH_C3_5 * z * (xx - yy) * sh_rgb_split_1_2(a9, a10)
-                + SH_C3_6 * x * (xx - 3.0 * yy) * sh_rgb_split_2_1(a10, a11_lo);
+                + SH_C3_0 * y * (3.0 * xx - yy) * eval_mxint8_coeff(block_base, k_coeffs, 8u, lane)
+                + SH_C3_1 * xy * z * eval_mxint8_coeff(block_base, k_coeffs, 9u, lane)
+                + SH_C3_2 * y * (4.0 * zz - xx - yy) * eval_mxint8_coeff(block_base, k_coeffs, 10u, lane)
+                + SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * eval_mxint8_coeff(block_base, k_coeffs, 11u, lane)
+                + SH_C3_4 * x * (4.0 * zz - xx - yy) * eval_mxint8_coeff(block_base, k_coeffs, 12u, lane)
+                + SH_C3_5 * z * (xx - yy) * eval_mxint8_coeff(block_base, k_coeffs, 13u, lane)
+                + SH_C3_6 * x * (xx - 3.0 * yy) * eval_mxint8_coeff(block_base, k_coeffs, 14u, lane);
         }
     }
-
-    delta = delta * (sh_meta.scale * (1.0 / 128.0));
 
     let col_bits = bitcast<u32>(s.cov0_color.w);
     let dc_srgb = vec3<f32>(
@@ -285,9 +226,12 @@ fn eval_sh_for_splat(
         f32((col_bits >> 16u) & 0xFFu) / 255.0
     );
     let sh_srgb = clamp(dc_srgb + delta * sh_u.params.x, vec3<f32>(0.0), vec3<f32>(1.0));
-    projected[proj_slot].color_ramp.x = srgb_to_linear_scalar(sh_srgb.x);
-    projected[proj_slot].color_ramp.y = srgb_to_linear_scalar(sh_srgb.y);
-    projected[proj_slot].color_ramp.z = srgb_to_linear_scalar(sh_srgb.z);
+    let lin_rgb = vec3<f32>(
+        srgb_to_linear_scalar(sh_srgb.x),
+        srgb_to_linear_scalar(sh_srgb.y),
+        srgb_to_linear_scalar(sh_srgb.z),
+    );
+    projected[proj_slot] = proj_with_surface_color(proj_meta, lin_rgb);
 }
 
 @compute @workgroup_size(256, 1, 1)

@@ -49,14 +49,7 @@ struct PainterlyUniform {
     seed_tiles: vec4<u32>,    // xyz=tile_l0, tile_l1, tile_l2, w=0
 };
 
-struct ProjectedSplat {
-    center_depth_radius: vec4<f32>,
-    conic_opacity: vec4<f32>,
-    color_ramp: vec4<f32>,
-    normal_meta: vec4<f32>,
-    inv_axes: vec4<f32>,
-    entity_meta: vec4<u32>,
-};
+// `ProjectedSplat` (64B) is provided by prepended `common/projected_splat.wgsl`.
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> style: StyleUniform;
@@ -303,7 +296,7 @@ fn vs_main(
     let shadow_vis = clamp(direct_s.a, 0.0, 1.0);
 
     // Stable 3D-world-locked random traits per splat
-    let meta_bits = bitcast<u32>(p.normal_meta.w);
+    let meta_bits = proj_unpack_raster_meta_bits(p);
     let seed_byte = (meta_bits >> 24u) & 0xFFu;
     let h0 = hash_u32(splat_idx * 1664525u + seed_byte * 1013904223u + 17u);
     let h1 = hash_u32(splat_idx * 22695477u + seed_byte * 374761393u + 53u);
@@ -343,14 +336,15 @@ fn vs_main(
         wid_var = 0.88 + h2 * 0.32;
     }
 
-    let zmod = eval_brush_zone_mod(max(p.color_ramp.rgb, vec3<f32>(0.0)));
+    let zmod = eval_brush_zone_mod(max(proj_unpack_color(p), vec3<f32>(0.0)));
     let tensor = textureLoad(paint_tensor, ipx, 0);
     let t_conf = length(tensor.xy);
     let adaptive_scale = tensor.w;
 
     // ─── Smoothed ETF-Dominant Orientation ───
-    let inv_s1 = max(length(p.inv_axes.xy), 1e-4);
-    let splat_dir1 = p.inv_axes.xy / inv_s1;
+    let p_inv_axes = proj_unpack_inv_axes(p);
+    let inv_s1 = max(length(p_inv_axes.xy), 1e-4);
+    let splat_dir1 = p_inv_axes.xy / inv_s1;
     let theta_splat = atan2(splat_dir1.y, splat_dir1.x);
 
     let view_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);

@@ -426,7 +426,10 @@ fn mark_clipmap_level_corners(
                 if (atomicLoad(&pool_state_rw.free_top) <= 0i) {
                     continue;
                 }
-                let res = atomicCompareExchangeWeak(&indirection_rw[cell_id], WRC_INVALID_SLOT, WRC_CLAIMED_SLOT);
+                var res = atomicCompareExchangeWeak(&indirection_rw[cell_id], WRC_INVALID_SLOT, WRC_CLAIMED_SLOT);
+                for (var cas_retry = 0u; cas_retry < 3u && !res.exchanged && res.old_value == WRC_INVALID_SLOT; cas_retry = cas_retry + 1u) {
+                    res = atomicCompareExchangeWeak(&indirection_rw[cell_id], WRC_INVALID_SLOT, WRC_CLAIMED_SLOT);
+                }
                 if (res.exchanged) {
                     let fidx = atomicSub(&pool_state_rw.free_top, 1i);
                     if (fidx > 0i && u32(fidx - 1i) < WRC_MAX_PROBES) {

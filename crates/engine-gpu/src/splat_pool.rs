@@ -2021,6 +2021,8 @@ impl GpuSplatPool {
     }
 
     /// P0: Upload sideband continuous per-splat PBR buffers (`pbr_splat_count == 0` skips any GPU write/realloc).
+    /// Expands multi-instance sparse PBR streams to 1:1 physical `raw_splats` indexing (`0u` = `!VALID` for non-PBR splats)
+    /// so `project_splats*.wgsl` fuses per-splat `(roughness, metallic, ao)` directly in-register with zero extra pass!
     pub fn upload_pbr_sideband(
         &mut self,
         device: &wgpu::Device,
@@ -2033,7 +2035,51 @@ impl GpuSplatPool {
         if pbr_splat_count == 0 || pbr_u32.is_empty() || instance_meta.is_empty() {
             return;
         }
-        let needed_words = (pbr_u32.len() as u32).max(1);
+        let is_direct_1to1 = instance_meta.iter().all(|m| {
+            if (m.flags & 1) == 0 || m.splat_count == 0 {
+                false
+            } else {
+                m.base_splat == m.word_offset
+            }
+        }) && instance_meta
+            .iter()
+            .filter(|m| (m.flags & 1) != 0 && m.splat_count > 0)
+            .map(|m| m.base_splat.saturating_add(m.splat_count) as usize)
+            .max()
+            .unwrap_or(0)
+            <= pbr_u32.len();
+
+        let expanded_storage: Option<Vec<u32>> = if is_direct_1to1 {
+            None
+        } else {
+            let max_end = instance_meta
+                .iter()
+                .filter(|m| (m.flags & 1) != 0 && m.splat_count > 0)
+                .map(|m| m.base_splat.saturating_add(m.splat_count) as usize)
+                .max()
+                .unwrap_or(0)
+                .max(self.splat_count as usize);
+            let mut aligned = vec![0u32; max_end.max(1)];
+            for m in instance_meta {
+                if (m.flags & 1) == 0 || m.splat_count == 0 {
+                    continue;
+                }
+                let src_start = m.word_offset as usize;
+                let count = m.splat_count as usize;
+                let dst_start = m.base_splat as usize;
+                if src_start < pbr_u32.len() && dst_start < aligned.len() {
+                    let avail = count
+                        .min(pbr_u32.len() - src_start)
+                        .min(aligned.len() - dst_start);
+                    aligned[dst_start..dst_start + avail]
+                        .copy_from_slice(&pbr_u32[src_start..src_start + avail]);
+                }
+            }
+            Some(aligned)
+        };
+        let upload_words: &[u32] = expanded_storage.as_deref().unwrap_or(pbr_u32);
+
+        let needed_words = (upload_words.len() as u32).max(1);
         let mut realloc = false;
         if needed_words > self.pbr_word_cap {
             let cap = needed_words.next_power_of_two().max(64);
@@ -2065,7 +2111,7 @@ impl GpuSplatPool {
         if realloc {
             self.generation = next_generation();
         }
-        queue.write_buffer(&self.pbr_sideband_buf, 0, bytemuck::cast_slice(pbr_u32));
+        queue.write_buffer(&self.pbr_sideband_buf, 0, bytemuck::cast_slice(upload_words));
         queue.write_buffer(
             &self.pbr_instance_meta_buf,
             0,

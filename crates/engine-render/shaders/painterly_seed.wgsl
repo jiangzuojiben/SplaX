@@ -47,14 +47,7 @@ struct PainterlyUniform {
     seed_tiles: vec4<u32>,
 };
 
-struct ProjectedSplat {
-    center_depth_radius: vec4<f32>,
-    conic_opacity: vec4<f32>,
-    color_ramp: vec4<f32>,
-    normal_meta: vec4<f32>,
-    inv_axes: vec4<f32>,
-    entity_meta: vec4<u32>,
-};
+// `ProjectedSplat` (64B) is provided by prepended `common/projected_splat.wgsl`.
 
 struct DrawIndirectArgsAtomic {
     vertex_count: u32,
@@ -144,7 +137,7 @@ fn eval_candidate(tid: u32) -> SeedCandidate {
 
     let p = projected[splat_idx];
     let radius = p.center_depth_radius.w;
-    if (radius <= 0.0 || p.conic_opacity.w < 0.12 || (p.entity_meta.w & (0x00080000u | 0x80000000u)) != 0u) {
+    if (radius <= 0.0 || proj_unpack_opacity(p) < 0.12 || (p.entity_meta.w & (0x00080000u | 0x80000000u)) != 0u) {
         return out;
     }
 
@@ -197,7 +190,7 @@ fn eval_candidate(tid: u32) -> SeedCandidate {
     let lpx = clamp(vec2<i32>(floor(uv_c * vec2<f32>(ldims))), vec2<i32>(0), ldims - vec2<i32>(1));
     let shadow_vis = clamp(textureLoad(direct_hdr, lpx, 0).a, 0.0, 1.0);
 
-    let meta_bits = bitcast<u32>(p.normal_meta.w);
+    let meta_bits = proj_unpack_raster_meta_bits(p);
     let seed_byte = (meta_bits >> 24u) & 0xFFu;
     let h = hash_splat_3d(splat_idx, seed_byte);
 

@@ -6,7 +6,7 @@ use crate::pack_graph::{
     AutoBakeReport, PackAnalysisReport, TextureCookReport, analyze_project_pack,
     cook_auto_bake_heavy_sdfs, cook_platform_textures,
 };
-use crate::spxlite::{bake_project_to_spxlite, render_spxlite_data_js};
+use crate::spxlite::{bake_project_to_spxlite_with_options, render_spxlite_data_js};
 use clap::{Subcommand, ValueEnum};
 use engine_core::platform::PlatformKind;
 use engine_script::transpile_project_scripts_to_static_js;
@@ -67,6 +67,7 @@ pub struct BuildExtraOptions {
     pub dry_run: bool,
     pub no_cache: bool,
     pub auto_bake_splats: bool,
+    pub refine_spxl: bool,
     pub report_path: Option<PathBuf>,
 }
 
@@ -516,6 +517,7 @@ pub fn run_build(
             &app_id,
             &out_dir,
             templates_dir,
+            extra.refine_spxl,
         )?;
         if let Some(ref rpath) = extra.report_path {
             let _ = std::fs::write(rpath, serde_json::to_string_pretty(&res).unwrap());
@@ -745,7 +747,11 @@ pub fn run_build(
                     if let Some(ref rtpl) = repo_tpl_root {
                         let lite_js = rtpl.join("web_lite/splax_lite_webgl.js");
                         if lite_js.is_file() {
-                            if let Ok(bake) = bake_project_to_spxlite(&ctx, bcfg.fallback_max_splats) {
+                            if let Ok(bake) = bake_project_to_spxlite_with_options(
+                                &ctx,
+                                bcfg.fallback_max_splats,
+                                extra.refine_spxl,
+                            ) {
                                 let data_js = render_spxlite_data_js(&bake);
                                 let data_dst = out_dir.join("scene_data.js");
                                 std::fs::write(&data_dst, data_js).map_err(|e| e.to_string())?;
@@ -1202,6 +1208,7 @@ fn run_lite_social_build(
     app_id: &str,
     out_dir: &Path,
     templates_dir: Option<&Path>,
+    refine_spxl: bool,
 ) -> Result<serde_json::Value, String> {
     let repo_tpl_root = find_repo_templates_dir(templates_dir)
         .ok_or_else(|| "Templates directory (`web_lite/`, `xhs_minitool/`, `bilibili_minigame/`) not found; set SPLAX_TEMPLATES_DIR or pass --templates-dir.".to_string())?;
@@ -1223,7 +1230,7 @@ fn run_lite_social_build(
                 _ => XhsMiniToolPreset::default(),
             };
             let shell_dir = repo_tpl_root.join("xhs_minitool");
-            let bake = bake_project_to_spxlite(ctx, cfg.max_splats)?;
+            let bake = bake_project_to_spxlite_with_options(ctx, cfg.max_splats, refine_spxl)?;
             let filtered_luau = filter_luau_sources_by_analysis(&bake.luau_sources, analysis);
             let culled_luau_count = bake.luau_sources.len().saturating_sub(filtered_luau.len());
             let aot = transpile_project_scripts_to_static_js(&filtered_luau)?;
@@ -1331,7 +1338,7 @@ fn run_lite_social_build(
                 _ => BilibiliMiniGamePreset::default(),
             };
             let shell_dir = repo_tpl_root.join("bilibili_minigame");
-            let bake = bake_project_to_spxlite(ctx, cfg.max_splats)?;
+            let bake = bake_project_to_spxlite_with_options(ctx, cfg.max_splats, refine_spxl)?;
             let filtered_luau = filter_luau_sources_by_analysis(&bake.luau_sources, analysis);
             let culled_luau_count = bake.luau_sources.len().saturating_sub(filtered_luau.len());
             let aot = transpile_project_scripts_to_static_js(&filtered_luau)?;

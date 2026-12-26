@@ -72,7 +72,6 @@ end_header\n",
     out.extend_from_slice(header.as_bytes());
 
     let flip = coord == CoordSystem::OpenCvYDown;
-    let bps = sh_k * 3;
     for (i, s) in splats.iter().enumerate() {
         let (pos, sc, q, rgb, op) = splat_to_gaussian(s, coord);
         let (authored_n, _) = unpack_normal_anim(s.anim_extra[3]);
@@ -92,12 +91,12 @@ end_header\n",
             out.extend_from_slice(&v.to_le_bytes());
         }
         if let Some(sh_data) = sh_active {
-            let row = &sh_data.coeffs_u8[i * bps..(i + 1) * bps];
             // Channel-planar: all K R coeffs, then all K G coeffs, then all K B coeffs.
+            // Uses `coeff_rgb_f32` so 32-splat MXINT8 HDR precision is preserved end-to-end!
             for ch in 0..3 {
                 for j in 0..sh_k {
                     let sign = if flip { OPENCV_YDOWN_SH_SIGNS[j] } else { 1.0 };
-                    let v = SplatShData::dequantize_coeff(row[j * 3 + ch], sh_data.scale) * sign;
+                    let v = sh_data.coeff_rgb_f32(i, j)[ch] * sign;
                     out.extend_from_slice(&v.to_le_bytes());
                 }
             }
@@ -356,15 +355,7 @@ pub fn decode_3dgs_ply(
         }
         let mut wb = WorldBuffer::from_splats(name, splats);
         if has_sh && !sh_f32.is_empty() {
-            let max_abs = sh_f32.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
-            wb.sh = SplatShData {
-                degree: sh_degree,
-                scale: max_abs,
-                coeffs_u8: sh_f32
-                    .iter()
-                    .map(|&v| SplatShData::quantize_coeff(v, max_abs))
-                    .collect(),
-            };
+            wb.sh = SplatShData::from_f32_mxint8(sh_degree, &sh_f32);
         }
         return Ok(wb);
     }
@@ -488,15 +479,7 @@ pub fn decode_3dgs_ply(
 
     let mut wb = WorldBuffer::from_splats(name, splats);
     if has_sh && !sh_f32.is_empty() {
-        let max_abs = sh_f32.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
-        wb.sh = SplatShData {
-            degree: sh_degree,
-            scale: max_abs,
-            coeffs_u8: sh_f32
-                .iter()
-                .map(|&v| SplatShData::quantize_coeff(v, max_abs))
-                .collect(),
-        };
+        wb.sh = SplatShData::from_f32_mxint8(sh_degree, &sh_f32);
     }
     Ok(wb)
 }

@@ -361,6 +361,7 @@ fn workspace_engine_script_boundary_and_stub_sync_gate() {
         "engine-command",
         "engine-samples",
         "engine-gpu",
+        "engine-fit",
         "engine-physics-mpm",
         "engine-render",
     ];
@@ -541,7 +542,14 @@ fn workspace_engine_script_boundary_and_stub_sync_gate() {
         assert_none_present(
             player,
             &deps,
-            &["egui", "engine-editor", "engine-samples", "splax-studio", "ureq"],
+            &[
+                "egui",
+                "engine-editor",
+                "engine-samples",
+                "engine-fit",
+                "splax-studio",
+                "ureq",
+            ],
             "L4 Player (--target all)",
         );
     }
@@ -557,7 +565,14 @@ fn workspace_engine_script_boundary_and_stub_sync_gate() {
         assert_none_present(
             &format!("{player} ({target})"),
             &deps,
-            &["egui", "engine-editor", "engine-samples", "splax-studio", "ureq"],
+            &[
+                "egui",
+                "engine-editor",
+                "engine-samples",
+                "engine-fit",
+                "splax-studio",
+                "ureq",
+            ],
             "L4 Player release target",
         );
         if player == "splax-player-web" {
@@ -609,11 +624,11 @@ fn workspace_engine_script_boundary_and_stub_sync_gate() {
     assert_none_present(
         "xtask",
         &xtask_deps,
-        &["egui", "wgpu", "engine-editor", "splax-studio"],
+        &["egui", "wgpu", "engine-editor", "engine-fit", "splax-studio"],
         "L4 xtask",
     );
 
-    // Explicitly assert 100% of workspace members (41/41) were audited via isolated `cargo tree`!
+    // Explicitly assert 100% of workspace members (42/42) were audited via isolated `cargo tree`!
     assert_eq!(
         checked_roots, workspace_members,
         "Every single workspace member must be verified by cargo tree (checked={}, total={})",

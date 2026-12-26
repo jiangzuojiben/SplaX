@@ -2847,7 +2847,7 @@ pub fn assemble_scene_instances(
     let mut splat_instance_ids = Vec::with_capacity(8192);
     let mut instances = Vec::new();
     let mut materials = vec![engine_splat::types::MaterialGpu::default()];
-    let mut sh_coeffs_bytes: Vec<u8> = Vec::new();
+    let mut sh_coeffs_u32: Vec<u32> = Vec::new();
     let mut sh_instance_meta: Vec<ShInstanceMetaGpu> = Vec::new();
     let mut sh_splat_count: u32 = 0;
     let mut pbr_sideband_u32: Vec<u32> = Vec::new();
@@ -3171,16 +3171,14 @@ pub fn assemble_scene_instances(
 
         let splat_offset = local_splats.len() as u32;
         if !asset.sh.is_empty() && asset.sh.splat_count() == asset.splats.len() {
-            while sh_coeffs_bytes.len() % 4 != 0 {
-                sh_coeffs_bytes.push(0);
-            }
-            let byte_offset = sh_coeffs_bytes.len() as u32;
-            sh_coeffs_bytes.extend_from_slice(&asset.sh.coeffs_u8);
+            let word_offset = sh_coeffs_u32.len() as u32;
+            let mx_words = asset.sh.to_mxint8_blocks_u32();
+            sh_coeffs_u32.extend_from_slice(&mx_words);
             sh_splat_count = sh_splat_count.saturating_add(asset.splats.len() as u32);
             sh_instance_meta.push(ShInstanceMetaGpu {
-                byte_offset,
+                byte_offset: word_offset,
                 degree: asset.sh.degree as u32,
-                scale: asset.sh.scale,
+                scale: 1.0,
                 base_splat: splat_offset,
             });
         } else {
@@ -3411,16 +3409,14 @@ pub fn assemble_scene_instances(
             }
             let splat_offset = local_splats.len() as u32;
             if !asset.sh.is_empty() && asset.sh.splat_count() == asset.splats.len() {
-                while sh_coeffs_bytes.len() % 4 != 0 {
-                    sh_coeffs_bytes.push(0);
-                }
-                let byte_offset = sh_coeffs_bytes.len() as u32;
-                sh_coeffs_bytes.extend_from_slice(&asset.sh.coeffs_u8);
+                let word_offset = sh_coeffs_u32.len() as u32;
+                let mx_words = asset.sh.to_mxint8_blocks_u32();
+                sh_coeffs_u32.extend_from_slice(&mx_words);
                 sh_splat_count = sh_splat_count.saturating_add(asset.splats.len() as u32);
                 sh_instance_meta.push(ShInstanceMetaGpu {
-                    byte_offset,
+                    byte_offset: word_offset,
                     degree: asset.sh.degree as u32,
-                    scale: asset.sh.scale,
+                    scale: 1.0,
                     base_splat: splat_offset,
                 });
             } else {
@@ -3469,18 +3465,6 @@ pub fn assemble_scene_instances(
 
     let (bounds_min, bounds_max) =
         compute_instances_world_bounds(&instances, &instance_local_bounds);
-
-    let sh_coeffs_u32 = if sh_coeffs_bytes.is_empty() {
-        Vec::new()
-    } else {
-        let mut out = Vec::with_capacity(sh_coeffs_bytes.len().div_ceil(4));
-        for chunk in sh_coeffs_bytes.chunks(4) {
-            let mut b = [0u8; 4];
-            b[..chunk.len()].copy_from_slice(chunk);
-            out.push(u32::from_le_bytes(b));
-        }
-        out
-    };
 
     AssembledScene {
         local_splats,

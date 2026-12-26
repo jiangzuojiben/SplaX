@@ -197,13 +197,11 @@ pub fn encode_spz_with_sh(
         let mut sh_out = Vec::with_capacity(n * sh_bps);
         let flip = coord == CoordSystem::OpenCvYDown;
         for &src_idx in &order {
-            let row = &sh_data.coeffs_u8[src_idx * sh_bps..(src_idx + 1) * sh_bps];
             for j in 0..sh_dim {
                 let sign = if flip { OPENCV_YDOWN_SH_SIGNS[j] } else { 1.0 };
-                for c in 0..3 {
-                    let q = row[j * 3 + c];
-                    let f = SplatShData::dequantize_coeff(q, sh_data.scale) * sign;
-                    sh_out.push(SplatShData::quantize_coeff(f, 1.0));
+                let rgb_f = sh_data.coeff_rgb_f32(src_idx, j);
+                for f_raw in rgb_f {
+                    sh_out.push(SplatShData::quantize_coeff(f_raw * sign, 1.0));
                 }
             }
         }
@@ -401,11 +399,7 @@ pub(crate) fn decode_spz_uncompressed(
                 }
             }
         }
-        wb.sh = SplatShData {
-            degree: sh_degree,
-            scale: 1.0,
-            coeffs_u8: coeffs,
-        };
+        wb.sh = SplatShData::from_quantized_u8(sh_degree, 1.0, coeffs);
     }
     Ok(wb)
 }

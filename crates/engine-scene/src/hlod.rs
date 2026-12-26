@@ -303,8 +303,10 @@ pub fn is_entity_hlod_eligible(world: &GameWorld, id: EntityId) -> bool {
     true
 }
 
-/// Coarsen an arbitrary world-space splat + PBR slice down to `<= target_splats` using
-/// Morton spatial grouping + exact Moment-Matched Gaussian Mixture merge + Toksvig roughness inflation.
+/// Coarsen an arbitrary world-space splat + PBR slice down to `<= target_splats` using:
+/// 1. SuGaR binary-entropy opacity sharpening + InstantGS O(N) multi-view transmittance/sensitivity
+///    evidence pre-pruning (eliminating occluded interior clutter & faint floaters before merging!),
+/// 2. 3D Morton spatial grouping + exact Moment-Matched Gaussian Mixture merge + Toksvig roughness inflation.
 pub fn coarsen_splats_to_budget(
     mut splats: Vec<SplatGpu>,
     mut pbr: Vec<u32>,
@@ -312,10 +314,29 @@ pub fn coarsen_splats_to_budget(
     oct12_normals: bool,
 ) -> (Vec<SplatGpu>, Vec<u32>) {
     let target = target_splats.max(CHUNK_LOD_SIZE);
+    let mut has_pbr = pbr.len() == splats.len();
+    engine_splat::prune_refine::sharpen_splat_opacities_entropy(&mut splats, 0.60);
     if splats.len() <= target {
         return (splats, pbr);
     }
-    let has_pbr = pbr.len() == splats.len();
+    // Pre-prune deep occluded interior splats & low-sensitivity floaters down to `2 * target`
+    // in O(N) via 11+11+10-bit radix-select so exterior facades aren't diluted by hidden interior rooms!
+    let pre_prune_cap = target.saturating_mul(2);
+    if splats.len() > pre_prune_cap {
+        let keep = engine_splat::prune_refine::prune_indices_evidence_guided(
+            &splats,
+            pre_prune_cap,
+            &engine_splat::prune_refine::PruneConfig {
+                entropy_opacity_sharpen: false,
+                ..Default::default()
+            },
+        );
+        if has_pbr {
+            pbr = keep.iter().map(|&i| pbr[i]).collect();
+        }
+        splats = keep.into_iter().map(|i| splats[i]).collect();
+        has_pbr = pbr.len() == splats.len();
+    }
     let (bmin, bmax) = compute_bounds(&splats);
     let ext = (bmax - bmin).max(Vec3::splat(1e-4));
     let inv = Vec3::new(1023.0 / ext.x, 1023.0 / ext.y, 1023.0 / ext.z);

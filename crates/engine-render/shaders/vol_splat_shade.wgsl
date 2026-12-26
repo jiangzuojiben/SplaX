@@ -49,14 +49,7 @@ struct LightingUniform {
     rc_gi_params: vec4<f32>,
 };
 
-struct ProjectedSplat {
-    center_depth_radius: vec4<f32>,
-    conic_opacity: vec4<f32>,
-    color_ramp: vec4<f32>,
-    normal_meta: vec4<f32>,
-    inv_axes: vec4<f32>,
-    entity_meta: vec4<u32>,
-};
+// `ProjectedSplat` (64B) is provided by prepended `common/projected_splat.wgsl`.
 
 struct DrawIndirectArgs {
     vertex_count: u32,
@@ -172,11 +165,11 @@ fn shade_surface_translucent_splat(splat_idx: u32, p_in: ProjectedSplat) {
     let ao = clamp(f32((pbr_packed >> 16u) & 0xFFu) / 255.0, 0.0, 1.0);
     let shading_model = (pbr_packed >> 24u) & 0xFu;
 
-    let albedo = max(p.color_ramp.rgb, vec3<f32>(0.0));
+    let albedo = max(proj_unpack_color(p), vec3<f32>(0.0));
     let emissive = max(mat.emissive_sss.rgb, vec3<f32>(0.0));
 
     if (shading_model == SHADING_UNLIT) {
-        p.color_ramp = vec4<f32>(albedo + emissive, p.color_ramp.w);
+        p = proj_with_surface_color(p, albedo + emissive);
         p.entity_meta.z = 0u;
         projected[splat_idx] = p;
         return;
@@ -187,11 +180,7 @@ fn shade_surface_translucent_splat(splat_idx: u32, p_in: ProjectedSplat) {
         normalize(vec3<f32>(cam.view[0].z, cam.view[1].z, cam.view[2].z)),
         cam.params.x > 0.5
     );
-    var n_w = select(
-        vec3<f32>(0.0, 1.0, 0.0),
-        normalize(p.normal_meta.xyz),
-        dot(p.normal_meta.xyz, p.normal_meta.xyz) > 1e-6
-    );
+    var n_w = proj_unpack_normal(p);
     // Double-sided translucent surfaces (glass panes, curtains, foliage) orient normal toward camera.
     if (dot(n_w, v_dir) < 0.0) {
         n_w = -n_w;
@@ -333,7 +322,7 @@ fn shade_surface_translucent_splat(splat_idx: u32, p_in: ProjectedSplat) {
         }
     }
 
-    p.color_ramp = vec4<f32>(diff_emit, p.color_ramp.w);
+    p = proj_with_surface_color(p, diff_emit);
     p.entity_meta.z = pbr_pack_rgb9e5(spec_hdr);
     projected[splat_idx] = p;
 }
@@ -548,7 +537,7 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let world_pos = p.normal_meta.xyz;
+    let world_pos = proj_unpack_vol_pos(p);
     let view_pos = (cam.view * vec4<f32>(world_pos, 1.0)).xyz;
     let lin_z = max(-view_pos.z, 0.05);
     let uv = clamp(p.center_depth_radius.xy / max(cam.viewport_focal.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
@@ -558,10 +547,10 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
     let mat = materials[mat_id];
     let shading_model = unpack_material_shading_model(mat) & 0xFu;
 
-    let packed_meta = bitcast<u32>(p.normal_meta.w);
+    let packed_meta = p.entity_meta.z;
     let per_absorb = f32(packed_meta & 0xFFu) / 255.0;
     let per_g_u8 = (packed_meta >> 8u) & 0xFFu;
-    let temp_norm = p.color_ramp.w;
+    let temp_norm = f32((packed_meta >> 16u) & 0xFFu) / 255.0;
 
     // Resolve optical parameters from MaterialGpu (when VolumetricMedia) or clean defaults (when bit-15 standalone)
     var absorb_scale = 1.0;
@@ -597,7 +586,7 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let phase = vec4<f32>(g_fwd, g_back, lobe_blend, multi_scatter);
-    let albedo = clamp(p.color_ramp.rgb * (1.0 - per_absorb * 0.55), vec3<f32>(0.02), vec3<f32>(1.0));
+    let albedo = clamp(proj_unpack_vol_rgb(p) * (1.0 - per_absorb * 0.55), vec3<f32>(0.02), vec3<f32>(1.0));
     let rd = select(
         normalize(world_pos - cam.eye_time.xyz),
         normalize(vec3<f32>(-cam.view[0].z, -cam.view[1].z, -cam.view[2].z)),
@@ -751,12 +740,14 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sun_v = normalize(w_rot * sun_dir_w);
 
     // Effective extinction scaled by absorption and global vol_splat_density_scale
-    let eff_sigma = clamp(p.conic_opacity.w * max(absorb_scale, 0.2) * vol_splat_u.params.x, 0.0, 64.0);
+    let eff_sigma = clamp(proj_unpack_vol_sigma(p) * max(absorb_scale, 0.2) * vol_splat_u.params.x, 0.0, 64.0);
 
     // Write shaded HDR radiance & view_pos IN-PLACE back to `projected[splat_idx]`!
-    p.conic_opacity.w = eff_sigma;
-    p.color_ramp = vec4<f32>(max(rad_total, vec3<f32>(0.0)), fog_t);
-    p.normal_meta = vec4<f32>(view_pos.x, view_pos.y, view_pos.z, p.normal_meta.w);
-    p.entity_meta.z = pack_vol_sun_meta(sun_v, stylize_mode, multi_scatter);
-    projected[splat_idx] = p;
+    projected[splat_idx] = proj_pack_vol_postshade(
+        p,
+        eff_sigma,
+        rad_total,
+        view_pos,
+        pack_vol_sun_meta(sun_v, stylize_mode, multi_scatter),
+    );
 }

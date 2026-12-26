@@ -20,6 +20,7 @@ pub mod rt_glossy;
 pub mod settings;
 pub mod shadow_bvh;
 pub mod targets;
+pub mod tile_raster;
 pub mod ui_overlay;
 pub mod viewport_state;
 pub mod volume;

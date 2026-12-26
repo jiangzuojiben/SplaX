@@ -37,14 +37,7 @@ struct SplatGpu {
     anim_extra: vec4<f32>,
 };
 
-struct ProjectedSplat {
-    center_depth_radius: vec4<f32>,
-    conic_opacity: vec4<f32>,
-    color_ramp: vec4<f32>,
-    normal_meta: vec4<f32>,
-    inv_axes: vec4<f32>,
-    entity_meta: vec4<u32>,
-};
+// `ProjectedSplat` (64B) is provided by prepended `common/projected_splat.wgsl`.
 
 struct GpuInstance {
     model: mat4x4<f32>,
@@ -215,7 +208,7 @@ fn fs_main(in: VsOut) -> FsOut {
 
     let proj_idx = min(vis_id - 1u, arrayLength(&projected) - 1u);
     let p = projected[proj_idx];
-    let splat_idx = min(bitcast<u32>(p.color_ramp.w), arrayLength(&raw_splats) - 1u);
+    let splat_idx = min(proj_unpack_src_idx(p), arrayLength(&raw_splats) - 1u);
     let s = raw_splats[splat_idx];
     let inst_raw = p.entity_meta.x & 0x3FFFFFFFu;
     let inst_idx = select(0u, inst_raw - 1u, inst_raw > 0u);
@@ -247,8 +240,8 @@ fn fs_main(in: VsOut) -> FsOut {
     );
     let surf_depth = select(p.center_depth_radius.z, hit.depth, hit.valid);
 
-    var albedo = p.color_ramp.rgb;
-    var world_n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(p.normal_meta.xyz), dot(p.normal_meta.xyz, p.normal_meta.xyz) > 1e-6);
+    var albedo = proj_unpack_color(p);
+    var world_n = proj_unpack_normal(p);
 
     let pbr = p.entity_meta.z;
     var rough_u8 = pbr & 0xFFu;

@@ -28,14 +28,7 @@ struct EdgeSsaaUniform {
     thresh: vec4<f32>,     // x=depth_thresh, y=norm_thresh, z=0, w=0
 };
 
-struct ProjectedSplat {
-    center_depth_radius: vec4<f32>,
-    conic_opacity: vec4<f32>,
-    color_ramp: vec4<f32>,
-    normal_meta: vec4<f32>,
-    inv_axes: vec4<f32>,
-    entity_meta: vec4<u32>,
-};
+// `ProjectedSplat` (64B) is provided by prepended `common/projected_splat.wgsl`.
 
 // Indirect & Counter layout (`edge_indirect_buf`, 16 x u32 = 64 B):
 // [0..4]:  edge_draw_indirect   (vertex_count=6, instance_count, 0, 0)
@@ -378,17 +371,14 @@ const SS_QUAD_CORNERS = array<vec2<f32>, 6>(
     vec2<f32>(-1.0, -1.0), vec2<f32>( 1.0,  1.0), vec2<f32>(-1.0,  1.0)
 );
 
-fn ss_tie_bias(src_splat_idx: u32, inst_raw: u32) -> f32 {
-    let h = (src_splat_idx * 2654435761u) ^ (inst_raw * 2246822519u);
-    let tie_bits = ((h ^ (h >> 16u)) >> 22u) & 0x3FFu;
-    return f32(tie_bits) * 6.5e-8;
-}
-
 fn ss_hw_z(center_d: f32, near: f32, far: f32, src_splat_idx: u32, inst_raw: u32) -> f32 {
     let safe_near = max(near, 1e-4);
     let log_range = max(log2(max(far / safe_near, 2.0)), 1e-4);
-    let log_z = clamp(log2(max(center_d / safe_near, 1.0)) / log_range, 0.0, 0.999);
-    return clamp(log_z + ss_tie_bias(src_splat_idx, inst_raw), 0.0, 0.999999);
+    let log_z = clamp(log2(max(center_d / safe_near, 1.0)) / log_range, 1e-4, 0.998);
+    // Odd multiplier 3125 is coprime to 8192 -> 1-to-1 bijection over 8,192 consecutive splats (zero birthday collisions!),
+    // applied in exact IEEE-754 ULP space so non-deterministic `cs_edge_splat_filter` atomic order is 100% tie-free!
+    let tie_u = (src_splat_idx * 3125u + inst_raw * 4099u) & 0x1FFFu;
+    return min(bitcast<f32>(bitcast<u32>(log_z) + tie_u), 0.999999);
 }
 
 @vertex
@@ -410,12 +400,14 @@ fn vs_edge_ssaa(
     }
 
     let corner = SS_QUAD_CORNERS[vid];
-    let len1 = length(p.inv_axes.xy);
-    let len2 = length(p.inv_axes.zw);
-    let u1 = select(vec2<f32>(1.0, 0.0), p.inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
-    let u2 = select(vec2<f32>(0.0, 1.0), p.inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
+    let p_inv_axes = proj_unpack_inv_axes(p);
+    let p_conic_op = proj_unpack_conic_opacity(p);
+    let len1 = length(p_inv_axes.xy);
+    let len2 = length(p_inv_axes.zw);
+    let u1 = select(vec2<f32>(1.0, 0.0), p_inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
+    let u2 = select(vec2<f32>(0.0, 1.0), p_inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
     let analytic_cell = (p.entity_meta.w & PROJ_FLAG_ANALYTIC_CELL) != 0u;
-    let radii = compute_splat_obb_radii(radius, p.inv_axes, analytic_cell);
+    let radii = compute_splat_obb_radii(radius, p_inv_axes, analytic_cell);
     let offset_px = u1 * (corner.x * radii.x) + u2 * (corner.y * radii.y);
     let px = p.center_depth_radius.xy + offset_px;
     let vw = ss_cam.viewport_focal.x;
@@ -423,7 +415,7 @@ fn vs_edge_ssaa(
 
     let ndc_x = (px.x / vw) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / vh) * 2.0;
-    let src_splat_idx = bitcast<u32>(p.color_ramp.w);
+    let src_splat_idx = proj_unpack_src_idx(p);
     let inst_raw = p.entity_meta.x & 0x3FFFFFFFu;
     let z = ss_hw_z(p.center_depth_radius.z, ss_cam.params.y, ss_cam.params.z, src_splat_idx, inst_raw);
 
@@ -434,10 +426,10 @@ fn vs_edge_ssaa(
 
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, z, 1.0);
     out.px_offset = offset_px;
-    out.conic_opacity = p.conic_opacity;
-    out.color_depth = vec4<f32>(p.color_ramp.rgb, p.center_depth_radius.z);
-    out.inv_axes = p.inv_axes;
-    out.meta_bits = bitcast<u32>(p.normal_meta.w);
+    out.conic_opacity = p_conic_op;
+    out.color_depth = vec4<f32>(proj_unpack_color(p), p.center_depth_radius.z);
+    out.inv_axes = p_inv_axes;
+    out.meta_bits = proj_unpack_raster_meta_bits(p);
     out.packed_id = packed_id;
     out.flags_bits = p.entity_meta.w;
     return out;

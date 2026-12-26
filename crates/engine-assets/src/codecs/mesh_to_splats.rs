@@ -423,7 +423,9 @@ fn triangle_uv_partials(p0: Vec3, p1: Vec3, p2: Vec3, uv0: Vec2, uv1: Vec2, uv2:
     }
 }
 
-/// P0: Fast 4-tap texture color contrast score in `[0, 1]` across a triangle's UV footprint.
+/// P0 + InstantGS Section 3.3: 9-tap (`3x3` barycentric + edge midpoint) probe & structure-tensor
+/// texture frequency score in `[0, 1]` across a triangle's UV footprint (catches interior stripes/decals
+/// missed by 4-tap vertex checks while keeping the exact two-pass `max_splats` budget deterministic!).
 #[inline]
 fn triangle_texture_gradient_score(
     tex: &TextureBinding,
@@ -434,41 +436,58 @@ fn triangle_texture_gradient_score(
     uv1_1: Vec2,
     uv1_2: Vec2,
 ) -> f32 {
-    let c0 = tex.sample(uv0, uv1_0);
-    let c1 = tex.sample(uv1, uv1_1);
-    let c2 = tex.sample(uv2, uv1_2);
-    let uvc = (uv0 + uv1 + uv2) * (1.0 / 3.0);
-    let uv1c = (uv1_0 + uv1_1 + uv1_2) * (1.0 / 3.0);
-    let cc = tex.sample(uvc, uv1c);
-    let dist = |a: [f32; 4], b: [f32; 4]| -> f32 {
-        let dr = a[0] - b[0];
-        let dg = a[1] - b[1];
-        let db = a[2] - b[2];
-        (dr * dr + dg * dg + db * db).sqrt()
-    };
-    let max_d = dist(c0, c1)
-        .max(dist(c1, c2))
-        .max(dist(c2, c0))
-        .max(dist(c0, cc))
-        .max(dist(c1, cc))
-        .max(dist(c2, cc));
-    (max_d / 1.25).clamp(0.0, 1.0)
+    const BARY_9: [[f32; 3]; 9] = [
+        [1.0, 0.0, 0.0],
+        [0.5, 0.5, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.5, 0.0, 0.5],
+        [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        [0.0, 0.5, 0.5],
+        [0.60, 0.20, 0.20],
+        [0.20, 0.60, 0.20],
+        [0.20, 0.20, 0.60],
+    ];
+    let mut taps = [[0.0f32; 3]; 9];
+    for (i, b) in BARY_9.iter().enumerate() {
+        let u = uv0 * b[0] + uv1 * b[1] + uv2 * b[2];
+        let v = uv1_0 * b[0] + uv1_1 * b[1] + uv1_2 * b[2];
+        let s = tex.sample(u, v);
+        taps[i] = [s[0], s[1], s[2]];
+    }
+    let cc = taps[4];
+    let mut max_d = 0.0f32;
+    for i in 0..9 {
+        let a = taps[i];
+        let dc = ((a[0] - cc[0]).powi(2) + (a[1] - cc[1]).powi(2) + (a[2] - cc[2]).powi(2)).sqrt();
+        max_d = max_d.max(dc);
+    }
+    for &(i, j) in &[(0usize, 2usize), (2, 5), (0, 3), (1, 3)] {
+        let a = taps[i];
+        let b = taps[j];
+        let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        max_d = max_d.max(d);
+    }
+    let (_nx, _ny, st_energy) = engine_splat::prune_refine::structure_tensor_principal_axis_3x3(&taps);
+    ((max_d.max(st_energy * 1.15)) / 1.25).clamp(0.0, 1.0)
 }
 
-/// P0: Estimate local 2D texture luminance gradient `(g_u, g_v)` around `(uv0, uv1)` via central differences.
+/// P0 + InstantGS: Estimate local 2D texture structure-tensor principal gradient `(g_u, g_v, mag)`
+/// around `(uv0, uv1)` over a `3x3` texel neighborhood (prevents 1-texel checkerboard cancellation!).
 #[inline]
 fn sample_local_texture_gradient(tex: &TextureBinding, uv0: Vec2, uv1: Vec2) -> (f32, f32, f32) {
     let du = (1.0 / tex.image.width.max(16) as f32).max(1e-4);
     let dv = (1.0 / tex.image.height.max(16) as f32).max(1e-4);
-    let luma = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    let lx1 = luma(tex.sample(uv0 + Vec2::new(du, 0.0), uv1 + Vec2::new(du, 0.0)));
-    let lx0 = luma(tex.sample(uv0 - Vec2::new(du, 0.0), uv1 - Vec2::new(du, 0.0)));
-    let ly1 = luma(tex.sample(uv0 + Vec2::new(0.0, dv), uv1 + Vec2::new(0.0, dv)));
-    let ly0 = luma(tex.sample(uv0 - Vec2::new(0.0, dv), uv1 - Vec2::new(0.0, dv)));
-    let gx = (lx1 - lx0) * 0.5;
-    let gy = (ly1 - ly0) * 0.5;
-    let mag = (gx * gx + gy * gy).sqrt();
-    (gx, gy, mag)
+    let mut taps = [[0.0f32; 3]; 9];
+    let mut k = 0usize;
+    for dy in [-1.0f32, 0.0, 1.0] {
+        for dx in [-1.0f32, 0.0, 1.0] {
+            let off = Vec2::new(dx * du, dy * dv);
+            let s = tex.sample(uv0 + off, uv1 + off);
+            taps[k] = [s[0], s[1], s[2]];
+            k += 1;
+        }
+    }
+    engine_splat::prune_refine::structure_tensor_principal_axis_3x3(&taps)
 }
 
 /// Bake one or more `MeshPrimitive`s into a stylized or soft-Gaussian `WorldBuffer` using

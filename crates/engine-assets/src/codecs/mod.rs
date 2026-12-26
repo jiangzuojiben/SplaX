@@ -2484,11 +2484,7 @@ end_header\n".to_vec();
 
         // Lossless SPXG gzip .bin roundtrip preserving HardDisc, signed normal sign, MaterialGpu[], and SH1!
         let sh_k = SplatShData::coeffs_per_splat(1);
-        wb.sh = SplatShData {
-            degree: 1,
-            scale: 1.0,
-            coeffs_u8: vec![140u8; wb.splats.len() * sh_k * 3],
-        };
+        wb.sh = SplatShData::from_quantized_u8(1, 1.0, vec![140u8; wb.splats.len() * sh_k * 3]);
         let spxg_bytes = export_world_buffer_to_bytes(
             &wb,
             &AssetExportOptions {
@@ -3032,11 +3028,8 @@ end_header\n".to_vec();
         // 3. SPXG v2 roundtrip preserving SH1 + skin_weights!
         let mut wb_spxg = wb_rig.clone();
         let sh_bytes = vec![145u8; wb_spxg.splats.len() * 9];
-        wb_spxg.sh = engine_splat::types::SplatShData {
-            degree: 1,
-            scale: 0.75,
-            coeffs_u8: sh_bytes,
-        };
+        wb_spxg.sh =
+            engine_splat::types::SplatShData::from_quantized_u8(1, 0.75, sh_bytes);
         let spxg2_bytes = export_world_buffer_to_bytes(
             &wb_spxg,
             &AssetExportOptions {

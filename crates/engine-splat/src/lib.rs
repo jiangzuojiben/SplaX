@@ -6,6 +6,7 @@ pub mod footprint_atlas;
 pub mod interval;
 pub mod paint;
 pub mod proc_generators;
+pub mod prune_refine;
 pub mod scene_script;
 pub mod sdf;
 pub mod sprite_extrude;

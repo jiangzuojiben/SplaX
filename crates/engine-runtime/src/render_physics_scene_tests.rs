@@ -2979,11 +2979,7 @@ return M
     coeffs_u8[1 * 3] = SplatShData::quantize_coeff(0.95, 1.0);
     coeffs_u8[1 * 3 + 1] = SplatShData::quantize_coeff(-0.35, 1.0);
     coeffs_u8[1 * 3 + 2] = SplatShData::quantize_coeff(-0.95, 1.0);
-    let sh = SplatShData {
-        degree: 3,
-        scale: 1.0,
-        coeffs_u8,
-    };
+    let sh = SplatShData::from_quantized_u8(3, 1.0, coeffs_u8);
     let spz_bytes = encode_spz_with_sh(
         &spz_splats,
         Some(&sh),

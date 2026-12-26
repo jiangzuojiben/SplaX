@@ -339,6 +339,206 @@ fn cs_scatter(
     }
 }
 
+// Pass C0 (2-Pass Single-Key Fast Path, shift = 16): Coalesced key-only scatter (ZERO vals R/W!)
+@compute @workgroup_size(256)
+fn cs_scatter_key_only(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+    let vis_n = sort_meta.num_elements;
+    let num_blocks = sort_meta.num_blocks;
+    let block = wg_id.x;
+    if (block >= num_blocks) {
+        return;
+    }
+    let lid = lid_v.x;
+    let block_base = block * 256u;
+    let gid = block_base + lid;
+    let valid_in_block = min(256u, vis_n - block_base);
+
+    var cur_k = 0u;
+    var cur_d9 = 256u;
+    if (gid < vis_n) {
+        cur_k = keys_in[gid];
+        cur_d9 = (cur_k >> params.shift) & 0xFFu;
+    }
+
+    let bits_to_sort = select(8u, 9u, valid_in_block < 256u);
+    for (var bit = 0u; bit < bits_to_sort; bit = bit + 1u) {
+        let is_zero = select(0u, 1u, ((cur_d9 >> bit) & 1u) == 0u);
+        wg_scan[lid] = is_zero;
+        workgroupBarrier();
+
+        var offset = 1u;
+        for (var d = 128u; d > 0u; d = d >> 1u) {
+            if (lid < d) {
+                let ai = offset * (2u * lid + 1u) - 1u;
+                let bi = offset * (2u * lid + 2u) - 1u;
+                wg_scan[bi] = wg_scan[bi] + wg_scan[ai];
+            }
+            offset = offset << 1u;
+            workgroupBarrier();
+        }
+        let total_zeros = wg_scan[255];
+        workgroupBarrier();
+        if (lid == 0u) {
+            wg_scan[255] = 0u;
+        }
+        workgroupBarrier();
+        for (var d = 1u; d < 256u; d = d << 1u) {
+            offset = offset >> 1u;
+            if (lid < d) {
+                let ai = offset * (2u * lid + 1u) - 1u;
+                let bi = offset * (2u * lid + 2u) - 1u;
+                let t = wg_scan[ai];
+                wg_scan[ai] = wg_scan[bi];
+                wg_scan[bi] = wg_scan[bi] + t;
+            }
+            workgroupBarrier();
+        }
+
+        let zero_rank = wg_scan[lid];
+        let dst_slot = select(total_zeros + (lid - zero_rank), zero_rank, is_zero == 1u);
+        wg_keys[dst_slot] = cur_k;
+        wg_d9[dst_slot] = cur_d9;
+        workgroupBarrier();
+
+        cur_k = wg_keys[lid];
+        cur_d9 = wg_d9[lid];
+        workgroupBarrier();
+    }
+
+    if (lid < valid_in_block) {
+        if (lid == 0u || wg_d9[lid - 1u] != cur_d9) {
+            wg_bin_start[cur_d9] = lid;
+        }
+    }
+    workgroupBarrier();
+
+    if (lid < valid_in_block) {
+        let local_rank = lid - wg_bin_start[cur_d9];
+        let dst = block_hist[cur_d9 * num_blocks + block] + local_rank;
+        keys_out[dst] = cur_k;
+    }
+}
+
+// Pass C1 (2-Pass Single-Key Fast Path, shift = 24): Coalesced scatter unpacking `gid` directly to `vals_out`!
+@compute @workgroup_size(256)
+fn cs_scatter_unpack_2pass(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+    let vis_n = sort_meta.num_elements;
+    let num_blocks = sort_meta.num_blocks;
+    let block = wg_id.x;
+    if (block >= num_blocks) {
+        return;
+    }
+    let lid = lid_v.x;
+    let block_base = block * 256u;
+    let gid = block_base + lid;
+    let valid_in_block = min(256u, vis_n - block_base);
+
+    var cur_k = 0u;
+    var cur_d9 = 256u;
+    if (gid < vis_n) {
+        cur_k = keys_in[gid];
+        cur_d9 = (cur_k >> params.shift) & 0xFFu;
+    }
+
+    let bits_to_sort = select(8u, 9u, valid_in_block < 256u);
+    for (var bit = 0u; bit < bits_to_sort; bit = bit + 1u) {
+        let is_zero = select(0u, 1u, ((cur_d9 >> bit) & 1u) == 0u);
+        wg_scan[lid] = is_zero;
+        workgroupBarrier();
+
+        var offset = 1u;
+        for (var d = 128u; d > 0u; d = d >> 1u) {
+            if (lid < d) {
+                let ai = offset * (2u * lid + 1u) - 1u;
+                let bi = offset * (2u * lid + 2u) - 1u;
+                wg_scan[bi] = wg_scan[bi] + wg_scan[ai];
+            }
+            offset = offset << 1u;
+            workgroupBarrier();
+        }
+        let total_zeros = wg_scan[255];
+        workgroupBarrier();
+        if (lid == 0u) {
+            wg_scan[255] = 0u;
+        }
+        workgroupBarrier();
+        for (var d = 1u; d < 256u; d = d << 1u) {
+            offset = offset >> 1u;
+            if (lid < d) {
+                let ai = offset * (2u * lid + 1u) - 1u;
+                let bi = offset * (2u * lid + 2u) - 1u;
+                let t = wg_scan[ai];
+                wg_scan[ai] = wg_scan[bi];
+                wg_scan[bi] = wg_scan[bi] + t;
+            }
+            workgroupBarrier();
+        }
+
+        let zero_rank = wg_scan[lid];
+        let dst_slot = select(total_zeros + (lid - zero_rank), zero_rank, is_zero == 1u);
+        wg_keys[dst_slot] = cur_k;
+        wg_d9[dst_slot] = cur_d9;
+        workgroupBarrier();
+
+        cur_k = wg_keys[lid];
+        cur_d9 = wg_d9[lid];
+        workgroupBarrier();
+    }
+
+    if (lid < valid_in_block) {
+        if (lid == 0u || wg_d9[lid - 1u] != cur_d9) {
+            wg_bin_start[cur_d9] = lid;
+        }
+    }
+    workgroupBarrier();
+
+    if (lid < valid_in_block) {
+        let use_indirect = (params.mode & 2u) != 0u;
+        let total_src_slots = select(
+            params.max_elements,
+            (sort_meta.src_block_base + sort_meta.src_block_count) * 256u,
+            use_indirect
+        );
+        var out_gid = 0u;
+        if (total_src_slots <= 65536u) {
+            out_gid = cur_k & 0xFFFFu;
+        } else if (vis_n <= 65536u) {
+            out_gid = vals_in[cur_k & 0xFFFFu];
+        } else if (total_src_slots <= 4194304u) {
+            out_gid = cur_k & 0x3FFFFFu;
+        } else {
+            out_gid = cur_k & 0xFFFFFFu;
+        }
+        let local_rank = lid - wg_bin_start[cur_d9];
+        let dst = block_hist[cur_d9 * num_blocks + block] + local_rank;
+        vals_out[dst] = out_gid;
+    }
+}
+
+// Pack 32-bit `(part << 31) | inv_dist_31` into 16 bits `(part << 15) | inv_d15`
+// covering 32 octaves `[2^-15 m (0.03 mm) .. 2^+17 m (131 km)]` with 10-bit mantissa (0.097% step!).
+fn pack_radial_key16(k: u32) -> u32 {
+    let part = (k >> 31u) & 1u;
+    let dist_bits = (~k) & 0x7FFFFFFFu;
+    let exp8 = (dist_bits >> 23u) & 0xFFu;
+    let mant10 = (dist_bits >> 13u) & 0x3FFu;
+    var d15 = 0u;
+    if (exp8 > 143u) {
+        d15 = 0x7FFFu;
+    } else if (exp8 >= 112u) {
+        let e5 = exp8 - 112u;
+        d15 = (e5 << 10u) | mant10;
+    }
+    let inv_d15 = (~d15) & 0x7FFFu;
+    return (part << 15u) | inv_d15;
+}
+
 // ─── Deterministic Stream Compaction (preserves strictly increasing `idx` order -> 100% zero-shimmer) ─
 
 @compute @workgroup_size(256)
@@ -448,6 +648,8 @@ fn cs_compact_scatter(
 ) {
     let use_indirect = (params.mode & 2u) != 0u;
     let opaque_only = (params.mode & 1u) != 0u;
+    let implicit_gid = (params.mode & 4u) != 0u;
+    let pack_2pass = (params.mode & 8u) != 0u;
     let total_blocks = select((params.max_elements + 255u) / 256u, sort_meta.src_block_count, use_indirect);
     let block = wg_id.x;
     if (block >= total_blocks) {
@@ -458,10 +660,12 @@ fn cs_compact_scatter(
     let gid = (src_base + block) * 256u + lid;
     let in_bounds = use_indirect || (gid < params.max_elements);
     var k = 0xFFFFFFFFu;
-    var v = 0u;
+    var v = gid;
     if (in_bounds) {
         k = keys_in[gid];
-        v = vals_in[gid];
+        if (!implicit_gid) {
+            v = vals_in[gid];
+        }
     }
     let is_vis = select(
         select(0u, 1u, k < 0xFFFFFFFEu),
@@ -500,10 +704,32 @@ fn cs_compact_scatter(
     if (is_vis == 1u) {
         let dst_base = select(0u, sort_meta.dst_val_base, use_indirect);
         let dst = dst_base + block_sums[block] + wg_scan[lid];
-        if (!opaque_only) {
+        if (opaque_only) {
+            vals_out[dst] = v;
+        } else if (pack_2pass) {
+            let total_src_slots = select(
+                params.max_elements,
+                (sort_meta.src_block_base + sort_meta.src_block_count) * 256u,
+                use_indirect
+            );
+            let vis_n = sort_meta.num_elements;
+            let k16 = pack_radial_key16(k);
+            if (total_src_slots <= 65536u) {
+                keys_out[dst] = (k16 << 16u) | (v & 0xFFFFu);
+            } else if (vis_n <= 65536u) {
+                keys_out[dst] = (k16 << 16u) | (dst & 0xFFFFu);
+                vals_out[dst] = v;
+            } else if (total_src_slots <= 4194304u) {
+                let k10 = (k16 >> 6u) & 0x3FFu;
+                keys_out[dst] = (k10 << 22u) | (v & 0x3FFFFFu);
+            } else {
+                let k8 = (k16 >> 8u) & 0xFFu;
+                keys_out[dst] = (k8 << 24u) | (v & 0xFFFFFFu);
+            }
+        } else {
             keys_out[dst] = k;
+            vals_out[dst] = v;
         }
-        vals_out[dst] = v;
     }
 }
 
