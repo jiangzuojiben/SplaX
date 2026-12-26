@@ -1,6 +1,6 @@
-# SplaX Engine v0.7.12 接口参考文档 (API Reference)
+# SplaX Engine v0.7.13 接口参考文档 (API Reference)
 
-> **适用版本**：SplaX Engine `v0.7.12`（涵盖 `v0.4.0`–`v0.7.12` 全部公开接口演进）
+> **适用版本**：SplaX Engine `v0.7.13`（涵盖 `v0.4.0`–`v0.7.13` 全部公开接口演进）
 > **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。
 > **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [DUAL_VIEWPORT_RUNTIME_GUIDE.md](./DUAL_VIEWPORT_RUNTIME_GUIDE.md) · [I18N_GUIDE.md](./I18N_GUIDE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
 
@@ -36,7 +36,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 | **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
 
 > [!NOTE]
-> **v0.4.0 → v0.7.12 主要接口演进速览**：
+> **v0.4.0 → v0.7.13 主要接口演进速览**：
 > - **全局光照与阴影**：以 **World-Space 3D Radiance Cascades + 4 级 Surfel Clipmap 全场景远景 GI** 替代旧版 2.5D SSRC / SSGI（`GiTier::WorldRcVctSsr`、`DebugView::WorldRc`、`RenderShowFlags.world_rc`）；以确定性 **Voxel Cone AO (VCAO)** 与 **Soft Vogel PCF / PCSS + 方向光 Cookie** 替代 Contact Shadow & Bitmask GTAO，并支持阴影动静分离缓存。
 > - **GPU-Driven 3DGS 与超分/景深**：新增 O(W×H) 5×5 屏幕空间联合双边法线滤波（v0.7.2 移除旧版 `ObjectEwa` 成为唯一默认法线滤波）、`EdgeSupersampleMode`（边缘 2×2 超采样）、`UpscalerMode`（TAA / FSR 1.0 / FSR 2）、`DepthOfFieldSettings`（物理薄透镜 + 移轴）、`VolumetricFogSettings.start_distance`、`sh_max_degree`/`sh_strength`（SH 1-3 阶球谐）以及 254 色 `32³` Oklab Shortlist LUT 调色板。
 > - **多材质、程序化建模与流式容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）、4 个程序化建模组件（`VegetationComp` / `GeoFormComp` / `ArchBuildComp` / `CableAndClothComp`）；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1 / v2**（分层粗到细流式块）容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
@@ -89,6 +89,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 > - **[v0.7.10 补丁](CHANGELOG.md)** 实现角色与静态场景的 GI 分层机制：新增 `INSTANCE_FLAG_DYNAMIC_SURFACE`（bit 14），非自发光蒙皮角色在 `exclude_from_gi: None` 时自动归类为 GI `ReceiverOnly`（保留清晰直接阴影，自发光与显式 `Some(false)` 维持 Caster）；引入实例级无锁动态脏版本、结构化 `BvhPrepareResult` 与 O(M) 解耦自发光签名 `compute_emissive_gi_signature`，彻底消除骨骼微动触发的全场景 `Global Shock`；`cs_sc_alloc_visible` 跳过动态/角色像素持久化 Surface Cache 分配并由 `cs_wrc_reconstruct` 统一走 3D World RC + SSIL 重建；`rt_shadow_denoise.wgsl` 升级像素级局部动态门控以消除静止地面阴影抖动。
 > - **[v0.7.11 补丁](CHANGELOG.md)** 回退移除近场 Surface Cache、SH À-Trous 重建与空间 `gi_invalidation` 路径，回归纯 4 级稀疏滚动 World 3D RC Clipmap GI（确定性 32-ray Fibonacci 半球积分 + 死区迟滞锁 + 移除平滑调光历史硬复位）；完整保留非自发光蒙皮角色默认 `NO_GI` 静态冻结、每实例 `BvhPrepareResult` 增量 refit 与逐像素直接阴影降噪门控，以及 SAH TLAS、自适应阴影 SPP 与 `Scene`/`Game` 标签页；移除 4 个 Surface Cache 专属 `LightingSettings` 字段（旧 RON/JSON 场景静默兼容）与 6 个 GI 诊断调试视图（`DebugView::ALL` 为 50 项，保留 `ShadowAdaptiveSpp = 56`）。
 > - **[v0.7.12 补丁](CHANGELOG.md)** 修复 GPU 地形 Clipmap（`terrain_clipmap.wgsl`）与水面采样地形（`water_splats.wgsl`）的半纹素顶点 UV 对齐、基于步长/密度的 Mip 选择与离散 Biome 零插值读取，升级 `terrain_field_mip.wgsl` 为支持奇数尺寸的面积守恒 3-tap 多相降采样（新增 5 项 GPU 回归测试），并修复 `project_splats_clustered.wgsl` 在浏览器 WebGPU（Chromium Tint）下 `select()` 比较表达式被误解析为模板列表的语法问题。
+> - **[v0.7.13 补丁](CHANGELOG.md)** 落地 InstantGS 启发渲染与离线重建优化：将 `ProjectedSplat` 压缩至 `64 B`（`f16x2` 协方差/颜色/法线压缩）、升级播放器透明排序为全量 16 位径向深度 + 32 位 ID 两趟 KV 排序（过 65,536 零精度跌落，四趟排序同步补齐大容量 `vals_b`）、引入 MXINT8 分块 SH1–3 量化与证据引导裁剪、新增纯 Rust/WebGPU L2 可微 3DGS 优化器 `engine-fit`（动态前缀和配对列表 + 无限长度分段光栅 + IEEE-754 `f32` CAS 梯度归约 + 精确协方差-位置 Jacobian + 两圈 `20×20` 3×3 D-SSIM + 按比例 Fisher 裁剪与 3×3×3 局部探针分裂，严格排除在三端播放器之外）、新增 `splax asset reconstruct` 并修复 `scene build-hlod --scene` Clap 冲突、增量缓存命中防重写、Oct12 法线保留、共面深度决胜（0..1023 ULP 雪崩哈希）及 RGB-D 子点运动掩码采样。
 > - **近期主线增强（GPU Cluster-Tree LOD / HLOD、逐材质 `AlphaMode` 与电影级 DI 调色工作流）**：
 >   - **多级 GPU Cluster-Tree LOD、实例剔除与场景 HLOD 管线**：新增 SPXG v2 分层 LOD 烘焙与矩匹配降采（保留协方差能量与 PBR 侧带）、GPU 实例剔除（`instance_cull.wgsl`）、间接 Cluster-Tree Cut 剔除/分发（`cluster_cull_indirect*.wgsl`）、`LodGroupComp` / `HlodMemberComp` ECS 组件（注册组件扩至 **66** 个）、`LodSettings`、`DebugView::{LodLevel, HlodClusters}`（调试视图扩至 **49** 个）、离线增量场景 HLOD 烘焙命令 `splax scene build-hlod`、`engine.render_stats` `gpu_pool` 显存明细与 `ctx.render.{set_lod_bias, set_forced_lod, set_hlod_enabled}`。
 >   - **确定性逐材质 `AlphaMode` 与统一径向排序半透明**：`MaterialComp` 新增 `alpha_mode`（`Auto` / `Opaque` / `Mask` / `BayerDither` / `Translucent`）与 `alpha_cutoff`，移除旧版全局 `stochastic_alpha` / `bayer_alpha_dither` / `VolSplatBlendMode` 与 `vol_splat_stochastic.wgsl`；`splax asset convert` 新增 `--material-weight`、`--coverage-floor`、`--blend-cutoff`。

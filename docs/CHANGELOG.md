@@ -1,5 +1,15 @@
 # SplaX Engine changelog
 
+## v0.7.13 — 2026-12-27
+
+Changes since [v0.7.12](https://github.com/jiangzuojiben/SplaX/tree/v0.7.12).
+
+- **64-Byte `ProjectedSplat`, Full-16-Bit 2-Pass Radix Sort & MXINT8 Block SH.** Compacted GPU `ProjectedSplat` from `112 B` to `64 B` (`-42.9%` projection bandwidth & VRAM) and upgraded the translucent player sort to a 2-pass full-16-bit radial depth + 32-bit `gid` KV radix sort (`-45%` sort pass time vs 4-pass with uniform 16-bit depth precision above `65,536` visible splats), while restoring full `vals_b` capacity for standalone 4-pass KV callers. Added `32`-splat MXINT8 block-quantized SH1–3 (`SplatShMxInt8`), closed-form scanline ellipse-tile binning, and O(N) evidence-guided pruning (`prune_refine.rs`).
+- **Pure-Rust/WebGPU Differentiable 3DGS Optimizer (`engine-fit`, L2 Tooling Only).** Added `crates/engine-fit` (strictly excluded from `splax-player`, `splax-player-web`, and `splax-player-mobile`) and `splax asset reconstruct` with dynamic GPU prefix-sum tile-pair lists + 4-pass 2D-dispatched radix sort (zero `256`-splat foreground truncation), overflow-proof IEEE-754 `f32` CAS gradient accumulation, exact `∂Σ_2D/∂p_cam` & unsaturated `mip_comp` Jacobians, exact two-ring `20×20` `3×3` D-SSIM workgroup-boundary & image-border multiplicity adjoints, proportional Eq. (2) Fisher pruning, `3×3×3` local-probe selective child creation, optional progressive resolution, strict `--max-splats` enforcement, and honest post-export PSNR evaluation.
+- **Renderer, HLOD & Asset Pipeline Reliability Fixes.** Tightened coplanar visibility depth tie-breaking in `splat_2dgs.wgsl` to a `0..1023`-ULP 32-bit avalanche hash (eliminating `2 cm` surface inversion while preserving balanced coplanar stability), added missing `workgroupBarrier` in `tile_splat_forward.wgsl`, resolved the Clap `--scene` conflict on `splax scene build-hlod` / `bake-splats`, hashed `refine_iters` into HLOD incremental caches (skipping refinement & preserving bit-identical `.spxg2` files on cache hits), preserved Oct12 normals through HLOD proxy polish, fixed non-centered principal point `(cx, cy)` unprojection, and sampled RGB-D adaptive child motion masks at child pixel coordinates.
+
+Luau scripts and existing scenes need no migration for this patch.
+
 ## v0.7.12 — 2026-12-24
 
 Changes since [v0.7.11](https://github.com/jiangzuojiben/SplaX/tree/v0.7.11).
